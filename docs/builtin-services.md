@@ -42,6 +42,19 @@ These routes are unavailable when the `HTTP` flag is absent.
 [`ruapc-schema`](../ruapc-schema/README.md) owns schema registration and OpenAPI
 projection independently of the RPC runtime.
 
+### Unary HTTP response timeout
+
+On a unary JSON POST, send `X-RuaPC-Timeout-Ms` to set the response budget for
+that request. The header accepts one ASCII decimal integer from 1 to
+4,294,967,295 milliseconds. An invalid or repeated header returns HTTP 400.
+Omit the header to use the default budget of 30,000 milliseconds.
+
+The budget starts after the complete request body arrives. It sets the handler's
+`Context` deadline and the HTTP response waiter's expiry. The shared waiter sweep
+checks expiry every 50 milliseconds, subject to scheduler delay. If the waiter
+expires, the HTTP exchange ends with a transport error. A running handler can
+check `Context::is_expired()` to stop cooperatively.
+
 ## Remote memory: `MemoryService`
 
 These reverse RPCs implement the [remote-memory API](remote-memory.md).

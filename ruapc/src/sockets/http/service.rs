@@ -3,11 +3,12 @@
 use std::{
     net::SocketAddr,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Either, Full};
-use hyper::{Request, Response, body::Incoming};
+use hyper::{HeaderMap, Request, Response, StatusCode, body::Incoming};
 
 use super::{
     HttpSocketPool,
@@ -17,6 +18,9 @@ use crate::{
     Error, ErrorKind, ListenMode, Message, MsgFlags, MsgMeta, RawStream, Result, Socket, State,
     TaskSupervisorHandle, msg::frame::MAX_MSG_SIZE, sockets::ws::web_socket_config,
 };
+
+const UNARY_TIMEOUT_HEADER: &str = "x-ruapc-timeout-ms";
+const DEFAULT_UNARY_TIMEOUT_MS: u32 = 30_000;
 
 /// Immutable routing configuration shared by all connections in this pool.
 /// Only the HTML depends solely on this configuration; OpenAPI is read from
@@ -124,6 +128,14 @@ impl HttpService {
         if req.method() != hyper::Method::POST || !state.router.has_method(method) {
             return Ok(Self::not_found());
         }
+        let Some(timeout_ms) = unary_timeout_ms(req.headers()) else {
+            return Ok(Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Either::Left(Full::new(Bytes::from_static(
+                    b"X-RuaPC-Timeout-Ms must be a single integer from 1 to 4294967295",
+                ))))
+                .unwrap());
+        };
 
         let method = method.to_owned();
         // Cap the request body at the wire-format message limit; an
@@ -149,15 +161,16 @@ impl HttpService {
         // A unary request starts its response budget when its complete body
         // arrives, just like framed TCP, WebSocket and HTTP/2 messages. Pending
         // uploads own no waiter entry and cannot expire a future handler's slot.
-        const UNARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-        let (msgid, rx) = state.waiter.alloc(UNARY_TIMEOUT);
+        let (msgid, rx) = state
+            .waiter
+            .alloc(Duration::from_millis(u64::from(timeout_ms)));
         let meta = MsgMeta {
             method,
             flags: MsgFlags::IsReq,
             msgid,
             read_regions: Default::default(),
             write_regions: Default::default(),
-            timeout_ms: u32::try_from(UNARY_TIMEOUT.as_millis()).unwrap_or(u32::MAX),
+            timeout_ms,
         };
         let msg = Message::new(meta, bytes.into());
 
@@ -198,11 +211,47 @@ impl HttpService {
     }
 }
 
+fn unary_timeout_ms(headers: &HeaderMap) -> Option<u32> {
+    let mut values = headers.get_all(UNARY_TIMEOUT_HEADER).into_iter();
+    let Some(value) = values.next() else {
+        return Some(DEFAULT_UNARY_TIMEOUT_MS);
+    };
+    if values.next().is_some() {
+        return None;
+    }
+
+    let value = value.to_str().ok()?;
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok().filter(|&timeout_ms| timeout_ms != 0)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
     use crate::{ListenMode, Router, Server, SocketPoolConfig};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        sync::Notify,
+    };
+
+    const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+    async fn listen_unary(router: Router) -> (Server, SocketAddr) {
+        let config = SocketPoolConfig {
+            listen_mode: ListenMode::HTTP,
+            #[cfg(feature = "rdma")]
+            rdma: None,
+            ..Default::default()
+        };
+        let server = Server::create(router, &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        (server, addr)
+    }
 
     #[tokio::test]
     async fn unary_body_collection_precedes_waiter_and_handler_budget() {
@@ -222,54 +271,131 @@ mod tests {
                 Ok(())
             }),
         );
-        let config = SocketPoolConfig {
-            listen_mode: ListenMode::HTTP,
-            #[cfg(feature = "rdma")]
-            rdma: None,
-            ..Default::default()
-        };
-        let server = Server::create(router, &config).unwrap();
-        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        stream.write_all(
-            b"POST /Budget/check HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-        ).await.unwrap();
+        let (server, addr) = listen_unary(router).await;
+        for (timeout_header, timeout_ms) in [
+            ("", 30_000_u32),
+            ("X-RuaPC-Timeout-Ms: 45000\r\n", 45_000),
+            ("x-ruapc-timeout-ms: 4294967295\r\n", u32::MAX),
+        ] {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let headers = format!(
+                "POST /Budget/check HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\n\
+                 Transfer-Encoding: chunked\r\nConnection: close\r\n{timeout_header}\r\n"
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
 
-        // Hyper sends 100 Continue only when the body is polled. This proves
-        // the request reached collection, without sleeps or a 30s timeout.
-        let mut interim = Vec::new();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !interim.ends_with(b"\r\n\r\n") {
-                interim.push(stream.read_u8().await.unwrap());
-            }
-        })
-        .await
-        .unwrap();
-        assert!(interim.starts_with(b"HTTP/1.1 100 Continue"));
+            // Hyper sends 100 Continue when it first polls the body.
+            let mut interim = Vec::new();
+            tokio::time::timeout(IO_TIMEOUT, async {
+                while !interim.ends_with(b"\r\n\r\n") {
+                    interim.push(stream.read_u8().await.unwrap());
+                }
+            })
+            .await
+            .unwrap();
+            assert!(interim.starts_with(b"HTTP/1.1 100 Continue"));
+            assert_eq!(server.state().waiter.pending_count(), 0);
+
+            stream.write_all(b"4\r\nnull\r\n0\r\n\r\n").await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(IO_TIMEOUT, stream.read_to_end(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+            let body_start = response
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            let observed: Result<(u32, u64, usize)> =
+                serde_json::from_slice(&response[body_start..]).unwrap();
+            let (advertised, remaining, pending) = observed.unwrap();
+            assert_eq!(advertised, timeout_ms);
+            let timeout_ms = u64::from(timeout_ms);
+            assert!((timeout_ms - 5_000..=timeout_ms).contains(&remaining));
+            assert_eq!(pending, 1);
+            assert_eq!(server.state().waiter.pending_count(), 0);
+        }
+        server.stop();
+        server.join().await;
+    }
+
+    #[tokio::test]
+    async fn unary_rejects_invalid_timeout_before_reading_the_body() {
+        let mut router = Router::default();
+        router.add_method::<(), ()>(
+            "Budget/check",
+            Box::new(|_, _| panic!("invalid timeout reached the handler")),
+        );
+        let (server, addr) = listen_unary(router).await;
+
+        for header in [
+            "X-RuaPC-Timeout-Ms:\r\n",
+            "X-RuaPC-Timeout-Ms: 0\r\n",
+            "X-RuaPC-Timeout-Ms: +1\r\n",
+            "X-RuaPC-Timeout-Ms: 1s\r\n",
+            "X-RuaPC-Timeout-Ms: 4294967296\r\n",
+            "X-RuaPC-Timeout-Ms: 10, 20\r\n",
+            "X-RuaPC-Timeout-Ms: 10\r\nx-ruapc-timeout-ms: 20\r\n",
+        ] {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let headers = format!(
+                "POST /Budget/check HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\n\
+                 Content-Length: 4\r\nConnection: close\r\n{header}\r\n"
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(IO_TIMEOUT, stream.read_to_end(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                response.starts_with(b"HTTP/1.1 400 Bad Request"),
+                "{header:?}"
+            );
+            assert_eq!(server.state().waiter.pending_count(), 0);
+        }
+        server.stop();
+        server.join().await;
+    }
+
+    #[tokio::test]
+    async fn unary_custom_timeout_applies_to_response_waiter() {
+        let dispatched = Arc::new(Notify::new());
+        let notify = dispatched.clone();
+        let mut router = Router::default();
+        router.add_method::<(), ()>(
+            "Budget/check",
+            Box::new(move |_, _| {
+                notify.notify_one();
+                Ok(())
+            }),
+        );
+        let (server, addr) = listen_unary(router).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(
+                b"POST /Budget/check HTTP/1.1\r\nHost: localhost\r\nX-RuaPC-Timeout-Ms: 10000\r\n\
+                  Content-Length: 4\r\nConnection: close\r\n\r\nnull",
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(IO_TIMEOUT, dispatched.notified())
+            .await
+            .unwrap();
+        assert_eq!(server.state().waiter.pending_count(), 1);
+
+        // Simulate the expiry sweep between the custom and default deadlines.
+        let expiry = Instant::now() + Duration::from_secs(15);
+        server.state().waiter.expire(expiry);
         assert_eq!(server.state().waiter.pending_count(), 0);
-
-        stream.write_all(b"4\r\nnull\r\n0\r\n\r\n").await.unwrap();
         let mut response = Vec::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            stream.read_to_end(&mut response),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(response.starts_with(b"HTTP/1.1 200 OK"));
-        let body_start = response
-            .windows(4)
-            .position(|bytes| bytes == b"\r\n\r\n")
+        tokio::time::timeout(IO_TIMEOUT, stream.read_to_end(&mut response))
+            .await
             .unwrap()
-            + 4;
-        let observed: Result<(u32, u64, usize)> =
-            serde_json::from_slice(&response[body_start..]).unwrap();
-        let (advertised, remaining, pending) = observed.unwrap();
-        assert_eq!(advertised, 30_000);
-        assert!((25_000..=30_000).contains(&remaining));
-        assert_eq!(pending, 1);
-        assert_eq!(server.state().waiter.pending_count(), 0);
+            .unwrap();
+        assert!(response.is_empty());
         server.stop();
         server.join().await;
     }
