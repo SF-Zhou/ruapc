@@ -236,7 +236,7 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
-        sync::Notify,
+        sync::{Notify, mpsc},
     };
 
     const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -255,10 +255,12 @@ mod tests {
 
     #[tokio::test]
     async fn unary_body_collection_precedes_waiter_and_handler_budget() {
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
         let mut router = Router::default();
-        router.add_method::<(), (u32, u64, usize)>(
+        router.add_method::<(), ()>(
             "Budget/check",
-            Box::new(|mut ctx, payload| {
+            Box::new(move |mut ctx, payload| {
+                let observed_tx = observed_tx.clone();
                 tokio::spawn(async move {
                     payload.deserialize::<()>(&ctx.msg_meta).unwrap();
                     let observed = (
@@ -266,7 +268,8 @@ mod tests {
                         ctx.remaining_time().unwrap().as_millis() as u64,
                         ctx.state.waiter.pending_count(),
                     );
-                    ctx.send_rsp::<_, Error>(Ok(observed)).await;
+                    observed_tx.send(observed).unwrap();
+                    ctx.send_rsp::<_, Error>(Ok(())).await;
                 });
                 Ok(())
             }),
@@ -308,9 +311,8 @@ mod tests {
                 .position(|bytes| bytes == b"\r\n\r\n")
                 .unwrap()
                 + 4;
-            let observed: Result<(u32, u64, usize)> =
-                serde_json::from_slice(&response[body_start..]).unwrap();
-            let (advertised, remaining, pending) = observed.unwrap();
+            assert_eq!(&response[body_start..], br#"{"Ok":null}"#);
+            let (advertised, remaining, pending) = observed_rx.try_recv().unwrap();
             assert_eq!(advertised, timeout_ms);
             let timeout_ms = u64::from(timeout_ms);
             assert!((timeout_ms - 5_000..=timeout_ms).contains(&remaining));
