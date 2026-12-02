@@ -65,7 +65,8 @@ An ordinary HTTP caller can invoke registered methods with JSON when the server
 enables `http`, either alone or in a combination (`unified` is the demo default):
 
 ```bash
-curl -s -H 'content-type: application/json' -d '"hello HTTP"' \
+curl -s -H 'content-type: application/json' -H 'X-RuaPC-Timeout-Ms: 1500' \
+  -d '"hello HTTP"' \
   http://127.0.0.1:8000/EchoService/echo
 # {"Ok":"hello HTTP"}
 
@@ -76,6 +77,9 @@ Open `http://127.0.0.1:8000/rapidoc` for interactive documentation or fetch
 `http://127.0.0.1:8000/openapi.json` for the schema of every registered method,
 including built-ins. `Request(String)` serializes as a JSON string, which is why
 the echo request body is `"hello HTTP"`.
+
+The optional `X-RuaPC-Timeout-Ms` header sets the server's
+[unary HTTP response timeout](../docs/builtin-services.md#unary-http-response-timeout).
 
 With an RDMA-enabled server and an initialized RDMA pool, discover its devices
 through the same HTTP listener:

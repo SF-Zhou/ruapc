@@ -20,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   through settlement.
 
 ### Added
+- Unary JSON POST requests accept an optional `X-RuaPC-Timeout-Ms` header.
+  See [unary HTTP response timeout](docs/builtin-services.md#unary-http-response-timeout).
 - `ruapc_wire::frame` data frames: `DataHead`, `DataPlacement`, `DataRange`, `Frame`,
   `Parsed`, `parse_frame`, `FrameDecoder::decode_frame`,
   `FrameDecoder::has_partial`, `encode_data_head`, `DATA_MAGIC_NUM`,
