@@ -19,6 +19,7 @@ run `cargo doc -p ruapc --no-deps --open`.
 | Encode and decode RPC messages without the RPC runtime | [Wire crate](../ruapc-wire/README.md) |
 | Set up a development or test environment | [Contributing](../CONTRIBUTING.md) |
 | Measure and compare performance | [Benchmarks](benchmark.md) |
+| Monitor RPC throughput, latency and failures | [RPC metrics](metrics.md) |
 | Upgrade between releases | [Changelog](../CHANGELOG.md) |
 
 ## Implementation contracts

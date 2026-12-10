@@ -36,6 +36,7 @@ struct RegisteredConnection {
 
 impl RegisteredConnection {
     fn new(state: Arc<State>, conn_id: u64) -> Self {
+        #[cfg(feature = "metrics")]
         state.metrics.connection_opened("RDMA");
         Self { state, conn_id }
     }
@@ -43,6 +44,7 @@ impl RegisteredConnection {
 
 impl Drop for RegisteredConnection {
     fn drop(&mut self) {
+        #[cfg(feature = "metrics")]
         self.state.metrics.connection_closed("RDMA");
         self.state.connection_closed(
             self.conn_id,
@@ -702,12 +704,13 @@ impl ConnState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "metrics")]
+    use crate::test_utils::{DebugValue, TestRecorder};
     use crate::{Context, SocketPoolConfig};
-    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use std::time::Duration;
 
     #[tokio::test]
-    async fn registered_connection_drop_fails_its_waiters_and_settles_metrics() {
+    async fn registered_connection_drop_fails_its_waiters() {
         let config = SocketPoolConfig {
             rdma: None,
             ..Default::default()
@@ -719,15 +722,26 @@ mod tests {
         let (other_id, other_receiver) = state.waiter.alloc(Duration::from_secs(30));
         state.waiter.bind_connection(other_id, 43);
 
-        let recorder = DebuggingRecorder::new();
-        let snapshot = recorder.snapshotter();
-        metrics::with_local_recorder(&recorder, || {
+        let register_and_drop = || {
             let registration = RegisteredConnection::new(state.clone(), 42);
             assert_eq!(state.waiter.pending_count(), 2);
             // The poller owns this guard; clearing its connection registry drops
             // it on both ordinary removal and any provider-error exit.
             drop(registration);
-        });
+        };
+        #[cfg(feature = "metrics")]
+        {
+            let recorder = TestRecorder::new();
+            metrics::with_local_recorder(&recorder, register_and_drop);
+            let metrics = recorder.snapshot();
+            let (_, _, _, value) = metrics
+                .iter()
+                .find(|(key, ..)| key.name() == "ruapc.connections.active")
+                .unwrap();
+            assert!(matches!(value, DebugValue::Gauge(value) if *value == 0.0));
+        }
+        #[cfg(not(feature = "metrics"))]
+        register_and_drop();
 
         assert_eq!(
             receiver.recv().await.unwrap_err().kind,
@@ -738,12 +752,6 @@ mod tests {
             1,
             "other connections remain pending"
         );
-        let metrics = snapshot.snapshot().into_vec();
-        let (_, _, _, value) = metrics
-            .iter()
-            .find(|(key, ..)| key.key().name() == "ruapc_connections")
-            .unwrap();
-        assert!(matches!(value, DebugValue::Gauge(value) if value.0 == 0.0));
         drop(other_receiver);
     }
 }

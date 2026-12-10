@@ -12,6 +12,8 @@ use crate::{
     remote_memory::{ReadSource, ReadSourceService, WriteTarget, serve_read_source},
     task::MemoryRoutes,
 };
+#[cfg(feature = "metrics")]
+use crate::{CallStatus, metrics::MethodCall};
 
 use super::attempt::{
     AttemptCycle, AttemptEndpoint, AttemptFailure, AttemptOptions, acquire_for_attempt,
@@ -62,35 +64,40 @@ impl Client {
         Rsp: for<'c> Deserialize<'c> + JsonSchema,
         E: std::error::Error + From<Error> + for<'c> Deserialize<'c>,
     {
-        let metrics = ctx.state.metrics.client_method(method_name).start();
-        let result = self
-            .request_inner(ctx, req, read_attachment, write_target, method_name)
+        #[cfg(feature = "metrics")]
+        let metrics = {
+            let start = std::time::Instant::now();
+            ctx.state
+                .metrics
+                .client_method(method_name)
+                .start_at(ctx.metric_transport(), start)
+        };
+        let response = self
+            .request_response(ctx, req, read_attachment, write_target, method_name)
             .await;
-        if result.is_err() {
-            metrics.failed();
-        }
-        result
+        decode_response(
+            response,
+            #[cfg(feature = "metrics")]
+            metrics,
+        )
     }
 
-    async fn request_inner<Req, Rsp, E>(
+    async fn request_response<Req>(
         &self,
         ctx: &Context,
         req: &Req,
         read_attachment: ReadAttachment<'_>,
         write_target: Option<&Arc<WriteTarget>>,
         method_name: &str,
-    ) -> std::result::Result<Rsp, E>
+    ) -> Result<Message, Error>
     where
         Req: Serialize + JsonSchema,
-        Rsp: for<'c> Deserialize<'c> + JsonSchema,
-        E: std::error::Error + From<Error> + for<'c> Deserialize<'c>,
     {
         if ctx.is_expired() {
             return Err(Error::new(
                 ErrorKind::Timeout,
                 "request deadline already expired".to_string(),
-            )
-            .into());
+            ));
         }
 
         // Builders only attach buffers. Validate both spaces before connection
@@ -107,17 +114,7 @@ impl Client {
             .await?;
         // Never retry after send: a missing response cannot tell us whether
         // the peer executed the request.
-        let response = sent.recv().await?;
-        if response.meta.flags.contains(MsgFlags::IsFrameworkError) {
-            // Framework failures use Error regardless of the service's E.
-            // Keep the Result envelope shared with application responses.
-            response
-                .payload
-                .deserialize::<Result<Rsp, Error>>(&response.meta)?
-                .map_err(Into::into)
-        } else {
-            response.payload.deserialize(&response.meta)?
-        }
+        sent.recv().await
     }
 
     /// Acquires a socket and sends the request, retrying only failures that
@@ -286,6 +283,58 @@ impl Client {
     }
 }
 
+pub(crate) fn decode_response<Rsp, E>(
+    response: Result<Message, Error>,
+    #[cfg(feature = "metrics")] call: MethodCall,
+) -> Result<Rsp, E>
+where
+    Rsp: for<'de> Deserialize<'de>,
+    E: From<Error> + for<'de> Deserialize<'de>,
+{
+    #[cfg(feature = "metrics")]
+    let status;
+    let result = match response {
+        Ok(response) if response.meta.flags.contains(MsgFlags::IsFrameworkError) => {
+            let result = response
+                .payload
+                .deserialize::<Result<Rsp, Error>>(&response.meta)
+                .flatten();
+            #[cfg(feature = "metrics")]
+            {
+                status = result
+                    .as_ref()
+                    .err()
+                    .map_or(CallStatus::Ok, |error| CallStatus::from(&error.kind));
+            }
+            result.map_err(E::from)
+        }
+        Ok(response) => {
+            let result = response
+                .payload
+                .deserialize::<Result<Rsp, E>>(&response.meta);
+            #[cfg(feature = "metrics")]
+            {
+                status = match &result {
+                    Ok(Ok(_)) => CallStatus::Ok,
+                    Ok(Err(_)) => CallStatus::ApplicationError,
+                    Err(error) => CallStatus::from(&error.kind),
+                };
+            }
+            result.map_err(E::from).flatten()
+        }
+        Err(error) => {
+            #[cfg(feature = "metrics")]
+            {
+                status = CallStatus::from(&error.kind);
+            }
+            Err(error.into())
+        }
+    };
+    #[cfg(feature = "metrics")]
+    call.finish(status);
+    result
+}
+
 /// A successfully sent request attempt, waiting for its response.
 struct SentRequest<'a, 's> {
     receiver: Receiver<'a>,
@@ -307,13 +356,14 @@ impl SentRequest<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "metrics")]
+    use crate::test_utils::{DebugValue, TestRecorder};
     use crate::{Socket, SocketPoolConfig, tcp::TcpSocket};
-    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use ruapc_bufpool::BufferPool;
     use ruapc_memory::RangeCursor;
     use std::{
         future::Future,
-        task::{Context as TaskContext, Poll, Waker},
+        task::{Context as TaskContext, Waker},
         time::Duration,
     };
 
@@ -685,6 +735,7 @@ mod tests {
         assert!(queue.try_recv().is_err());
     }
 
+    #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn cancelling_a_pending_request_settles_its_metrics() {
         let base = Context::create(&SocketPoolConfig::default()).unwrap();
@@ -698,8 +749,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let recorder = DebuggingRecorder::new();
-        let snapshot = recorder.snapshotter();
+        let recorder = TestRecorder::new();
         let client = Client::default();
         let mut request = Box::pin(client.ruapc_request::<(), (), Error>(
             &ctx,
@@ -709,32 +759,48 @@ mod tests {
             "Test/pending",
         ));
         metrics::with_local_recorder(&recorder, || {
-            assert!(matches!(
+            assert!(
                 request
                     .as_mut()
-                    .poll(&mut TaskContext::from_waker(Waker::noop())),
-                Poll::Pending
-            ));
+                    .poll(&mut TaskContext::from_waker(Waker::noop()))
+                    .is_pending()
+            );
             drop(request);
         });
-        let values = snapshot.snapshot().into_vec();
-        let value = |name| {
-            &values
+        let values = recorder.snapshot();
+        assert!(matches!(
+            values
                 .iter()
-                .find(|(key, ..)| key.key().name() == name)
-                .unwrap()
-                .3
+                .find(|(key, ..)| key.name() == "ruapc.client.calls.inflight")
+                .map(|(_, _, _, value)| value),
+            Some(DebugValue::Gauge(0.0))
+        ));
+        let completion = |name, expected_unit| {
+            let (key, unit, _, metric) =
+                values.iter().find(|(key, ..)| key.name() == name).unwrap();
+            let labels: Vec<_> = key
+                .labels()
+                .map(|label| (label.key(), label.value()))
+                .collect();
+            assert_eq!(
+                labels,
+                [
+                    ("method", "Test/pending"),
+                    ("transport", "TCP"),
+                    ("status", "cancelled")
+                ]
+            );
+            assert_eq!(*unit, Some(expected_unit));
+            metric
         };
         assert!(matches!(
-            value("ruapc_client_requests_total"),
+            completion("ruapc.client.calls.total", metrics::Unit::Count),
             DebugValue::Counter(1)
         ));
-        assert!(
-            matches!(value("ruapc_client_inflight"), DebugValue::Gauge(value) if value.0 == 0.0)
-        );
-        assert!(
-            matches!(value("ruapc_client_latency_seconds"), DebugValue::Histogram(values) if values.len() == 1)
-        );
+        assert!(matches!(
+            completion("ruapc.client.call.duration.seconds", metrics::Unit::Seconds),
+            DebugValue::Histogram(samples) if samples.len() == 1
+        ));
         assert_eq!(ctx.state.waiter.pending_count(), 0);
     }
 }

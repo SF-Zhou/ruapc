@@ -302,7 +302,6 @@ impl Waiter {
     pub fn spawn_sweeper(self: &std::sync::Arc<Self>) {
         let weak = std::sync::Arc::downgrade(self);
         tokio::spawn(async move {
-            let pending = metrics::gauge!("ruapc_waiter_pending");
             let mut interval = tokio::time::interval(Self::SWEEP_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -311,8 +310,6 @@ impl Waiter {
                     break;
                 };
                 waiter.expire(Instant::now());
-                #[allow(clippy::cast_precision_loss)]
-                pending.set(waiter.pending_count() as f64);
             }
         });
     }

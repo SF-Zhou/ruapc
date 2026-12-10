@@ -1,14 +1,19 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, atomic::AtomicI64},
+};
 
 use tokio_util::sync::DropGuard;
 
 use crate::{
-    BufferPool, Context, Error, Message, Metrics, RawStream, Result, Router, Socket, SocketPool,
+    BufferPool, Context, Error, Message, RawStream, Result, Router, Socket, SocketPool,
     SocketPoolConfig, Waiter,
 };
 
 #[cfg(feature = "rdma")]
 use crate::ErrorKind;
+#[cfg(feature = "metrics")]
+use crate::metrics::Metrics;
 #[cfg(feature = "rdma")]
 use crate::rdma::{RdmaDevice, RdmaPathPolicyConfig, RdmaPathReport};
 
@@ -40,7 +45,10 @@ pub struct State {
     pub rdma_devices: Arc<[RdmaDevice]>,
     /// Metric emission helpers (see [`crate::metrics`]); the actual
     /// storage/export belongs to the user-installed [`metrics::Recorder`].
-    pub(crate) metrics: Arc<Metrics>,
+    #[cfg(feature = "metrics")]
+    pub(crate) metrics: Metrics,
+    /// Requests currently holding a server admission slot across all methods.
+    pub(crate) server_inflight: AtomicI64,
     /// Shared server-side request cap for all methods (0 = unlimited).
     /// Excess requests, including built-in payload-transfer RPCs,
     /// are rejected with [`ErrorKind::Overloaded`](crate::ErrorKind).
@@ -101,7 +109,9 @@ impl State {
             buffer_pool,
             #[cfg(feature = "rdma")]
             rdma_devices,
-            metrics: Arc::default(),
+            #[cfg(feature = "metrics")]
+            metrics: Metrics::default(),
+            server_inflight: AtomicI64::new(0),
             max_inflight_requests: config.max_inflight_requests,
         };
         let state = Arc::new(state);

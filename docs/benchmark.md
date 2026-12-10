@@ -46,6 +46,9 @@ TCP, WebSocket, HTTP and RDMA with MessagePack payloads. They require the
 dev-dependency enables RDMA. RDMA measurements additionally need a usable device
 and sufficient locked-memory allowance.
 
+Pass `--no-default-features` to build the harnesses with RPC instrumentation
+compiled out. Record the `metrics` feature and recorder settings for each run.
+
 | Harness | Workload | Defaults |
 |---|---|---|
 | [`echo`](../ruapc/benches/echo.rs), serial | One request at a time, 16 B and 4 KiB payloads | 1,000 warmups and 5,000 measured requests per size |

@@ -149,6 +149,7 @@ impl WebSocketPool {
         let recv_task = self.task_supervisor.try_start_async_task().ok_or_else(|| {
             Error::new(ErrorKind::ConnectionClosed, "WebSocket pool stopped".into())
         })?;
+        #[cfg(feature = "metrics")]
         state.metrics.connection_opened("WS");
 
         tokio::spawn({
@@ -239,6 +240,7 @@ impl WebSocketPool {
         if !socket.mark_closed() {
             return;
         }
+        #[cfg(feature = "metrics")]
         state.metrics.connection_closed("WS");
         if let Some(endpoint) = endpoint {
             socket_map.evict_if_current(endpoint, socket).await;

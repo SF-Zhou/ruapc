@@ -18,4 +18,4 @@ mod panic_guard;
 pub use panic_guard::catch_handler_panic;
 
 mod dispatch;
-pub use dispatch::spawn_handler;
+pub use dispatch::{spawn_handler, spawn_handler_with_status};

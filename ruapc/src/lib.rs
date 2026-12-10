@@ -17,6 +17,9 @@
 //! The optional `rdma` feature requires libibverbs development files. With
 //! it enabled, the default socket configuration initializes RDMA resources;
 //! set its `rdma` field to `None` for stream-only operation.
+//! The default `metrics` feature enables RPC and transport instrumentation.
+//! Applications install a recorder before traffic. See the [metrics guide]
+//! for the instrument names and exporter configuration.
 //!
 //! ## Remote memory
 //!
@@ -32,6 +35,7 @@
 //!
 //! [quick start]: https://github.com/SF-Zhou/ruapc/blob/main/ruapc/README.md#quick-start
 //! [documentation index]: https://github.com/SF-Zhou/ruapc/blob/main/docs/README.md
+//! [metrics guide]: https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md
 
 #![forbid(unsafe_code)]
 // Transport enums and client call glue use statically dispatched futures.
@@ -61,7 +65,7 @@ mod core;
 pub use client::{RawCall, ResponseContract};
 pub use core::{Context, Listener, MethodSchema, Router, Server, State};
 #[doc(hidden)]
-pub use core::{catch_handler_panic, spawn_handler};
+pub use core::{catch_handler_panic, spawn_handler, spawn_handler_with_status};
 
 mod remote_memory;
 pub use remote_memory::{
@@ -69,8 +73,18 @@ pub use remote_memory::{
     ResultBufferReply, WriteReceipt,
 };
 
+#[cfg(feature = "metrics")]
 mod metrics;
-pub(crate) use metrics::Metrics;
+#[cfg(feature = "metrics")]
+#[doc(hidden)]
+pub use metrics::CallStatus;
+#[cfg(not(feature = "metrics"))]
+#[doc(hidden)]
+pub type CallStatus = ();
+
+#[cfg(all(feature = "metrics", any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub mod test_utils;
 
 mod task;
 pub(crate) use task::Receiver;

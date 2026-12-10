@@ -101,6 +101,20 @@ RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps
 RUSTDOCFLAGS='-D warnings' cargo doc -p ruapc --no-default-features --no-deps
 ```
 
+For metrics changes, check the dependency graph with and without the feature,
+including dependencies for tests and benchmarks. Compare the two benchmark
+builds using the same workload.
+
+```bash
+cargo tree -p ruapc --edges all
+cargo tree -p ruapc --no-default-features --edges all
+cargo bench -p ruapc --bench echo
+cargo bench -p ruapc --no-default-features --bench echo
+```
+
+The default build includes the `metrics` facade. Disabling default features
+removes it from the dependency graph.
+
 ## RDMA tests
 
 For Soft-RoCE, replace `eth0` with an active Ethernet interface on the test host:

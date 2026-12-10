@@ -142,8 +142,12 @@ handlers can check `Context::is_expired()`.
 
 Set `Client::use_msgpack` to `false` to use JSON payloads. Set
 `SocketPoolConfig::max_inflight_requests` to limit concurrent server handlers;
-excess requests receive an overload error. Install a recorder for the
-[`metrics` facade](https://docs.rs/metrics/) before traffic to collect metrics.
+excess requests receive an overload error. The `metrics` feature is enabled by
+default. Install a [`metrics` recorder](https://docs.rs/metrics/) before traffic
+to collect metrics. Set `default-features = false` on the `ruapc` dependency to
+build without instrumentation.
+See the [RPC metrics guide](https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md)
+for throughput, latency and failure queries.
 See the API documentation for
 [`Client`](https://docs.rs/ruapc/latest/ruapc/struct.Client.html) and
 [`SocketPoolConfig`](https://docs.rs/ruapc/latest/ruapc/struct.SocketPoolConfig.html)

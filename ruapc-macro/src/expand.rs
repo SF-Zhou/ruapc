@@ -119,15 +119,15 @@ fn registration(method: &Method, krate: &TokenStream) -> TokenStream {
             let this = self.clone();
             router.add_method::<#request, #response>(#wire_name, ::std::boxed::Box::new(move |ctx, payload| {
                 let this = this.clone();
-                #krate::spawn_handler(ctx, #wire_name, payload, move |mut ctx, payload| async move {
+                #krate::spawn_handler_with_status(ctx, #wire_name, payload, move |mut ctx, payload| async move {
                     match payload.deserialize(&ctx.msg_meta) {
                         Ok(req) => {
-                            match #krate::catch_handler_panic(this.#ident(&ctx, &req)).await {
-                                Ok(result) => ctx.send_rsp(result).await,
-                                Err(err) => ctx.send_err_rsp(err).await,
+                            match #krate::catch_handler_panic(async { this.#ident(&ctx, &req).await }).await {
+                                Ok(result) => ctx.send_rsp_for_dispatch(result).await,
+                                Err(err) => ctx.send_err_rsp_for_dispatch(err).await,
                             }
                         }
-                        Err(err) => ctx.send_err_rsp(err).await,
+                        Err(err) => ctx.send_err_rsp_for_dispatch(err).await,
                     }
                 });
                 Ok(())
