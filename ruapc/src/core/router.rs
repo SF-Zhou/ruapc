@@ -1,3 +1,5 @@
+#[cfg(feature = "metrics")]
+use std::time::Instant;
 use std::{collections::HashMap, sync::Arc};
 
 use foldhash::fast::RandomState;
@@ -7,6 +9,8 @@ use schemars::JsonSchema;
 pub use ruapc_schema::MethodSchema;
 use ruapc_schema::SchemaRegistry;
 
+#[cfg(feature = "metrics")]
+use crate::CallStatus;
 #[cfg(feature = "rdma")]
 use crate::rdma::RdmaService;
 use crate::{
@@ -83,7 +87,8 @@ impl Router {
     ///
     /// Normally called by [`#[service]`](crate::service). `name` is the wire name
     /// `Service/method`; `func` receives the context and undecoded payload.
-    /// Custom callbacks are responsible for scheduling and response delivery.
+    /// Custom callbacks are responsible for scheduling, response delivery and
+    /// lifecycle metrics.
     ///
     /// # Panics
     ///
@@ -177,6 +182,15 @@ impl Router {
         if let Some(method) = self.methods.get(&ctx.msg_meta.method) {
             let _ = (method.func)(ctx, payload);
         } else {
+            #[cfg(feature = "metrics")]
+            {
+                let start = Instant::now();
+                ctx.state.metrics.server_method("_OTHER").record_unadmitted(
+                    ctx.metric_transport(),
+                    start,
+                    CallStatus::MethodNotFound,
+                );
+            }
             tokio::spawn(async move {
                 let m = format!("method not found: {}", ctx.msg_meta.method);
                 tracing::error!("{}", m);

@@ -32,7 +32,7 @@ first stable release.**
 - **Bidirectional connections.** Handlers can transfer data back to the caller
   over the established connection. TCP, WebSocket and HTTP can share one port.
 - **Typed RPC around the data path.** MessagePack or JSON payloads, propagated
-  deadlines, handler admission, OpenAPI/RapiDoc and the `metrics` facade.
+  deadlines, handler admission, OpenAPI/RapiDoc and [RPC metrics](docs/metrics.md).
 
 See the [website](https://sf-zhou.github.io/ruapc/) and [API reference](https://docs.rs/ruapc).
 

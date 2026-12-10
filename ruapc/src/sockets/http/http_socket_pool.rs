@@ -150,6 +150,7 @@ impl HttpSocketPool {
         let task = supervisor
             .try_start_async_task()
             .ok_or_else(|| Error::new(ErrorKind::ConnectionClosed, "HTTP pool stopped".into()))?;
+        #[cfg(feature = "metrics")]
         state.metrics.connection_opened("HTTP");
         tokio::spawn({
             let state = state.clone();
@@ -166,6 +167,7 @@ impl HttpSocketPool {
                 // The stream ended: eagerly fail pending requests (including
                 // reverse RPCs); running handlers retain their own lifetimes.
                 if stream_socket.mark_closed() {
+                    #[cfg(feature = "metrics")]
                     state.metrics.connection_closed("HTTP");
                     let err = Error::new(
                         ErrorKind::ConnectionClosed,
@@ -332,6 +334,7 @@ impl HttpSocketPool {
         // Publish may wait for the map lock and be cancelled by the connect
         // deadline. Start accounting only after that await; from here to spawn
         // there is no cancellation point that could strand an open connection.
+        #[cfg(feature = "metrics")]
         state.metrics.connection_opened("HTTP");
 
         // Spawn recv loop on the response body. When it exits — error or
@@ -355,6 +358,7 @@ impl HttpSocketPool {
             if !stream_socket.mark_closed() {
                 return;
             }
+            #[cfg(feature = "metrics")]
             state.metrics.connection_closed("HTTP");
             socket_map
                 .evict_if_current(&endpoint, &socket_for_map)

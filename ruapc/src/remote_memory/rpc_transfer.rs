@@ -134,6 +134,7 @@ impl MemoryService for () {
             reservation
                 .send_gathered(|permit| source.gather_reserved(piece, head, deadline, permit))
                 .await?;
+            #[cfg(feature = "metrics")]
             ctx.state.metrics.data_frame_sent(len);
         }
         // This handler's response is queued after its frames, so the server

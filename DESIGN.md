@@ -116,11 +116,10 @@ Connection closure is idempotent and eagerly fails its waiters. Eviction checks
 connection identity so an old connection cannot remove its replacement. RDMA
 shutdown additionally follows the [poller and DMA cleanup rules](docs/qp-registry.md#closing-a-connection).
 
-Metrics use the `metrics` facade; applications install a recorder before
-traffic. Per-method handles are cached per `State`, and guards settle accounting
-on completion, cancellation and panic. Only `server_inflight` has a local value,
-used for admission control. Stream data frames run no method, so they have
-counters of their own for frames and bytes sent, received and discarded.
+The default `metrics` feature enables [RPC instrumentation](docs/metrics.md).
+Applications install a recorder before traffic. `State` caches handles, and
+guards record completed calls with an outcome and duration. Server admission
+tracks in-flight handlers independently of the feature.
 
 ## Message ownership and framing
 

@@ -13,9 +13,11 @@ use ruapc_wire::frame::{HEADER_LEN, MAX_MSG_SIZE};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{RdmaSocket, encode::Encoded};
+#[cfg(feature = "metrics")]
+use crate::metrics::MetricTransport;
 use crate::{
     Buffer, BufferPool, Error, ErrorKind, Message, MsgFlags, MsgMeta, Result, Socket, State,
-    metrics::MethodCall,
+    client::decode_response,
     rdma::rdma_service::{FinishPayloadRequest, LargePayloadOffer},
     sockets::{SendRequest, reserve_send},
 };
@@ -268,19 +270,23 @@ impl RdmaSocket {
         let guard = OfferAck {
             socket: Arc::downgrade(self),
             _permit: permit,
-            metrics: state.metrics.client_method("RdmaService/offer").start(),
             acknowledged: false,
         };
+        #[cfg(feature = "metrics")]
+        let metrics = state
+            .metrics
+            .client_method("RdmaService/offer")
+            .start_at(MetricTransport::Rdma, Instant::now());
         state
             .socket_pool
             .task_supervisor_handle()
             .try_spawn(async move {
                 let mut guard = guard;
-                let acknowledged = async {
-                    let message = response.recv().await?;
-                    message.payload.deserialize::<Result<()>>(&message.meta)?
-                }
-                .await;
+                let acknowledged = decode_response::<(), Error>(
+                    response.recv().await,
+                    #[cfg(feature = "metrics")]
+                    metrics,
+                );
                 match acknowledged {
                     Ok(()) => guard.acknowledged = true,
                     Err(error) => {
@@ -459,17 +465,21 @@ impl RdmaSocket {
     async fn confirm_payload(self: &Arc<Self>, id: u64, state: &Arc<State>) -> Result<bool> {
         // Every submitted READ has completed (or none was posted). Cleanup has
         // its own budget even if the business request expired while reading.
-        let metrics = state.metrics.client_method("RdmaService/finish").start();
-        let result = self.finish_rpc(id, state).await;
-        if result.is_err() {
-            metrics.failed();
-        }
-        result
+        #[cfg(feature = "metrics")]
+        let metrics = state
+            .metrics
+            .client_method("RdmaService/finish")
+            .start_at(MetricTransport::Rdma, Instant::now());
+        decode_response(
+            self.finish_rpc(id, state).await,
+            #[cfg(feature = "metrics")]
+            metrics,
+        )
     }
 
     // Bypass only the public send authorization check, using the same framed
     // serializer, queue admission, response waiter and result codec as RPCs.
-    async fn finish_rpc(&self, id: u64, state: &Arc<State>) -> Result<bool> {
+    async fn finish_rpc(&self, id: u64, state: &Arc<State>) -> Result<Message> {
         self.check_large_connection()?;
         let (msgid, receiver) = state.waiter.alloc(TRANSFER_TIMEOUT);
         let mut meta = MsgMeta {
@@ -485,8 +495,7 @@ impl RdmaSocket {
             return Err(protocol_error("payload finish RPC exceeds receive buffer"));
         }
         self.send_buffer(&mut meta, encoded, &request).await?;
-        let message = receiver.recv().await?;
-        message.payload.deserialize(&message.meta)?
+        receiver.recv().await
     }
 
     pub(crate) fn sweep_large_transfers(&self, now: Instant) {
@@ -517,17 +526,15 @@ struct OfferAck {
     // ACK supervision must not delay provider QP destruction.
     socket: Weak<RdmaSocket>,
     _permit: OwnedSemaphorePermit,
-    metrics: MethodCall,
     acknowledged: bool,
 }
 
 impl Drop for OfferAck {
     fn drop(&mut self) {
-        if !self.acknowledged {
-            self.metrics.failed();
-            if let Some(socket) = self.socket.upgrade() {
-                socket.set_error();
-            }
+        if !self.acknowledged
+            && let Some(socket) = self.socket.upgrade()
+        {
+            socket.set_error();
         }
     }
 }
@@ -948,13 +955,7 @@ mod lifecycle_tests {
         // The finish response can arrive before its handler drops its admission
         // guard. All server handlers must settle while the offer ACK is held.
         tokio::time::timeout(Duration::from_secs(2), async {
-            while server
-                .state()
-                .metrics
-                .server_inflight
-                .load(Ordering::Relaxed)
-                != 0
-            {
+            while server.state().server_inflight.load(Ordering::Relaxed) != 0 {
                 tokio::task::yield_now().await;
             }
         })
@@ -1198,7 +1199,7 @@ mod lifecycle_tests {
                 let permit = held.acquire().await.unwrap();
                 permit.forget();
             });
-            assert_eq!(state.metrics.server_inflight.load(Ordering::Relaxed), 1);
+            assert_eq!(state.server_inflight.load(Ordering::Relaxed), 1);
             context.msg_meta.method = rejected.into();
             spawn_handler(context, rejected, Payload::Empty, |_, _| async {
                 panic!("all handlers must share the same capacity");
@@ -1214,10 +1215,10 @@ mod lifecycle_tests {
                 Ok(())
             })
             .unwrap();
-            assert_eq!(state.metrics.server_inflight.load(Ordering::Relaxed), 1);
+            assert_eq!(state.server_inflight.load(Ordering::Relaxed), 1);
             release.add_permits(1);
             tokio::time::timeout(Duration::from_secs(2), async {
-                while state.metrics.server_inflight.load(Ordering::Relaxed) != 0 {
+                while state.server_inflight.load(Ordering::Relaxed) != 0 {
                     tokio::task::yield_now().await;
                 }
             })

@@ -11,6 +11,8 @@ use std::time::Duration;
 
 mod request;
 pub(crate) use request::ReadAttachment;
+#[cfg(feature = "rdma")]
+pub(crate) use request::decode_response;
 
 /// Configuration shared by generated RPC client methods.
 ///

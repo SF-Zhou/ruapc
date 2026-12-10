@@ -1,101 +1,286 @@
-//! Metric instrumentation via the [`metrics`] facade.
+//! Metric instrumentation via the [`metrics`] facade, enabled by default.
 //!
 //! RuaPC only *emits* metrics; it never renders or exports them. Install
 //! any [`metrics::Recorder`] (e.g. `metrics-exporter-prometheus`,
 //! `metrics-exporter-statsd`, ...) to collect them — without one, every
 //! emission is a no-op.
 //!
-//! Per-method handles are interned in a [`dashmap::DashMap`] so the hot
-//! path costs one lock-free lookup instead of label allocation. Handles
-//! bind to the recorder installed at first use: install the recorder
-//! before serving traffic.
+//! Per-method handles are cached in each [`State`](crate::State). Install the
+//! recorder before traffic so newly registered handles bind to it. See the
+//! [metrics guide] for call boundaries, labels and Prometheus queries.
+//!
+//! [metrics guide]: https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md
 //!
 //! # Emitted metrics
 //!
 //! | name | type | labels |
 //! |------|------|--------|
-//! | `ruapc_server_requests_total` | counter | `method` |
-//! | `ruapc_server_errors_total` | counter | `method` |
-//! | `ruapc_server_inflight` | gauge | `method` |
-//! | `ruapc_server_latency_seconds` | histogram | `method` |
-//! | `ruapc_client_requests_total` | counter | `method` |
-//! | `ruapc_client_errors_total` | counter | `method` |
-//! | `ruapc_client_inflight` | gauge | `method` |
-//! | `ruapc_client_latency_seconds` | histogram | `method` |
-//! | `ruapc_connections` | gauge | `transport` |
-//! | `ruapc_requests_rejected_total` | counter | |
-//! | `ruapc_requests_expired_total` | counter | |
-//! | `ruapc_waiter_pending` | gauge | |
-//! | `ruapc_data_frames_total` | counter | `direction` |
-//! | `ruapc_data_bytes_total` | counter | `direction` |
-//! | `ruapc_data_frames_discarded_total` | counter | |
-//!
-//! The `ruapc_data_*` metrics count the data frames that carry remote-memory
-//! bytes on stream connections, with `direction` `sent` or `received`. A
-//! frame is counted as sent once its connection accepted it, and as received
-//! once it was consumed. A discarded frame is a received one whose bytes did
-//! not all reach a write space: its request was gone or on another
-//! connection, or the write space was sealed or refused the frame.
+//! | `ruapc.server.calls.total` | counter | `method`, `transport`, `status` |
+//! | `ruapc.server.call.duration.seconds` | histogram | `method`, `transport`, `status` |
+//! | `ruapc.client.calls.total` | counter | `method`, `transport`, `status` |
+//! | `ruapc.client.call.duration.seconds` | histogram | `method`, `transport`, `status` |
+//! | `ruapc.server.calls.inflight` | gauge | `method` |
+//! | `ruapc.client.calls.inflight` | gauge | `method` |
+//! | `ruapc.connections.active` | gauge | `transport` |
+//! | `ruapc.data.frames.total` | counter | `direction` |
+//! | `ruapc.data.bytes.total` | counter | `direction` |
+//! | `ruapc.data.frames.discarded.total` | counter | |
 
-use std::sync::{OnceLock, atomic::AtomicI64};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 
+use dashmap::DashMap;
 use foldhash::fast::RandomState;
-use metrics::{Counter, Gauge, Histogram, counter, gauge, histogram};
+use metrics::{
+    Counter, Gauge, Histogram, Label, Unit, counter, describe_counter, describe_gauge,
+    describe_histogram, gauge, histogram,
+};
 
-/// Per-method metric handles (facade handles; cheap to clone).
-#[derive(Clone)]
+use crate::{ErrorKind, Socket, Transport};
+
+/// Transport labels use the same spelling as the connection gauge.
+#[derive(Clone, Copy)]
+pub(crate) enum MetricTransport {
+    Tcp,
+    Ws,
+    Http,
+    Rdma,
+    Unknown,
+}
+
+impl MetricTransport {
+    const COUNT: usize = Self::Unknown as usize + 1;
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Ws => "WS",
+            Self::Http => "HTTP",
+            Self::Rdma => "RDMA",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl From<Transport> for MetricTransport {
+    fn from(transport: Transport) -> Self {
+        match transport {
+            Transport::TCP => Self::Tcp,
+            Transport::WS => Self::Ws,
+            Transport::HTTP => Self::Http,
+            Transport::RDMA => Self::Rdma,
+        }
+    }
+}
+
+impl From<&Socket> for MetricTransport {
+    fn from(socket: &Socket) -> Self {
+        match socket {
+            Socket::TCP(_) => Self::Tcp,
+            Socket::WS(_) => Self::Ws,
+            Socket::HTTP(_) => Self::Http,
+            #[cfg(feature = "rdma")]
+            Socket::RDMA(_) => Self::Rdma,
+        }
+    }
+}
+
+/// Bounded completion classification shared with generated dispatch code.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CallStatus {
+    Ok,
+    Cancelled,
+    ApplicationError,
+    Timeout,
+    Overloaded,
+    HandlerPanic,
+    MethodNotFound,
+    InvalidArgument,
+    CodecError,
+    ConnectionError,
+    TransportError,
+    BufferError,
+    InternalError,
+}
+
+impl CallStatus {
+    const COUNT: usize = Self::InternalError as usize + 1;
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Cancelled => "cancelled",
+            Self::ApplicationError => "application_error",
+            Self::Timeout => "timeout",
+            Self::Overloaded => "overloaded",
+            Self::HandlerPanic => "handler_panic",
+            Self::MethodNotFound => "method_not_found",
+            Self::InvalidArgument => "invalid_argument",
+            Self::CodecError => "codec_error",
+            Self::ConnectionError => "connection_error",
+            Self::TransportError => "transport_error",
+            Self::BufferError => "buffer_error",
+            Self::InternalError => "internal_error",
+        }
+    }
+}
+
+impl From<&ErrorKind> for CallStatus {
+    fn from(kind: &ErrorKind) -> Self {
+        use ErrorKind::*;
+        match kind {
+            Timeout | RdmaReadTimeout => Self::Timeout,
+            Overloaded | RdmaRateLimited => Self::Overloaded,
+            HandlerPanic => Self::HandlerPanic,
+            InvalidArgument | InvalidCopyOp => Self::InvalidArgument,
+            BufferTooSmall | BuffersInUse | MissingBufferInfo => Self::BufferError,
+            SerializeFailed | DeserializeFailed | SerdeJsonError | ParseMsgFailed => {
+                Self::CodecError
+            }
+            NotConnected
+            | ConnectionClosed
+            | TcpConnectFailed
+            | TcpBindFailed
+            | WebSocketConnectFailed
+            | WebSocketAcceptFailed
+            | WebSocketClosed
+            | HttpUpgradeFailed => Self::ConnectionError,
+            TcpSendMsgFailed | TcpRecvMsgFailed | WebSocketSendFailed | WebSocketRecvFailed
+            | HttpWaitRspFailed | HttpBuildReqFailed | HttpSendReqFailed | RdmaSendFailed
+            | RdmaRecvFailed => Self::TransportError,
+            #[cfg(feature = "rdma")]
+            RdmaError(_) => Self::TransportError,
+            Unknown(_) => Self::InternalError,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Client,
+    Server,
+}
+
+impl Side {
+    const fn metric_names(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Client => (
+                "ruapc.client.calls.total",
+                "ruapc.client.call.duration.seconds",
+                "ruapc.client.calls.inflight",
+            ),
+            Self::Server => (
+                "ruapc.server.calls.total",
+                "ruapc.server.call.duration.seconds",
+                "ruapc.server.calls.inflight",
+            ),
+        }
+    }
+}
+
+struct CompletionMetrics {
+    calls: Counter,
+    duration: Histogram,
+}
+
+type StatusHandles = [OnceLock<CompletionMetrics>; CallStatus::COUNT];
+
+/// Handles for one method, with completion series initialized as they occur.
 pub(crate) struct MethodMetrics {
-    /// Requests started.
-    pub(crate) requests: Counter,
-    /// Requests completed with an error.
-    pub(crate) errors: Counter,
-    /// Requests currently in flight.
-    pub(crate) inflight: Gauge,
-    /// Completion latency histogram (seconds).
-    pub(crate) latency: Histogram,
+    method: String,
+    side: Side,
+    inflight: Gauge,
+    completions: [OnceLock<Box<StatusHandles>>; MetricTransport::COUNT],
 }
 
 impl MethodMetrics {
     /// Starts accounting that settles on completion, cancellation or panic.
     #[inline]
-    pub(crate) fn start(self) -> MethodCall {
-        self.requests.increment(1);
+    pub(crate) fn start_at(
+        self: Arc<Self>,
+        transport: MetricTransport,
+        start: Instant,
+    ) -> MethodCall {
         self.inflight.increment(1.0);
         MethodCall {
             metrics: self,
-            start: std::time::Instant::now(),
+            transport,
+            start,
+            status: None,
         }
     }
 
-    fn new(side: &'static str, method: &str) -> Self {
-        let method = method.to_string();
+    fn new(side: Side, method: &str) -> Self {
+        let (_, _, inflight) = side.metric_names();
         Self {
-            requests: counter!(format!("ruapc_{side}_requests_total"), "method" => method.clone()),
-            errors: counter!(format!("ruapc_{side}_errors_total"), "method" => method.clone()),
-            inflight: gauge!(format!("ruapc_{side}_inflight"), "method" => method.clone()),
-            latency: histogram!(format!("ruapc_{side}_latency_seconds"), "method" => method),
+            method: method.to_owned(),
+            inflight: gauge!(inflight, "method" => method.to_owned()),
+            side,
+            completions: Default::default(),
         }
+    }
+
+    pub(crate) fn record_unadmitted(
+        &self,
+        transport: MetricTransport,
+        start: Instant,
+        status: CallStatus,
+    ) {
+        self.record_completion(transport, start.elapsed().as_secs_f64(), status);
+    }
+
+    fn record_completion(&self, transport: MetricTransport, seconds: f64, status: CallStatus) {
+        let by_status = self.completions[transport as usize].get_or_init(Box::default);
+        let completion = by_status[status as usize].get_or_init(|| {
+            let (calls, duration, _) = self.side.metric_names();
+            let labels = [
+                Label::new("method", self.method.clone()),
+                Label::from_static_parts("transport", transport.label()),
+                Label::from_static_parts("status", status.label()),
+            ];
+            CompletionMetrics {
+                calls: counter!(calls, labels.iter()),
+                duration: histogram!(duration, Vec::from(labels)),
+            }
+        });
+        completion.calls.increment(1);
+        completion.duration.record(seconds);
     }
 }
 
-/// Owns only existing facade handles; no allocation or timer registration.
+/// Owns the accounting for one started call.
 pub(crate) struct MethodCall {
-    metrics: MethodMetrics,
-    start: std::time::Instant,
+    metrics: Arc<MethodMetrics>,
+    transport: MetricTransport,
+    start: Instant,
+    status: Option<CallStatus>,
 }
 
 impl MethodCall {
-    pub(crate) fn failed(&self) {
-        self.metrics.errors.increment(1);
+    pub(crate) fn finish(mut self, status: CallStatus) {
+        self.status = Some(status);
     }
 }
 
 impl Drop for MethodCall {
     fn drop(&mut self) {
-        self.metrics
-            .latency
-            .record(self.start.elapsed().as_secs_f64());
+        let status = self.status.unwrap_or_else(|| {
+            if std::thread::panicking() {
+                match self.metrics.side {
+                    Side::Client => CallStatus::InternalError,
+                    Side::Server => CallStatus::HandlerPanic,
+                }
+            } else {
+                CallStatus::Cancelled
+            }
+        });
+        let duration = self.start.elapsed().as_secs_f64();
         self.metrics.inflight.decrement(1.0);
+        self.metrics
+            .record_completion(self.transport, duration, status);
     }
 }
 
@@ -111,67 +296,76 @@ struct DataMetrics {
 impl DataMetrics {
     fn new() -> Self {
         Self {
-            sent_frames: counter!("ruapc_data_frames_total", "direction" => "sent"),
-            sent_bytes: counter!("ruapc_data_bytes_total", "direction" => "sent"),
-            received_frames: counter!("ruapc_data_frames_total", "direction" => "received"),
-            received_bytes: counter!("ruapc_data_bytes_total", "direction" => "received"),
-            discarded_frames: counter!("ruapc_data_frames_discarded_total"),
+            sent_frames: counter!("ruapc.data.frames.total", "direction" => "sent"),
+            sent_bytes: counter!("ruapc.data.bytes.total", "direction" => "sent"),
+            received_frames: counter!("ruapc.data.frames.total", "direction" => "received"),
+            received_bytes: counter!("ruapc.data.bytes.total", "direction" => "received"),
+            discarded_frames: counter!("ruapc.data.frames.discarded.total"),
         }
+    }
+}
+
+#[derive(Default)]
+struct MethodCache {
+    described: OnceLock<()>,
+    by_method: DashMap<String, Arc<MethodMetrics>, RandomState>,
+}
+
+impl MethodCache {
+    fn intern(&self, side: Side, method: &str) -> Arc<MethodMetrics> {
+        if let Some(handles) = self.by_method.get(method) {
+            return handles.clone();
+        }
+        self.described.get_or_init(|| {
+            let (calls, duration, inflight) = side.metric_names();
+            describe_counter!(calls, Unit::Count, "RPC calls completed on this side");
+            describe_histogram!(
+                duration,
+                Unit::Seconds,
+                "Duration of completed RPC calls on this side"
+            );
+            describe_gauge!(
+                inflight,
+                Unit::Count,
+                "RPC calls currently in flight on this side"
+            );
+        });
+        self.by_method
+            .entry(method.to_owned())
+            .or_insert_with(|| Arc::new(MethodMetrics::new(side, method)))
+            .clone()
     }
 }
 
 /// Per-[`State`](crate::State) instrumentation helpers.
 ///
-/// Only the interned handle caches and the load-shedding source of truth
-/// live here; the actual metric storage belongs to the user-installed
-/// [`metrics::Recorder`].
+/// Storage belongs to the user-installed [`metrics::Recorder`].
 #[derive(Default)]
 pub(crate) struct Metrics {
-    /// Server-side requests using the shared admission budget across all methods.
-    ///
-    /// This is dispatch state, not just a metric: load shedding reads it
-    /// on every request, and the facade offers no read-back, so it is
-    /// tracked locally (the `ruapc_server_inflight` gauges remain
-    /// per-method, emitted through the facade).
-    pub(crate) server_inflight: AtomicI64,
-    server_methods: dashmap::DashMap<String, MethodMetrics, RandomState>,
-    client_methods: dashmap::DashMap<String, MethodMetrics, RandomState>,
+    server_methods: MethodCache,
+    client_methods: MethodCache,
     data: OnceLock<DataMetrics>,
 }
 
 impl Metrics {
     /// Interned per-method server-side metrics.
-    pub(crate) fn server_method(&self, method: &str) -> MethodMetrics {
-        Self::intern(&self.server_methods, "server", method)
+    pub(crate) fn server_method(&self, method: &str) -> Arc<MethodMetrics> {
+        self.server_methods.intern(Side::Server, method)
     }
 
     /// Interned per-method client-side metrics.
-    pub(crate) fn client_method(&self, method: &str) -> MethodMetrics {
-        Self::intern(&self.client_methods, "client", method)
-    }
-
-    fn intern(
-        cache: &dashmap::DashMap<String, MethodMetrics, RandomState>,
-        side: &'static str,
-        method: &str,
-    ) -> MethodMetrics {
-        if let Some(m) = cache.get(method) {
-            return m.clone();
-        }
-        cache
-            .entry(method.to_string())
-            .or_insert_with(|| MethodMetrics::new(side, method))
-            .clone()
+    pub(crate) fn client_method(&self, method: &str) -> Arc<MethodMetrics> {
+        self.client_methods.intern(Side::Client, method)
     }
 
     /// Records a new live connection for `transport`.
     pub(crate) fn connection_opened(&self, transport: &'static str) {
-        gauge!("ruapc_connections", "transport" => transport).increment(1.0);
+        gauge!("ruapc.connections.active", "transport" => transport).increment(1.0);
     }
 
     /// Records a closed connection for `transport`.
     pub(crate) fn connection_closed(&self, transport: &'static str) {
-        gauge!("ruapc_connections", "transport" => transport).decrement(1.0);
+        gauge!("ruapc.connections.active", "transport" => transport).decrement(1.0);
     }
 
     /// Records a data frame of `bytes` raw bytes that a connection accepted.
@@ -191,92 +385,54 @@ impl Metrics {
             data.discarded_frames.increment(1);
         }
     }
-
-    /// Records a request rejected by the in-flight cap.
-    pub(crate) fn request_rejected(&self) {
-        counter!("ruapc_requests_rejected_total").increment(1);
-    }
-
-    /// Records a request dropped because its deadline expired before
-    /// execution.
-    pub(crate) fn request_expired(&self) {
-        counter!("ruapc_requests_expired_total").increment(1);
-    }
-}
-
-impl std::fmt::Debug for Metrics {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Metrics").finish()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    use crate::test_utils::{DebugValue, Snapshot, TestRecorder};
 
-    /// `(name, labels, value)` triple captured from a snapshot.
-    type Recorded = (String, Vec<(String, String)>, DebugValue);
-
-    /// Runs `f` under a local debugging recorder and returns the snapshot
-    /// as `(name, labels, value)` tuples.
-    fn record<F: FnOnce(&Metrics)>(f: F) -> Vec<Recorded> {
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
+    fn record(f: impl FnOnce(&Metrics)) -> Snapshot {
+        let recorder = TestRecorder::new();
         let metrics = Metrics::default();
         metrics::with_local_recorder(&recorder, || f(&metrics));
-        snapshotter
-            .snapshot()
-            .into_vec()
-            .into_iter()
-            .map(|(key, _, _, value)| {
-                let key = key.key();
-                (
-                    key.name().to_string(),
-                    key.labels()
-                        .map(|l| (l.key().to_string(), l.value().to_string()))
-                        .collect(),
-                    value,
-                )
-            })
-            .collect()
+        recorder.snapshot()
     }
 
-    fn find<'a>(
-        snapshot: &'a [Recorded],
-        name: &str,
-        label: Option<(&str, &str)>,
-    ) -> &'a DebugValue {
+    fn find<'a>(snapshot: &'a Snapshot, name: &str, label: Option<(&str, &str)>) -> &'a DebugValue {
         &snapshot
             .iter()
-            .find(|(n, labels, _)| {
-                n == name
-                    && label.is_none_or(|(k, v)| labels.iter().any(|(lk, lv)| lk == k && lv == v))
+            .find(|(key, ..)| {
+                key.name() == name
+                    && label.is_none_or(|(k, v)| {
+                        key.labels()
+                            .any(|label| label.key() == k && label.value() == v)
+                    })
             })
             .unwrap_or_else(|| panic!("metric {name} not found"))
-            .2
+            .3
     }
 
     #[test]
     fn test_method_metrics_emission() {
         let snapshot = record(|metrics| {
-            let m = metrics.server_method("Svc/echo");
-            m.requests.increment(3);
-            m.errors.increment(1);
-            m.latency.record(0.000_05);
+            metrics
+                .server_method("Svc/echo")
+                .start_at(MetricTransport::Tcp, Instant::now())
+                .finish(CallStatus::Ok);
         });
         let label = Some(("method", "Svc/echo"));
         assert!(matches!(
-            find(&snapshot, "ruapc_server_requests_total", label),
-            DebugValue::Counter(3)
-        ));
-        assert!(matches!(
-            find(&snapshot, "ruapc_server_errors_total", label),
+            find(&snapshot, "ruapc.server.calls.total", label),
             DebugValue::Counter(1)
         ));
         assert!(matches!(
-            find(&snapshot, "ruapc_server_latency_seconds", label),
+            find(&snapshot, "ruapc.server.call.duration.seconds", label),
             DebugValue::Histogram(v) if v.len() == 1
+        ));
+        assert!(matches!(
+            find(&snapshot, "ruapc.server.calls.inflight", label),
+            DebugValue::Gauge(0.0)
         ));
     }
 
@@ -287,8 +443,12 @@ mod tests {
             metrics.connection_opened("HTTP");
             metrics.connection_closed("HTTP");
         });
-        let value = find(&snapshot, "ruapc_connections", Some(("transport", "HTTP")));
-        assert!(matches!(value, DebugValue::Gauge(g) if g.0 == 1.0));
+        let value = find(
+            &snapshot,
+            "ruapc.connections.active",
+            Some(("transport", "HTTP")),
+        );
+        assert!(matches!(value, DebugValue::Gauge(1.0)));
     }
 
     #[test]
@@ -308,45 +468,44 @@ mod tests {
             DebugValue::Counter(value) => *value,
             other => panic!("{name} is not a counter: {other:?}"),
         };
-        assert_eq!(counter("ruapc_data_frames_total", Some("sent")), 2);
-        assert_eq!(counter("ruapc_data_bytes_total", Some("sent")), 15);
-        assert_eq!(counter("ruapc_data_frames_total", Some("received")), 3);
-        assert_eq!(counter("ruapc_data_bytes_total", Some("received")), 11);
-        assert_eq!(counter("ruapc_data_frames_discarded_total", None), 2);
+        assert_eq!(counter("ruapc.data.frames.total", Some("sent")), 2);
+        assert_eq!(counter("ruapc.data.bytes.total", Some("sent")), 15);
+        assert_eq!(counter("ruapc.data.frames.total", Some("received")), 3);
+        assert_eq!(counter("ruapc.data.bytes.total", Some("received")), 11);
+        assert_eq!(counter("ruapc.data.frames.discarded.total", None), 2);
     }
 
     #[test]
     fn test_method_interning_reuses_handles() {
-        let recorder = DebuggingRecorder::new();
-        let metrics = Metrics::default();
-        metrics::with_local_recorder(&recorder, || {
+        let snapshot = record(|metrics| {
             let a = metrics.client_method("Svc/x");
             let b = metrics.client_method("Svc/x");
-            a.requests.increment(1);
-            b.requests.increment(1);
+            assert!(Arc::ptr_eq(&a, &b));
+            for method in [a, b] {
+                method
+                    .start_at(MetricTransport::Tcp, Instant::now())
+                    .finish(CallStatus::Ok);
+            }
         });
-        let snapshot = recorder.snapshotter().snapshot().into_vec();
-        // Both handles feed the same counter.
-        let total: u64 = snapshot
-            .iter()
-            .filter(|(key, ..)| key.key().name() == "ruapc_client_requests_total")
-            .map(|(.., value)| match value {
-                DebugValue::Counter(c) => *c,
-                _ => 0,
-            })
-            .sum();
-        assert_eq!(total, 2);
+        assert!(matches!(
+            find(
+                &snapshot,
+                "ruapc.client.calls.total",
+                Some(("method", "Svc/x"))
+            ),
+            DebugValue::Counter(2)
+        ));
     }
 
     #[test]
     fn test_noop_without_recorder() {
         // Without a recorder every emission must be a silent no-op.
         let metrics = Metrics::default();
-        let m = metrics.server_method("Svc/echo");
-        m.requests.increment(1);
-        m.latency.record(0.1);
+        metrics
+            .server_method("Svc/echo")
+            .start_at(MetricTransport::Tcp, Instant::now())
+            .finish(CallStatus::Ok);
         metrics.connection_opened("TCP");
-        metrics.request_rejected();
         metrics.data_frame_sent(1);
         metrics.data_frame_received(1, false);
     }

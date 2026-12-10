@@ -10,18 +10,20 @@ keywords.workspace = true
 categories.workspace = true
 license.workspace = true
 
-# docs.rs builds without default features, which would omit every RDMA item.
-# Build the optional RDMA API there as well.
+# Include the optional RDMA API in docs.rs builds.
 [package.metadata.docs.rs]
 all-features = true
 apt_packages = ["libibverbs-dev", "libclang-dev", "clang", "pkg-config"]
 
 [features]
+default = ["metrics"]
+metrics = ["dep:metrics"]
+# Internal recorder fixtures used by the integration tests.
+test-support = []
 rdma = ["ruapc-rdma"]
 # Forward ruapc-rdma's optional libibverbs GID query backend through the core
 # crate. Enabling it also enables RDMA.
 rdma-ibv-query-gid-ex = ["rdma", "ruapc-rdma/ibv-query-gid-ex"]
-default = []
 
 [dependencies]
 # The macro generates code against ruapc's internal glue API, so the two
@@ -45,7 +47,7 @@ hyper.workspace = true
 hyper-tungstenite.workspace = true
 hyper-util.workspace = true
 ipnet.workspace = true
-metrics.workspace = true
+metrics = { workspace = true, optional = true }
 openapiv3.workspace = true
 rmp-serde.workspace = true
 schemars.workspace = true
@@ -66,15 +68,14 @@ libc.workspace = true
 unsafe_code = "forbid"
 
 [dev-dependencies]
-# Self dev-dependency: enables the `rdma` feature for this crate's own unit,
-# integration tests, and benches without forcing it on downstream users.
+# Self dev-dependency: enables RDMA and test fixtures for unit and integration
+# tests and benchmarks without forcing them on downstream users.
 # Keep this path-only: a registry version requirement would make packaging
 # resolve `ruapc` from the registry before this release is uploaded.
-ruapc = { path = ".", features = ["rdma"] }
+ruapc = { path = ".", default-features = false, features = ["rdma", "test-support"] }
 
 # Installed as the process allocator by every benchmark harness.
 tikv-jemallocator.workspace = true
-metrics-util.workspace = true
 reqwest.workspace = true
 
 [[bench]]

@@ -16,64 +16,69 @@ use std::{
     time::Duration,
 };
 
-use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use ruapc::{Endpoint, ErrorKind, ListenMode, SocketPoolConfig};
+#[cfg(feature = "metrics")]
+use ruapc::{
+    RawCall, Transport,
+    test_utils::{DebugValue, Snapshot, TestRecorder},
+};
 
-/// Installs a process-wide debugging recorder (once) and returns its
-/// snapshotter. Must be called before the traffic whose metrics are
-/// asserted: facade handles bind to the recorder installed at first use.
-///
-/// `Snapshotter::snapshot()` *drains* recorded values, so only one test in
-/// this binary may take snapshots (`test_metrics_emission`) — concurrent
-/// snapshots would steal each other's deltas.
-fn global_snapshotter() -> &'static Snapshotter {
-    static SNAPSHOTTER: std::sync::OnceLock<Snapshotter> = std::sync::OnceLock::new();
-    SNAPSHOTTER.get_or_init(|| {
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        recorder.install().expect("install debugging recorder");
-        snapshotter
-    })
-}
-
-type SnapshotVec = Vec<(
-    metrics_util::CompositeKey,
-    Option<metrics::Unit>,
-    Option<metrics::SharedString>,
-    DebugValue,
-)>;
-
-/// Sums all values in `snapshot` for `name` whose labels contain `label`.
+/// Sums all counters or histograms for `name` whose labels contain `labels`.
 /// Histograms count samples. Returns `None` when the metric never appeared.
-fn metric_sum(snapshot: &SnapshotVec, name: &str, label: Option<(&str, &str)>) -> Option<u64> {
+#[cfg(feature = "metrics")]
+fn metric_sum(snapshot: &Snapshot, name: &str, labels: &[(&str, &str)]) -> Option<u64> {
     let mut found = false;
     let mut sum = 0u64;
     for (key, _, _, value) in snapshot {
-        let key = key.key();
         if key.name() != name {
             continue;
         }
-        if let Some((k, v)) = label
-            && !key.labels().any(|l| l.key() == k && l.value() == v)
-        {
+        if !labels.iter().all(|&(k, v)| {
+            key.labels()
+                .any(|label| label.key() == k && label.value() == v)
+        }) {
             continue;
         }
         found = true;
         sum += match value {
             DebugValue::Counter(c) => *c,
-            DebugValue::Gauge(g) => g.0 as u64,
             DebugValue::Histogram(h) => h.len() as u64,
+            DebugValue::Gauge(_) => panic!("{name} is a gauge"),
         };
     }
     found.then_some(sum)
 }
 
+#[cfg(feature = "metrics")]
+#[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+enum MeteredError {
+    Application,
+    Framework,
+}
+
+#[cfg(feature = "metrics")]
+impl std::fmt::Display for MeteredError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+#[cfg(feature = "metrics")]
+impl std::error::Error for MeteredError {}
+
+#[cfg(feature = "metrics")]
+impl From<ruapc::Error> for MeteredError {
+    fn from(_: ruapc::Error) -> Self {
+        Self::Framework
+    }
+}
+
 #[ruapc::service]
 trait Prod {
     async fn echo(&self, _: &ruapc::Context, req: &String) -> ruapc::Result<String>;
-    /// Like `echo`, but only used by the metrics test so its counters are
-    /// isolated from other tests sharing the process-wide recorder.
-    async fn metered(&self, _: &ruapc::Context, req: &String) -> ruapc::Result<String>;
+    /// Reserved for the test that reads the process-wide recorder.
+    #[cfg(feature = "metrics")]
+    async fn metered(&self, _: &ruapc::Context, req: &String) -> Result<String, MeteredError>;
     /// Returns the remaining request budget in milliseconds
     /// (`u64::MAX` when the request carries none).
     async fn budget(&self, _: &ruapc::Context, req: &()) -> ruapc::Result<u64>;
@@ -94,8 +99,13 @@ impl Prod for ProdImpl {
         Ok(req.clone())
     }
 
-    async fn metered(&self, _: &ruapc::Context, req: &String) -> ruapc::Result<String> {
-        Ok(req.clone())
+    #[cfg(feature = "metrics")]
+    async fn metered(&self, _: &ruapc::Context, req: &String) -> Result<String, MeteredError> {
+        match req.as_str() {
+            "error" => Err(MeteredError::Application),
+            "panic" => panic!("metered handler panic"),
+            _ => Ok(req.clone()),
+        }
     }
 
     async fn budget(&self, ctx: &ruapc::Context, (): &()) -> ruapc::Result<u64> {
@@ -141,62 +151,155 @@ async fn start(config: &SocketPoolConfig) -> (Arc<ProdImpl>, ruapc::Server, Sock
     (service, server, addr)
 }
 
-/// RPC traffic must be observable through any user-installed
-/// [`metrics::Recorder`] (here: `metrics-util`'s debugging recorder).
+/// RPC traffic is observable through a user-installed [`metrics::Recorder`].
+#[cfg(feature = "metrics")]
 #[tokio::test]
 async fn test_metrics_emission() {
     let _ = tracing_subscriber::fmt().try_init();
     // Install the recorder *before* any traffic.
-    let snapshotter = global_snapshotter();
+    let recorder = TestRecorder::new();
+    recorder.clone().install().expect("install test recorder");
 
     let config = unified_config();
     let (_service, server, addr) = start(&config).await;
 
     let client = ruapc::Client::default();
-    let ctx = ruapc::Context::create(&config)
-        .unwrap()
-        .with_endpoint(Endpoint::tcp([addr]).unwrap());
+    let ctx = ruapc::Context::create(&config).unwrap();
+    let tcp = ctx.with_endpoint(Endpoint::tcp([addr]).unwrap());
+    let ws = ctx.with_endpoint(Endpoint::new(Transport::WS, [addr]).unwrap());
+    let http_stream = ctx.with_endpoint(Endpoint::new(Transport::HTTP, [addr]).unwrap());
+    let request = "x".to_owned();
     for _ in 0..3 {
-        client.metered(&ctx, &"x".to_string()).await.unwrap();
+        assert_eq!(client.metered(&tcp, &request).await.unwrap(), request);
+    }
+    assert_eq!(client.metered(&ws, &request).await.unwrap(), request);
+    assert_eq!(
+        client.metered(&http_stream, &request).await.unwrap(),
+        request
+    );
+    assert_eq!(
+        client.metered(&tcp, &"error".to_owned()).await,
+        Err(MeteredError::Application)
+    );
+    assert_eq!(
+        client.metered(&ws, &"panic".to_owned()).await,
+        Err(MeteredError::Framework)
+    );
+
+    let unknown_names = ["Unregistered/first", "Unregistered/second"];
+    for name in unknown_names {
+        let error = client
+            .ruapc_raw_call::<(), (), ruapc::Error>(&tcp, &(), None, name)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
     }
 
-    // Let the last handler's guard finish its bookkeeping, then take ONE
-    // snapshot (snapshots drain the recorder).
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let snapshot = snapshotter.snapshot().into_vec();
-
-    let label = Some(("method", "Prod/metered"));
-    // Server side: requests counted, none failed, latency samples recorded.
-    assert_eq!(
-        metric_sum(&snapshot, "ruapc_server_requests_total", label),
-        Some(3)
-    );
-    assert_eq!(
-        metric_sum(&snapshot, "ruapc_server_errors_total", label).unwrap_or(0),
-        0
-    );
-    assert_eq!(
-        metric_sum(&snapshot, "ruapc_server_latency_seconds", label),
-        Some(3)
-    );
-    assert_eq!(
-        metric_sum(&snapshot, "ruapc_server_inflight", label),
-        Some(0)
-    );
-    // Client side mirrors it.
-    assert_eq!(
-        metric_sum(&snapshot, "ruapc_client_requests_total", label),
-        Some(3)
-    );
-    assert_eq!(
-        metric_sum(&snapshot, "ruapc_client_latency_seconds", label),
-        Some(3)
-    );
-    // Connection gauges were emitted for the live transport.
-    assert!(metric_sum(&snapshot, "ruapc_connections", None).is_some());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{addr}/Prod/metered");
+    let result = http
+        .post(&url)
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Result<String, MeteredError>>()
+        .await
+        .unwrap();
+    assert_eq!(result, Ok(request));
+    let result = http
+        .post(&url)
+        .json(&42)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<ruapc::Result<String>>()
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap_err().kind, ErrorKind::SerdeJsonError);
+    let missing = http
+        .post(format!("http://{addr}/{}", unknown_names[0]))
+        .json(&())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
 
     server.stop();
     server.join().await;
+    let snapshot = recorder.snapshot();
+
+    let method = ("method", "Prod/metered");
+    for (side, total) in [("client", 7), ("server", 9)] {
+        for suffix in ["calls.total", "call.duration.seconds"] {
+            let name = format!("ruapc.{side}.{suffix}");
+            assert_eq!(
+                metric_sum(&snapshot, &name, &[method]),
+                Some(total),
+                "{name}"
+            );
+        }
+        let inflight = format!("ruapc.{side}.calls.inflight");
+        assert!(
+            snapshot.iter().any(|(key, _, _, value)| {
+                key.name() == inflight
+                    && key
+                        .labels()
+                        .any(|label| (label.key(), label.value()) == method)
+                    && matches!(value, DebugValue::Gauge(gauge) if *gauge == 0.0)
+            }),
+            "{inflight}"
+        );
+    }
+    for (side, transport, status, count) in [
+        ("client", "TCP", "ok", 3),
+        ("server", "TCP", "ok", 3),
+        ("client", "WS", "ok", 1),
+        ("server", "WS", "ok", 1),
+        ("client", "TCP", "application_error", 1),
+        ("server", "TCP", "application_error", 1),
+        ("client", "WS", "handler_panic", 1),
+        ("server", "WS", "handler_panic", 1),
+        ("client", "HTTP", "ok", 1),
+        ("server", "HTTP", "ok", 2),
+        ("server", "HTTP", "codec_error", 1),
+    ] {
+        let labels = [method, ("transport", transport), ("status", status)];
+        for suffix in ["calls.total", "call.duration.seconds"] {
+            let name = format!("ruapc.{side}.{suffix}");
+            assert_eq!(
+                metric_sum(&snapshot, &name, &labels),
+                Some(count),
+                "{name} {labels:?}"
+            );
+        }
+    }
+
+    let unknown = [
+        ("method", "_OTHER"),
+        ("transport", "TCP"),
+        ("status", "method_not_found"),
+    ];
+    for name in [
+        "ruapc.server.calls.total",
+        "ruapc.server.call.duration.seconds",
+    ] {
+        assert_eq!(metric_sum(&snapshot, name, &unknown[..1]), Some(2));
+        assert_eq!(metric_sum(&snapshot, name, &unknown), Some(2));
+    }
+    assert!(snapshot.iter().all(|(key, ..)| {
+        !key.name().starts_with("ruapc.server.")
+            || !key
+                .labels()
+                .any(|label| label.key() == "method" && unknown_names.contains(&label.value()))
+    }));
+    assert!(snapshot.iter().any(|(key, _, _, value)| {
+        key.name() == "ruapc.connections.active" && matches!(value, DebugValue::Gauge(_))
+    }));
 }
 
 /// The client's time budget must reach the server and be visible as a

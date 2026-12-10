@@ -105,13 +105,9 @@ its queued frames can outlive it, so its error recovers the buffers only when
 no frame holds them, and otherwise each buffer returns to its pool as soon as
 its own last frame is dropped.
 
-The `ruapc_data_frames_total` and `ruapc_data_bytes_total` counters, labelled
-`direction` (`sent` or `received`), count the frames a connection accepted and
-the frames a receiver consumed. `ruapc_data_frames_discarded_total` counts
-received frames whose bytes did not all reach a write space: the request was
-gone or on another connection, or its write space was sealed or refused the
-frame. Stream writes run no reverse RPC, so these counters, not per-method
-metrics, show them.
+The [stream frame metrics](metrics.md#runtime-metrics) measure frame and byte
+counts, including frames whose bytes fail to reach a write space. They also
+cover stream writes, which run without a reverse RPC.
 
 ## Copy a client's read space into its write space
 

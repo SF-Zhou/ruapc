@@ -28,10 +28,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   `MAX_DATA_LEN`, `MAX_DATA_RANGES`, `MAX_DATA_HEAD_LEN` and `EAGER_RESERVE`. `parse_frame`
   reports how many bytes an incomplete frame still needs and reserves room for
   them within the `EAGER_RESERVE` bound.
-- Metrics for stream data frames: `ruapc_data_frames_total` and
-  `ruapc_data_bytes_total`, labelled `direction` (`sent` or `received`), and
-  `ruapc_data_frames_discarded_total` for received frames whose bytes did not
-  all reach a write space.
 - `ruapc_memory`: `RangeCursor` and `CopyBatch::destination_cursor` for
   traversing ordered spans, `BufferSet::slices_mut` and `write_at` for
   contiguous destination ranges, `CopyBatch::split` for bounded pieces,
@@ -46,6 +42,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   including peers with no remaining connections.
 
 ### Changed
+- **BREAKING** Recorder keys use the `ruapc.*` dotted namespace. Client and
+  server completion counters and duration histograms share method, transport and
+  status labels for throughput and failure analysis. The default `metrics`
+  feature enables instrumentation and the recorder facade. See [RPC metrics](docs/metrics.md).
 - **BREAKING** `ruapc_wire::frame::DataRange` is the pair `(u64, u64)`.
   An addressed frame can pass its ranges directly to `RangeCursor::new`, which
   takes ownership of their vector. Use `RangeCursor::from_slice` to build an

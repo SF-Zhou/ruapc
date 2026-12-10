@@ -1,0 +1,162 @@
+# RPC metrics
+
+The `metrics` Cargo feature is enabled by default. Set `default-features = false`
+on the `ruapc` dependency to build without the `metrics` facade or instrumentation.
+
+Install a [`metrics` recorder](https://docs.rs/metrics/) before making or serving
+calls. RuaPC caches metric handles per `State` on first use. The recorder
+collects and exports the metrics, and the monitoring backend computes rates and
+percentiles. The completion metrics use the client/server split and duration
+units from the [OpenTelemetry RPC conventions](https://opentelemetry.io/docs/specs/semconv/rpc/rpc-metrics/).
+
+## Completed calls
+
+| Recorder key | Type | Labels |
+|---|---|---|
+| `ruapc.client.calls.total` | Counter | `method`, `transport`, `status` |
+| `ruapc.client.call.duration.seconds` | Histogram | `method`, `transport`, `status` |
+| `ruapc.server.calls.total` | Counter | `method`, `transport`, `status` |
+| `ruapc.server.call.duration.seconds` | Histogram | `method`, `transport`, `status` |
+
+Each measured call records one completion and one duration with the same
+labels. Use the counter for completed calls per second and the fraction of
+calls that fail. Use the histogram for latency distributions.
+
+On the client, timing starts when the call future is first polled. It includes
+connection acquisition, retries before transport acceptance, and decoding the
+response. Local recovery of attached write buffers takes place outside this
+interval. An unfinished call counts as `cancelled` when its future is dropped.
+
+For an admitted server call, timing covers dispatch through the response
+handoff attempt. Generated handlers include request decoding, application
+execution, and response serialization and handoff. If the response cannot be
+encoded or handed off, the status reflects that failure. Overload, expiry before
+execution, and unknown framed methods are recorded at the dispatch decision.
+Unary HTTP requests that fail before RPC dispatch, such as requests to
+unregistered paths, do not count as RPC calls. Custom callbacks registered
+directly with `Router::add_method` own their execution and response lifecycle.
+Generated built-in services, including large-payload transfer RPCs, are measured
+by their own method names. On the RDMA sender, `RdmaService/offer` starts when
+the transport accepts the offer and ends when its acknowledgement settles.
+
+`method` is the registered wire name, such as `Echo/echo`. All unrecognized
+framed methods share the server label `_OTHER`. `transport` is `TCP`, `WS`,
+`HTTP` (unary or streaming), `RDMA`, or `unknown` when the client has no
+destination. These labels exclude addresses, connection IDs, request IDs, and
+error text.
+
+| `status` | Outcome |
+|---|---|
+| `ok` | Successful RPC result |
+| `cancelled` | A call was dropped before completion |
+| `application_error` | An error returned by a service in its declared error type |
+| `timeout` | An RPC or transfer deadline expired |
+| `overloaded` | Server admission rejected the request or RDMA bandwidth admission reached its wait limit |
+| `handler_panic` | A service handler panicked |
+| `method_not_found` | The server received an unregistered framed method |
+| `invalid_argument` | The framework rejected an invalid argument, call context, or copy operation |
+| `codec_error` | Serialization, deserialization, or message parsing failed |
+| `connection_error` | Connection setup failed, a connection closed, or a required connection was absent |
+| `transport_error` | A transport operation failed |
+| `buffer_error` | Buffers were too small, unavailable, or missing required metadata |
+| `internal_error` | Another framework failure occurred |
+
+Client and server outcomes describe what each side observed. A client can time
+out while the server is still executing the same request. An unknown framed
+request records `method_not_found` on the server and returns
+`ErrorKind::InvalidArgument` to the client.
+
+## Prometheus
+
+Add a recorder compatible with RuaPC's `metrics` 0.24 dependency. Enable the
+Prometheus exporter's `http-listener` feature to serve scrape requests.
+
+```toml
+[dependencies]
+metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
+```
+
+Configure bucket boundaries for the call durations so Prometheus can aggregate
+p95 latency across instances. The example adds buckets below 100 µs to the
+OpenTelemetry boundaries for fast calls such as RDMA. See the
+[exporter bucket configuration](https://docs.rs/metrics-exporter-prometheus/0.18.1/metrics_exporter_prometheus/struct.PrometheusBuilder.html#method.set_buckets_for_metric).
+
+```rust,ignore
+use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder};
+
+fn install_metrics() -> Result<(), BuildError> {
+    const BUCKETS: &[f64] = &[
+        0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025,
+        0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+    ];
+
+    PrometheusBuilder::new()
+        .with_http_listener(([127, 0, 0, 1], 9000))
+        .set_buckets_for_metric(Matcher::Suffix(".call.duration.seconds".into()), BUCKETS)?
+        .install()
+}
+```
+
+Scrape the exporter's `/metrics` endpoint. It replaces dots in recorder keys
+with underscores, so `ruapc.server.calls.total` is exposed as
+`ruapc_server_calls_total`. The queries below show the server side. Substitute
+`ruapc_client_` for `ruapc_server_` to see the client's view.
+
+Completed calls per second by method and transport.
+
+```promql
+sum by (method, transport) (rate(ruapc_server_calls_total[5m]))
+```
+
+Failed calls per second broken down by status.
+
+```promql
+sum by (method, transport, status) (rate(ruapc_server_calls_total{status!="ok"}[5m]))
+```
+
+Fraction of completed calls with a non-`ok` status, including cancellations.
+The zero fallback covers methods that have reported only `ok`.
+
+```promql
+(
+  sum by (method, transport) (rate(ruapc_server_calls_total{status!="ok"}[5m]))
+  or 0 * sum by (method, transport) (rate(ruapc_server_calls_total[5m]))
+)
+/
+sum by (method, transport) (rate(ruapc_server_calls_total[5m]))
+```
+
+p95 server-side call duration in seconds across all outcomes. Add a
+`{status="ok"}` filter for the latency of successful calls. See the
+[Prometheus histogram guide](https://prometheus.io/docs/practices/histograms/).
+
+```promql
+histogram_quantile(
+  0.95,
+  sum by (le, method, transport) (
+    rate(ruapc_server_call_duration_seconds_bucket[5m])
+  )
+)
+```
+
+## Runtime metrics
+
+| Recorder key | Type | Labels |
+|---|---|---|
+| `ruapc.client.calls.inflight` | Gauge | `method` |
+| `ruapc.server.calls.inflight` | Gauge | `method` |
+| `ruapc.connections.active` | Gauge | `transport` |
+| `ruapc.data.frames.total`, `ruapc.data.bytes.total` | Counter | `direction` |
+| `ruapc.data.frames.discarded.total` | Counter | |
+
+Client in-flight calls cover the same interval as client duration. The server
+in-flight gauge covers admitted handlers until their response handoff attempts
+finish. Use the completed-call counter with `status="overloaded"` or
+`status="timeout"` to monitor rejected or expired calls.
+
+The data counters measure frames that carry remote-memory bytes over stream
+connections. A frame counts as `sent` when its connection accepts it and as
+`received` when the receiver consumes it. The discard counter counts received
+frames whose bytes did not all reach a write space. That can happen when the
+request is gone or on another connection, or the write space is sealed or
+rejects the frame.

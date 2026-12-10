@@ -3,8 +3,10 @@ use std::sync::Arc;
 use serde::Serialize;
 use tokio_util::sync::DropGuard;
 
+#[cfg(feature = "metrics")]
+use crate::metrics::MetricTransport;
 use crate::{
-    Endpoint, Error, Result, Router, Socket, SocketPoolConfig, State,
+    CallStatus, Endpoint, Error, ErrorKind, Result, Router, Socket, SocketPoolConfig, State,
     msg::{MsgFlags, MsgMeta},
 };
 
@@ -139,6 +141,15 @@ impl Context {
         }
     }
 
+    #[cfg(feature = "metrics")]
+    pub(crate) fn metric_transport(&self) -> MetricTransport {
+        match &self.endpoint {
+            ContextEndpoint::Connected(socket) => socket.into(),
+            ContextEndpoint::Endpoint(endpoint) => endpoint.transport().into(),
+            ContextEndpoint::Invalid => MetricTransport::Unknown,
+        }
+    }
+
     /// Creates a server-side context with an established socket connection.
     ///
     /// Derives the request deadline from the client-provided `timeout_ms`
@@ -160,32 +171,52 @@ impl Context {
 
     /// Attempts to send a response on this context's connection.
     ///
-    /// Generated service handlers normally call this. It preserves the request
-    /// ID and payload encoding; transport send errors are discarded. An `Err`
-    /// here uses the application's declared error type. Use
+    /// This preserves the request ID and payload encoding. Transport send
+    /// errors are discarded. An `Err` here uses the application's declared
+    /// error type. Use
     /// [`send_err_rsp`](Self::send_err_rsp) for framework-generated errors.
     pub async fn send_rsp<Rsp, E>(&mut self, rsp: std::result::Result<Rsp, E>)
     where
         Rsp: Serialize,
         E: std::error::Error + From<Error> + Serialize,
     {
-        self.send_rsp_inner(rsp, MsgFlags::empty()).await;
+        let _ = self.send_rsp_inner(rsp, MsgFlags::empty()).await;
     }
 
-    async fn send_rsp_inner<Rsp, E>(&mut self, rsp: std::result::Result<Rsp, E>, flags: MsgFlags)
+    /// Sends the generated handler's response and reports its dispatch outcome.
+    #[doc(hidden)]
+    pub async fn send_rsp_for_dispatch<Rsp, E>(
+        &mut self,
+        rsp: std::result::Result<Rsp, E>,
+    ) -> CallStatus
     where
         Rsp: Serialize,
         E: std::error::Error + From<Error> + Serialize,
     {
-        // Error accounting for the method being handled (server side).
-        if rsp.is_err() && !self.msg_meta.method.is_empty() {
-            self.state
-                .metrics
-                .server_method(&self.msg_meta.method)
-                .errors
-                .increment(1);
+        #[cfg(feature = "metrics")]
+        let status = if rsp.is_ok() {
+            CallStatus::Ok
+        } else {
+            CallStatus::ApplicationError
+        };
+        let result = self.send_rsp_inner(rsp, MsgFlags::empty()).await;
+        #[cfg(feature = "metrics")]
+        {
+            result.map_or_else(|error| CallStatus::from(&error.kind), |()| status)
         }
+        #[cfg(not(feature = "metrics"))]
+        let _ = result;
+    }
 
+    async fn send_rsp_inner<Rsp, E>(
+        &mut self,
+        rsp: std::result::Result<Rsp, E>,
+        flags: MsgFlags,
+    ) -> Result<()>
+    where
+        Rsp: Serialize,
+        E: std::error::Error + From<Error> + Serialize,
+    {
         // Responses are correlated by msgid alone: drop the request's method
         // and regions so the response meta stays minimal (flags + msgid
         // only; absent fields are skipped by the meta encoding).
@@ -201,11 +232,10 @@ impl Context {
             .remove(MsgFlags::IsReq | MsgFlags::IsFrameworkError);
         meta.flags.insert(MsgFlags::IsRsp | flags);
         match &mut self.endpoint {
-            ContextEndpoint::Connected(socket) => {
-                let _ = socket.send(&mut meta, &rsp, &self.state).await;
-            }
+            ContextEndpoint::Connected(socket) => socket.send(&mut meta, &rsp, &self.state).await,
             _ => {
                 tracing::error!("invalid argument: send rsp without connected socket");
+                Err(ErrorKind::NotConnected.into())
             }
         }
     }
@@ -216,8 +246,25 @@ impl Context {
     /// it through the application's `From<Error>` implementation. The payload
     /// retains the same `Result::Err` envelope as [`send_rsp`](Self::send_rsp).
     pub async fn send_err_rsp(&mut self, err: Error) {
-        self.send_rsp_inner::<(), Error>(Err(err), MsgFlags::IsFrameworkError)
+        let _ = self
+            .send_rsp_inner::<(), Error>(Err(err), MsgFlags::IsFrameworkError)
             .await;
+    }
+
+    /// Sends a framework error and reports its dispatch outcome.
+    #[doc(hidden)]
+    pub async fn send_err_rsp_for_dispatch(&mut self, err: Error) -> CallStatus {
+        #[cfg(feature = "metrics")]
+        let status = CallStatus::from(&err.kind);
+        let result = self
+            .send_rsp_inner::<(), Error>(Err(err), MsgFlags::IsFrameworkError)
+            .await;
+        #[cfg(feature = "metrics")]
+        {
+            result.map_or_else(|error| CallStatus::from(&error.kind), |()| status)
+        }
+        #[cfg(not(feature = "metrics"))]
+        let _ = result;
     }
 }
 
@@ -286,6 +333,45 @@ mod tests {
                 assert!(encoded.is_empty());
             }
         }
+    }
+
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    async fn dispatch_status_uses_the_send_error_when_the_response_cannot_be_queued() {
+        let base = client_context();
+        let (sender, queue) = tokio::sync::mpsc::channel(2);
+        let request_meta = MsgMeta {
+            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
+            msgid: 42,
+            ..Default::default()
+        };
+        let mut ctx = Context::server_ctx(
+            &base.state,
+            Socket::TCP(TcpSocket::new(sender)),
+            request_meta,
+        );
+        let error = Error::kind(ErrorKind::HandlerPanic);
+
+        assert!(matches!(
+            ctx.send_rsp_for_dispatch::<(), Error>(Err(error.clone()))
+                .await,
+            CallStatus::ApplicationError
+        ));
+        assert!(matches!(
+            ctx.send_err_rsp_for_dispatch(error.clone()).await,
+            CallStatus::HandlerPanic
+        ));
+
+        drop(queue);
+        assert!(matches!(
+            ctx.send_rsp_for_dispatch::<(), Error>(Err(error.clone()))
+                .await,
+            CallStatus::ConnectionError
+        ));
+        assert!(matches!(
+            ctx.send_err_rsp_for_dispatch(error).await,
+            CallStatus::ConnectionError
+        ));
     }
 
     fn client_context() -> Context {

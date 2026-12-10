@@ -8,7 +8,7 @@
 //! - **deadline enforcement** — requests whose client-provided budget
 //!   already expired are dropped without execution (the client stopped
 //!   waiting; a response would be wasted work);
-//! - **metrics** — per-method request counters, in-flight gauges and
+//! - **metrics** — per-method dispatch outcomes, in-flight gauges and
 //!   latency histograms.
 //!
 //! Deadline expiry does not cancel a running handler: dropping user futures
@@ -16,30 +16,60 @@
 //! should check [`Context::is_expired`] to stop cooperatively.
 
 use std::sync::atomic::Ordering;
+#[cfg(feature = "metrics")]
+use std::time::Instant;
 
-use crate::{Context, Error, ErrorKind, Payload, State};
+use crate::{CallStatus, Context, Error, ErrorKind, Payload, State};
 
 /// Spawns a request handler with dispatch policies applied.
-///
-/// `f` receives the context and payload and must perform the complete
-/// handling (deserialize, invoke, respond); it is produced by the
-/// `#[ruapc::service]` macro.
-///
-/// Hidden from docs: this is macro plumbing, not a public API.
 #[doc(hidden)]
-pub fn spawn_handler<F, Fut>(mut ctx: Context, method: &'static str, payload: Payload, f: F)
+pub fn spawn_handler<F, Fut>(ctx: Context, method: &'static str, payload: Payload, f: F)
 where
     F: FnOnce(Context, Payload) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    #[cfg(feature = "metrics")]
+    let f = |ctx, payload| {
+        let future = f(ctx, payload);
+        async move {
+            future.await;
+            CallStatus::Ok
+        }
+    };
+    spawn_handler_with_status(ctx, method, payload, f);
+}
+
+/// Spawns a generated request handler and records its completion status.
+///
+/// `f` receives the context and payload and must perform the complete
+/// handling (deserialize, invoke, respond) and return the outcome.
+/// Generated service callbacks use this entry point.
+///
+/// Hidden from docs: this is macro plumbing, not a public API.
+#[doc(hidden)]
+pub fn spawn_handler_with_status<F, Fut>(
+    mut ctx: Context,
+    method: &'static str,
+    payload: Payload,
+    f: F,
+) where
+    F: FnOnce(Context, Payload) -> Fut,
+    Fut: Future<Output = CallStatus> + Send + 'static,
+{
+    #[cfg(feature = "metrics")]
+    let (start, transport) = (Instant::now(), ctx.metric_transport());
     let state = ctx.state.clone();
-    let metrics = &state.metrics;
 
     let cap = state.max_inflight_requests;
-    let inflight = metrics.server_inflight.fetch_add(1, Ordering::Relaxed);
+    let inflight = state.server_inflight.fetch_add(1, Ordering::Relaxed);
     if cap > 0 && inflight >= cap as i64 {
-        metrics.server_inflight.fetch_sub(1, Ordering::Relaxed);
-        metrics.request_rejected();
+        state.server_inflight.fetch_sub(1, Ordering::Relaxed);
+        #[cfg(feature = "metrics")]
+        state.metrics.server_method(method).record_unadmitted(
+            transport,
+            start,
+            CallStatus::Overloaded,
+        );
         tokio::spawn(async move {
             ctx.send_err_rsp(Error::new(
                 ErrorKind::Overloaded,
@@ -51,11 +81,15 @@ where
     }
 
     let guard = InflightGuard { state };
-    let metrics = &guard.state.metrics;
 
     // Deadline enforcement: the client stopped waiting already.
     if ctx.is_expired() {
-        metrics.request_expired();
+        #[cfg(feature = "metrics")]
+        guard.state.metrics.server_method(method).record_unadmitted(
+            transport,
+            start,
+            CallStatus::Timeout,
+        );
         tracing::warn!(
             "dropping expired request {method} (msgid {})",
             ctx.msg_meta.msgid
@@ -63,13 +97,20 @@ where
         return;
     }
 
-    let method_call = metrics.server_method(method).start();
+    #[cfg(feature = "metrics")]
+    let method_call = guard
+        .state
+        .metrics
+        .server_method(method)
+        .start_at(transport, start);
     let fut = f(ctx, payload);
     tokio::spawn(async move {
         // The guard lives inside the task: normal completion and panic
         // both run its Drop.
         let _guard = guard;
-        let _method_call = method_call;
+        #[cfg(feature = "metrics")]
+        method_call.finish(fut.await);
+        #[cfg(not(feature = "metrics"))]
         fut.await;
     });
 }
@@ -82,17 +123,46 @@ struct InflightGuard {
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        self.state
-            .metrics
-            .server_inflight
-            .fetch_sub(1, Ordering::Relaxed);
+        self.state.server_inflight.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "metrics")]
+    use crate::test_utils::{DebugValue, TestRecorder};
     use crate::{Context, MsgFlags, MsgMeta, Socket, SocketPoolConfig, sockets::tcp::TcpSocket};
+
+    #[cfg(feature = "metrics")]
+    fn assert_completion(recorder: &TestRecorder, status: &str) {
+        let snapshot = recorder.snapshot();
+        let value = |name| {
+            let mut series = snapshot.iter().filter(|(key, ..)| key.name() == name);
+            let (key, _, _, value) = series.next().expect("missing server completion metric");
+            assert!(series.next().is_none(), "unexpected series for {name}");
+            assert_eq!(key.labels().count(), 3);
+            for (name, value) in [
+                ("method", "TestSvc/x"),
+                ("transport", "TCP"),
+                ("status", status),
+            ] {
+                assert!(
+                    key.labels()
+                        .any(|label| label.key() == name && label.value() == value)
+                );
+            }
+            value
+        };
+        assert!(matches!(
+            value("ruapc.server.calls.total"),
+            DebugValue::Counter(1)
+        ));
+        assert!(matches!(
+            value("ruapc.server.call.duration.seconds"),
+            DebugValue::Histogram(values) if values.len() == 1
+        ));
+    }
 
     fn make_ctx(config: &SocketPoolConfig, timeout_ms: u32) -> Context {
         let base = Context::create(config).unwrap();
@@ -145,12 +215,12 @@ mod tests {
         });
         assert_eq!(admitted.load(Ordering::Relaxed), CAP);
         assert_eq!(
-            ctx.state.metrics.server_inflight.load(Ordering::Relaxed),
+            ctx.state.server_inflight.load(Ordering::Relaxed),
             CAP as i64
         );
         release.add_permits(CAP);
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while ctx.state.metrics.server_inflight.load(Ordering::Relaxed) != 0 {
+            while ctx.state.server_inflight.load(Ordering::Relaxed) != 0 {
                 tokio::task::yield_now().await;
             }
         })
@@ -166,13 +236,23 @@ mod tests {
         let state = ctx.state.clone();
         let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ran_clone = ran.clone();
-        spawn_handler(ctx, "TestSvc/x", Payload::Empty, move |_, _| {
-            ran_clone.store(true, Ordering::SeqCst);
-            async {}
-        });
+        let dispatch = || {
+            spawn_handler(ctx, "TestSvc/x", Payload::Empty, move |_, _| {
+                ran_clone.store(true, Ordering::SeqCst);
+                async {}
+            });
+        };
+        #[cfg(feature = "metrics")]
+        let recorder = TestRecorder::new();
+        #[cfg(feature = "metrics")]
+        metrics::with_local_recorder(&recorder, dispatch);
+        #[cfg(not(feature = "metrics"))]
+        dispatch();
         tokio::task::yield_now().await;
         assert!(!ran.load(Ordering::SeqCst));
-        assert_eq!(state.metrics.server_inflight.load(Ordering::Relaxed), 0);
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 0);
+        #[cfg(feature = "metrics")]
+        assert_completion(&recorder, "timeout");
     }
 
     #[tokio::test]
@@ -184,24 +264,31 @@ mod tests {
         let ctx = make_ctx(&config, 30_000);
         let state = ctx.state.clone();
         // Simulate one request already in flight.
-        state
-            .metrics
-            .server_inflight
-            .fetch_add(1, Ordering::Relaxed);
+        state.server_inflight.fetch_add(1, Ordering::Relaxed);
         let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ran_clone = ran.clone();
-        spawn_handler(ctx, "TestSvc/x", Payload::Empty, move |_, _| {
-            ran_clone.store(true, Ordering::SeqCst);
-            async {}
-        });
+        let dispatch = || {
+            spawn_handler(ctx, "TestSvc/x", Payload::Empty, move |_, _| {
+                ran_clone.store(true, Ordering::SeqCst);
+                async {}
+            });
+        };
+        #[cfg(feature = "metrics")]
+        let recorder = TestRecorder::new();
+        #[cfg(feature = "metrics")]
+        metrics::with_local_recorder(&recorder, dispatch);
+        #[cfg(not(feature = "metrics"))]
+        dispatch();
         tokio::task::yield_now().await;
         assert!(!ran.load(Ordering::SeqCst));
         // The rejected request must not consume in-flight capacity.
-        assert_eq!(state.metrics.server_inflight.load(Ordering::Relaxed), 1);
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 1);
+        #[cfg(feature = "metrics")]
+        assert_completion(&recorder, "overloaded");
     }
 
     #[tokio::test]
-    async fn test_handler_runs_and_metrics_settle() {
+    async fn test_handler_releases_its_admission_slot() {
         let ctx = make_ctx(&tcp_config(), 30_000);
         let state = ctx.state.clone();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
@@ -211,6 +298,6 @@ mod tests {
         done_rx.await.unwrap();
         // Give the guard drop a moment to run after the handler body.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert_eq!(state.metrics.server_inflight.load(Ordering::Relaxed), 0);
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 0);
     }
 }

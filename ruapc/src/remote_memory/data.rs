@@ -181,6 +181,7 @@ pub(super) async fn push(
         };
         let frame = write_frame(head, len, &piece, layout, sources, segment_limit)?;
         reservation.send(frame).await?;
+        #[cfg(feature = "metrics")]
         ctx.state.metrics.data_frame_sent(len);
     }
     let reply = acknowledged.recv().await?;
@@ -310,8 +311,10 @@ pub(crate) struct IncomingData {
     /// `None` once the remaining bytes are only discarded.
     target: Option<Arc<WriteTarget>>,
     ranges: RangeCursor,
-    /// Raw bytes of the whole frame, and those not yet consumed.
+    /// Raw bytes of the whole frame for metrics.
+    #[cfg(feature = "metrics")]
     len: usize,
+    /// Raw bytes that the transport has yet to hand over.
     remaining: usize,
     ack: Option<u64>,
     /// The first failure, which the acknowledgement reports.
@@ -343,6 +346,7 @@ impl IncomingData {
         Self {
             target,
             ranges,
+            #[cfg(feature = "metrics")]
             len,
             remaining: len,
             ack,
@@ -428,6 +432,7 @@ impl IncomingData {
     /// them. The receive loop that gets an error must end its connection.
     pub(crate) fn finish(self, state: &Arc<State>, socket: &Socket) -> Result<()> {
         debug_assert_eq!(self.remaining, 0);
+        #[cfg(feature = "metrics")]
         state
             .metrics
             .data_frame_received(self.len, self.result.is_ok());
@@ -829,12 +834,12 @@ mod tests {
     /// Every frame is counted once where it is sent and once where it is
     /// consumed, with its raw bytes; a frame that reached no write space
     /// also counts as discarded.
+    #[cfg(feature = "metrics")]
     #[test]
     fn data_frames_are_counted_where_they_are_sent_and_consumed() {
-        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use crate::test_utils::{DebugValue, TestRecorder};
 
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
+        let recorder = TestRecorder::new();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -874,12 +879,11 @@ mod tests {
                 lost.finish(&state, socket(&ctx)).unwrap();
             });
         });
-        let values = snapshotter.snapshot().into_vec();
+        let values = recorder.snapshot();
         let counter = |name: &str, direction: Option<&str>| {
             values
                 .iter()
                 .find(|(key, ..)| {
-                    let key = key.key();
                     key.name() == name
                         && direction.is_none_or(|direction| {
                             key.labels().any(|label| label.value() == direction)
@@ -891,14 +895,14 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("{name} was not recorded"))
         };
-        assert_eq!(counter("ruapc_data_frames_total", Some("sent")), 2);
-        assert_eq!(counter("ruapc_data_bytes_total", Some("sent")), len as u64);
-        assert_eq!(counter("ruapc_data_frames_total", Some("received")), 3);
+        assert_eq!(counter("ruapc.data.frames.total", Some("sent")), 2);
+        assert_eq!(counter("ruapc.data.bytes.total", Some("sent")), len as u64);
+        assert_eq!(counter("ruapc.data.frames.total", Some("received")), 3);
         assert_eq!(
-            counter("ruapc_data_bytes_total", Some("received")),
+            counter("ruapc.data.bytes.total", Some("received")),
             len as u64 + 3
         );
-        assert_eq!(counter("ruapc_data_frames_discarded_total", None), 1);
+        assert_eq!(counter("ruapc.data.frames.discarded.total", None), 1);
     }
 
     #[test]
