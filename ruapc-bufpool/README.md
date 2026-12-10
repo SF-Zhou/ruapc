@@ -29,10 +29,9 @@ smallest-request-first.
 
 Buffers initially have `len() == capacity()`. Use `set_len` to select the logical
 data length; `extend_from_slice` appends at that length. Dropping a buffer returns
-its allocation to the pool. Reused bytes are **not cleared**. New backing blocks
-are allocated from the process global allocator through the standard allocator
-API, with 2 MiB alignment on 64-bit targets and 4 KiB otherwise; allocation does
-not zero them. Large blocks typically come from demand-paged memory.
+its allocation to the pool. Reused bytes retain their contents. The process
+global allocator zero-initializes new backing blocks, with 2 MiB alignment on
+64-bit targets and 4 KiB otherwise.
 
 ## Usage
 
