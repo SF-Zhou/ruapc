@@ -20,7 +20,7 @@ HTTP are available without feature flags or RDMA libraries.
 
 ```toml
 [dependencies]
-ruapc = "0.2.0-alpha.8"
+ruapc = "0.2.0-alpha.9"
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -175,7 +175,7 @@ for source validation, cancellation and ownership guarantees.
 RDMA is disabled by default. Enable it in your dependency:
 
 ```toml
-ruapc = { version = "0.2.0-alpha.8", features = ["rdma"] }
+ruapc = { version = "0.2.0-alpha.9", features = ["rdma"] }
 ```
 
 RDMA builds require a C compiler, `pkg-config`, libclang and libibverbs

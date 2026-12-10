@@ -43,15 +43,15 @@ The request carries only a byte count. The handler uses `remote_read` to pull
 the input, transforms the received bytes in place, then uses `remote_write`
 to fill the client's output buffer before replying.
 
-This example requires **0.2.0-alpha.8** or newer. Configure these dependencies
-in your application's `Cargo.toml`:
+This example uses **0.2.0-alpha.9**. Add these dependencies to your
+application's `Cargo.toml`.
 
 ```toml
 [features]
 rdma = ["ruapc/rdma"]
 
 [dependencies]
-ruapc = "0.2.0-alpha.8"
+ruapc = "0.2.0-alpha.9"
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
