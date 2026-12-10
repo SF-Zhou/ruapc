@@ -53,7 +53,7 @@ impl Buffer {
     /// # Safety
     ///
     /// The caller must ensure:
-    /// - `ptr` exclusively owns the region for `level`
+    /// - `ptr` exclusively owns the initialized region for `level`
     /// - `block` belongs to `pool` and remains installed for the pool's lifetime
     /// - `level` is in range 0-3
     /// - `index` is valid for the given level
@@ -88,7 +88,7 @@ impl Buffer {
     /// # Safety
     ///
     /// The caller must ensure:
-    /// - `ptr` exclusively owns a chunk of `SLAB_CLASS_SIZES[class]`
+    /// - `ptr` exclusively owns an initialized chunk of `SLAB_CLASS_SIZES[class]`
     ///   bytes inside a slab owned by the pool's slab layer
     /// - `block` points to the `BuddyBlock` containing the chunk
     /// - `class` is a valid slab class and `index` a valid chunk index
@@ -178,6 +178,7 @@ impl Buffer {
     }
 
     /// Sets the logical length of the buffer.
+    /// Extending the length exposes the bytes already stored in that range.
     ///
     /// # Panics
     ///
@@ -394,6 +395,18 @@ mod tests {
 
     fn test_pool() -> Arc<BufferPool> {
         BufferPoolBuilder::new(Vec::new()).build()
+    }
+
+    #[test]
+    fn fresh_buffer_capacity_is_zero_initialized() {
+        let mut buffer = test_pool().allocate(1).unwrap();
+        let capacity = buffer.capacity();
+        assert_eq!(buffer.len(), capacity);
+        assert_eq!(buffer[0], 0);
+
+        buffer.set_len(0);
+        buffer.set_len(capacity);
+        assert!(buffer.iter().all(|&byte| byte == 0));
     }
 
     #[test]

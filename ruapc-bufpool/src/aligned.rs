@@ -11,18 +11,13 @@ const ALIGN: usize = 2 * 1024 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
 const ALIGN: usize = 4096;
 
-/// An owned, aligned memory block.
+/// An owned, zero-initialized, aligned memory block.
 ///
 /// Backing memory is allocated through the stable [`Allocator`] API with the
 /// platform alignment (2 MiB on 64-bit targets, 4 KiB otherwise), so allocation
 /// needs no raw allocator call. The process global allocator supplies the
 /// backing memory, so application allocator configuration and accounting apply
-/// to pool growth. Allocation does not initialize the bytes, and pool reuse
-/// does not clear previously written ones. Large blocks typically come from
-/// demand-paged memory, so creating one does not write through the whole
-/// allocation.
-///
-/// The memory is aligned to 2 MiB (on 64-bit) for huge page support.
+/// to pool growth. Pool reuse preserves previously written bytes.
 pub struct AlignedMemory {
     ptr: NonNull<u8>,
     size: usize,
@@ -35,7 +30,7 @@ unsafe impl Send for AlignedMemory {}
 unsafe impl Sync for AlignedMemory {}
 
 impl AlignedMemory {
-    /// Allocates a new aligned memory block of the given size.
+    /// Allocates a new zero-initialized, aligned memory block of the given size.
     ///
     /// The size is rounded up to a multiple of the alignment.
     /// Returns an error if size is zero or allocation fails.
@@ -54,7 +49,7 @@ impl AlignedMemory {
         let layout = Layout::from_size_align(size, ALIGN)
             .map_err(|e| Error::new(ErrorKind::InvalidInput, format!("bad layout: {e}")))?;
         let ptr = Global
-            .allocate(layout)
+            .allocate_zeroed(layout)
             .map_err(|_| Error::new(ErrorKind::OutOfMemory, "aligned allocation failed"))?
             .cast();
 
@@ -77,10 +72,9 @@ impl AlignedMemory {
     }
 
     /// Returns the memory as a byte slice.
-    ///
-    /// The contents are unspecified until they are written.
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: ptr is valid for `size` bytes and properly aligned.
+        // SAFETY: the allocation contains `size` initialized bytes. Shared
+        // access cannot mutate them through the safe interface.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.size) }
     }
 
@@ -90,7 +84,8 @@ impl AlignedMemory {
     /// mutable views. Shared registrations use raw pointers and must enforce
     /// their own access and lifetime rules.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: ptr is valid for `size` bytes and properly aligned.
+        // SAFETY: the allocation contains `size` initialized bytes and this
+        // borrow provides exclusive access.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.size) }
     }
 }
@@ -100,7 +95,7 @@ impl Drop for AlignedMemory {
         // SAFETY: `new` rounded `size` to `ALIGN` and validated the layout
         // before allocating the block.
         let layout = unsafe { Layout::from_size_align_unchecked(self.size, ALIGN) };
-        // SAFETY: `ptr` was allocated by `Global.allocate` with that layout.
+        // SAFETY: `ptr` was allocated by `Global.allocate_zeroed` with that layout.
         unsafe {
             Global.deallocate(self.ptr, layout);
         }
@@ -131,6 +126,14 @@ mod tests {
     fn test_aligned_memory_rounds_up() {
         let mem = AlignedMemory::new(1).unwrap();
         assert_eq!(mem.size(), ALIGN);
+    }
+
+    #[test]
+    fn fresh_aligned_memory_is_zero_initialized() {
+        let memory = AlignedMemory::new(1).unwrap();
+        let bytes = memory.as_slice();
+        assert_eq!(bytes[0], 0);
+        assert_eq!(bytes[bytes.len() - 1], 0);
     }
 
     #[test]

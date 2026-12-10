@@ -350,9 +350,8 @@ These harnesses need no RDMA libraries or device:
   backing allocation and first full write. The `Global` allocator control cases
   measure the process global allocator's large-allocation path directly,
   `AlignedMemory` cases measure the pool's owning block type through the same
-  allocator, and the last case adds the first full write. It separates
-  demand-paged creation from touching all bytes; it does not measure hot pool
-  reuse or registration.
+  allocator, and the last case adds the first full write. This measures
+  allocation and initial writes outside hot pool reuse and registration.
 - [`handoff`](../ruapc-bufpool/benches/handoff.rs) compares same-thread
   allocation/free, producer allocation with consumer-thread free, and a
   preallocated-buffer handoff control. Cases use 16 KiB/64 KiB/1 MiB buffers,

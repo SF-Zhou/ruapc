@@ -62,6 +62,8 @@ Run formatting and Clippy before committing. PRs target `main`, and all CI
 checks must pass before merging. [CI](.github/workflows/rust.yml) runs formatting,
 release Clippy, README doctests and coverage on Linux x86-64 and ARM64 with
 Soft-RoCE, plus standalone memory tests, Clippy and rustdoc without RDMA setup.
+The buffer initialization tests also run under Miri. Run them locally with
+`cargo +nightly miri test -p ruapc-bufpool --lib zero_initialized`.
 
 Use two-component `x.y` version requirements for dependencies by default
 (for example, `"0.2"`). Use a patch-level minimum or an exact requirement only
