@@ -62,17 +62,25 @@ pub enum RdmaConnDirection {
     Inbound,
 }
 
-/// Lifecycle phase of an outbound RDMA stripe.
+/// Lifecycle phase of an RDMA stripe.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[repr(u8)]
 pub enum StripePhase {
+    /// Eligible to carry new session traffic.
     #[default]
     Active,
+    /// Completing accepted work during migration.
     Draining,
+    /// The connection has yet to be published or activated.
+    Prepared,
 }
 
 /// One RDMA connection and the path it runs on.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RdmaPathEntry {
+    /// Process-local identity shared by members of the same logical connection.
+    /// The peer assigns its own independent identity.
+    pub session_id: u64,
     /// RDMA endpoint containing the complete bootstrap address group
     /// (outbound connections only).
     pub peer: Option<Endpoint>,
@@ -84,8 +92,9 @@ pub struct RdmaPathEntry {
     pub qp_num: u32,
     /// Whether the connection is usable (not in the error state).
     pub healthy: bool,
-    /// Active connections are selectable; draining connections only finish
-    /// requests that were already in flight.
+    /// A probe timed out and no subsequent probe has succeeded.
+    pub suspect: bool,
+    /// Whether this QP is awaiting activation, routing session traffic, or draining.
     #[serde(default)]
     pub phase: StripePhase,
 }

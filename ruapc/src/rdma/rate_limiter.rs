@@ -1,6 +1,7 @@
 //! Lock-free GCRA rate limiter used for per-NIC RDMA bandwidth shaping.
 
 use std::{
+    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -33,6 +34,75 @@ pub(crate) struct RdmaBandwidthLimiter {
     max_wait: Duration,
     send: GcraRateLimiter,
     recv: GcraRateLimiter,
+}
+
+#[derive(Clone)]
+struct PortReservation {
+    port: Arc<RdmaBandwidthLimiter>,
+    bytes: u64,
+    ready: Instant,
+}
+
+/// Per-port bandwidth grants for one transfer in one direction. Admission
+/// spends bandwidth synchronously, so even an interrupted wait retains its
+/// ready time. Only moving to a second port requires heap storage.
+#[derive(Clone, Default)]
+pub(crate) struct PortReservations<const SEND: bool> {
+    first: Option<PortReservation>,
+    others: thin_vec::ThinVec<PortReservation>,
+}
+
+pub(crate) type SendReservations = PortReservations<true>;
+pub(crate) type RecvReservations = PortReservations<false>;
+
+impl<const SEND: bool> PortReservations<SEND> {
+    pub(crate) fn reserve(
+        &mut self,
+        port: &Arc<RdmaBandwidthLimiter>,
+        bytes: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Instant> {
+        let now = Instant::now();
+        if deadline.is_some_and(|d| d <= now) {
+            return Err(ErrorKind::Timeout.into());
+        }
+        let first = self.first.get_or_insert_with(|| PortReservation {
+            port: port.clone(),
+            bytes: 0,
+            ready: now,
+        });
+        let grant = if Arc::ptr_eq(&first.port, port) {
+            first
+        } else if let Some(i) = self
+            .others
+            .iter()
+            .position(|grant| Arc::ptr_eq(&grant.port, port))
+        {
+            &mut self.others[i]
+        } else {
+            self.others.push(PortReservation {
+                port: port.clone(),
+                bytes: 0,
+                ready: now,
+            });
+            self.others.last_mut().unwrap()
+        };
+        if bytes > grant.bytes {
+            // A user serializer may produce a larger payload on the retry.
+            let (limiter, direction) = if SEND {
+                (&port.send, "SEND")
+            } else {
+                (&port.recv, "RECV")
+            };
+            let delay = port.reserve_delay(limiter, direction, bytes - grant.bytes, deadline)?;
+            grant.ready = grant.ready.max(Instant::now() + delay);
+            grant.bytes = bytes;
+        }
+        if deadline.is_some_and(|d| d <= grant.ready) {
+            return Err(ErrorKind::Timeout.into());
+        }
+        Ok(grant.ready)
+    }
 }
 
 impl Default for GcraRateLimiter {
@@ -120,6 +190,16 @@ impl RdmaBandwidthLimiter {
         }
     }
 
+    /// Approximate outstanding port reservations in microseconds of link
+    /// time. Sampling never spends a budget and skips the clock on idle ports.
+    pub(super) fn send_debt_us(&self) -> u64 {
+        let tat = self.send.tat_nanos.load(Ordering::Relaxed);
+        if tat == 0 {
+            return 0;
+        }
+        tat.saturating_sub(duration_nanos(self.send.start.elapsed())) / 1_000
+    }
+
     pub(crate) async fn reserve_send(
         &self,
         bytes: u64,
@@ -129,6 +209,13 @@ impl RdmaBandwidthLimiter {
             .await
     }
 
+    /// Charge the port now and return the delay before the reservation is usable.
+    #[cfg(test)]
+    pub(crate) fn reserve_send_delay(&self, bytes: u64, deadline: Instant) -> Result<Duration> {
+        self.reserve_delay(&self.send, "SEND", bytes, Some(deadline))
+    }
+
+    #[cfg(test)]
     pub(crate) async fn reserve_recv(
         &self,
         bytes: u64,
@@ -145,6 +232,26 @@ impl RdmaBandwidthLimiter {
         bytes: u64,
         request_deadline: Option<Instant>,
     ) -> Result<()> {
+        let wait = self.reserve_delay(limiter, direction, bytes, request_deadline)?;
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        if request_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(Error::new(
+                ErrorKind::Timeout,
+                format!("request deadline expired while waiting for RDMA {direction} bandwidth"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn reserve_delay(
+        &self,
+        limiter: &GcraRateLimiter,
+        direction: &'static str,
+        bytes: u64,
+        request_deadline: Option<Instant>,
+    ) -> Result<Duration> {
         let request_remaining =
             request_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         if request_remaining == Some(Duration::ZERO) {
@@ -172,16 +279,7 @@ impl RdmaBandwidthLimiter {
                 ),
             ));
         };
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
-        }
-        if request_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(Error::new(
-                ErrorKind::Timeout,
-                format!("request deadline expired while waiting for RDMA {direction} bandwidth"),
-            ));
-        }
-        Ok(())
+        Ok(wait)
     }
 }
 
@@ -199,6 +297,47 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn a_reserialized_larger_payload_charges_only_the_additional_bytes() {
+        let port = Arc::new(RdmaBandwidthLimiter::new(
+            "nic".into(),
+            1,
+            100,
+            Duration::from_secs(10),
+            Duration::ZERO,
+        ));
+        let mut grants = SendReservations::default();
+        grants.reserve(&port, 600, None).unwrap();
+        let first = port.send.tat_nanos.load(Ordering::Relaxed);
+        grants.reserve(&port, 550, None).unwrap();
+        assert_eq!(port.send.tat_nanos.load(Ordering::Relaxed), first);
+        grants.reserve(&port, 800, None).unwrap();
+        assert_eq!(
+            port.send.tat_nanos.load(Ordering::Relaxed) - first,
+            2_000_000_000
+        );
+        assert_eq!(
+            grants.reserve(&port, 1200, None).unwrap_err().kind,
+            ErrorKind::RdmaRateLimited
+        );
+    }
+
+    #[test]
+    fn routing_samples_send_reservations_without_consuming_capacity() {
+        let limiter =
+            RdmaBandwidthLimiter::new("nic".into(), 1, 1_000, Duration::ZERO, Duration::ZERO);
+        assert_eq!(limiter.send_debt_us(), 0);
+        assert_eq!(
+            limiter
+                .send
+                .reserve_within(60_000, 1_000, Duration::ZERO, Duration::ZERO),
+            Some(Duration::ZERO)
+        );
+        let tat = limiter.send.tat_nanos.load(Ordering::Relaxed);
+        assert!(limiter.send_debt_us() > 0);
+        assert_eq!(limiter.send.tat_nanos.load(Ordering::Relaxed), tat);
+    }
 
     #[test]
     fn idle_request_is_immediately_admitted() {

@@ -1,5 +1,8 @@
 //! A transfer binds validated memory to the request and connection that own it.
 
+#[cfg(feature = "rdma")]
+use std::sync::Arc;
+
 use ruapc_memory::{BufferSet, CopyBatch};
 
 use super::{BufferAvailability, WriteReceipt, rpc_transfer};
@@ -7,6 +10,44 @@ use crate::{
     Buffer, Context, CopyOp, Error, ErrorKind, RemoteIoError, RemoteSpace, Result, Socket,
     core::ContextEndpoint,
 };
+#[cfg(feature = "rdma")]
+use crate::{
+    core::RdmaIngress,
+    rdma::{RdmaSession, RdmaSocket},
+};
+
+#[derive(Clone, Copy)]
+enum Connection<'a> {
+    Stream(&'a Socket),
+    #[cfg(feature = "rdma")]
+    Rdma(ReadRoute<'a>),
+}
+
+/// Control READs use their physical QP. Session READs keep the registration
+/// evidence from the request even after its ingress QP has been destroyed.
+#[cfg(feature = "rdma")]
+#[derive(Clone, Copy)]
+pub(crate) enum ReadRoute<'a> {
+    Control(&'a Arc<RdmaSocket>),
+    Session {
+        session: &'a RdmaSession,
+        ingress: &'a RdmaIngress,
+    },
+}
+
+#[cfg(feature = "rdma")]
+impl<'a> ReadRoute<'a> {
+    pub(crate) fn from_context(ctx: &'a Context) -> Option<Self> {
+        match &ctx.endpoint {
+            ContextEndpoint::RdmaControl(path) => Some(Self::Control(path)),
+            ContextEndpoint::RdmaSession(ingress) => Some(Self::Session {
+                session: &ingress.session,
+                ingress,
+            }),
+            _ => None,
+        }
+    }
+}
 
 enum Direction {
     Read,
@@ -17,16 +58,20 @@ enum Direction {
 /// so they cannot select a different request, connection, or memory space.
 pub(crate) struct Transfer<'ctx, 'ops> {
     pub(crate) ctx: &'ctx Context,
-    pub(crate) socket: &'ctx Socket,
+    socket: Connection<'ctx>,
     #[cfg(feature = "rdma")]
     pub(crate) remote: RemoteSpace<'ctx>,
     pub(crate) ops: CopyBatch<'ops>,
     pub(crate) local: BufferSet,
 }
 
-fn connection(ctx: &Context) -> Result<&Socket> {
+fn connection(ctx: &Context) -> Result<Connection<'_>> {
+    #[cfg(feature = "rdma")]
+    if let Some(route) = ReadRoute::from_context(ctx) {
+        return Ok(Connection::Rdma(route));
+    }
     match &ctx.endpoint {
-        ContextEndpoint::Connected(socket) => Ok(socket),
+        ContextEndpoint::Connected(socket) => Ok(Connection::Stream(socket)),
         _ => Err(Error::new(
             ErrorKind::NotConnected,
             "remote memory transfers require a connected handler context".into(),
@@ -81,9 +126,9 @@ impl<'ctx, 'ops> PreparedRead<'ctx, 'ops> {
             return Ok(self.0.local.into_buffers());
         }
         match self.0.socket {
-            Socket::TCP(_) | Socket::WS(_) | Socket::HTTP(_) => rpc_transfer::read(self).await,
+            Connection::Stream(_) => rpc_transfer::read(self).await,
             #[cfg(feature = "rdma")]
-            Socket::RDMA(socket) => socket.read_remote(self).await,
+            Connection::Rdma(route) => route.read_remote(self).await,
         }
     }
 }
@@ -98,11 +143,9 @@ impl<'ctx, 'ops> PreparedWrite<'ctx, 'ops> {
             BufferAvailability::Available(self.0.local.into_buffers())
         } else {
             match self.0.socket {
-                Socket::TCP(_) | Socket::WS(_) | Socket::HTTP(_) => {
-                    rpc_transfer::write(self).await?
-                }
+                Connection::Stream(socket) => rpc_transfer::write(self, socket).await?,
                 #[cfg(feature = "rdma")]
-                Socket::RDMA(_) => rpc_transfer::write_via_read(self).await?,
+                Connection::Rdma(_) => rpc_transfer::write_via_read(self).await?,
             }
         };
         Ok(WriteReceipt::new(sources))

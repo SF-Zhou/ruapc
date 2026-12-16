@@ -54,6 +54,16 @@ impl Demand {
     }
 }
 
+impl RdmaConnectionConfig {
+    /// With any amount of shared READ headroom left, a candidate can only
+    /// cost less if it improves the base or the full (uncapped) demand.
+    pub(in crate::rdma) fn may_need_fewer_cq_entries_than(&self, other: &Self) -> bool {
+        let a = Demand::connection(self);
+        let b = Demand::connection(other);
+        a.base < b.base || a.base + a.reads < b.base + b.reads
+    }
+}
+
 #[derive(Debug, Default)]
 struct Ledger {
     used: Demand,

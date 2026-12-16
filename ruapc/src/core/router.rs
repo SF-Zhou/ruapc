@@ -252,6 +252,10 @@ mod tests {
             "RdmaService/finish",
             "RdmaService/offer",
             "RdmaService/probe",
+            "RdmaService/read_regions",
+            "RdmaService/retire_path",
+            "RdmaService/drain_path",
+            "RdmaService/activate_path",
         ]);
         expected.sort_unstable();
         assert_eq!(all_names, expected);

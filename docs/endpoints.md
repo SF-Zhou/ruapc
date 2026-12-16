@@ -117,8 +117,9 @@ Connection acquisition reuses a group's established connection or tries its
 addresses within one connection budget. Address fallback is part of that
 acquisition and remains available with `Client::max_retries = 0`. Concurrent
 acquisitions of the same normalized group share connection setup. TCP, WS and
-HTTP each cache one outbound stream per group; RDMA maintains its configured
-connection stripes for the whole group.
+HTTP each cache one outbound stream per group. RDMA manages the group's
+QP pairs as a [logical session](rdma-connection.md#logical-sessions).
+A session token never merges groups.
 After first use, RDMA also preconnects compatible remote NICs in the background;
 see [coverage targets and limits](rdma-connection.md#path-policy-and-maintenance).
 

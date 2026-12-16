@@ -1,6 +1,8 @@
 mod context;
 pub use context::Context;
 pub(crate) use context::ContextEndpoint;
+#[cfg(feature = "rdma")]
+pub(crate) use context::RdmaIngress;
 
 mod server;
 pub use server::Server;

@@ -78,6 +78,12 @@ and coalesced acquisition; the client does not choose among servers or
 transports.
 See [endpoint identity](docs/endpoints.md) for normalization and caller obligations.
 
+An RDMA application context holds its session and an ingress QP hint for
+attachment reads. Path controls hold the exact QP. The endpoint group's
+controller owns placement and repair across session generations. The
+request hot path selects directly from published paths. See
+[logical sessions](docs/rdma-connection.md#logical-sessions).
+
 ## Request lifecycle
 
 1. Generated methods enter `client/call.rs`. Plain and buffer-returning calls
@@ -91,7 +97,7 @@ See [endpoint identity](docs/endpoints.md) for normalization and caller obligati
    bandwidth and send-queue admission. Nested calls cap both budgets at the
    parent's remaining time. The client allocates its waiter after bandwidth
    admission, already holding the source-operation route and the owned write
-   target. Reverse RPCs reach them only on the request's connection.
+   target. Reverse RPCs require the original request's connection binding.
 4. Before queueing, the transport binds the waiter to its connection ID and
    checks closure. A full queue waits for capacity, deadline or closure;
    submission rechecks state and advertises the remaining admission budget.
@@ -107,7 +113,7 @@ See [endpoint identity](docs/endpoints.md) for normalization and caller obligati
    Running handlers are not cancelled by deadline expiry; they can poll
    `Context::is_expired()`.
 7. A network response removes the waiter matching both its message ID and
-   the receiving connection. Connection failure, cancellation or expiry also
+   the receiving connection's binding. Closure, cancellation or expiry also
    remove waiters. Response expiry uses a shared 50 ms sweep, subject to
    scheduler delay. Unary HTTP allocates an unbound waiter after receiving its
    complete request body and completes it locally.
@@ -247,8 +253,10 @@ See the [API guide](docs/remote-memory.md) for use and recovery, and
 ## RDMA execution
 
 CQ poll threads route completion tokens and batch received buffers. Dispatch
-workers parse frames and invoke routing away from the poll thread. Each
-connection owns its NIC pair; peer identity is its bootstrap transport and
+workers parse frames and invoke routing away from the poll thread.
+[Logical sessions](docs/rdma-connection.md#logical-sessions) bind application
+waiters across QPs. Each physical connection owns its NIC pair, control
+waiters, SEND window and posted READs. Peer identity is its bootstrap transport and
 complete normalized group of user-declared bootstrap addresses. Group addresses
 must share server state and lease records; different or overlapping groups
 remain independent.

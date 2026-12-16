@@ -36,8 +36,19 @@ transferring it: allocations initially expose their full size class
 Stream transports accept unregistered buffers, including buffers from a separate
 pool created with `BufferPool::new(Vec::new())`. Their metadata preserves each
 buffer's length with zero addresses and keys. RDMA requires registration on the
-selected connection's device; allocating from the context's pool supplies those
-registrations.
+selected path's device. Allocating from the context's pool supplies
+registrations for all of its NICs. The request describes its read attachment
+with keys for the selected QP. Before the first WR is posted, a READ can move
+to another active QP in the session. Bootstrap identifies the peer's
+registration domain and physical port for each QP. The handler context keeps
+that identity after the ingress QP is destroyed. A sibling using the same
+domain and sender port can use the original keys and bandwidth grant directly.
+A change of domain or port requires the
+[original borrowing future](safe-boundaries.md#routes-belong-to-the-requests-connection)
+to export keys on the chosen port. Each additional sender port charges the
+attachment once, including across pre-acceptance retries.
+Read attachments charge the advertised source length. A reverse `remote_write`
+charges the bytes in its copy operations, including repeated source ranges.
 Transfers require a connected context and the corresponding advertised remote
 space. They validate operation structure, overflow, region/op limits, destination
 overlap and bounds against the actual spaces. Empty or all-zero batches follow
@@ -202,9 +213,12 @@ Incoming RPCs give the handler an absolute request deadline. `remote_read` and
 asynchronous waits; transferring control between admission, posting and
 completion does not restart the budget.
 
-RDMA READs also have an independent configured budget. Disabling that budget
-does not disable the handler's request deadline. Admission can time out before
-the first WR or between WRs; posted READs can time out without receiving a CQE.
+RDMA READs also have an independent configured budget. It starts before
+selecting a replacement QP or requesting keys. One absolute deadline covers
+path activation, source bandwidth and key refresh, local bandwidth and WR
+admission, and completion. Disabling this budget leaves the handler's request
+deadline in effect. A READ can time out before the first WR, between WRs, or
+while waiting for a CQE.
 See [READ admission and failure](rdma-capacity.md#read-admission-and-failure)
 for configuration, error kinds and the periodic completion checks.
 
@@ -277,9 +291,9 @@ timeouts and connection failures. The READ returns the complete destination
 set once it settles, whether it succeeded or failed. If the set remains
 unavailable after `grace`, the client closes the connection (and its QP) that
 is executing that READ and continues waiting without a time limit. Zero grace
-requests closure immediately when buffers remain unavailable. Closing a shared
-connection also fails its other pending requests. Existing connection failures
-and the READ watchdog may close it sooner.
+requests closure immediately when buffers remain unavailable. Closing the QP
+fails its physical control requests. Session calls can continue on surviving
+paths. Existing connection failures and the READ watchdog may close it sooner.
 
 The original RPC result is preserved, and an attached set, including an empty
 one, is always `Available` when the call returns. Without an attachment,

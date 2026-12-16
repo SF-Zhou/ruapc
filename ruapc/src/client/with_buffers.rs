@@ -251,9 +251,9 @@ impl<'a> ClientWithBuffers<'a> {
     /// return the buffers. If it remains outstanding, its RDMA connection is
     /// closed and recovery waits without a deadline for completion or
     /// successful QP destruction. Zero grace requests immediate closure.
-    /// Closing a shared connection also fails other requests using it;
-    /// existing connection watchdogs still apply. Lent write buffers always
-    /// wait; this sets their grace.
+    /// Closure fails control requests on that QP. Session calls can continue
+    /// on surviving paths. Existing connection watchdogs still apply.
+    /// Lent write buffers always wait with the configured grace period.
     ///
     /// Recovery can exceed the RPC deadline and does not change its result or
     /// where the set is returned. Recovered bytes after an error are not valid

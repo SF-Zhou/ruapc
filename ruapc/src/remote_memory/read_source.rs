@@ -2,7 +2,7 @@
 //!
 //! A live mailbox is not evidence that its source remains borrowed: safe code
 //! can forget the driving future. Only that future's active polling can answer
-//! a post-READ probe or gather inline bytes. Queued requests contain no borrowed
+//! a post-READ probe, export fresh keys or gather inline bytes. Queued requests contain no borrowed
 //! source memory, and every reply belongs to one operation.
 
 use std::{
@@ -12,12 +12,16 @@ use std::{
 };
 
 use bytes::BytesMut;
+#[cfg(feature = "rdma")]
+use ruapc_bufpool::RemoteBufferInfo;
 use ruapc_memory::{RangeCursor, ReadSource};
 use tokio::{
     sync::{OwnedSemaphorePermit, mpsc, oneshot},
     time::timeout_at,
 };
 
+#[cfg(feature = "rdma")]
+use crate::rdma::{RdmaBandwidthLimiter, SendReservations};
 use crate::{Error, ErrorKind, Result, msg::frame::MAX_DATA_LEN};
 
 const SOURCE_REQUEST_CAPACITY: usize = 32;
@@ -36,8 +40,23 @@ struct GatherWork {
     frame: Mutex<Option<ReservedFrame>>,
 }
 
+#[cfg(feature = "rdma")]
+#[derive(Debug)]
+enum RegionExport {
+    Ready(Vec<RemoteBufferInfo>),
+    WaitUntil(Instant),
+}
+
 #[derive(Debug)]
 enum SourceRequest {
+    #[cfg(feature = "rdma")]
+    Regions {
+        device: usize,
+        port: Arc<RdmaBandwidthLimiter>,
+        deadline: Instant,
+        read_timeout_limited: bool,
+        reply: oneshot::Sender<Result<RegionExport>>,
+    },
     Validate {
         deadline: Instant,
         reply: oneshot::Sender<()>,
@@ -51,8 +70,26 @@ enum SourceRequest {
 }
 
 impl SourceRequest {
-    fn handle(self, source: &ReadSource<'_>) {
+    fn handle(self, service: &mut ReadSourceService<'_>) {
+        let source = service.source;
         match self {
+            #[cfg(feature = "rdma")]
+            Self::Regions {
+                device,
+                port,
+                deadline,
+                read_timeout_limited,
+                reply,
+            } => {
+                if Instant::now() < deadline && !reply.is_closed() {
+                    let _ = reply.send(service.export_regions(
+                        device,
+                        port,
+                        deadline,
+                        read_timeout_limited,
+                    ));
+                }
+            }
             Self::Validate { deadline, reply } => {
                 if Instant::now() < deadline {
                     let _ = reply.send(());
@@ -104,6 +141,8 @@ pub(crate) struct ReadSourceSender {
 pub(crate) struct ReadSourceService<'a> {
     source: &'a ReadSource<'a>,
     requests: mpsc::Receiver<SourceRequest>,
+    #[cfg(feature = "rdma")]
+    bandwidth: Option<(SendReservations, u64)>,
 }
 
 /// Opens the route to `source` for one request attempt.
@@ -116,7 +155,12 @@ pub(crate) fn serve_read_source<'a>(
             requests: sender,
             source_len: source.layout().total(),
         },
-        ReadSourceService { source, requests },
+        ReadSourceService {
+            source,
+            requests,
+            #[cfg(feature = "rdma")]
+            bandwidth: None,
+        },
     )
 }
 
@@ -131,6 +175,46 @@ impl ReadSourceSender {
     #[cfg(test)]
     pub(crate) fn is_closed(&self) -> bool {
         self.requests.is_closed()
+    }
+
+    /// Re-export the live borrow for a different session path. This reply
+    /// authorizes no use of READ results: validation still follows completion.
+    #[cfg(feature = "rdma")]
+    pub(crate) async fn regions(
+        &self,
+        device: usize,
+        port: &Arc<RdmaBandwidthLimiter>,
+        deadline: Instant,
+        read_timeout_limited: bool,
+    ) -> Result<Vec<RemoteBufferInfo>> {
+        loop {
+            let (reply, response) = oneshot::channel();
+            let export = self
+                .request(
+                    SourceRequest::Regions {
+                        device,
+                        port: port.clone(),
+                        deadline,
+                        read_timeout_limited,
+                        reply,
+                    },
+                    response,
+                    deadline,
+                )
+                .await??;
+            if Instant::now() >= deadline {
+                return Err(source_unavailable());
+            }
+            match export {
+                RegionExport::Ready(regions) => return Ok(regions),
+                // Keep the source free to answer other probes or finish its
+                // business call. Only a fresh poll after admission exports keys.
+                RegionExport::WaitUntil(ready) => tokio::select! {
+                    () = self.requests.closed() => return Err(source_unavailable()),
+                    () = tokio::time::sleep_until(ready.into()) => {}
+                },
+            }
+        }
     }
 
     /// A fresh reply validates only READs completed before this probe was sent.
@@ -220,6 +304,50 @@ impl ReadSourceSender {
 }
 
 impl ReadSourceService<'_> {
+    #[cfg(feature = "rdma")]
+    pub(crate) fn set_admitted_ports(&mut self, ports: SendReservations, bytes: u64) {
+        self.bandwidth = Some((ports, bytes));
+    }
+
+    #[cfg(feature = "rdma")]
+    fn export_regions(
+        &mut self,
+        device: usize,
+        port: Arc<RdmaBandwidthLimiter>,
+        deadline: Instant,
+        read_timeout_limited: bool,
+    ) -> Result<RegionExport> {
+        let (ports, bytes) = self
+            .bandwidth
+            .as_mut()
+            .ok_or_else(|| Error::kind(ErrorKind::InvalidArgument))?;
+        let ready = ports
+            .reserve(&port, *bytes, Some(deadline))
+            .map_err(|error| {
+                if read_timeout_limited
+                    && error.kind == ErrorKind::Timeout
+                    && Instant::now() < deadline
+                {
+                    Error::new(ErrorKind::RdmaReadTimeout, error.msg)
+                } else {
+                    error
+                }
+            })?;
+        if ready > Instant::now() {
+            return Ok(RegionExport::WaitUntil(ready));
+        }
+        self.source
+            .buffers()
+            .iter()
+            .map(|buffer| {
+                buffer
+                    .remote_buffer_info(device)
+                    .map_err(|error| Error::new(ErrorKind::InvalidArgument, error.to_string()))
+            })
+            .collect::<Result<_>>()
+            .map(RegionExport::Ready)
+    }
+
     /// Drives both the business operation and source requests without allowing
     /// references to escape into independently running tasks. The same service
     /// may cover successive send and response phases of one immutable source.
@@ -233,7 +361,7 @@ impl ReadSourceService<'_> {
                     biased;
                     output = &mut future => return output,
                     request = self.requests.recv() => match request {
-                        Some(request) => request.handle(self.source),
+                        Some(request) => request.handle(self),
                         None => return future.await,
                     },
                 }
@@ -287,6 +415,85 @@ mod tests {
         Instant::now() + Duration::from_secs(1)
     }
 
+    #[cfg(feature = "rdma")]
+    fn test_port(number: u8) -> Arc<RdmaBandwidthLimiter> {
+        Arc::new(RdmaBandwidthLimiter::new(
+            "test".into(),
+            number,
+            1,
+            Duration::from_secs(3000),
+            Duration::from_secs(1200),
+        ))
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn missing_registration_on_a_replacement_device_is_invalid_argument() {
+        let buffers = buffers();
+        let source = ReadSource::new(&buffers);
+        let (sender, mut service) = serve_read_source(&source);
+        service.set_admitted_ports(SendReservations::default(), sender.source_len());
+        let error = service
+            .drive(sender.regions(1, &test_port(2), deadline(), false))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        assert_eq!(
+            error.msg,
+            buffers[0].remote_buffer_info(1).unwrap_err().to_string()
+        );
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn concurrent_and_cancelled_exports_share_the_partial_write_charge_on_each_port() {
+        let pool = BufferPool::new(Vec::new());
+        let mut buffer = pool.allocate(16_384).unwrap();
+        buffer.set_len(16_384);
+        let buffers = [buffer];
+        let source = ReadSource::new(&buffers);
+        let (sender, mut service) = serve_read_source(&source);
+        let initial = test_port(1);
+        let replacement = test_port(2);
+        let deadline = Instant::now() + Duration::from_secs(4000);
+        // Only 1,024 of the 16,384 advertised bytes are in the write plan.
+        let mut ports = SendReservations::default();
+        ports.reserve(&initial, 1024, Some(deadline)).unwrap();
+        service.set_admitted_ports(ports, 1024);
+        // A transfer on the replacement port already filled its burst allowance.
+        // Charging 1,024 bytes can wait within its 1,200-second admission limit.
+        // Charging the entire attachment, or charging twice, exceeds that limit.
+        replacement.reserve_send_delay(3001, deadline).unwrap();
+        let mut first = Box::pin(sender.regions(0, &replacement, deadline, false));
+        let mut second = Box::pin(sender.regions(0, &replacement, deadline, false));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        for _ in 0..2 {
+            service.requests.try_recv().unwrap().handle(&mut service);
+        }
+        assert!(futures_util::poll!(&mut first).is_pending());
+        drop(first);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        // A caller with a shorter deadline cannot use that pending reservation.
+        let short = Instant::now() + Duration::from_secs(1);
+        let error = service
+            .drive(sender.regions(0, &replacement, short, false))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout);
+        let error = service
+            .drive(sender.regions(0, &replacement, short, true))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::RdmaReadTimeout);
+        // One more byte can still be reserved. This checks the port's real
+        // debt, independently of the source owner's bookkeeping.
+        let delay = replacement.reserve_send_delay(1, deadline).unwrap();
+        assert!(delay > Duration::from_secs(900) && delay < Duration::from_secs(1100));
+        drop(service);
+        assert_eq!(second.await.unwrap_err().kind, ErrorKind::Timeout);
+    }
+
     #[tokio::test]
     async fn forgetting_the_driver_allows_source_reuse_but_no_new_confirmation() {
         let mut buffers = buffers();
@@ -318,6 +525,20 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Timeout);
+        #[cfg(feature = "rdma")]
+        {
+            // A sibling QP cannot obtain new keys through a forgotten owner.
+            let error = sender
+                .regions(
+                    0,
+                    &test_port(0),
+                    Instant::now() + Duration::from_millis(10),
+                    false,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Timeout);
+        }
         assert!(!sender.requests.is_closed());
     }
 
@@ -377,13 +598,13 @@ mod tests {
             ));
             assert!(futures_util::poll!(copying.as_mut()).is_pending());
             if poll_source {
-                service.requests.try_recv().unwrap().handle(&source);
+                service.requests.try_recv().unwrap().handle(&mut service);
             }
             assert_eq!(capacity.available_permits(), 0);
             drop(copying);
             assert_eq!(capacity.available_permits(), 4);
             if !poll_source {
-                service.requests.try_recv().unwrap().handle(&source);
+                service.requests.try_recv().unwrap().handle(&mut service);
             }
         }
 

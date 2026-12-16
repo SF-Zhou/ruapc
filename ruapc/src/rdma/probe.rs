@@ -12,9 +12,7 @@ use super::{
     RdmaSocket,
     rdma_service::{PROBE_BYTES, RdmaService},
 };
-use crate::{
-    Client, Context, Error, ErrorKind, MsgMeta, Result, Socket, State, core::ContextEndpoint,
-};
+use crate::{Client, Error, ErrorKind, Result, State};
 
 static NEXT_PROBE_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -31,13 +29,7 @@ pub(crate) async fn probe_connection(
                 "RDMA probe timeout is too large".into(),
             )
         })?;
-        let ctx = Context {
-            state: state.clone(),
-            endpoint: ContextEndpoint::Connected(Socket::RDMA(socket.clone())),
-            drop_guard: None,
-            msg_meta: MsgMeta::default(),
-            deadline: Some(deadline),
-        };
+        let ctx = socket.control_context(state.clone(), Some(deadline));
         let rpc_nonce = NEXT_PROBE_NONCE
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(socket.conn_id.rotate_left(29));
@@ -76,7 +68,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        Endpoint, Router, Server, SocketPoolConfig, Transport,
+        Context, Endpoint, RawCall, Router, Server, Socket, SocketPoolConfig, Transport,
         rdma::rdma_service::{ProbeReply, RdmaService},
     };
 
@@ -121,6 +113,9 @@ mod tests {
         let forge = forge_reply.clone();
         router.wrap_method("RdmaService/probe", move |original| {
             Box::new(move |mut ctx, payload| {
+                assert!(ctx.rdma_control_path().is_some());
+                ctx.msg_meta
+                    .set_rdma_binding(ruapc_wire::RdmaBinding::Session);
                 if !forge.load(Ordering::Acquire) {
                     return original(ctx, payload);
                 }
@@ -140,7 +135,7 @@ mod tests {
         let server = Server::create(router, &config).unwrap();
         let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let endpoint = Endpoint::rdma(Transport::TCP, [address]).unwrap();
-        let mut context = Context::create(&config).unwrap();
+        let context = Context::create(&config).unwrap();
         let Socket::RDMA(socket) = context
             .state
             .socket_pool
@@ -150,7 +145,7 @@ mod tests {
         else {
             panic!("RDMA endpoint must produce an RDMA socket");
         };
-        context.endpoint = ContextEndpoint::Connected(Socket::RDMA(socket.clone()));
+        let context = context.with_endpoint(endpoint);
         let client = Client {
             max_retries: 0,
             ..Default::default()
@@ -168,6 +163,18 @@ mod tests {
             assert_eq!(error.kind, ErrorKind::InvalidArgument);
             assert!(error.msg.contains("exactly eight bytes"));
         }
+
+        // The public endpoint call selects its QP and binds validation and
+        // response there even when middleware edits the public metadata.
+        let mut source = context.state.buffer_pool.allocate(PROBE_BYTES).unwrap();
+        source.set_len(PROBE_BYTES);
+        source.copy_from_slice(&42u64.to_le_bytes());
+        let reply = client
+            .with_read_buffer(&source)
+            .ruapc_raw_call::<_, ProbeReply, Error>(&context, &23u64, None, "RdmaService/probe")
+            .await
+            .unwrap();
+        assert_eq!((reply.rpc_nonce, reply.read_nonce), (23, 42));
 
         forge_reply.store(true, Ordering::Release);
         let error = probe_connection(&socket, &context.state, Duration::from_secs(1))

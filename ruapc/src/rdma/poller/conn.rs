@@ -201,12 +201,15 @@ impl ConnState {
             // its receive count without dispatching or replenishing the RQ.
             return Ok(());
         }
-        if let Some(connection_id) = self.socket.take_accept_lease() {
-            let _ = self
+        if let Some(connection_id) = self.socket.accept_lease_id()
+            && (!self
                 .registration
                 .state
                 .socket_pool
-                .rdma_receive_observed(connection_id, &self.socket);
+                .rdma_receive_observed(connection_id, &self.socket)
+                || !self.socket.state.is_ok())
+        {
+            return Ok(());
         }
 
         // Immediate data (ACK credit counters) can arrive standalone or

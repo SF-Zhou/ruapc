@@ -8,6 +8,8 @@ use crate::{Error, ErrorKind, Result};
 /// Queue-pair and address metadata exchanged during RDMA bootstrap.
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Copy)]
 pub struct RdmaQpEndpoint {
+    /// Owner-assigned identity of the PD used to register attachments on this QP.
+    pub registration_domain: u64,
     /// Queue pair number.
     pub qp_num: u32,
     /// Local port number used by this QP.
@@ -38,6 +40,12 @@ impl RdmaQpEndpoint {
     /// Checks the wire endpoint before its values reach the verbs interface.
     pub(crate) fn validate(&self) -> Result<()> {
         const MAX_QPN_PSN: u32 = 0xFF_FFFF;
+        if self.registration_domain == 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "zero RDMA registration_domain".into(),
+            ));
+        }
         if self.qp_num == 0 || self.qp_num > MAX_QPN_PSN {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
@@ -236,9 +244,21 @@ impl From<RdmaConnectionConfig> for RdmaConnectionLimits {
     }
 }
 
+/// An explicit open is required for a new generation. A failed join must
+/// never implicitly open a new session using a caller-supplied token.
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRequest {
+    Open,
+    Join([u64; 2]),
+    /// Lease a candidate for physical verification before publishing it.
+    StageReplacement([u64; 2]),
+}
+
 /// RDMA bootstrap request sent after the initiator selects an acceptor port.
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
 pub struct PrepareConnectionRequest {
+    /// Open a new session or attach this QP to an existing one.
+    pub session: SessionRequest,
     /// Random initiator token used to correlate this bootstrap attempt.
     /// It is not an authentication credential.
     pub attempt_id: u64,
@@ -266,6 +286,8 @@ pub struct ConnectionLease {
 /// Acceptor result for a prepared RDMA connection.
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Copy)]
 pub struct PrepareConnectionResponse {
+    /// Opaque server-issued token shared only by QPs in this session.
+    pub session_token: [u64; 2],
     pub endpoint: RdmaQpEndpoint,
     pub lease: ConnectionLease,
     /// Actual limits configured by the acceptor, from its own perspective.
@@ -277,6 +299,14 @@ impl PrepareConnectionResponse {
     /// A stale discovery result must fail bootstrap instead of producing peers
     /// with different receive rings, send windows, or message-size limits.
     pub(crate) fn validate_for(&self, request: &PrepareConnectionRequest) -> Result<()> {
+        if self.session_token == [0; 2]
+            || matches!(request.session, SessionRequest::Join(token) | SessionRequest::StageReplacement(token) if token != self.session_token)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "RDMA prepare response has a missing or mismatched session token".into(),
+            ));
+        }
         if self.lease.attempt_id == 0
             || self.lease.attempt_id != request.attempt_id
             || self.lease.accepted_connection_id == 0
@@ -341,6 +371,7 @@ mod tests {
 
     fn valid_endpoint() -> RdmaQpEndpoint {
         RdmaQpEndpoint {
+            registration_domain: 1,
             qp_num: 42,
             port_num: 1,
             gid_index: 0,
@@ -355,6 +386,7 @@ mod tests {
 
     fn prepared_connection() -> (PrepareConnectionRequest, PrepareConnectionResponse) {
         let request = PrepareConnectionRequest {
+            session: SessionRequest::Open,
             attempt_id: 11,
             endpoint: valid_endpoint(),
             source_device: "initiator_0".into(),
@@ -374,6 +406,7 @@ mod tests {
             traffic_class: 0,
         };
         let response = PrepareConnectionResponse {
+            session_token: [42, 43],
             endpoint: RdmaQpEndpoint {
                 qp_num: 43,
                 port_num: request.target.port_num,
@@ -422,6 +455,13 @@ mod tests {
     fn endpoint_rejects_invalid_wire_values_before_qp_setup() {
         let endpoint = valid_endpoint();
         for (invalid, field) in [
+            (
+                RdmaQpEndpoint {
+                    registration_domain: 0,
+                    ..endpoint
+                },
+                "registration_domain",
+            ),
             (
                 RdmaQpEndpoint {
                     qp_num: 0,
@@ -506,6 +546,39 @@ mod tests {
         let mut endpoint = serde_json::to_value(valid_endpoint()).unwrap();
         endpoint["active_mtu"] = serde_json::json!("IBV_MTU_8192");
         assert!(serde_json::from_value::<RdmaQpEndpoint>(endpoint).is_err());
+    }
+
+    #[test]
+    fn prepare_requires_an_explicit_session_and_a_matching_join_token() {
+        let (mut request, response) = prepared_connection();
+        response.validate_for(&request).unwrap();
+        let mut legacy = serde_json::to_value(&request).unwrap();
+        legacy.as_object_mut().unwrap().remove("session");
+        assert!(serde_json::from_value::<PrepareConnectionRequest>(legacy).is_err());
+
+        request.session = SessionRequest::Join(response.session_token);
+        let encoded = rmp_serde::to_vec_named(&request).unwrap();
+        let decoded = rmp_serde::from_slice::<PrepareConnectionRequest>(&encoded).unwrap();
+        assert_eq!(decoded.session, request.session);
+        response.validate_for(&decoded).unwrap();
+        for session_token in [[0; 2], [43, 42]] {
+            let err = PrepareConnectionResponse {
+                session_token,
+                ..response
+            }
+            .validate_for(&request)
+            .unwrap_err();
+            assert!(err.msg.contains("session"), "{err}");
+        }
+        request.session = SessionRequest::Open;
+        assert!(
+            PrepareConnectionResponse {
+                session_token: [0; 2],
+                ..response
+            }
+            .validate_for(&request)
+            .is_err()
+        );
     }
 
     #[test]

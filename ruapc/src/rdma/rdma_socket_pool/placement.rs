@@ -9,7 +9,7 @@ use ruapc_rdma::{Gid, GidType, LinkLayer, Port};
 
 use super::super::path::{RdmaNicInfo, RdmaPathInfo, gid_ip};
 use super::super::rdma_service::RdmaPortInfo;
-use super::super::{DeviceSelection, RdmaConnectionLimits, RdmaPeerAdvertisement};
+use super::super::{DeviceSelection, RdmaConnectionConfig, RdmaPeerAdvertisement};
 use super::{PeerState, RdmaSocketPool, Stripe, placement};
 use crate::rdma::{RdmaSubnetDomains, RdmaSubnetPolicy};
 use crate::{Error, ErrorKind, Result};
@@ -28,6 +28,8 @@ pub(super) struct Candidate<'a> {
     pub(super) same_connectivity_domain: bool,
     pub(super) class: PathClass,
     pub(super) blacklisted: bool,
+    /// How many of this pair's NICs would be new to the peer's live stripes.
+    pub(super) new_nics: u8,
     pub(super) local_load: u64,
     pub(super) remote_load: u64,
 }
@@ -44,13 +46,15 @@ pub(super) fn choose_path(
     draws: [u64; 2],
 ) -> Option<usize> {
     let eligible_indices = eligible_paths(candidates, &selection, true);
-    let eligible: Vec<&Candidate<'_>> = candidates
+    let mut eligible: Vec<&Candidate<'_>> = candidates
         .iter()
         .filter(|candidate| eligible_indices.contains(&candidate.index))
         .collect();
-    if eligible.is_empty() {
-        return None;
-    }
+    // After applying all path preferences, diversify both ends before
+    // comparing global load. Otherwise unrelated traffic can concentrate
+    // all of a peer's stripes on one NIC even with spare independent paths.
+    let most_new = eligible.iter().map(|candidate| candidate.new_nics).max()?;
+    eligible.retain(|candidate| candidate.new_nics == most_new);
 
     let mut remote_loads = HashMap::<&str, u64>::new();
     let mut remotes = Vec::new();
@@ -172,7 +176,7 @@ pub(super) enum ReconcileAction {
 pub(super) fn next_connection_action(
     remote_names: &[String],
     healthy_remotes: &[String],
-    coverage_blocked: &HashSet<String>,
+    blocked: &HashSet<String>,
     min_per_remote: usize,
     target: usize,
     max: usize,
@@ -184,7 +188,7 @@ pub(super) fn next_connection_action(
     // Cover missing NICs before filling others to their minimum.
     if let Some((remote, count)) = remote_names
         .iter()
-        .filter(|remote| !coverage_blocked.contains(*remote))
+        .filter(|remote| !blocked.contains(*remote))
         .map(|remote| (remote, counts.get(remote.as_str()).copied().unwrap_or(0)))
         .filter(|(_, count)| *count < min_per_remote)
         .min_by_key(|(_, count)| *count)
@@ -218,6 +222,9 @@ pub(super) fn next_connection_action(
             remote: remote.clone(),
             victim: victim.to_owned(),
         });
+    }
+    if !blocked.is_empty() && remote_names.iter().all(|nic| blocked.contains(nic)) {
+        return None;
     }
     (healthy_remotes.len() < target.min(max)).then_some(ReconcileAction::ConnectTarget)
 }
@@ -257,8 +264,20 @@ pub(super) fn choose_rebalance(
             stripe.local_load.saturating_sub(1) + stripe.remote_load.saturating_sub(1)
         })?;
     let victim_score = victim.local_load.saturating_sub(1) + victim.remote_load.saturating_sub(1);
+    // Do not undo the peer's NIC diversity on a periodic load migration.
+    let last_local = !stripes
+        .iter()
+        .any(|stripe| stripe.index != victim.index && stripe.local == victim.local);
+    let last_remote = victim.remote_advertised && victim.remote_healthy == 1;
     let (replacement_score, replacement) = candidates
         .iter()
+        .filter(|candidate| {
+            !stripes.iter().any(|stripe| {
+                stripe.index != victim.index
+                    && ((last_local && stripe.local == candidate.local)
+                        || (last_remote && stripe.remote == candidate.remote))
+            })
+        })
         .map(|candidate| {
             let local = candidate
                 .local_load
@@ -302,27 +321,28 @@ impl RdmaSocketPool {
             let compatible_local_devices: Vec<_> = local_devices
                 .iter()
                 .enumerate()
-                .filter(|(_, local_device)| {
-                    if let Err(err) = self.resolve_connection_config(
+                .filter_map(|(index, local_device)| {
+                    self.resolve_connection_config(
                         local_device,
                         remote_device.limits,
                         self.config.connection.traffic_class,
-                    ) {
+                    )
+                    .inspect_err(|err| {
                         tracing::debug!(
                             local = %local_device.info().name,
                             remote = %remote_device.name,
                             %err,
                             "skipping RDMA NIC pair with incompatible connection limits"
                         );
-                        return false;
-                    }
-                    true
+                    })
+                    .ok()
+                    .map(|config| (index, local_device, config))
                 })
                 .collect();
             for remote_port in &remote_device.ports {
                 remote_ports += 1;
 
-                for &(local_device_index, local_device) in &compatible_local_devices {
+                for &(local_device_index, local_device, config) in &compatible_local_devices {
                     let local_info = local_device.info();
                     for local_port in &local_info.ports {
                         if !local_port.is_usable() {
@@ -373,7 +393,7 @@ impl RdmaSocketPool {
                                     port_num: remote_port.port_num,
                                     gid_index: remote_gid_index,
                                 },
-                                remote_limits: remote_device.limits,
+                                config,
                                 class,
                                 path: RdmaPathInfo {
                                     local: RdmaNicInfo {
@@ -415,6 +435,7 @@ impl RdmaSocketPool {
 
     /// Picks the path for a new stripe.
     ///
+    /// Prefer unused NICs at both ends within the best eligible class.
     /// Remote NIC: power-of-two-choices over the peer's advertised per-NIC
     /// connection counts (plus our own healthy stripes to this peer, which
     /// the possibly-stale advertisement may not include yet). P2C keeps
@@ -424,14 +445,14 @@ impl RdmaSocketPool {
     /// Local NIC: plain least-connections over the live per-device
     /// counters — they are exact, and equal counts self-balance because
     /// every placement increments the chosen device's counter.
-    pub(super) fn select_candidate(
+    pub(super) fn select_candidate<'a>(
         &self,
         peer: &PeerState,
-        candidates: &[PathCandidate],
+        candidates: &'a [PathCandidate],
         preference: PathPreference<'_>,
         remote_info: &RdmaPeerAdvertisement,
         peer_stripes: &[Stripe],
-    ) -> Result<PathCandidate> {
+    ) -> Result<&'a PathCandidate> {
         let views: Vec<placement::Candidate<'_>> = candidates
             .iter()
             .enumerate()
@@ -441,13 +462,13 @@ impl RdmaSocketPool {
                     .iter()
                     .find(|device| device.name == candidate.path.remote.device)
                     .map_or(0, |device| u64::from(device.active_connections));
-                let ours = peer_stripes
-                    .iter()
-                    .filter(|stripe| {
-                        stripe.socket.state.is_ok()
-                            && stripe.socket.path.remote.device == candidate.path.remote.device
-                    })
-                    .count() as u64;
+                let mut used_local = false;
+                let mut ours = 0;
+                for stripe in peer_stripes.iter().filter(|s| s.socket.state.is_ok()) {
+                    let path = &stripe.socket.path;
+                    used_local |= path.local.device == candidate.path.local.device;
+                    ours += u64::from(path.remote.device == candidate.path.remote.device);
+                }
                 placement::Candidate {
                     index,
                     local_index: candidate.local_device_index,
@@ -455,6 +476,7 @@ impl RdmaSocketPool {
                     same_connectivity_domain: candidate.path.same_connectivity_domain,
                     class: candidate.class,
                     blacklisted: self.is_blacklisted(peer, candidate),
+                    new_nics: u8::from(!used_local) + u8::from(ours == 0),
                     local_load: self
                         .conn_counts
                         .get(candidate.local_device_index)
@@ -481,7 +503,7 @@ impl RdmaSocketPool {
                 ),
             )
         })?;
-        Ok(candidates[index].clone())
+        Ok(&candidates[index])
     }
 
     fn gid_index_is_rocev2(port: &Port, gid_index: u8) -> bool {
@@ -553,13 +575,24 @@ pub(super) struct PathCandidate {
     pub(super) local_device_index: usize,
     /// Remote device/port/GID to request in `prepare_connection`.
     pub(super) remote: DeviceSelection,
-    /// Remote per-connection resource limits advertised for that device.
-    pub(super) remote_limits: RdmaConnectionLimits,
+    /// Negotiated local settings, shared by CQ selection and QP setup.
+    pub(super) config: RdmaConnectionConfig,
     /// Preferred transport class, considered after hard constraints and
     /// reachability filters so lower classes remain valid fallbacks.
     pub(super) class: PathClass,
     /// Full NIC-pair identity of this candidate.
     pub(super) path: RdmaPathInfo,
+}
+
+#[cfg(test)]
+fn test_connection_config() -> RdmaConnectionConfig {
+    RdmaConnectionConfig {
+        qp: Default::default(),
+        recv_queue_len: 8,
+        max_msg_size: 64 * 1024,
+        max_large_msg_size: 64 * 1024 * 1024 - 1,
+        traffic_class: 0,
+    }
 }
 
 #[cfg(test)]
@@ -614,6 +647,33 @@ mod tests {
             ),
             Some(1)
         );
+    }
+
+    #[test]
+    fn diversify_both_ends_within_the_preferred_paths() {
+        let existing = candidate(0, "r0", false);
+        let mut remote_only = candidate(1, "r1", false);
+        let mut both = candidate(2, "r1", false);
+        remote_only.new_nics = 1;
+        both.new_nics = 2;
+        both.local_load = 10;
+        let pick = |candidates: &[Candidate<'_>]| {
+            choose_path(
+                candidates,
+                Selection {
+                    required_remote: None,
+                    avoided_remotes: &HashSet::new(),
+                    subnet_policy: RdmaSubnetPolicy::Prefer,
+                },
+                [0, 1],
+            )
+        };
+        let mut candidates = [existing, remote_only, both];
+        assert_eq!(pick(&candidates), Some(2));
+        candidates[2].blacklisted = true;
+        assert_eq!(pick(&candidates), Some(1));
+        candidates[0].class = PathClass::InfiniBand;
+        assert_eq!(pick(&candidates), Some(0));
     }
 
     #[test]
@@ -931,6 +991,35 @@ mod tests {
         assert_eq!(choose_rebalance(&stripes, &candidates, 1, 20, true), None);
     }
 
+    #[test]
+    fn load_rebalance_cannot_consolidate_the_last_independent_path() {
+        let stripes = ["a", "b"].map(|name| ExistingStripe {
+            index: usize::from(name == "b"),
+            local: name,
+            remote: name,
+            local_load: if name == "a" { 10 } else { 1 },
+            remote_load: 1,
+            remote_healthy: 1,
+            remote_advertised: true,
+        });
+        let mut replacement = Replacement {
+            index: 3,
+            local: "b",
+            remote: "c",
+            local_load: 1,
+            remote_load: 1,
+        };
+        let pick = |candidate: &Replacement<'_>| {
+            choose_rebalance(&stripes, std::slice::from_ref(candidate), 0, 2, true)
+        };
+        assert_eq!(pick(&replacement), None);
+        replacement.local = "c";
+        replacement.remote = "b";
+        assert_eq!(pick(&replacement), None);
+        replacement.remote = "a";
+        assert_eq!(pick(&replacement), Some((0, 3)));
+    }
+
     fn candidate(index: usize, remote: &str, blacklisted: bool) -> Candidate<'_> {
         Candidate {
             index,
@@ -939,6 +1028,7 @@ mod tests {
             same_connectivity_domain: false,
             class: PathClass::RoceV2,
             blacklisted,
+            new_nics: 0,
             local_load: 0,
             remote_load: index as u64,
         }
@@ -956,13 +1046,7 @@ mod tests {
                 port_num: 1,
                 gid_index: 0,
             },
-            remote_limits: RdmaConnectionLimits {
-                max_send_wr: 64,
-                max_recv_wr: 64,
-                recv_queue_len: 8,
-                max_msg_size: 64 * 1024,
-                max_large_msg_size: 64 * 1024 * 1024 - 1,
-            },
+            config: test_connection_config(),
             class: PathClass::RoceV2,
             path: RdmaPathInfo {
                 local: RdmaNicInfo {
@@ -989,6 +1073,7 @@ mod path_selection_tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
+    use super::super::connect::{ConnectPlan, PathFailure};
     use super::super::{ConnCountGuard, RdmaSocketPool, next_attempt_id};
     use super::*;
     use crate::rdma::RdmaSocketPoolConfig;
@@ -1006,16 +1091,6 @@ mod path_selection_tests {
         RdmaSocketPool::new(devices, buffer_pool, RdmaSocketPoolConfig::default()).unwrap()
     }
 
-    fn connection_limits() -> RdmaConnectionLimits {
-        RdmaConnectionLimits {
-            max_send_wr: 64,
-            max_recv_wr: 64,
-            recv_queue_len: 8,
-            max_msg_size: 64 * 1024,
-            max_large_msg_size: 64 * 1024 * 1024 - 1,
-        }
-    }
-
     fn candidate(local_index: usize, remote_dev: &str) -> PathCandidate {
         PathCandidate {
             local_device_index: local_index,
@@ -1024,7 +1099,7 @@ mod path_selection_tests {
                 port_num: 1,
                 gid_index: 0,
             },
-            remote_limits: connection_limits(),
+            config: test_connection_config(),
             class: PathClass::InfiniBand,
             path: RdmaPathInfo {
                 local: RdmaNicInfo {
@@ -1052,7 +1127,7 @@ mod path_selection_tests {
                 .map(|(name, load)| RdmaDeviceInfo {
                     name: (*name).to_string(),
                     active_connections: *load,
-                    limits: connection_limits(),
+                    limits: test_connection_config().into(),
                     ports: Vec::new(),
                 })
                 .collect(),
@@ -1075,6 +1150,66 @@ mod path_selection_tests {
             remote_device,
             avoided_remote_nics,
         }
+    }
+
+    #[tokio::test]
+    async fn capacity_failures_skip_equivalent_reservations() {
+        let pool = make_pool();
+        let peer = peer();
+        let plan = || {
+            let first = candidate(0, "remote");
+            let mut same = first.clone();
+            same.path.local.gid_index += 1;
+            ConnectPlan {
+                remote_info: Arc::new(remote_info(&[("remote", 0)])),
+                candidates: vec![first, same, candidate(1, "remote")],
+            }
+        };
+        let avoided = HashSet::new();
+        let preference = preference(None, &avoided);
+        let calls = AtomicUsize::new(0);
+        let device = pool
+            .with_path_failover(&peer, &mut plan(), preference, &[], |pair| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(if pair.local_device_index == 0 {
+                    Err(PathFailure::DeviceFull(ErrorKind::Overloaded.into()))
+                } else {
+                    Ok(pair.local_device_index)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(device, 1);
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 2);
+
+        let mut mixed = plan();
+        mixed.candidates.push(candidate(0, "spare"));
+        mixed.remote_info = Arc::new(remote_info(&[("remote", 0), ("spare", 1)]));
+        let selected = pool
+            .with_path_failover(&peer, &mut mixed, preference, &[], |pair| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(if pair.path.remote.device == "remote" {
+                    Err(PathFailure::PrepareOverloaded(ErrorKind::Overloaded.into()))
+                } else {
+                    Ok(pair.path.remote.device)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(selected, "spare");
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 2);
+
+        let failure = pool
+            .with_path_failover(&peer, &mut plan(), preference, &[], |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(Err::<(), _>(PathFailure::Local(
+                    ErrorKind::Overloaded.into(),
+                )))
+            })
+            .await
+            .unwrap_err();
+        assert!(failure.is_local());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -1226,14 +1361,14 @@ mod path_selection_tests {
         let device = &rdma_devices[0];
 
         // Client path: local config wins over the remote advertisement.
-        let advertised = connection_limits();
+        let advertised = test_connection_config().into();
         let negotiated = pool
             .resolve_connection_config(device, advertised, pool.config.connection.traffic_class)
             .unwrap();
         assert_eq!(negotiated.traffic_class, 96);
 
         // Server path: the requested (client-chosen) value passes through.
-        let requested = connection_limits();
+        let requested = test_connection_config().into();
         let clamped = pool
             .resolve_connection_config(device, requested, 42)
             .unwrap();

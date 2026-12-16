@@ -26,6 +26,7 @@ dashmap = "6.2"
 enumflags2 = { version = "0.7", features = ["serde"] }
 foldhash = "0.2"
 futures-util = "0.3"
+getrandom = "0.4"
 hdrhistogram = { version = "7.6", default-features = false }
 http-body-util = "0.1"
 humantime-serde = "1.1"

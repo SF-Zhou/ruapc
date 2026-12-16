@@ -1,3 +1,5 @@
+use futures_util::{FutureExt as _, TryFutureExt as _};
+
 use crate::{Error, ErrorKind};
 
 /// Runs a service handler future, converting a panic into an [`Error`].
@@ -9,18 +11,15 @@ use crate::{Error, ErrorKind};
 ///
 /// Hidden from docs: this is macro plumbing, not a public API.
 #[doc(hidden)]
-pub async fn catch_handler_panic<F>(fut: F) -> std::result::Result<F::Output, Error>
-where
-    F: Future,
-{
-    use futures_util::FutureExt as _;
-
+pub fn catch_handler_panic<F: Future>(
+    fut: F,
+) -> impl Future<Output = std::result::Result<F::Output, Error>> {
     // `AssertUnwindSafe` is appropriate here: the future is dropped on
     // panic, and the surrounding context only holds `Arc`s and channel
     // handles whose invariants do not depend on the handler completing.
-    match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
-        Ok(output) => Ok(output),
-        Err(panic) => {
+    std::panic::AssertUnwindSafe(fut)
+        .catch_unwind()
+        .map_err(|panic| {
             let msg = if let Some(s) = panic.downcast_ref::<&str>() {
                 (*s).to_string()
             } else if let Some(s) = panic.downcast_ref::<String>() {
@@ -29,12 +28,11 @@ where
                 "unknown panic payload".to_string()
             };
             tracing::error!("service handler panicked: {msg}");
-            Err(Error::new(
+            Error::new(
                 ErrorKind::HandlerPanic,
                 format!("service handler panicked: {msg}"),
-            ))
-        }
-    }
+            )
+        })
 }
 
 #[cfg(test)]

@@ -68,7 +68,7 @@ impl RdmaSocketPool {
             for stripe in peer.active_snapshot() {
                 if !stripe.socket.state.is_ok() {
                     self.probe_connection_closed(state, &stripe.socket, Some(&peer));
-                } else if stripe.socket.is_probe_ready() {
+                } else if stripe.socket.is_active() {
                     targets.push((stripe.socket, Some(peer.clone())));
                 }
             }
@@ -80,7 +80,7 @@ impl RdmaSocketPool {
         }
         targets.extend(self.inbound.lock().unwrap().iter().filter_map(|weak| {
             let socket = weak.upgrade()?;
-            (socket.state.is_ok() && socket.is_probe_ready()).then_some((socket, None))
+            (socket.state.is_ok() && socket.is_active()).then_some((socket, None))
         }));
         let live: HashSet<_> = targets.iter().map(|(socket, _)| socket.conn_id).collect();
         failures.retain(|conn_id, _| live.contains(conn_id));
@@ -100,9 +100,10 @@ impl RdmaSocketPool {
         // drops every probe waiter immediately; posted READ ownership remains
         // with the existing completion/QP machinery.
         while let Some((socket, peer, result)) = probes.next().await {
-            if peer
-                .as_ref()
-                .is_some_and(|peer| !peer.contains_active(&socket))
+            if !socket.is_active()
+                || peer
+                    .as_ref()
+                    .is_some_and(|peer| !peer.contains_active(&socket))
             {
                 // A replacement has already moved this socket to draining.
                 // A late probe must not close it early or rebuild it again.
@@ -115,6 +116,11 @@ impl RdmaSocketPool {
                 &result,
                 self.config.probe.max_consecutive_timeouts,
             );
+            // Demote a timed-out path while alternatives exist. Keep it usable
+            // on its own and require a successful probe for full preference.
+            if count != 0 || result.is_ok() {
+                socket.state.set_suspect(count != 0);
+            }
             if count == 0 {
                 failures.remove(&socket.conn_id);
             } else {
@@ -142,20 +148,13 @@ impl RdmaSocketPool {
         if let Some(peer) = peer {
             // The peer checks identity and closes under the publication lock,
             // so a late result cannot interrupt an already draining socket.
-            if !peer.fail_active(socket) {
+            if !peer.close_if_active(socket) {
                 return;
             }
             self.schedule_reconcile(peer, state);
         } else {
-            socket.set_error();
+            socket.fail_if_active();
         }
-        state.connection_closed(
-            socket.conn_id,
-            &Error::new(
-                ErrorKind::ConnectionClosed,
-                "RDMA connection failed its health probe".into(),
-            ),
-        );
     }
 }
 
@@ -165,17 +164,16 @@ mod tests {
     //! port or application RPC is disabled, and reports never drive acquisition.
 
     use std::{
-        collections::{BTreeMap, BTreeSet, HashMap},
+        collections::{BTreeMap, BTreeSet, HashMap, HashSet},
         sync::{Arc, Mutex, Weak},
         time::{Duration, Instant},
     };
 
     use crate::{
-        Client, Context, Endpoint, Error, ErrorKind, MsgMeta, Result, Router, Server, Socket,
-        SocketPoolConfig, State, Transport,
-        core::ContextEndpoint,
+        Client, Context, Endpoint, Error, ErrorKind, Result, Router, Server, SocketPoolConfig,
+        State, Transport,
         rdma::{
-            RdmaConnDirection, RdmaSocket, StripePhase, probe_connection,
+            RdmaConnDirection, RdmaService, RdmaSocket, StripePhase, probe_connection,
             test_utils::small_rdma_config,
         },
         remote_memory::ReadSourceSender,
@@ -292,10 +290,8 @@ mod tests {
     struct Observer(Arc<Mutex<Observations>>);
 
     fn socket(ctx: &Context) -> &Arc<RdmaSocket> {
-        let ContextEndpoint::Connected(Socket::RDMA(socket)) = &ctx.endpoint else {
-            panic!("health checks must use an established RDMA socket");
-        };
-        socket
+        ctx.rdma_control_path()
+            .expect("probe and validation must preserve their physical QP binding")
     }
 
     impl Observer {
@@ -496,13 +492,7 @@ mod tests {
                 .flat_map(|peer| peer.all_sockets())
                 .find(|socket| socket.queue_pair.qp_num() == qp)
                 .expect("initial client QP exists");
-            Context {
-                state: self.context.state.clone(),
-                endpoint: ContextEndpoint::Connected(Socket::RDMA(socket)),
-                drop_guard: None,
-                msg_meta: MsgMeta::default(),
-                deadline: None,
-            }
+            socket.control_context(self.context.state.clone(), None)
         }
 
         async fn assert_unchanged(&self) {
@@ -616,6 +606,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missed_probe_demotes_a_live_stripe_until_a_successful_probe() {
+        let fixture = Fixture::new(0, 0, 500).await;
+        let state = &fixture.context.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let stripes = peer.active_snapshot();
+        wait_until(|| stripes.iter().all(|s| s.socket.is_path_verified())).await;
+        let target = *fixture.inbound.first().unwrap();
+        fixture.server_observer.arm(target, Fault::DropProbe);
+        let mut failures = HashMap::new();
+        pool.probe_round(state, &mut failures).await;
+        assert_eq!(failures.len(), 1);
+        let (&missed, &misses) = failures.iter().next().unwrap();
+        assert_eq!(misses, 1);
+        let stripe = stripes.iter().find(|s| s.socket.conn_id == missed).unwrap();
+        assert!(stripe.socket.state.is_suspect());
+        let avoided = HashSet::new();
+        for _ in 0..4 {
+            let socket = pool.try_acquire(&peer.endpoint, &avoided).unwrap();
+            assert_ne!(socket.conn_id(), Some(missed));
+        }
+        // A soft timeout must not close the candidate or make a peer with
+        // only that connection inaccessible.
+        assert!(
+            peer.pick_stripe(std::slice::from_ref(stripe), &avoided)
+                .is_some()
+        );
+        fixture.server_observer.arm(target, Fault::None);
+        pool.probe_round(state, &mut failures).await;
+        assert!(failures.is_empty());
+        assert!(!stripe.socket.state.is_suspect());
+        fixture.assert_unchanged().await;
+        drop(stripes);
+        drop(peer);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn third_timeout_replaces_only_the_failed_stripe_without_user_traffic() {
         let fixture = Fixture::new(30, 400, 180).await;
         let target = *fixture.inbound.first().unwrap();
@@ -652,10 +680,13 @@ mod tests {
             .client_observer
             .arm(target, Fault::DropReadValidation);
         wait_until(|| fixture.client_observer.dropped() >= 1).await;
-        // Pin an ordinary RPC to the exact QP with the broken READ validation.
-        // After this check, only the background tasks can recover the connection.
+        // An idempotent notice for an absent member exercises RPC delivery
+        // on this exact QP without using its broken READ validation.
         let context = fixture.connected_client(target);
-        assert_eq!(Client::default().ping(&context, &73).await.unwrap(), 73);
+        Client::default()
+            .retire_path(&context, &u64::MAX)
+            .await
+            .unwrap();
         drop(context);
         wait_until(|| fixture.client_observer.dropped() >= 3).await;
         fixture.wait_for_one_replacement().await;
@@ -664,13 +695,21 @@ mod tests {
 
     #[tokio::test]
     async fn inbound_probe_failure_is_recovered_by_the_idle_initiator() {
-        let fixture = Fixture::new(400, 30, 180).await;
+        // Arm the selected QP before its first probe. A timeout before the
+        // fault is installed must not count towards the three injected losses.
+        // The idle initiator has neither a periodic probe nor maintenance.
+        let fixture = Fixture::new(0, 0, 500).await;
         fixture
             .client_observer
             .arm(*fixture.outbound.first().unwrap(), Fault::DropProbe);
-        wait_until(|| fixture.client_observer.dropped() >= 3).await;
+        let state = fixture.server.state();
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let mut failures = HashMap::new();
+        for expected in 1..=3 {
+            pool.probe_round(state, &mut failures).await;
+            assert_eq!(fixture.client_observer.dropped(), expected);
+        }
         fixture.wait_for_one_replacement().await;
-        assert_eq!(fixture.client_observer.dropped(), 3);
         fixture.shutdown().await;
     }
 
@@ -744,11 +783,11 @@ mod tests {
         .expect("activation completes on every published stripe");
         // A verified path failing later is not evidence against the NIC pair.
         stripes[0].socket.set_error();
-        peer.prune_dead(true);
+        peer.prune_dead();
         assert!(peer.meta.lock().unwrap().blacklist.is_empty());
         stripes[1].socket.reset_path_verified();
         stripes[1].socket.set_error();
-        peer.prune_dead(true);
+        peer.prune_dead();
         {
             let blacklist = &peer.meta.lock().unwrap().blacklist;
             assert_eq!(blacklist.len(), 1);
@@ -764,8 +803,8 @@ mod tests {
         let fixture = Fixture::new(60_000, 0, 500).await;
         let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
-        // Prevent the first maintenance pass from reconnecting synchronously so
-        // pruning can be checked independently of bootstrap speed.
+        // A closed QP is immediately unselectable. The controller retains
+        // the published member until it can prune it and record repair intent.
         let connecting = peer.connect.lock().await;
         peer.last_used
             .set(Instant::now() - Duration::from_secs(120));
@@ -773,18 +812,9 @@ mod tests {
             stripe.socket.set_error();
         }
         pool.run_maintenance(&fixture.context.state).await;
-        assert!(peer.active_snapshot().is_empty());
-        assert!(peer.needs_connections());
+        assert!(pool.try_acquire(&peer.endpoint, &HashSet::new()).is_none());
+        assert!(peer.is_desired(Instant::now(), super::RdmaSocketPool::DESIRED_PEER_IDLE_TTL));
         let endpoint = peer.endpoint.clone();
-        // With every connection gone, the report still shows the recovery.
-        let report = pool.path_report().await;
-        assert!(report.recovering_peers.contains(&endpoint));
-        assert!(
-            report
-                .paths
-                .iter()
-                .all(|path| path.peer.as_ref() != Some(&endpoint))
-        );
         let original = Arc::downgrade(&peer);
         peer.last_used
             .set(Instant::now() - Duration::from_secs(120));
@@ -798,15 +828,23 @@ mod tests {
                 },
             );
         }
-        // No connect guard or external strong reference may prevent eviction in
-        // this pass: only recovery intent protects the idle, empty peer.
         drop(connecting);
+        pool.schedule_reconcile(&peer, &fixture.context.state);
+        wait_until(|| peer.active_snapshot().is_empty() && peer.needs_connections()).await;
         drop(peer);
         pool.run_maintenance(&fixture.context.state).await;
         let retained = pool
             .existing_peer(&endpoint)
             .expect("an idle desired peer must survive maintenance eviction");
         assert!(Arc::ptr_eq(&retained, &original.upgrade().unwrap()));
+        let report = pool.path_report().await;
+        assert!(report.recovering_peers.contains(&endpoint));
+        assert!(
+            report
+                .paths
+                .iter()
+                .all(|path| path.peer.as_ref() != Some(&endpoint))
+        );
         retained.meta.lock().unwrap().backoff.clear();
         drop(retained);
         pool.probe_round(&fixture.context.state, &mut HashMap::new())
@@ -839,7 +877,8 @@ mod tests {
         assert!(peer.contains_active(&failed));
         assert!(!peer.needs_connections());
 
-        assert!(peer.fail_active(&failed));
+        assert!(peer.close_if_active(&failed));
+        peer.prune_dead();
         assert!(!failed.state.is_ok());
         assert!(!peer.contains_active(&failed));
         assert!(peer.contains_active(&survivor));
@@ -858,7 +897,7 @@ mod tests {
         assert!(peer.contains_active(&survivor));
         assert!(!peer.needs_connections());
         // A stale failure for the old identity cannot request another recovery.
-        assert!(!peer.fail_active(&failed));
+        assert!(!peer.close_if_active(&failed));
         assert!(!peer.needs_connections());
         drop((initial, restored, failed, survivor, peer));
         fixture.shutdown().await;
@@ -887,6 +926,22 @@ mod tests {
         assert!(!peer.needs_connections());
         assert!(fixture.context.state.waiter.contains_message_id(msgid));
         assert_eq!(peer.lock_stripes().draining.len(), 1);
+        // A peer's drain RPC removes the matching inbound member from
+        // selection too. A probe already in flight must honor that change.
+        let server_state = fixture.server.state();
+        let server_pool = server_state.socket_pool.rdma_pool().unwrap();
+        let inbound = server_pool
+            .inbound
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|path| path.accepted_id == socket.accepted_id)
+            .unwrap();
+        inbound.mark_draining();
+        server_pool.probe_connection_closed(server_state, &inbound, None);
+        assert!(inbound.state.is_ok());
+        drop(inbound);
         drop(receiver);
         drop((peer, socket));
         fixture.shutdown().await;

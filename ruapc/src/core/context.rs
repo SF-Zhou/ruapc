@@ -3,6 +3,11 @@ use std::sync::Arc;
 use serde::Serialize;
 use tokio_util::sync::DropGuard;
 
+#[cfg(feature = "rdma")]
+use crate::rdma::{RdmaSession, RdmaSocket};
+#[cfg(feature = "rdma")]
+use ruapc_wire::RdmaBinding;
+
 #[cfg(feature = "metrics")]
 use crate::metrics::MetricTransport;
 use crate::{
@@ -10,16 +15,47 @@ use crate::{
     msg::{MsgFlags, MsgMeta},
 };
 
+/// Shared by the handlers receiving requests on this path. Its session and
+/// registration evidence survive the physical QP without owning it.
+#[cfg(feature = "rdma")]
+#[derive(Debug)]
+pub(crate) struct RdmaIngress {
+    pub(crate) session: Arc<RdmaSession>,
+    pub(crate) path: std::sync::Weak<RdmaSocket>,
+    pub(crate) remote_domain: u64,
+    pub(crate) remote_port: u8,
+}
+
 /// An established connection or one logical endpoint for an RPC.
 #[derive(Clone, Debug, Default)]
 pub(crate) enum ContextEndpoint {
     /// No valid endpoint (default state).
     #[default]
     Invalid,
-    /// An established socket connection.
+    /// An established TCP, WebSocket or HTTP connection.
     Connected(Socket),
+    /// Application work belongs to the session. The ingress QP supplies the
+    /// initial memory registration and a fast path for a single-member reply.
+    #[cfg(feature = "rdma")]
+    RdmaSession(Arc<RdmaIngress>),
+    /// Physical control and reverse calls made on its behalf stay on this QP.
+    #[cfg(feature = "rdma")]
+    RdmaControl(Arc<RdmaSocket>),
     /// One server's transport and equivalent addresses.
     Endpoint(Endpoint),
+}
+
+impl ContextEndpoint {
+    fn received(socket: &Socket, _meta: &MsgMeta) -> Self {
+        #[cfg(feature = "rdma")]
+        if let Socket::RDMA(path) = socket {
+            return match _meta.rdma_binding() {
+                RdmaBinding::Session => Self::RdmaSession(path.ingress.clone()),
+                RdmaBinding::Path => Self::RdmaControl(path.clone()),
+            };
+        }
+        Self::Connected(socket.clone())
+    }
 }
 
 /// RPC context carrying request metadata and connection information.
@@ -137,6 +173,35 @@ impl Context {
     pub(crate) fn conn_id(&self) -> Option<u64> {
         match &self.endpoint {
             ContextEndpoint::Connected(socket) => socket.conn_id(),
+            #[cfg(feature = "rdma")]
+            ContextEndpoint::RdmaSession(ingress) => Some(ingress.session.conn_id),
+            #[cfg(feature = "rdma")]
+            ContextEndpoint::RdmaControl(path) => Some(path.conn_id),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(test, feature = "rdma"))]
+    pub(crate) fn rdma_ingress(&self) -> Option<Arc<RdmaSocket>> {
+        match &self.endpoint {
+            ContextEndpoint::RdmaSession(ingress) => ingress.path.upgrade(),
+            ContextEndpoint::RdmaControl(path) => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(test, feature = "rdma"))]
+    pub(crate) fn rdma_session(&self) -> Option<&Arc<RdmaSession>> {
+        match &self.endpoint {
+            ContextEndpoint::RdmaSession(ingress) => Some(&ingress.session),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "rdma")]
+    pub(crate) fn rdma_control_path(&self) -> Option<&Arc<RdmaSocket>> {
+        match &self.endpoint {
+            ContextEndpoint::RdmaControl(path) => Some(path),
             _ => None,
         }
     }
@@ -145,6 +210,10 @@ impl Context {
     pub(crate) fn metric_transport(&self) -> MetricTransport {
         match &self.endpoint {
             ContextEndpoint::Connected(socket) => socket.into(),
+            #[cfg(feature = "rdma")]
+            ContextEndpoint::RdmaSession(_) | ContextEndpoint::RdmaControl(_) => {
+                MetricTransport::Rdma
+            }
             ContextEndpoint::Endpoint(endpoint) => endpoint.transport().into(),
             ContextEndpoint::Invalid => MetricTransport::Unknown,
         }
@@ -155,14 +224,18 @@ impl Context {
     /// Derives the request deadline from the client-provided `timeout_ms`
     /// budget, anchored at arrival time.
     #[must_use]
-    pub(crate) fn server_ctx(state: &Arc<State>, socket: Socket, msg_meta: MsgMeta) -> Self {
+    pub(crate) fn server_ctx(
+        state: &Arc<State>,
+        socket: impl std::borrow::Borrow<Socket>,
+        msg_meta: MsgMeta,
+    ) -> Self {
         let deadline = Some(
             std::time::Instant::now()
                 + std::time::Duration::from_millis(u64::from(msg_meta.timeout_ms)),
         );
         Self {
             state: state.clone(),
-            endpoint: ContextEndpoint::Connected(socket),
+            endpoint: ContextEndpoint::received(socket.borrow(), &msg_meta),
             drop_guard: None,
             msg_meta,
             deadline,
@@ -217,7 +290,7 @@ impl Context {
         Rsp: Serialize,
         E: std::error::Error + From<Error> + Serialize,
     {
-        // Responses are correlated by msgid alone: drop the request's method
+        // The response uses its connection binding and msgid. Drop the method
         // and regions so the response meta stays minimal (flags + msgid
         // only; absent fields are skipped by the meta encoding).
         let mut meta = MsgMeta {
@@ -232,6 +305,25 @@ impl Context {
             .remove(MsgFlags::IsReq | MsgFlags::IsFrameworkError);
         meta.flags.insert(MsgFlags::IsRsp | flags);
         match &mut self.endpoint {
+            #[cfg(feature = "rdma")]
+            ContextEndpoint::RdmaSession(ingress) => {
+                ingress
+                    .session
+                    .respond(&ingress.path, &mut meta, &rsp, &self.state, self.deadline)
+                    .await
+            }
+            #[cfg(feature = "rdma")]
+            ContextEndpoint::RdmaControl(path) => {
+                path.send_on_path(
+                    RdmaBinding::Path,
+                    &mut meta,
+                    &rsp,
+                    &self.state,
+                    self.deadline,
+                    &mut Default::default(),
+                )
+                .await
+            }
             ContextEndpoint::Connected(socket) => socket.send(&mut meta, &rsp, &self.state).await,
             _ => {
                 tracing::error!("invalid argument: send rsp without connected socket");

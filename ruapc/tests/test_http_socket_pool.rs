@@ -76,6 +76,14 @@ async fn test_http_openapi_includes_builtin_methods() {
         #[cfg(feature = "rdma")]
         "/RdmaService/probe",
         #[cfg(feature = "rdma")]
+        "/RdmaService/read_regions",
+        #[cfg(feature = "rdma")]
+        "/RdmaService/retire_path",
+        #[cfg(feature = "rdma")]
+        "/RdmaService/drain_path",
+        #[cfg(feature = "rdma")]
+        "/RdmaService/activate_path",
+        #[cfg(feature = "rdma")]
         "/RdmaService/offer",
         #[cfg(feature = "rdma")]
         "/RdmaService/finish",
@@ -135,6 +143,30 @@ async fn test_http_builtin_methods_dispatch_and_validate_context() {
         (
             "/RdmaService/finish",
             serde_json::json!({"transfer_id": 1}),
+            ErrorKind::InvalidArgument,
+        ),
+        #[cfg(feature = "rdma")]
+        (
+            "/RdmaService/retire_path",
+            serde_json::json!(17),
+            ErrorKind::InvalidArgument,
+        ),
+        #[cfg(feature = "rdma")]
+        (
+            "/RdmaService/drain_path",
+            serde_json::json!({"session_token": [0,0], "accepted_id": 0, "grace_ms": 0}),
+            ErrorKind::InvalidArgument,
+        ),
+        #[cfg(feature = "rdma")]
+        (
+            "/RdmaService/activate_path",
+            serde_json::Value::Null,
+            ErrorKind::InvalidArgument,
+        ),
+        #[cfg(feature = "rdma")]
+        (
+            "/RdmaService/read_regions",
+            serde_json::json!({"request_id":17,"read_timeout_limited":false}),
             ErrorKind::InvalidArgument,
         ),
         #[cfg(feature = "rdma")]

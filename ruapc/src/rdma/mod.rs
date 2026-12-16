@@ -18,7 +18,7 @@ pub use path::{
 };
 
 mod rate_limiter;
-pub(crate) use rate_limiter::RdmaBandwidthLimiter;
+pub(crate) use rate_limiter::{RdmaBandwidthLimiter, RecvReservations, SendReservations};
 
 mod rdma_device;
 pub use rdma_device::RdmaDevice;
@@ -37,6 +37,9 @@ pub(crate) use rdma_state::{RdmaState, SendPermit};
 
 mod poller;
 pub(crate) use poller::{DevicePollers, PollerConfig, RegisterConn};
+
+mod session;
+pub(crate) use session::RdmaSession;
 
 mod rdma_socket;
 pub(crate) use rdma_socket::{RdmaSocket, RdmaSocketConfig};

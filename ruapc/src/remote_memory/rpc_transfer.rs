@@ -11,7 +11,6 @@ use super::{
     data::{self, LentSources, request_gone},
     transfer::{PreparedRead, PreparedWrite},
 };
-#[cfg(feature = "rdma")]
 use crate::Socket;
 use crate::msg::frame::{MAX_DATA_LEN, deserialize_ranges};
 use crate::{
@@ -120,8 +119,8 @@ impl MemoryService for () {
         // Only the request's own connection gets this far.
         let ContextEndpoint::Connected(socket) = &ctx.endpoint else {
             return Err(Error::new(
-                ErrorKind::NotConnected,
-                "read_inline requires a connected socket".into(),
+                ErrorKind::InvalidArgument,
+                "read_inline requires a stream that carries data frames".into(),
             ));
         };
         let channel = data::data_channel(socket)?;
@@ -160,24 +159,14 @@ impl MemoryService for () {
         // The RDMA path moves destinations from this target into the QP.
         // Request expiry or handler cancellation cannot release posted DMA
         // memory; only completion or successful QP destruction can do that.
-        match &ctx.endpoint {
-            ContextEndpoint::Connected(socket) => match socket {
-                #[cfg(feature = "rdma")]
-                Socket::RDMA(socket) => {
-                    socket
-                        .read_into_target(&source, &batch, target, ctx.deadline)
-                        .await
-                }
-                _ => Err(Error::new(
-                    ErrorKind::InvalidArgument,
-                    "read_into_target requires RDMA (other transports push data frames)".into(),
-                )),
-            },
-            _ => Err(Error::new(
-                ErrorKind::NotConnected,
-                "read_into_target requires a connected socket".into(),
-            )),
+        #[cfg(feature = "rdma")]
+        if let Some(route) = super::transfer::ReadRoute::from_context(ctx) {
+            return route.read_target(ctx, &source, &batch, target).await;
         }
+        Err(Error::new(
+            ErrorKind::InvalidArgument,
+            "read_into_target requires RDMA (other transports push data frames)".into(),
+        ))
     }
 
     async fn validate_read_source(&self, ctx: &Context, req: &ValidateSourceRequest) -> Result<()> {
@@ -241,6 +230,7 @@ pub(crate) async fn read(
 /// transfer does not wait: frames it queued can outlive it.
 pub(crate) async fn write(
     prepared: PreparedWrite<'_, '_>,
+    socket: &Socket,
 ) -> std::result::Result<BufferAvailability, RemoteIoError> {
     let transfer = prepared.into_parts();
     // The budget of a reverse call made with a default client.
@@ -249,7 +239,7 @@ pub(crate) async fn write(
     let (lent, sources) = LentSources::lend(transfer.local.into_buffers());
     let pushed = data::push(
         transfer.ctx,
-        transfer.socket,
+        socket,
         &transfer.ops,
         &layout,
         &sources,

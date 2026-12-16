@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// Version of the RDMA bootstrap protocol.
-pub(crate) const RDMA_BOOTSTRAP_PROTOCOL_VERSION: u32 = 4;
+pub(crate) const RDMA_BOOTSTRAP_PROTOCOL_VERSION: u32 = 5;
 
 fn port_is_connectable(port: &Port) -> bool {
     port.is_usable() && (!port.port_attr.link_layer.is_ethernet() || !port.gids.is_empty())
@@ -146,6 +146,32 @@ pub(crate) struct ProbeReply {
     pub(crate) read_nonce: u64,
 }
 
+/// Identifies a live session attachment and the limiting budget of this probe.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct ReadRegionsRequest {
+    pub(crate) request_id: u64,
+    /// An early shaper refusal should report the reader's independent watchdog.
+    pub(crate) read_timeout_limited: bool,
+}
+
+/// Bootstrap command addressed to one accepted QP in a negotiated generation.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct DrainPathRequest {
+    pub(crate) session_token: [u64; 2],
+    pub(crate) accepted_id: u64,
+    pub(crate) grace_ms: u64,
+}
+
+impl DrainPathRequest {
+    pub(crate) fn for_path(path: &RdmaSocket, grace_ms: u64) -> Self {
+        Self {
+            session_token: path.session.token,
+            accepted_id: path.accepted_id,
+            grace_ms,
+        }
+    }
+}
+
 /// An immutable serialized payload exposed for READ on this connection.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct LargePayloadOffer {
@@ -209,6 +235,22 @@ pub(crate) trait RdmaService {
     /// Checks RPC delivery and reads the attached nonce over the same RDMA connection.
     async fn probe(&self, ctx: &Context, nonce: &u64) -> Result<ProbeReply>;
 
+    /// Retires another path in the same session by its acceptor connection ID.
+    async fn retire_path(&self, ctx: &Context, accepted_id: &u64) -> Result<()>;
+
+    /// Publishes a verified replacement on the physical QP used to verify it.
+    async fn activate_path(&self, ctx: &Context, _: &()) -> Result<()>;
+
+    /// Starts a bounded drain over the group's bootstrap transport.
+    async fn drain_path(&self, ctx: &Context, notice: &DrainPathRequest) -> Result<()>;
+
+    /// Exports a session request's source for this QP's local device.
+    async fn read_regions(
+        &self,
+        ctx: &Context,
+        request: &ReadRegionsRequest,
+    ) -> Result<Vec<RemoteBufferInfo>>;
+
     /// Starts receiving a serialized payload on the incoming RDMA connection.
     async fn offer(&self, ctx: &Context, offer: &LargePayloadOffer) -> Result<()>;
 
@@ -242,12 +284,7 @@ impl RdmaService for () {
     }
 
     async fn probe(&self, ctx: &Context, nonce: &u64) -> Result<ProbeReply> {
-        if !matches!(&ctx.endpoint, ContextEndpoint::Connected(Socket::RDMA(_))) {
-            return Err(Error::new(
-                ErrorKind::InvalidArgument,
-                "RDMA probe requires an established RDMA connection".into(),
-            ));
-        }
+        control_socket(ctx)?;
         if ctx.remote_read_space()?.total_len() != PROBE_BYTES as u64 {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
@@ -271,8 +308,66 @@ impl RdmaService for () {
         })
     }
 
+    async fn retire_path(&self, ctx: &Context, accepted_id: &u64) -> Result<()> {
+        if let Some(sibling) = control_sibling(control_socket(ctx)?, *accepted_id)? {
+            sibling.retire_from_peer();
+        }
+        Ok(())
+    }
+
+    async fn activate_path(&self, ctx: &Context, _: &()) -> Result<()> {
+        let path = control_socket(ctx)?;
+        if path.direction != rdma::RdmaConnDirection::Inbound {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
+        ctx.state
+            .socket_pool
+            .rdma_pool()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "RDMA is not enabled".into()))?
+            .activate_candidate(path)
+    }
+
+    async fn drain_path(&self, ctx: &Context, notice: &DrainPathRequest) -> Result<()> {
+        if !matches!(
+            &ctx.endpoint,
+            ContextEndpoint::Connected(Socket::TCP(_) | Socket::HTTP(_) | Socket::WS(_))
+        ) {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
+        ctx.state
+            .socket_pool
+            .rdma_pool()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "RDMA is not enabled".into()))?
+            .drain_accepted(notice)
+    }
+
+    async fn read_regions(
+        &self,
+        ctx: &Context,
+        request: &ReadRegionsRequest,
+    ) -> Result<Vec<RemoteBufferInfo>> {
+        let socket = control_socket(ctx)?;
+        let (source, deadline) = ctx
+            .state
+            .waiter
+            .read_source(request.request_id, socket.session.conn_id)
+            .ok_or_else(|| Error::kind(ErrorKind::Timeout))?;
+        // Enforce both deadlines, but let the reader identify the limiting
+        // budget for an early bandwidth refusal. The control RPC's remaining
+        // time is rounded up to milliseconds and anchored again on arrival.
+        let deadline = ctx.deadline.map_or(deadline, |parent| deadline.min(parent));
+        source
+            .regions(
+                socket.queue_pair.device_index,
+                &socket.bandwidth_limiter,
+                deadline,
+                request.read_timeout_limited,
+            )
+            .await
+    }
+
     async fn offer(&self, ctx: &Context, offer: &LargePayloadOffer) -> Result<()> {
-        let socket = payload_socket(ctx)?;
+        let socket = control_socket(ctx)?;
         let began = ctx
             .deadline()
             .and_then(|deadline| {
@@ -283,18 +378,25 @@ impl RdmaService for () {
     }
 
     async fn finish(&self, ctx: &Context, request: &FinishPayloadRequest) -> Result<bool> {
-        payload_socket(ctx)?.finish_large(request.transfer_id, &ctx.state)
+        control_socket(ctx)?.finish_large(request.transfer_id, &ctx.state)
     }
 }
 
-fn payload_socket(ctx: &Context) -> Result<&Arc<RdmaSocket>> {
-    match &ctx.endpoint {
-        ContextEndpoint::Connected(Socket::RDMA(socket)) => Ok(socket),
-        _ => Err(Error::new(
-            ErrorKind::InvalidArgument,
-            "RDMA payload transfer requires delivery on an established RDMA connection".into(),
-        )),
+fn control_sibling(socket: &RdmaSocket, accepted_id: u64) -> Result<Option<Arc<RdmaSocket>>> {
+    if accepted_id == socket.accepted_id || accepted_id == 0 {
+        return Err(ErrorKind::InvalidArgument.into());
     }
+    Ok(socket.session.member(accepted_id))
+}
+
+fn control_socket(ctx: &Context) -> Result<&Arc<RdmaSocket>> {
+    ctx.rdma_control_path().ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidArgument,
+            "RDMA control RPC requires an established RDMA connection and a physical QP binding"
+                .into(),
+        )
+    })
 }
 
 pub(crate) fn is_payload_method(method: &str) -> bool {
@@ -303,8 +405,63 @@ pub(crate) fn is_payload_method(method: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
+    use ruapc_memory::ReadSource;
+
     use super::*;
-    use crate::{SocketPoolConfig, rdma::RdmaSocketPoolConfig};
+    use crate::{
+        SocketPoolConfig, rdma::test_utils::RdmaConnection, remote_memory::serve_read_source,
+        task::MemoryRoutes,
+    };
+
+    #[tokio::test]
+    async fn key_refresh_preserves_the_readers_budget_after_wire_rounding() {
+        let connection = RdmaConnection::establish().await;
+        let state = &connection.context.state;
+        let socket = &connection.socket;
+        let mut buffer = state.buffer_pool.allocate(8).unwrap();
+        buffer.set_len(8);
+        let buffers = [buffer];
+        let source = ReadSource::new(&buffers);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        // Fill this port's burst so a new attachment cannot be admitted
+        // before either deadline. No bytes are actually transferred.
+        socket
+            .bandwidth_limiter
+            .reserve_send_delay(1 << 40, deadline)
+            .unwrap();
+        let ctx = socket.control_context(state.clone(), Some(deadline + Duration::from_millis(1)));
+        for (source_deadline, read_timeout_limited, expected) in [
+            (deadline, true, ErrorKind::RdmaReadTimeout),
+            (deadline, false, ErrorKind::Timeout),
+            (Instant::now(), true, ErrorKind::Timeout),
+        ] {
+            let (route, mut owner) = serve_read_source(&source);
+            owner.set_admitted_ports(Default::default(), 8);
+            let (request_id, _pending) = state.waiter.alloc_until(
+                source_deadline,
+                MemoryRoutes {
+                    read_source: Some(route),
+                    ..Default::default()
+                },
+            );
+            state
+                .waiter
+                .bind_connection(request_id, socket.session.conn_id);
+            let request = ReadRegionsRequest {
+                request_id,
+                read_timeout_limited,
+            };
+            let err = owner
+                .drive(().read_regions(&ctx, &request))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, expected);
+        }
+        drop(ctx);
+        connection.shutdown().await;
+    }
 
     #[test]
     fn ethernet_advertisement_requires_a_gid() {
@@ -381,6 +538,7 @@ mod tests {
         // With a TCP pool, preparation propagates the socket-pool error.
         let ctx = Context::create(&SocketPoolConfig::default()).unwrap();
         let endpoint = rdma::RdmaQpEndpoint {
+            registration_domain: 1,
             qp_num: 0,
             port_num: 1,
             gid_index: 0,
@@ -392,6 +550,7 @@ mod tests {
             rd_atomic_cap: 1,
         };
         let request = rdma::PrepareConnectionRequest {
+            session: rdma::endpoint::SessionRequest::Open,
             attempt_id: 1,
             endpoint,
             source_device: "test".into(),

@@ -868,12 +868,10 @@ mod timeout_tests {
     }
 
     fn connection_id(ctx: &Context) -> u64 {
-        let ContextEndpoint::Connected(socket) = &ctx.endpoint else {
-            panic!("test requires a connected handler context");
-        };
-        socket
-            .conn_id()
-            .expect("test requires a bidirectional stream")
+        if let Some(path) = ctx.rdma_ingress() {
+            return path.conn_id;
+        }
+        ctx.conn_id().expect("test requires a bidirectional stream")
     }
 
     fn buffer(state: &State) -> Buffer {

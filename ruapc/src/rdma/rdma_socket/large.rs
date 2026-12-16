@@ -33,7 +33,7 @@ struct Source {
     /// Every chunk the offer's regions point into.
     _buffers: Vec<Buffer>,
     _permit: OwnedSemaphorePermit,
-    request_id: Option<u64>,
+    request_id: Option<(u64, u64)>,
     deadline: Option<Instant>,
     cleanup_at: Instant,
 }
@@ -126,16 +126,16 @@ impl LargeTransfers {
         // Sources stay immutable and owned until the QP is destroyed.
     }
 
-    fn finish(&self, id: u64, state: &State, conn_id: u64, healthy: bool) -> bool {
+    fn finish(&self, id: u64, state: &State, healthy: bool) -> bool {
         let mut sources = self.sources.lock().unwrap();
         if let Some(source) = sources.active.remove(&id) {
             let valid = healthy
                 && source
                     .deadline
                     .is_none_or(|deadline| Instant::now() < deadline)
-                && source
-                    .request_id
-                    .is_none_or(|msgid| state.waiter.pending_on_connection(msgid, conn_id));
+                && source.request_id.is_none_or(|(msgid, binding)| {
+                    state.waiter.pending_on_connection(msgid, binding)
+                });
             // This path is called only by a finish RPC received on the
             // source's QP, after the peer has settled every READ. Even a
             // rejected/expired transfer can now release its source.
@@ -166,10 +166,12 @@ impl RdmaSocket {
         encoded: Encoded,
         request: &SendRequest<'_>,
         state: &Arc<State>,
+        business_deadline: Option<Instant>,
+        reservations: &mut crate::rdma::SendReservations,
     ) -> Result<()> {
         let payload_len = encoded.len() - encoded.payload_offset;
-        let business_deadline = request.deadline();
-        self.reserve_send_bandwidth(payload_len as u64, business_deadline)
+        let binding = encoded.binding;
+        self.reserve_send_bandwidth(payload_len as u64, business_deadline, binding, reservations)
             .await?;
         let permit = self.large.offers.clone().try_acquire_owned().map_err(|_| {
             if self.state.is_ok() {
@@ -185,7 +187,7 @@ impl RdmaSocket {
         let queue_deadline =
             business_deadline.map_or(cleanup_deadline, |deadline| deadline.min(cleanup_deadline));
         let slot = reserve_send(&self.pending_sender, Some(queue_deadline), || {
-            self.read_credits.closed()
+            self.send_closed(binding)
         })
         .await?;
         if !self.state.is_ok() {
@@ -226,7 +228,7 @@ impl RdmaSocket {
                 regions,
                 meta: meta.clone(),
             };
-            let offer_meta = MsgMeta {
+            let mut offer_meta = MsgMeta {
                 method: "RdmaService/offer".into(),
                 flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
                 msgid,
@@ -234,7 +236,8 @@ impl RdmaSocket {
                 ..Default::default()
             };
             // Offers must fit inline. Never recursively rendezvous a descriptor.
-            let descriptor = self.serialize_msg(&offer_meta, &offer)?;
+            let descriptor =
+                self.serialize_msg(ruapc_wire::RdmaBinding::Path, &mut offer_meta, &offer)?;
             if descriptor.len() > self.max_msg_size {
                 return Err(Error::new(
                     ErrorKind::SerializeFailed,
@@ -242,6 +245,7 @@ impl RdmaSocket {
                 ));
             }
             request.check()?;
+            let _submission = self.begin_submission(binding)?;
             if !self.state.is_ok() {
                 return Err(ErrorKind::ConnectionClosed.into());
             }
@@ -255,7 +259,7 @@ impl RdmaSocket {
                     _permit: encoded
                         .permit
                         .expect("large serialization reserves its source bytes"),
-                    request_id: meta.is_req().then_some(meta.msgid),
+                    request_id: meta.is_req().then_some((meta.msgid, self.rpc_id(binding))),
                     deadline: business_deadline,
                     cleanup_at: Instant::now() + TRANSFER_TIMEOUT,
                 },
@@ -357,9 +361,7 @@ impl RdmaSocket {
 
     pub(crate) fn finish_large(&self, id: u64, state: &State) -> Result<bool> {
         self.check_large_connection()?;
-        Ok(self
-            .large
-            .finish(id, state, self.conn_id, self.state.is_ok()))
+        Ok(self.large.finish(id, state, self.state.is_ok()))
     }
 
     fn check_large_connection(&self) -> Result<()> {
@@ -376,6 +378,7 @@ impl RdmaSocket {
         if offer.meta.is_req() == offer.meta.is_rsp() {
             return Err(protocol_error("invalid large-payload message flags"));
         }
+        self.validate_received_binding(&offer.meta)?;
         let meta_len = rmp_serde::to_vec_named(&offer.meta)?.len() as u64;
         if offer.payload_len == 0
             || offer
@@ -414,9 +417,10 @@ impl RdmaSocket {
             .then(|| began + Duration::from_millis(u64::from(offer.meta.timeout_ms)));
         let unwanted = deadline.is_some_and(|deadline| deadline <= Instant::now())
             || (offer.meta.is_rsp()
-                && !state
-                    .waiter
-                    .pending_on_connection(offer.meta.msgid, self.conn_id));
+                && !state.waiter.pending_on_connection(
+                    offer.meta.msgid,
+                    self.rpc_id(offer.meta.rdma_binding()),
+                ));
         if unwanted {
             self.confirm_payload(offer.transfer_id, state).await?;
             return Ok(());
@@ -490,11 +494,16 @@ impl RdmaSocket {
             ..Default::default()
         };
         let request = SendRequest::bind(&mut meta, &state.waiter, self.conn_id)?;
-        let encoded = self.serialize_msg(&meta, &FinishPayloadRequest { transfer_id: id })?;
+        let encoded = self.serialize_msg(
+            ruapc_wire::RdmaBinding::Path,
+            &mut meta,
+            &FinishPayloadRequest { transfer_id: id },
+        )?;
         if encoded.len() > self.max_msg_size {
             return Err(protocol_error("payload finish RPC exceeds receive buffer"));
         }
-        self.send_buffer(&mut meta, encoded, &request).await?;
+        self.send_buffer(&mut meta, encoded, &request, request.deadline())
+            .await?;
         receiver.recv().await
     }
 
@@ -633,7 +642,7 @@ mod tests {
                     Source {
                         _buffers: vec![buffer],
                         _permit: permit,
-                        request_id,
+                        request_id: request_id.map(|id| (id, CONNECTION_ID)),
                         deadline,
                         cleanup_at: Instant::now() + TRANSFER_TIMEOUT,
                     },
@@ -656,7 +665,7 @@ mod tests {
             Some(Instant::now() + Duration::from_secs(30)),
         );
         assert_eq!(large.send_bytes.available_permits(), 0);
-        assert!(large.finish(SOURCE_ID, &ctx.state, CONNECTION_ID, true));
+        assert!(large.finish(SOURCE_ID, &ctx.state, true));
         assert_eq!(large.send_bytes.available_permits(), BYTE_LIMIT);
         assert!(large.sources.lock().unwrap().active.is_empty());
 
@@ -664,7 +673,7 @@ mod tests {
         // later business waiter lifetime. A retransmitted finish cannot release
         // memory or return its budget twice.
         drop(receiver);
-        assert!(large.finish(SOURCE_ID, &ctx.state, CONNECTION_ID, true));
+        assert!(large.finish(SOURCE_ID, &ctx.state, true));
         assert_eq!(large.send_bytes.available_permits(), BYTE_LIMIT);
         assert_eq!(large.sources.lock().unwrap().finished.len(), 1);
     }
@@ -684,9 +693,9 @@ mod tests {
             &large.sources.lock().unwrap().active[&SOURCE_ID]._buffers[0][..],
             b"source"
         );
-        assert!(!large.finish(SOURCE_ID, &ctx.state, CONNECTION_ID, true));
+        assert!(!large.finish(SOURCE_ID, &ctx.state, true));
         assert_eq!(large.send_bytes.available_permits(), BYTE_LIMIT);
-        assert!(!large.finish(SOURCE_ID, &ctx.state, CONNECTION_ID, true));
+        assert!(!large.finish(SOURCE_ID, &ctx.state, true));
         assert_eq!(large.send_bytes.available_permits(), BYTE_LIMIT);
     }
 
@@ -713,7 +722,7 @@ mod tests {
             // for the source buffer, even before the periodic waiter sweep runs.
             assert_eq!(large.send_bytes.available_permits(), 0);
             assert_eq!(large.sources.lock().unwrap().active.len(), 1);
-            assert!(!large.finish(SOURCE_ID, &ctx.state, CONNECTION_ID, true));
+            assert!(!large.finish(SOURCE_ID, &ctx.state, true));
             assert_eq!(large.send_bytes.available_permits(), BYTE_LIMIT);
             drop(receiver);
         }
@@ -725,11 +734,11 @@ mod tests {
         for (connection_id, healthy) in [(CONNECTION_ID + 1, true), (CONNECTION_ID, false)] {
             let large = LargeTransfers::new(BYTE_LIMIT);
             let (msgid, receiver) = ctx.state.waiter.alloc(Duration::from_secs(30));
-            ctx.state.waiter.bind_connection(msgid, CONNECTION_ID);
+            ctx.state.waiter.bind_connection(msgid, connection_id);
             install_source(&large, &ctx.state, SOURCE_ID, Some(msgid), None);
-            assert!(!large.finish(SOURCE_ID, &ctx.state, connection_id, healthy));
+            assert!(!large.finish(SOURCE_ID, &ctx.state, healthy));
             assert_eq!(large.send_bytes.available_permits(), BYTE_LIMIT);
-            assert!(ctx.state.waiter.pending_on_connection(msgid, CONNECTION_ID));
+            assert!(ctx.state.waiter.pending_on_connection(msgid, connection_id));
             drop(receiver);
         }
     }
@@ -740,9 +749,9 @@ mod tests {
         let ctx = context();
         let large = LargeTransfers::new(BYTE_LIMIT);
         install_source(&large, &ctx.state, SOURCE_ID, None, None);
-        assert!(!large.finish(SOURCE_ID + 1, &ctx.state, CONNECTION_ID, true));
+        assert!(!large.finish(SOURCE_ID + 1, &ctx.state, true));
         assert_eq!(large.send_bytes.available_permits(), 0);
-        assert!(large.finish(SOURCE_ID, &ctx.state, CONNECTION_ID, true));
+        assert!(large.finish(SOURCE_ID, &ctx.state, true));
         assert_eq!(large.send_bytes.available_permits(), BYTE_LIMIT);
     }
 
@@ -777,12 +786,12 @@ mod tests {
         let large = LargeTransfers::new(BYTE_LIMIT);
         for id in 1..=FINISHED_CACHE as u64 + 1 {
             install_source(&large, &ctx.state, id, None, None);
-            assert!(large.finish(id, &ctx.state, CONNECTION_ID, true));
+            assert!(large.finish(id, &ctx.state, true));
         }
         assert_eq!(large.sources.lock().unwrap().finished.len(), FINISHED_CACHE);
         install_source(&large, &ctx.state, 999, None, None);
-        assert!(!large.finish(1, &ctx.state, CONNECTION_ID, true));
-        assert!(large.finish(2, &ctx.state, CONNECTION_ID, true));
+        assert!(!large.finish(1, &ctx.state, true));
+        assert!(large.finish(2, &ctx.state, true));
         assert_eq!(large.send_bytes.available_permits(), 0);
         assert_eq!(large.sources.lock().unwrap().active.len(), 1);
     }
@@ -878,7 +887,6 @@ mod lifecycle_tests {
     use crate::{
         Client, Context, Endpoint, MsgFlags, Payload, RawCall, Receiver, Router, Server,
         SocketPoolConfig, Transport,
-        core::ContextEndpoint,
         rdma::{
             DevicePollers, PollerConfig, RdmaBandwidthLimiter, RdmaConnectionConfig, RdmaNicInfo,
             RdmaPathInfo, RdmaQueuePairConfig, RdmaSocketConfig, SendPermit,
@@ -926,7 +934,7 @@ mod lifecycle_tests {
         router.wrap_method("RdmaService/offer", move |_original| {
             Box::new(move |mut ctx, payload| {
                 let offer = payload.deserialize(&ctx.msg_meta)?;
-                let ContextEndpoint::Connected(Socket::RDMA(socket)) = &ctx.endpoint else {
+                let Some(socket) = ctx.rdma_control_path() else {
                     unreachable!();
                 };
                 // Preserve the real handler's ordering, but hold its unit ACK
@@ -1056,12 +1064,16 @@ mod lifecycle_tests {
                 ip: None,
             };
             let (pending_sender, pending) = tokio::sync::mpsc::channel(4);
-            let socket = Arc::new(RdmaSocket::new(
+            let socket = RdmaSocket::new(
                 reservation.bind(qp),
                 pool,
                 pending_sender,
                 poller.waker(),
                 RdmaSocketConfig {
+                    remote_domain: 1,
+                    accepted_id: None,
+                    failure: None,
+                    session: crate::rdma::RdmaSession::isolated(),
                     max_msg_size: INLINE_BYTES,
                     max_large_msg_size: LARGE_BYTES,
                     max_inflight_large_bytes: BYTE_BUDGET,
@@ -1082,7 +1094,9 @@ mod lifecycle_tests {
                     )),
                     sq_read_cap: 2,
                 },
-            ));
+            );
+            socket.session.attach(&socket).unwrap();
+            socket.mark_active();
             let (state, stop) = State::create(
                 Router::default(),
                 &SocketPoolConfig {
@@ -1111,7 +1125,7 @@ mod lifecycle_tests {
                 ..Default::default()
             };
             let payload = "x".repeat(64 * 1024);
-            self.socket
+            Socket::RDMA(self.socket.clone())
                 .send(&mut meta, &payload, &self.state)
                 .await
                 .unwrap();
@@ -1133,7 +1147,7 @@ mod lifecycle_tests {
             assert!(
                 self.state
                     .waiter
-                    .pending_on_connection(msgid, self.socket.conn_id)
+                    .pending_on_connection(msgid, self.socket.session.conn_id)
             );
             let capacity = self.socket.large.sources.lock().unwrap().active[&offer.transfer_id]
                 ._buffers
@@ -1266,6 +1280,7 @@ mod lifecycle_tests {
                 timeout_ms: 30_000,
                 ..Default::default()
             };
+            meta.set_rdma_binding(ruapc_wire::RdmaBinding::Path);
             let error = socket.send(&mut meta, &request, &state).await.unwrap_err();
             assert_eq!(error.kind, ErrorKind::InvalidArgument);
             let error = client
@@ -1458,13 +1473,23 @@ mod lifecycle_tests {
         let payload = "x".repeat(64 * 1024);
         // Registration and serialization are setup, outside the business budget.
         // Parallel hardware tests can make a first pool registration expensive.
-        let encoded = fixture.socket.serialize_msg(&meta, &payload).unwrap();
+        let encoded = fixture
+            .socket
+            .serialize_msg(ruapc_wire::RdmaBinding::Path, &mut meta, &payload)
+            .unwrap();
         let (msgid, response) = state.waiter.alloc(Duration::from_millis(100));
         meta.msgid = msgid;
         let request = SendRequest::bind(&mut meta, &state.waiter, fixture.socket.conn_id).unwrap();
         fixture
             .socket
-            .send_large(&mut meta, encoded, &request, &state)
+            .send_large(
+                &mut meta,
+                encoded,
+                &request,
+                &state,
+                request.deadline(),
+                &mut crate::rdma::SendReservations::default(),
+            )
             .await
             .expect("an accepted request cannot report a retryable send failure");
         let (offer_meta, offer) = decode_offer(fixture.pending.try_recv().unwrap());

@@ -5,18 +5,23 @@ mod large;
 mod read;
 
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex, RwLock, RwLockReadGuard,
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
 use ruapc_rdma::ibv_send_flags;
+use ruapc_wire::RdmaBinding;
 use serde::Serialize;
-use tokio::sync::mpsc::Sender;
+use tokio::sync::{Notify, mpsc::Sender, oneshot};
 
-use super::{RdmaBandwidthLimiter, RdmaPathInfo, RdmaState, SendPermit};
+use super::{
+    RdmaBandwidthLimiter, RdmaConnDirection, RdmaPathInfo, RdmaSession, RdmaState, SendPermit,
+    SendReservations, StripePhase,
+};
 use crate::{
-    Buffer, BufferPool, Error, State,
+    Buffer, BufferPool, Context, Error, State,
+    core::{ContextEndpoint, RdmaIngress},
     error::{ErrorKind, Result},
     msg::MsgMeta,
     rdma::{
@@ -28,6 +33,10 @@ use crate::{
 };
 
 pub(crate) struct RdmaSocketConfig {
+    pub(crate) remote_domain: u64,
+    pub(crate) accepted_id: Option<u64>,
+    pub(crate) failure: Option<oneshot::Sender<bool>>,
+    pub(crate) session: Arc<RdmaSession>,
     pub(crate) max_msg_size: usize,
     pub(crate) max_large_msg_size: usize,
     pub(crate) max_inflight_large_bytes: usize,
@@ -64,20 +73,33 @@ pub struct RdmaSocket {
     /// buffer size).
     pub(crate) max_msg_size: usize,
     max_large_msg_size: usize,
+    /// Peer registration domain negotiated during bootstrap, scoped to the session.
+    pub(crate) remote_domain: u64,
     /// The (local NIC, remote NIC) pair this connection runs on.
     pub(crate) path: RdmaPathInfo,
     /// Process-wide unique connection id (see [`crate::task::next_conn_id`]).
     pub(crate) conn_id: u64,
+    /// The acceptor's process-unique path ID, agreed by both sides.
+    pub(crate) accepted_id: u64,
+    /// Only the initiator owns this member's placement and migration policy.
+    pub(super) direction: RdmaConnDirection,
+    /// Wake the lifecycle task on failure, even on a non-Tokio poll thread.
+    failure: Mutex<Option<oneshot::Sender<bool>>>,
+    pub(crate) session: Arc<RdmaSession>,
+    pub(crate) ingress: Arc<RdmaIngress>,
     /// Initiator asks the poll thread to send one accounted immediate-only
     /// SEND after publication.
     activation_requested: AtomicBool,
-    /// Published by the initiator, or activated by the acceptor's first
-    /// data-plane receive.
-    probe_ready: AtomicBool,
-    /// Set once autonomous poller SENDs may reach the peer: when the initiator
-    /// publishes the connection, or when the acceptor observes its first
-    /// data-plane receive. Until then the poll thread posts no idle ACK or
-    /// keepalive, so no pre-publication packet can imply activation.
+    /// Publication or activation makes this member selectable. A coordinated
+    /// drain is permanent even when it races the acceptor's first receive.
+    phase: AtomicU8,
+    /// A drain acknowledges exclusion of new logical sends. Readers hold
+    /// this guard only across the synchronous transport acceptance point.
+    session_submission: RwLock<()>,
+    session_send_closed: Notify,
+    /// Gates autonomous ACKs and keepalives. Ordinary initiators release at
+    /// publication, staged initiators release for physical verification, and
+    /// acceptors release after a receive authorized by their lease.
     send_released: AtomicBool,
     /// Server-side accept lease notified by the first successful receive.
     accept_lease_id: AtomicU64,
@@ -86,7 +108,7 @@ pub struct RdmaSocket {
     /// before this point usually ran on an unreachable NIC pair.
     path_verified: AtomicBool,
     /// Shared bandwidth shaper for the local RDMA port.
-    bandwidth_limiter: Arc<RdmaBandwidthLimiter>,
+    pub(crate) bandwidth_limiter: Arc<RdmaBandwidthLimiter>,
     /// Software budget for READ admission and completion. `None` disables
     /// this budget, but not request deadlines. Completion expiry uses the
     /// poll thread's sweep; only contended admission creates a timer.
@@ -100,8 +122,9 @@ impl RdmaSocket {
         pending_sender: Sender<Buffer>,
         poller_waker: PollerWaker,
         config: RdmaSocketConfig,
-    ) -> Self {
-        Self {
+    ) -> Arc<Self> {
+        let conn_id = next_conn_id();
+        Arc::new_cyclic(|path| Self {
             queue_pair,
             large: large::LargeTransfers::new(config.max_inflight_large_bytes),
             read_credits: ReadCredits::new(config.read_permits, config.sq_read_cap),
@@ -113,29 +136,46 @@ impl RdmaSocket {
             maintenance_queued: AtomicBool::new(false),
             max_msg_size: config.max_msg_size,
             max_large_msg_size: config.max_large_msg_size,
+            ingress: Arc::new(RdmaIngress {
+                path: path.clone(),
+                session: config.session.clone(),
+                remote_domain: config.remote_domain,
+                remote_port: config.path.remote.port_num,
+            }),
             path: config.path,
-            conn_id: next_conn_id(),
+            remote_domain: config.remote_domain,
+            conn_id,
+            accepted_id: config.accepted_id.unwrap_or(conn_id),
+            direction: if config.accepted_id.is_some() {
+                RdmaConnDirection::Outbound
+            } else {
+                RdmaConnDirection::Inbound
+            },
+            failure: Mutex::new(config.failure),
+            session: config.session,
             activation_requested: AtomicBool::new(false),
-            probe_ready: AtomicBool::new(false),
+            phase: AtomicU8::new(StripePhase::Prepared as u8),
+            session_submission: RwLock::new(()),
+            session_send_closed: Notify::new(),
             send_released: AtomicBool::new(false),
             accept_lease_id: AtomicU64::new(0),
             path_verified: AtomicBool::new(false),
             bandwidth_limiter: config.bandwidth_limiter,
             read_timeout: config.read_timeout,
-        }
+        })
     }
 
     /// Start an outbound connection after publication has disarmed rollback.
     pub(crate) fn activate_published(&self) {
         self.release_sends();
         self.request_activation();
-        self.enable_probes();
+        self.mark_active();
     }
 
     /// Allows the poll thread to post autonomous SENDs (standalone ACKs and
-    /// keepalives) on this connection. Call only once the connection is
-    /// selectable, or for an accepted socket after its first data-plane
-    /// receive; before that, a peer could mistake the packet for activation.
+    /// keepalives) on this connection. Ordinary members release on publication
+    /// or first receive. Staged members release during physical verification
+    /// while their activation lease and session admission remain separate.
     pub(crate) fn release_sends(&self) {
         self.send_released.store(true, Ordering::Release);
     }
@@ -156,12 +196,119 @@ impl RdmaSocket {
             .wake_conn(self.queue_pair.qp_num(), &self.maintenance_queued);
     }
 
-    pub(crate) fn enable_probes(&self) {
-        self.probe_ready.store(true, Ordering::Release);
+    pub(crate) fn mark_active(&self) {
+        if self
+            .phase
+            .compare_exchange(
+                StripePhase::Prepared as u8,
+                StripePhase::Active as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.session.activated();
+        }
     }
 
-    pub(crate) fn is_probe_ready(&self) -> bool {
-        self.probe_ready.load(Ordering::Acquire)
+    /// Retire from new session sends and probes. Existing work can still
+    /// complete until the drain timer closes this physical connection.
+    pub(crate) fn mark_draining(&self) -> bool {
+        let old = self
+            .phase
+            .swap(StripePhase::Draining as u8, Ordering::AcqRel);
+        self.session_send_closed.notify_waiters();
+        // No new logical send can enter. Wait for senders that had already
+        // entered their synchronous commit before acknowledging this drain.
+        drop(self.session_submission.write().unwrap());
+        old != StripePhase::Draining as u8
+    }
+
+    fn begin_submission(&self, binding: RdmaBinding) -> Result<Option<RwLockReadGuard<'_, ()>>> {
+        if binding == RdmaBinding::Path {
+            return Ok(None);
+        }
+        if !self.is_active() {
+            return Err(ErrorKind::ConnectionClosed.into());
+        }
+        let guard = self.session_submission.read().unwrap();
+        if !self.is_active() || !self.state.is_ok() {
+            return Err(ErrorKind::ConnectionClosed.into());
+        }
+        Ok(Some(guard))
+    }
+
+    fn check_route(&self, binding: RdmaBinding) -> Result<()> {
+        if self.state.is_ok() && (binding == RdmaBinding::Path || self.is_active()) {
+            Ok(())
+        } else {
+            Err(ErrorKind::ConnectionClosed.into())
+        }
+    }
+
+    fn admission_error(
+        &self,
+        binding: RdmaBinding,
+        deadline: Option<Instant>,
+        error: Error,
+    ) -> Error {
+        if binding == RdmaBinding::Session
+            && matches!(
+                error.kind,
+                ErrorKind::Overloaded | ErrorKind::RdmaRateLimited | ErrorKind::Timeout
+            )
+            && deadline.is_none_or(|at| at > Instant::now())
+            && let Err(unavailable) = self.check_route(RdmaBinding::Session)
+        {
+            return unavailable;
+        }
+        error
+    }
+
+    async fn send_closed(&self, binding: RdmaBinding) {
+        if binding == RdmaBinding::Session {
+            let closed = self.session_send_closed.notified();
+            if self.is_active() && self.state.is_ok() {
+                closed.await;
+            }
+        } else {
+            self.read_credits.closed().await;
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == StripePhase::Active as u8
+    }
+
+    /// A probe issued before a peer's drain notice can finish afterwards.
+    /// Claim the active member before closing it on a probe timeout.
+    pub(super) fn fail_if_active(&self) {
+        if self
+            .phase
+            .compare_exchange(
+                StripePhase::Active as u8,
+                StripePhase::Draining as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.set_error();
+        }
+    }
+
+    pub(super) fn phase(&self) -> StripePhase {
+        match self.phase.load(Ordering::Acquire) {
+            n if n == StripePhase::Active as u8 => StripePhase::Active,
+            n if n == StripePhase::Draining as u8 => StripePhase::Draining,
+            _ => StripePhase::Prepared,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset_activation(&self) {
+        self.phase
+            .store(StripePhase::Prepared as u8, Ordering::Release);
     }
 
     /// Runs on every maintenance pass; the plain load keeps the common
@@ -192,30 +339,39 @@ impl RdmaSocket {
         self.path_verified.load(Ordering::Acquire)
     }
 
-    pub(crate) fn take_accept_lease(&self) -> Option<u64> {
-        if self.accept_lease_id.load(Ordering::Acquire) == 0 {
-            return None;
-        }
-        match self.accept_lease_id.swap(0, Ordering::AcqRel) {
-            0 => None,
-            connection_id => {
-                // The first data-plane receive proved the initiator published
-                // the connection; this side may now post its own ACKs.
-                self.release_sends();
-                Some(connection_id)
-            }
-        }
+    pub(crate) fn accept_lease_id(&self) -> Option<u64> {
+        let id = self.accept_lease_id.load(Ordering::Acquire);
+        (id != 0).then_some(id)
+    }
+
+    pub(crate) fn activate_accepted(&self) {
+        self.release_sends();
+        self.mark_active();
+        self.accept_lease_id.store(0, Ordering::Release);
     }
 
     pub fn set_error(&self) {
+        self.close_path(true);
+    }
+
+    pub(crate) fn retire_from_peer(&self) {
+        self.close_path(false);
+    }
+
+    fn close_path(&self, notify_peer: bool) {
         if !self.state.set_error() {
             return;
         }
+        self.session_send_closed.notify_waiters();
         self.read_credits.close();
         // Notify callers even if the provider never produces flush CQEs.
         // Failure notification preserves posted buffers and READ permits.
         self.fail_read_batches();
         self.large.close();
+        self.session.detach(self.conn_id);
+        if let Some(failed) = self.failure.lock().unwrap().take() {
+            let _ = failed.send(notify_peer && self.sends_released());
+        }
         // The poll thread moves the QP to ERR, serialized with receive
         // reposting. A receive posted after the provider's ERR flush can
         // otherwise remain outstanding indefinitely (notably on RXE).
@@ -228,15 +384,40 @@ impl RdmaSocket {
         &self,
         bytes: u64,
         request_deadline: Option<Instant>,
+        binding: RdmaBinding,
+        reservations: &mut SendReservations,
     ) -> Result<()> {
-        self.bandwidth_limiter
-            .reserve_send(bytes, request_deadline)
-            .await
+        if bytes == 0 {
+            return self
+                .bandwidth_limiter
+                .reserve_send(bytes, request_deadline)
+                .await;
+        }
+        // A probe stays on one QP after acceptance. Before acceptance its
+        // caller can retry on a sibling sharing the same port reservation.
+        self.check_route(binding)?;
+        let ready = reservations
+            .reserve(&self.bandwidth_limiter, bytes, request_deadline)
+            .map_err(|error| self.admission_error(binding, request_deadline, error))?;
+        if ready > Instant::now() {
+            tokio::select! {
+                biased;
+                () = self.send_closed(binding) => return Err(ErrorKind::ConnectionClosed.into()),
+                () = tokio::time::sleep_until(ready.into()) => {}
+            }
+        }
+        if request_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+            return Err(ErrorKind::Timeout.into());
+        }
+        Ok(())
     }
 }
 
 impl Drop for RdmaSocket {
     fn drop(&mut self) {
+        if self.state.is_ok() {
+            self.session.detach(self.conn_id);
+        }
         // No posting or completion can still execute through this socket.
         // Snapshot only: refunding here would release admission before the QP
         // is destroyed. Fields then drop in order: QP, large transfers, credits.
@@ -246,11 +427,125 @@ impl Drop for RdmaSocket {
 }
 
 impl RdmaSocket {
+    /// Lower is better. Prefer paths verified by traffic, demote a timed-out
+    /// probe even before its close threshold, then compare local backpressure.
+    /// This is advisory: ranking never reserves a queue entry or a credit.
+    pub(crate) fn route_rank(&self) -> (u8, usize, u64, u64) {
+        let health = if self.state.is_suspect() {
+            2
+        } else {
+            u8::from(!self.is_path_verified())
+        };
+        let queued = self.pending_sender.max_capacity() - self.pending_sender.capacity();
+        (
+            health,
+            queued,
+            self.bandwidth_limiter.send_debt_us(),
+            self.state.window_pressure(),
+        )
+    }
+
+    /// Physical control RPCs, including their responses and nested probes,
+    /// must stay on this QP even when it belongs to a multipath session.
+    pub(crate) fn control_context(
+        self: &Arc<Self>,
+        state: Arc<State>,
+        deadline: Option<Instant>,
+    ) -> Context {
+        Context {
+            endpoint: ContextEndpoint::RdmaControl(self.clone()),
+            msg_meta: Default::default(),
+            deadline,
+            state,
+            drop_guard: None,
+        }
+    }
+
+    /// Ordinary RPCs follow the session. The public probe wire method selects
+    /// a physical path at acquisition and verifies that same path end to end.
+    pub(crate) fn application_binding(method: &str) -> RdmaBinding {
+        if method == "RdmaService/probe" {
+            RdmaBinding::Path
+        } else {
+            RdmaBinding::Session
+        }
+    }
+
+    /// Only protocol operations bound to this QP can use its physical waiter
+    /// namespace. Source validation follows the request that advertised it.
+    pub(crate) fn validate_request_binding(method: &str, binding: RdmaBinding) -> Result<()> {
+        let allowed = match method {
+            "MemoryService/validate_read_source" => true,
+            "RdmaService/activate_path"
+            | "RdmaService/retire_path"
+            | "RdmaService/read_regions"
+            | "RdmaService/probe"
+            | "RdmaService/offer"
+            | "RdmaService/finish" => binding == RdmaBinding::Path,
+            _ => binding == RdmaBinding::Session,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!("invalid RDMA binding for {method}"),
+            ))
+        }
+    }
+
+    pub(crate) fn validate_received_binding(&self, meta: &MsgMeta) -> Result<()> {
+        let binding = meta.rdma_binding();
+        // Staged acceptors exchange only inline physical controls. An offer
+        // can contain a session message and be dispatched after activation.
+        if self.accept_lease_id().is_some()
+            && (binding == RdmaBinding::Session
+                || (meta.is_req() && meta.method == "RdmaService/offer"))
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "session RPC or large payload on an unactivated RDMA path".into(),
+            ));
+        }
+        if meta.is_req() {
+            Self::validate_request_binding(&meta.method, binding)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rpc_id(&self, binding: RdmaBinding) -> u64 {
+        match binding {
+            RdmaBinding::Session => self.session.conn_id,
+            RdmaBinding::Path => self.conn_id,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn send<P: Serialize>(
         self: &Arc<Self>,
         meta: &mut MsgMeta,
         payload: &P,
         state: &Arc<State>,
+    ) -> Result<()> {
+        self.send_on_path(
+            RdmaBinding::Path,
+            meta,
+            payload,
+            state,
+            None,
+            &mut SendReservations::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn send_on_path<P: Serialize>(
+        self: &Arc<Self>,
+        binding: RdmaBinding,
+        meta: &mut MsgMeta,
+        payload: &P,
+        state: &Arc<State>,
+        response_deadline: Option<Instant>,
+        reservations: &mut SendReservations,
     ) -> Result<()> {
         // Only the transport can promise that its READs have settled. Public
         // raw calls must not fabricate offer/finish requests on a live QP.
@@ -260,21 +555,27 @@ impl RdmaSocket {
                 "RDMA payload RPCs may only be sent by the transport".into(),
             ));
         }
-        let request = SendRequest::bind(meta, &state.waiter, self.conn_id);
-        if !self.state.is_ok() {
-            return Err(ErrorKind::ConnectionClosed.into());
-        }
+        let request = SendRequest::bind(meta, &state.waiter, self.rpc_id(binding));
+        self.check_route(binding)?;
         let request = request?;
-        let encoded = self.serialize_msg(meta, payload)?;
-        if !self.state.is_ok() {
-            return Err(ErrorKind::ConnectionClosed.into());
-        }
+        let encoded = self.serialize_msg(binding, meta, payload)?;
+        self.check_route(binding)?;
+        let deadline = request.deadline().or(response_deadline);
         if encoded.len() > self.max_msg_size {
             request.check()?;
             // Keep the rendezvous state out of every inline send's future.
-            return Box::pin(self.send_large(meta, encoded, &request, state)).await;
+            return Box::pin(self.send_large(
+                meta,
+                encoded,
+                &request,
+                state,
+                deadline,
+                reservations,
+            ))
+            .await
+            .map_err(|error| self.admission_error(binding, deadline, error));
         }
-        self.send_buffer(meta, encoded, &request).await
+        self.send_buffer(meta, encoded, &request, deadline).await
     }
 }
 
@@ -286,63 +587,66 @@ impl RdmaSocket {
         meta: &mut MsgMeta,
         mut encoded: encode::Encoded,
         request: &SendRequest<'_>,
+        deadline: Option<Instant>,
     ) -> Result<()> {
         // Do not consume a send-window credit for an already expired request.
         request.check()?;
-        match self.state.try_acquire() {
-            SendPermit::Granted { window_tail } => {
-                // Invariant: a fully consumed send window must contain at
-                // least one signaled WR, otherwise its slots stay stranded
-                // (unsignaled completions are only swept by later signaled
-                // ones) and the connection stalls until the 5s keepalive.
-                // Direct sends within the window make the window-tail send
-                // signaled; pending flushes (the other way credits get
-                // consumed) are always signaled by the poll thread.
-                let posted = if window_tail {
-                    self.queue_pair
-                        .send_signaled(encoded.buffer, ibv_send_flags::IBV_SEND_SIGNALED)
-                } else {
-                    self.queue_pair
-                        .send(encoded.buffer, ibv_send_flags::IBV_SEND_SIGNALED)
-                };
-                // The window credit cannot be refunded: a rejected WR never
-                // completes or gets acknowledged, so the window would shrink
-                // permanently. Fail the connection like the poller's posts do;
-                // the request was not accepted and remains retryable.
-                posted.map_err(|e| {
-                    self.set_error();
-                    Error::new(ErrorKind::RdmaSendFailed, e.to_string())
-                })?;
-                Ok(())
+        let binding = encoded.binding;
+        {
+            let _submission = self.begin_submission(binding)?;
+            match self.state.try_acquire() {
+                SendPermit::Granted { window_tail } => {
+                    // Invariant: a fully consumed send window must contain at
+                    // least one signaled WR, otherwise its slots stay stranded
+                    // (unsignaled completions are only swept by later signaled
+                    // ones) and the connection stalls until the 5s keepalive.
+                    // Direct sends within the window make the window-tail send
+                    // signaled; pending flushes (the other way credits get
+                    // consumed) are always signaled by the poll thread.
+                    let posted = if window_tail {
+                        self.queue_pair
+                            .send_signaled(encoded.buffer, ibv_send_flags::IBV_SEND_SIGNALED)
+                    } else {
+                        self.queue_pair
+                            .send(encoded.buffer, ibv_send_flags::IBV_SEND_SIGNALED)
+                    };
+                    // The window credit cannot be refunded: a rejected WR never
+                    // completes or gets acknowledged, so the window would shrink
+                    // permanently. Fail the connection like the poller's posts do;
+                    // the request was not accepted and remains retryable.
+                    posted.map_err(|e| {
+                        self.set_error();
+                        Error::new(ErrorKind::RdmaSendFailed, e.to_string())
+                    })?;
+                    return Ok(());
+                }
+                SendPermit::Error => return Err(ErrorKind::ConnectionClosed.into()),
+                SendPermit::Full => {}
             }
-            SendPermit::Full => {
-                // Window exhausted: hand the framed message to the poll
-                // thread, which flushes (and opportunistically aggregates)
-                // pending sends as credits free up.
-                let slot = reserve_send(&self.pending_sender, request.deadline(), || {
-                    self.read_credits.closed()
-                })
-                .await?;
-                if !self.state.is_ok() {
-                    return Err(ErrorKind::ConnectionClosed.into());
-                }
-                let old_timeout = meta.timeout_ms;
-                request.refresh(meta)?;
-                if meta.timeout_ms != old_timeout {
-                    encoded.refresh_timeout(meta)?;
-                }
-                request.check()?;
-                if !self.state.is_ok() {
-                    return Err(ErrorKind::ConnectionClosed.into());
-                }
-                slot.send(encoded.buffer);
-                // The poll thread may be sleeping; enqueueing a pending send
-                // produces no completion event, so wake it explicitly.
-                self.wake_poller();
-                Ok(())
-            }
-            SendPermit::Error => Err(ErrorKind::ConnectionClosed.into()),
         }
+        // Window exhausted: hand the framed message to the poll
+        // thread, which flushes (and opportunistically aggregates)
+        // pending sends as credits free up.
+        let slot =
+            reserve_send(&self.pending_sender, deadline, || self.send_closed(binding)).await?;
+        if !self.state.is_ok() {
+            return Err(ErrorKind::ConnectionClosed.into());
+        }
+        let old_timeout = meta.timeout_ms;
+        request.refresh(meta)?;
+        if meta.timeout_ms != old_timeout {
+            encoded.refresh_timeout(meta)?;
+        }
+        request.check()?;
+        let _submission = self.begin_submission(binding)?;
+        if !self.state.is_ok() {
+            return Err(ErrorKind::ConnectionClosed.into());
+        }
+        slot.send(encoded.buffer);
+        // The poll thread may be sleeping; enqueueing a pending send
+        // produces no completion event, so wake it explicitly.
+        self.wake_poller();
+        Ok(())
     }
 }
 
