@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Changed
+- **Breaking** RDMA bootstrap protocol v5 introduces typed session and
+  physical-path RPC bindings. A per-endpoint controller owns connection
+  attempts and repairs independently of waiting callers. Migration verifies
+  the replacement QP before switching and bounds both ends' drain time.
+  Applications can query path phase, session ID and suspect status in
+  [path reports](docs/rdma-connection.md#path-policy-and-maintenance).
+- Attachment reads reuse descriptors on the same remote registration domain
+  and admitted port. Path selection, fresh keys, bandwidth admission and DMA
+  completion share the [READ budget](docs/rdma-capacity.md#read-admission-and-failure).
+
 ## [0.2.0-alpha.9] - 2026-12-10
 
 ### Security

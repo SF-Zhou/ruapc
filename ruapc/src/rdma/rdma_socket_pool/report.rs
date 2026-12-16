@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{RdmaSocket, RdmaSocketPool};
-use crate::rdma::{RdmaConnDirection, RdmaDeviceLoad, RdmaPathEntry, RdmaPathReport, StripePhase};
+use crate::rdma::{RdmaDeviceLoad, RdmaPathEntry, RdmaPathReport, StripePhase};
 
 impl RdmaSocketPool {
     /// Snapshot of every live connection with its NIC pair and phase, plus
@@ -44,11 +44,13 @@ impl RdmaSocketPool {
             ] {
                 for stripe in entries {
                     paths.push(RdmaPathEntry {
+                        session_id: stripe.socket.session.conn_id,
                         peer: Some(peer.endpoint.clone()),
-                        direction: RdmaConnDirection::Outbound,
+                        direction: stripe.socket.direction,
                         path: stripe.socket.path.clone(),
                         qp_num: stripe.socket.queue_pair.qp_num(),
                         healthy: stripe.socket.state.is_ok(),
+                        suspect: stripe.socket.state.is_suspect(),
                         phase,
                     });
                 }
@@ -64,12 +66,14 @@ impl RdmaSocketPool {
             .collect();
         for socket in inbound {
             paths.push(RdmaPathEntry {
+                session_id: socket.session.conn_id,
                 peer: None,
-                direction: RdmaConnDirection::Inbound,
+                direction: socket.direction,
                 path: socket.path.clone(),
                 qp_num: socket.queue_pair.qp_num(),
                 healthy: socket.state.is_ok(),
-                phase: StripePhase::Active,
+                suspect: socket.state.is_suspect(),
+                phase: socket.phase(),
             });
         }
         RdmaPathReport {

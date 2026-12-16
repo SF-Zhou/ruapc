@@ -11,11 +11,15 @@ use std::{
 use super::super::RdmaSocket;
 use super::super::path::RdmaNicInfo;
 use super::placement;
+use super::reconcile::RetryBackoff;
 use super::{PeerState, RdmaSocketPool, Stripe, pseudo_random};
-use crate::State;
+use crate::{
+    State,
+    rdma::{RdmaService, rdma_service::DrainPathRequest},
+};
 
 impl RdmaSocketPool {
-    const DESIRED_PEER_IDLE_TTL: Duration = Duration::from_secs(60);
+    pub(super) const DESIRED_PEER_IDLE_TTL: Duration = Duration::from_secs(60);
 
     /// Starts the background maintenance task on first use (when an
     /// `Arc<State>` is available). The task holds only a `Weak<State>`;
@@ -50,7 +54,7 @@ impl RdmaSocketPool {
     /// dead stripes, and replenish peers below `connections_per_peer`.
     pub(crate) async fn run_maintenance(&self, state: &Arc<State>) {
         self.fail_paths_on_dead_ports();
-        self.prune_dead();
+        self.prune_inbound();
         let now = Instant::now();
         let snapshot: Vec<Arc<PeerState>> =
             self.peers.iter().map(|peer| peer.value().clone()).collect();
@@ -80,7 +84,7 @@ impl RdmaSocketPool {
             .await;
         let target =
             peers[self.rebalance_cursor.fetch_add(1, Ordering::Relaxed) % peers.len()].clone();
-        self.rebalance_peer(&target, state).await;
+        self.request_rebalance(&target, state).await;
     }
 
     /// Whether the local NIC of `nic` can no longer carry traffic
@@ -127,25 +131,25 @@ impl RdmaSocketPool {
         }
     }
 
-    /// Prunes dead stripes while preserving recovery intent, and removes
-    /// released inbound connections.
-    fn prune_dead(&self) {
-        for peer in self.peers.iter() {
-            peer.value().prune_dead(self.config.probe.interval_ms != 0);
-        }
+    /// Evict released inbound entries. Each outbound controller owns pruning
+    /// the failed members of its group and recording the repair target.
+    fn prune_inbound(&self) {
         self.inbound
             .lock()
             .unwrap()
             .retain(|conn| conn.strong_count() > 0);
     }
 
-    async fn rebalance_peer(&self, peer: &Arc<PeerState>, state: &Arc<State>) {
+    pub(super) async fn rebalance_peer(&self, peer: &Arc<PeerState>, state: &Arc<State>) {
         // Coverage replacement must not change per-NIC counts between this
         // snapshot and publication, or rebalancing could remove sole coverage.
         let Ok(_connect) = peer.connect.try_lock() else {
             return;
         };
-        let Ok(plan) = self.prepare_connect_plan(peer, state, None).await else {
+        if peer.background_retry_at().is_some() || !peer.lock_stripes().draining.is_empty() {
+            return;
+        }
+        let Ok(plan) = self.prepare_connect_plan(peer, state).await else {
             return;
         };
         let advertised_remotes: HashSet<&str> = plan
@@ -174,7 +178,9 @@ impl RdmaSocketPool {
                 remote: &candidate.path.remote.device,
                 same_connectivity_domain: candidate.path.same_connectivity_domain,
                 class: candidate.class,
-                blacklisted: self.is_blacklisted(peer, candidate),
+                blacklisted: self.is_blacklisted(peer, candidate)
+                    || !self.reconnect_ready(peer, &candidate.path.remote.device),
+                new_nics: 0,
                 local_load: 0,
                 remote_load: 0,
             })
@@ -256,30 +262,73 @@ impl RdmaSocketPool {
         let victim = &stripes[victim_index];
         let best = &plan.candidates[best_index];
 
-        match self
-            .connect_stripe(peer, state, &plan.bootstrap_ctx, best)
-            .await
-        {
-            Ok(established) => {
-                self.admit_replacing(peer, &victim.socket, established);
+        let result = async {
+            let established = self.connect_stripe(peer, state, best, true).await?;
+            self.admit_replacing(peer, state, &victim.socket, established)
+                .await
+        }
+        .await;
+        let remote = &best.path.remote.device;
+        match result {
+            Ok(true) => self.clear_reconnect_failure(peer, remote),
+            Ok(false) => {}
+            Err(failure) => {
+                if !failure.is_local() {
+                    self.record_reconnect_failure(peer, remote);
+                }
+                tracing::debug!(peer = %peer.endpoint, remote, ?failure, "RDMA rebalance failed");
             }
-            Err(err) => tracing::debug!(peer = %peer.endpoint, %err, "RDMA rebalance failed"),
         }
     }
 
-    pub(super) fn drain_then_close(&self, peer: &Arc<PeerState>, socket: Arc<RdmaSocket>) {
-        let drain = Duration::from_millis(self.config.maintenance.drain_timeout_ms);
+    pub(super) fn drain_then_close(
+        &self,
+        peer: &Arc<PeerState>,
+        state: &Arc<State>,
+        socket: Arc<RdmaSocket>,
+    ) {
+        let deadline =
+            Instant::now() + Duration::from_millis(self.config.maintenance.drain_timeout_ms);
         let guard = self.task_supervisor.start_async_task();
         let peer = peer.clone();
+        let state = Arc::downgrade(state);
+        let client = self.bootstrap_client.clone();
         tokio::spawn(async move {
+            let notify_and_drain = async {
+                let mut backoff = None;
+                loop {
+                    let Some(state) = state.upgrade() else { return };
+                    let mut ctx = peer.bootstrap_context(&state);
+                    ctx.deadline = Some(deadline);
+                    let grace_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .try_into()
+                        .unwrap_or(u64::MAX);
+                    let notice = DrainPathRequest::for_path(&socket, grace_ms);
+                    match client.drain_path(&ctx, &notice).await {
+                        Ok(()) => {
+                            tokio::time::sleep_until(deadline.into()).await;
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::debug!(conn_id = socket.conn_id, %err, "retrying RDMA bootstrap drain")
+                        }
+                    }
+                    let next = RetryBackoff::next(backoff);
+                    backoff = Some(next);
+                    tokio::time::sleep_until(next.retry_at.into()).await;
+                }
+            };
+            // The grace period includes delivery and all retries. A missing
+            // ACK cannot keep a QP or its receive ring alive indefinitely.
             tokio::select! {
                 () = guard.stopped() => {}
-                () = tokio::time::sleep(drain) => {}
+                () = socket.read_credits.closed() => {}
+                _ = tokio::time::timeout_at(deadline.into(), notify_and_drain) => {}
             }
             socket.set_error();
-            peer.lock_stripes()
-                .draining
-                .retain(|stripe| !Arc::ptr_eq(&stripe.socket, &socket));
+            peer.retry_wakeup.notify_one();
         });
     }
 }

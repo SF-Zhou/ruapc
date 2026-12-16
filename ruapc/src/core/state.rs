@@ -147,11 +147,16 @@ impl State {
     /// Dispatches requests with an incoming deadline, or delivers responses to
     /// their waiter. Messages with neither flag are logged and ignored.
     pub(crate) fn handle_recv(self: &Arc<Self>, socket: &Socket, msg: Message) -> Result<()> {
+        #[cfg(feature = "rdma")]
+        if let Socket::RDMA(path) = socket {
+            path.validate_received_binding(&msg.meta)?;
+        }
         if msg.meta.is_req() {
-            let ctx = Context::server_ctx(self, socket.clone(), msg.meta);
+            let ctx = Context::server_ctx(self, socket, msg.meta);
             self.router.dispatch(ctx, msg.payload);
         } else if msg.meta.is_rsp() {
-            self.waiter.post(msg.meta.msgid, socket.conn_id(), msg);
+            self.waiter
+                .post(msg.meta.msgid, socket.received_rpc_id(&msg.meta), msg);
         } else {
             tracing::warn!("invalid msg type {:?}", msg.meta);
         }

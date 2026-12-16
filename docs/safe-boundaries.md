@@ -113,10 +113,10 @@ The receiving connection validates the advertised length, region bounds and
 allocation budget before posting an owned READ plan. It calls `finish` only
 after every READ has completed successfully, or after deciding to post none
 for an unwanted request or response. The source accepts `finish` on the same
-established RDMA connection.
-It releases the corresponding
-source and replies whether the message remains valid. Request validity checks
-the pending waiter on that exact connection and its deadline. The receiver
+physical QP that carried the offer. It releases the corresponding source and
+replies whether the message remains valid. Request validity checks the
+original waiter's binding and deadline. An application request can be bound
+to the session even though its offer and finish use a specific QP. The receiver
 dispatches only after a positive reply and another request-deadline check.
 
 The public RDMA send API rejects application-generated requests for these two
@@ -184,17 +184,26 @@ frame. Bytes placed before failure follow the usual error-buffer rules.
 ### Routes belong to the request's connection
 
 The waiter entry holds a request's source route and write target from the
-moment its ID exists. `read_inline`, `read_into_target`,
-`validate_read_source` and stream data frames name the original request by
-that ID, and reach its memory only when they arrive on the connection the
-request was sent on. Request
-IDs are sequential and easy to guess, and a process usually has several peers;
-an ID alone therefore selects nothing. A reverse RPC from another connection,
-or from a unary HTTP exchange that has none, gets the same `Timeout` error as
-one for a request that is gone; a data frame from elsewhere is consumed
-without writing anything, and its acknowledgement, if requested, carries that
-error. This binds a route to its connection; it does not authenticate the
-peer on that connection.
+moment its ID exists. Every access requires both the request ID and the
+connection binding. Streams use the exact TCP, WebSocket or HTTP/2 stream.
+An RDMA application request uses its [logical session](rdma-connection.md#logical-sessions).
+Responses and reverse RPCs may use another member of that session. A new
+session to the same endpoint has a different binding. Probes, their source
+validation and transport payload controls use the exact physical QP.
+
+Before an attachment READ on a different remote registration domain or port, the reader calls
+`RdmaService/read_regions` on that QP. The receiver checks the request ID
+against the receiving QP's session and asks the original borrowing future
+for admission on the selected port and addresses and keys on its registered device. The reader requires the same
+ordered region lengths. This also applies to the reverse request implementing
+`remote_write`. An unpolled future cannot export new keys. Re-export does
+not validate the result of a READ or transfer ownership of posted work.
+
+Request IDs are sequential and easy to guess. A reverse RPC from another
+connection or from a unary HTTP exchange gets the same `Timeout` as one for
+a missing request. A data frame from elsewhere is consumed without writing
+anything and its acknowledgement, if requested, carries that error. These
+checks do not authenticate the peer.
 
 Each network response, including an explicit write frame's acknowledgement,
 completes its waiter only when the message ID and connection ID both match.

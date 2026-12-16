@@ -1,4 +1,4 @@
-//! Serialize once into registered storage without re-running user Serialize.
+//! Each send attempt serializes once, directly into registered storage.
 //!
 //! Inline messages grow one contiguous buffer up to the inline limit. Past it,
 //! the message is large: later bytes go to appended chunks instead of being
@@ -7,9 +7,12 @@
 
 use std::{io::Write, sync::Arc};
 
-use ruapc_wire::frame::{HEADER_LEN, encode_header};
+use ruapc_wire::{
+    RdmaBinding,
+    frame::{HEADER_LEN, encode_header},
+};
 use serde::Serialize;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use super::RdmaSocket;
 use crate::{Buffer, BufferPool, Error, ErrorKind, MsgMeta, Result, msg::SendMsg};
@@ -22,6 +25,8 @@ const MIN_CHUNK: usize = 64 * 1024;
 const MAX_CHUNK: usize = 4 * 1024 * 1024;
 
 pub(super) struct Encoded {
+    /// Correlation domain chosen by the transport and encoded in the header.
+    pub(super) binding: RdmaBinding,
     /// Frame header, metadata and the payload's beginning.
     pub(super) buffer: Buffer,
     /// Payload continuation of a large message, in order. Always empty for
@@ -85,6 +90,9 @@ struct GrowingMessage<'a> {
     encoded: Encoded,
     pool: &'a Arc<BufferPool>,
     budget: &'a Arc<Semaphore>,
+    // Payload codecs can erase the writer's I/O error. Remember when the
+    // selected QP's storage budget caused the failure.
+    budget_failed: bool,
     inline_limit: usize,
     limit: usize,
     /// Bytes the fast path may append to the current chunk without growth,
@@ -95,11 +103,14 @@ struct GrowingMessage<'a> {
 impl RdmaSocket {
     pub(super) fn serialize_msg<P: Serialize>(
         &self,
-        meta: &MsgMeta,
+        binding: RdmaBinding,
+        meta: &mut MsgMeta,
         payload: &P,
     ) -> Result<Encoded> {
+        meta.set_rdma_binding(binding);
         let mut message = GrowingMessage {
             encoded: Encoded {
+                binding,
                 buffer: self.rdmabuf_pool.allocate(4096.min(self.max_msg_size))?,
                 chunks: Vec::new(),
                 payload_offset: 0,
@@ -107,11 +118,20 @@ impl RdmaSocket {
             },
             pool: &self.rdmabuf_pool,
             budget: &self.large.send_bytes,
+            budget_failed: false,
             inline_limit: self.max_msg_size,
             limit: self.max_msg_size.max(self.max_large_msg_size),
             room: 0,
         };
-        meta.serialize_to(payload, &mut message)?;
+        if let Err(error) = meta.serialize_to(payload, &mut message) {
+            if message.budget_failed
+                && (self.large.send_bytes.is_closed()
+                    || (binding == RdmaBinding::Session && !self.is_active()))
+            {
+                return Err(ErrorKind::ConnectionClosed.into());
+            }
+            return Err(error);
+        }
         Ok(message.encoded)
     }
 }
@@ -155,11 +175,17 @@ impl GrowingMessage<'_> {
         self.room = (current.capacity() - current.len()).min(bound.saturating_sub(len));
     }
 
-    fn reserve_budget(&self, bytes: usize) -> std::io::Result<OwnedSemaphorePermit> {
+    fn reserve_budget(&mut self, bytes: usize) -> std::io::Result<OwnedSemaphorePermit> {
         self.budget
             .clone()
             .try_acquire_many_owned(u32::try_from(bytes).map_err(std::io::Error::other)?)
-            .map_err(|_| std::io::Error::other("RDMA large-message send byte budget exhausted"))
+            .map_err(|error| {
+                self.budget_failed = true;
+                std::io::Error::other(match error {
+                    TryAcquireError::Closed => "RDMA connection closed during serialization",
+                    TryAcquireError::NoPermits => "RDMA large-message send byte budget exhausted",
+                })
+            })
     }
 
     // Keep growth and byte-budget admission out of the small-message writer.
@@ -249,6 +275,7 @@ impl SendMsg for GrowingMessage<'_> {
         self.encoded.buffer.set_len(0);
         self.encoded.chunks.clear();
         self.encoded.permit = None;
+        self.budget_failed = false;
         self.room = 0;
         self.write_all(&[0; HEADER_LEN])?;
         Ok(())
@@ -282,9 +309,59 @@ mod tests {
     use ruapc_wire::frame;
     use serde::{Serializer, ser::SerializeSeq};
 
-    use crate::{Message, MsgFlags};
+    use crate::{Message, MsgFlags, rdma::test_utils::RdmaConnection};
 
     const INLINE: usize = 16 * 1024;
+
+    #[tokio::test]
+    async fn draining_a_path_only_reclassifies_its_storage_failure() {
+        struct Reject;
+
+        impl Serialize for Reject {
+            fn serialize<S: Serializer>(&self, _: S) -> std::result::Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("application rejected payload"))
+            }
+        }
+
+        let connection = RdmaConnection::establish().await;
+        let socket = &connection.socket;
+        let budget = &socket.large.send_bytes;
+        let permits = budget
+            .try_acquire_many(budget.available_permits().try_into().unwrap())
+            .unwrap();
+        let mut meta = MsgMeta {
+            flags: MsgFlags::IsRsp | MsgFlags::UseMessagePack,
+            ..Default::default()
+        };
+        socket.mark_draining();
+        let large = "x".repeat(socket.max_msg_size * 2);
+        assert_eq!(
+            socket
+                .serialize_msg(RdmaBinding::Session, &mut meta, &large)
+                .err()
+                .unwrap()
+                .kind,
+            ErrorKind::ConnectionClosed
+        );
+        assert_eq!(
+            socket
+                .serialize_msg(RdmaBinding::Session, &mut meta, &Reject)
+                .err()
+                .unwrap()
+                .kind,
+            ErrorKind::SerializeFailed
+        );
+        assert_eq!(
+            socket
+                .serialize_msg(RdmaBinding::Path, &mut meta, &large)
+                .err()
+                .unwrap()
+                .kind,
+            ErrorKind::SerializeFailed
+        );
+        drop(permits);
+        connection.shutdown().await;
+    }
 
     fn concatenated(encoded: &Encoded) -> Vec<u8> {
         let mut bytes = encoded.buffer.to_vec();
@@ -312,6 +389,7 @@ mod tests {
         buffer.set_len(0);
         GrowingMessage {
             encoded: Encoded {
+                binding: RdmaBinding::Session,
                 buffer,
                 chunks: Vec::new(),
                 payload_offset: 0,
@@ -319,6 +397,7 @@ mod tests {
             },
             pool,
             budget,
+            budget_failed: false,
             inline_limit,
             limit,
             room: 0,

@@ -26,7 +26,18 @@ bitflags! {
         /// it to the application's error type. Never set on requests or
         /// application-returned errors.
         const IsFrameworkError = 8;
+        // Reserved for the typed RDMA binding encoded by MsgMeta.
+        const _ = MsgMeta::PATH_CONTROL.bits();
     }
+}
+
+/// Correlation domain of an RPC delivered on an RDMA connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RdmaBinding {
+    /// Business requests and replies can use any active member of the session.
+    Session,
+    /// Physical control requests and their replies use one QP.
+    Path,
 }
 
 /// Routing, request identity, memory regions, and time budget.
@@ -38,7 +49,7 @@ bitflags! {
 #[derive(Deserialize, Serialize, Debug, Default, PartialEq, Eq, Clone)]
 pub struct MsgMeta {
     /// The fully qualified method name (e.g., "ServiceName/method_name").
-    /// Empty for responses, which are correlated by `msgid` alone.
+    /// Empty for responses, which transports route by binding and `msgid`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub method: String,
     /// Message flags controlling behavior and format.
@@ -75,6 +86,24 @@ fn is_zero(value: &u32) -> bool {
 }
 
 impl MsgMeta {
+    // Kept inside wire encoding so transports choose a typed binding at send or receive.
+    const PATH_CONTROL: MsgFlags = MsgFlags::from_bits_retain(16);
+
+    /// Decode the correlation domain on an RDMA receive.
+    pub fn rdma_binding(&self) -> RdmaBinding {
+        if self.flags.contains(Self::PATH_CONTROL) {
+            RdmaBinding::Path
+        } else {
+            RdmaBinding::Session
+        }
+    }
+
+    /// Encode the binding selected by the sending RDMA transport.
+    pub fn set_rdma_binding(&mut self, binding: RdmaBinding) {
+        self.flags
+            .set(Self::PATH_CONTROL, binding == RdmaBinding::Path);
+    }
+
     /// Encodes named-field MessagePack metadata.
     pub(super) fn encode_to<W: Write>(&self, mut w: W) -> CodecResult<()> {
         rmp_serde::encode::write_named(&mut w, self)?;
@@ -122,5 +151,39 @@ impl MsgMeta {
     #[inline]
     pub fn is_rsp(&self) -> bool {
         self.flags.contains(MsgFlags::IsRsp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rdma_binding_preserves_other_flags_across_wire_round_trip() {
+        let flags = MsgFlags::IsRsp | MsgFlags::UseMessagePack | MsgFlags::IsFrameworkError;
+        let mut meta = MsgMeta {
+            flags,
+            ..Default::default()
+        };
+        assert_eq!(meta.rdma_binding(), RdmaBinding::Session);
+        for binding in [RdmaBinding::Path, RdmaBinding::Session] {
+            meta.set_rdma_binding(binding);
+            let mut bytes = Vec::new();
+            meta.encode_to(&mut bytes).unwrap();
+            let decoded = MsgMeta::decode(&bytes).unwrap();
+            assert_eq!(decoded.rdma_binding(), binding);
+            assert!(decoded.flags.contains(flags));
+            assert_eq!(
+                MsgFlags::from_bits(decoded.flags.bits()),
+                Some(decoded.flags)
+            );
+        }
+        assert_eq!(meta.flags, flags);
+
+        let extension = MsgFlags::from_bits_retain(0x80);
+        meta.flags.insert(extension);
+        meta.set_rdma_binding(RdmaBinding::Path);
+        meta.set_rdma_binding(RdmaBinding::Session);
+        assert_eq!(meta.flags, flags | extension);
     }
 }

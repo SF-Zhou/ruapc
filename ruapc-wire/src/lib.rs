@@ -37,7 +37,7 @@ mod message;
 pub use message::parse_body;
 
 mod meta;
-pub use meta::{MsgFlags, MsgMeta};
+pub use meta::{MsgFlags, MsgMeta, RdmaBinding};
 
 mod payload;
 pub use payload::deserialize_payload;

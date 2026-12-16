@@ -1,13 +1,19 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use ruapc_bufpool::RemoteBufferInfo;
+#[cfg(feature = "rdma")]
+use ruapc_wire::RdmaBinding;
 use serde::Serialize;
 use thin_vec::ThinVec;
 
 use super::ChannelConnection;
 use crate::{Buffer, MsgMeta, Result, State, http::HttpSocket, tcp::TcpSocket, ws::WebSocket};
 #[cfg(feature = "rdma")]
-use crate::{Error, ErrorKind, rdma::RdmaSocket};
+use crate::{
+    Error, ErrorKind,
+    rdma::{RdmaSocket, SendReservations},
+};
 
 /// Socket abstraction supporting multiple transport protocols.
 ///
@@ -28,7 +34,7 @@ pub enum Socket {
     HTTP(HttpSocket),
     /// RDMA socket (requires "rdma" feature).
     #[cfg(feature = "rdma")]
-    RDMA(std::sync::Arc<RdmaSocket>),
+    RDMA(Arc<RdmaSocket>),
 }
 
 impl Socket {
@@ -45,12 +51,23 @@ impl Socket {
         }
     }
 
-    /// Remote RDMA device of this connection; `None` for every other
-    /// transport (and in builds without the `rdma` feature).
+    /// Session membership is established by bootstrap on this socket.
+    pub(crate) fn received_rpc_id(&self, _meta: &MsgMeta) -> Option<u64> {
+        #[cfg(feature = "rdma")]
+        if let Self::RDMA(socket) = self {
+            return Some(socket.rpc_id(_meta.rdma_binding()));
+        }
+        self.conn_id()
+    }
+
+    /// Remote NIC to avoid on retry. A planned drain leaves other QPs on
+    /// the same NIC eligible.
     pub(crate) fn rdma_remote_device(&self) -> Option<&str> {
         match self {
             #[cfg(feature = "rdma")]
-            Self::RDMA(socket) => Some(&socket.path.remote.device),
+            Self::RDMA(socket) if !socket.state.is_ok() || socket.is_active() => {
+                Some(&socket.path.remote.device)
+            }
             _ => None,
         }
     }
@@ -60,11 +77,17 @@ impl Socket {
     pub(crate) async fn reserve_rdma_send_bandwidth(
         &self,
         bytes: u64,
-        request_deadline: Option<std::time::Instant>,
+        request_deadline: Option<Instant>,
+        #[cfg(feature = "rdma")] binding: RdmaBinding,
+        #[cfg(feature = "rdma")] reservations: &mut SendReservations,
     ) -> Result<()> {
         match self {
             #[cfg(feature = "rdma")]
-            Self::RDMA(socket) => socket.reserve_send_bandwidth(bytes, request_deadline).await,
+            Self::RDMA(socket) => {
+                socket
+                    .reserve_send_bandwidth(bytes, request_deadline, binding, reservations)
+                    .await
+            }
             _ => Ok(()),
         }
     }
@@ -102,12 +125,45 @@ impl Socket {
         payload: &P,
         state: &Arc<State>,
     ) -> Result<()> {
+        #[cfg(feature = "rdma")]
+        let binding = if meta.is_req() {
+            RdmaSocket::application_binding(&meta.method)
+        } else {
+            RdmaBinding::Session
+        };
+        self.send_with_reservations(
+            meta,
+            payload,
+            state,
+            #[cfg(feature = "rdma")]
+            binding,
+            #[cfg(feature = "rdma")]
+            &mut SendReservations::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn send_with_reservations<P: Serialize>(
+        &self,
+        meta: &mut MsgMeta,
+        payload: &P,
+        state: &Arc<State>,
+        #[cfg(feature = "rdma")] binding: RdmaBinding,
+        #[cfg(feature = "rdma")] reservations: &mut SendReservations,
+    ) -> Result<()> {
         match self {
             Socket::TCP(tcp_socket) => tcp_socket.send(meta, payload, state).await,
             Socket::WS(web_socket) => web_socket.send(meta, payload, state).await,
             Socket::HTTP(http_socket) => http_socket.send(meta, payload, state).await,
             #[cfg(feature = "rdma")]
-            Socket::RDMA(rdma_socket) => rdma_socket.send(meta, payload, state).await,
+            Socket::RDMA(rdma_socket) => {
+                if meta.is_req() {
+                    RdmaSocket::validate_request_binding(&meta.method, binding)?;
+                }
+                rdma_socket
+                    .send_on_path(binding, meta, payload, state, None, reservations)
+                    .await
+            }
         }
     }
 
@@ -168,15 +224,15 @@ impl From<&HttpSocket> for Socket {
 }
 
 #[cfg(feature = "rdma")]
-impl From<std::sync::Arc<RdmaSocket>> for Socket {
-    fn from(value: std::sync::Arc<RdmaSocket>) -> Self {
+impl From<Arc<RdmaSocket>> for Socket {
+    fn from(value: Arc<RdmaSocket>) -> Self {
         Socket::RDMA(value)
     }
 }
 
 #[cfg(feature = "rdma")]
-impl From<&std::sync::Arc<RdmaSocket>> for Socket {
-    fn from(value: &std::sync::Arc<RdmaSocket>) -> Self {
+impl From<&Arc<RdmaSocket>> for Socket {
+    fn from(value: &Arc<RdmaSocket>) -> Self {
         Socket::RDMA(value.clone())
     }
 }

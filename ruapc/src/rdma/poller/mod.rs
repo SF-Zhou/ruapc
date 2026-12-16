@@ -1121,12 +1121,16 @@ mod tests {
             ip: None,
         };
         let (pending_sender, pending_receiver) = tokio::sync::mpsc::channel(pending.capacity);
-        let socket = Arc::new(RdmaSocket::new(
+        let socket = RdmaSocket::new(
             reservation.bind(qp),
             buffer_pool.clone(),
             pending_sender,
             poller.waker(),
             RdmaSocketConfig {
+                remote_domain: 1,
+                accepted_id: None,
+                failure: None,
+                session: crate::rdma::RdmaSession::isolated(),
                 max_msg_size: 1024,
                 max_large_msg_size: 0,
                 max_inflight_large_bytes: 128 << 20,
@@ -1147,7 +1151,7 @@ mod tests {
                 )),
                 sq_read_cap: 2,
             },
-        ));
+        );
         poller
             .register(
                 RegisterConn {
@@ -2610,7 +2614,7 @@ mod tests {
             ip: None,
         };
         let (pending_sender, pending_receiver) = tokio::sync::mpsc::channel(1);
-        let socket = Arc::new(RdmaSocket::new(
+        let socket = RdmaSocket::new(
             poller
                 .reserve(Demand::connection(&RdmaConnectionConfig {
                     qp: RdmaQueuePairConfig::default(),
@@ -2625,6 +2629,10 @@ mod tests {
             pending_sender,
             poller.waker(),
             RdmaSocketConfig {
+                remote_domain: 1,
+                accepted_id: None,
+                failure: None,
+                session: crate::rdma::RdmaSession::isolated(),
                 max_msg_size: 1024,
                 max_large_msg_size: 0,
                 max_inflight_large_bytes: 128 << 20,
@@ -2645,7 +2653,7 @@ mod tests {
                 )),
                 sq_read_cap: 1,
             },
-        ));
+        );
         let (state, _stop) = State::create(
             Router::default(),
             &SocketPoolConfig {

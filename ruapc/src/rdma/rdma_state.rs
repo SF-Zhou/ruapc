@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const ERROR: u64 = 1 << 63;
 
@@ -38,6 +38,8 @@ pub struct RdmaState {
     submitted: AtomicU64,
     /// Credits returned so far (published by the poll thread).
     finished: AtomicU64,
+    /// Soft routing signal only. A missed probe cannot revoke posted work.
+    suspect: AtomicBool,
 }
 
 impl RdmaState {
@@ -47,6 +49,7 @@ impl RdmaState {
             limit: u64::from(limit.max(1)),
             submitted: AtomicU64::new(0),
             finished: AtomicU64::new(0),
+            suspect: AtomicBool::new(false),
         }
     }
 
@@ -95,6 +98,24 @@ impl RdmaState {
         if self.finished.load(Ordering::Acquire) != finished {
             self.finished.store(finished, Ordering::Release);
         }
+    }
+
+    /// Approximate used fraction in units of 2^-32, comparable across
+    /// different negotiated windows. Poll-thread flushing can spend credits
+    /// before publishing them, so cap the observation at a full window.
+    pub(super) fn window_pressure(&self) -> u64 {
+        let submitted = self.submitted.load(Ordering::Relaxed) & !ERROR;
+        let finished = self.finished.load(Ordering::Relaxed);
+        let used = submitted.saturating_sub(finished).min(self.limit);
+        (used << 32) / self.limit
+    }
+
+    pub(super) fn set_suspect(&self, suspect: bool) {
+        self.suspect.store(suspect, Ordering::Relaxed);
+    }
+
+    pub(super) fn is_suspect(&self) -> bool {
+        self.suspect.load(Ordering::Relaxed)
     }
 
     /// Sets the error state.
@@ -163,6 +184,27 @@ mod tests {
             SendPermit::Granted { window_tail: true }
         );
         assert_eq!(state.try_acquire(), SendPermit::Full);
+    }
+
+    #[test]
+    fn pressure_normalizes_across_window_sizes_and_caps_unpublished_progress() {
+        let small = RdmaState::new(2);
+        let large = RdmaState::new(4);
+        assert_eq!(small.window_pressure(), 0);
+        assert!(matches!(small.try_acquire(), SendPermit::Granted { .. }));
+        assert!(matches!(large.try_acquire(), SendPermit::Granted { .. }));
+        assert!(small.window_pressure() > large.window_pressure());
+        assert!(matches!(large.try_acquire(), SendPermit::Granted { .. }));
+        assert_eq!(small.window_pressure(), large.window_pressure());
+        assert!(matches!(small.try_acquire(), SendPermit::Granted { .. }));
+        let full = small.window_pressure();
+        assert!(matches!(
+            small.try_acquire_at(1),
+            SendPermit::Granted { .. }
+        ));
+        assert_eq!(small.window_pressure(), full);
+        small.update_send_finished(3);
+        assert_eq!(small.window_pressure(), 0);
     }
 
     #[test]

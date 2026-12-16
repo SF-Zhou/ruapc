@@ -14,6 +14,10 @@ use crate::{
 };
 #[cfg(feature = "metrics")]
 use crate::{CallStatus, metrics::MethodCall};
+#[cfg(feature = "rdma")]
+use crate::{Socket, rdma::RdmaSocket};
+#[cfg(feature = "rdma")]
+use ruapc_wire::RdmaBinding;
 
 use super::attempt::{
     AttemptCycle, AttemptEndpoint, AttemptFailure, AttemptOptions, acquire_for_attempt,
@@ -136,6 +140,12 @@ impl Client {
             ctx.deadline,
         );
         let endpoint = match &ctx.endpoint {
+            #[cfg(feature = "rdma")]
+            ContextEndpoint::RdmaSession(ingress) => {
+                AttemptEndpoint::Session(ingress.session.clone())
+            }
+            #[cfg(feature = "rdma")]
+            ContextEndpoint::RdmaControl(path) => AttemptEndpoint::Control(path.clone()),
             ContextEndpoint::Connected(socket) => AttemptEndpoint::Connected(socket.clone()),
             ContextEndpoint::Endpoint(endpoint) => AttemptEndpoint::Endpoint(endpoint.clone()),
             ContextEndpoint::Invalid => {
@@ -146,6 +156,8 @@ impl Client {
             }
         };
         let mut cycle = AttemptCycle::new(u64::from(self.max_retries) + 1);
+        #[cfg(feature = "rdma")]
+        let mut bandwidth = super::attempt::AttemptBandwidth::default();
         loop {
             let result = self
                 .try_send(
@@ -159,6 +171,8 @@ impl Client {
                         connect_deadline,
                         remaining_acquire_attempts: cycle.remaining_attempts(),
                         avoided_remote_nics: cycle.avoided_remote_nics(),
+                        #[cfg(feature = "rdma")]
+                        bandwidth: &mut bandwidth,
                     },
                 )
                 .await;
@@ -203,7 +217,17 @@ impl Client {
             connect_deadline,
             remaining_acquire_attempts,
             avoided_remote_nics,
+            #[cfg(feature = "rdma")]
+            bandwidth,
         } = attempt;
+        // A connected physical path is reserved for control operations such
+        // as health probes, including the probe's own reverse validation.
+        #[cfg(feature = "rdma")]
+        let binding = if matches!(endpoint, AttemptEndpoint::Control(_)) {
+            RdmaBinding::Path
+        } else {
+            RdmaSocket::application_binding(method_name)
+        };
         let socket = acquire_for_attempt(
             &ctx.state,
             endpoint,
@@ -224,7 +248,14 @@ impl Client {
             export_attached_regions(&socket, read_attachment.buffers(), write_target)?;
         let read_bytes = read_attachment.charge_bytes;
         if let Err(err) = socket
-            .reserve_rdma_send_bandwidth(read_bytes, Some(response_deadline))
+            .reserve_rdma_send_bandwidth(
+                read_bytes,
+                Some(response_deadline),
+                #[cfg(feature = "rdma")]
+                binding,
+                #[cfg(feature = "rdma")]
+                &mut bandwidth.attachment,
+            )
             .await
         {
             return Err(AttemptFailure::send(
@@ -242,6 +273,10 @@ impl Client {
         // both memory routes: reverse handlers can reach the source mailbox
         // and the pinned destinations as soon as the request ID exists.
         let (read_source, mut source) = read_attachment.source.map(serve_read_source).unzip();
+        #[cfg(feature = "rdma")]
+        if let (Some(service), Socket::RDMA(_)) = (&mut source, &socket) {
+            service.set_admitted_ports(bandwidth.attachment.clone(), read_bytes);
+        }
         // Response waiting uses the periodic sweep. A full transport queue
         // separately bounds admission by this same absolute deadline.
         let (msgid, receiver) = ctx.state.waiter.alloc_until(
@@ -267,7 +302,15 @@ impl Client {
         };
         // Publication can precede send completion. Serve reverse requests while
         // sending as well as while waiting for the business response.
-        let sending = socket.send(&mut meta, req, &ctx.state);
+        let sending = socket.send_with_reservations(
+            &mut meta,
+            req,
+            &ctx.state,
+            #[cfg(feature = "rdma")]
+            binding,
+            #[cfg(feature = "rdma")]
+            &mut bandwidth.payload,
+        );
         if let Err(err) = ReadSourceService::drive_optional(source.as_mut(), sending).await {
             // Closure and expiry can race while waiting for capacity. An
             // exhausted response budget must not start another send attempt.

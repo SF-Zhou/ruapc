@@ -275,7 +275,7 @@ pub struct RdmaMaintenanceConfig {
     pub interval_ms: u64,
     /// Minimum load improvement required before migrating a connection.
     pub rebalance_threshold: u32,
-    /// Grace period for a migrated connection in milliseconds.
+    /// Maximum duration of a planned drain, including notice delivery, in milliseconds.
     pub drain_timeout_ms: u64,
 }
 
@@ -377,6 +377,10 @@ impl Default for RdmaRemoteMemoryConfig {
 }
 
 impl RdmaRemoteMemoryConfig {
+    pub(crate) fn read_timeout(&self) -> Option<std::time::Duration> {
+        (self.read_timeout_ms > 0).then(|| std::time::Duration::from_millis(self.read_timeout_ms))
+    }
+
     fn validate(&self) -> Result<()> {
         if self.max_inflight_read_wrs == 0 {
             return Err(invalid_config(

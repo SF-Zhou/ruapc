@@ -36,9 +36,28 @@ impl ReadCredits {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_device_capacity(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.device
+            .clone()
+            .try_acquire_many_owned(self.device.available_permits() as u32)
+            .unwrap()
+    }
+
+    #[cfg(test)]
     pub(super) async fn acquire(
         &self,
         deadline: Option<ReadDeadline>,
+    ) -> Result<(SemaphorePermit<'_>, SemaphorePermit<'_>)> {
+        self.acquire_while(deadline, self.closed()).await
+    }
+
+    /// Closure of a logical route also cancels admission for the first WR.
+    /// Subsequent WRs use only the executing QP's closure notification.
+    pub(super) async fn acquire_while(
+        &self,
+        deadline: Option<ReadDeadline>,
+        closed: impl Future<Output = ()>,
     ) -> Result<(SemaphorePermit<'_>, SemaphorePermit<'_>)> {
         if self.is_closed() {
             return Err(read_closed_error());
@@ -51,7 +70,7 @@ impl ReadCredits {
         }
         tokio::select! {
             biased;
-            () = self.closed() => Err(read_closed_error()),
+            () = closed => Err(read_closed_error()),
             error = async {
                 match deadline {
                     Some(deadline) => {

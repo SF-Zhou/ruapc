@@ -1,7 +1,7 @@
 use foldhash::fast::RandomState;
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
@@ -16,12 +16,14 @@ pub(crate) type WaiterResult = std::result::Result<Message, Error>;
 
 /// Allocates a process-wide unique connection id.
 ///
-/// Every transport connection (TCP socket, WebSocket, HTTP/2 stream, ...)
-/// gets one so that pending requests can be correlated with the connection
-/// they were sent on and failed eagerly when the connection dies.
+/// Streams, RDMA sessions, physical QPs and registration domains share this namespace.
+/// Closing a QP can fail its control requests without touching the
+/// application waiters bound to the session.
 pub(crate) fn next_conn_id() -> u64 {
     static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
-    NEXT_CONN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    NEXT_CONN_ID
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("process connection identity space exhausted")
 }
 
 /// Remote-memory routes of one request, published together with its waiter
@@ -220,7 +222,9 @@ impl Waiter {
             .map(|entry| *entry.key())
             .collect();
         for msgid in msgids {
-            if let Some((_, entry)) = self.id_map.remove(&msgid) {
+            if let Some((_, entry)) = self.id_map.remove_if(&msgid, |_, entry| {
+                entry.conn_id.is_some_and(|id| id.get() == conn_id)
+            }) {
                 drop(entry.read_source);
                 drop(entry.write_target);
                 let _ = entry.sender.send(Err(err.clone()));

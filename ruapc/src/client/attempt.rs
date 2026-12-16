@@ -7,6 +7,8 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 use ruapc_bufpool::RemoteBufferInfo;
 use thin_vec::ThinVec;
 
+#[cfg(feature = "rdma")]
+use crate::rdma::{RdmaSession, RdmaSocket, SendReservations};
 use crate::{
     Buffer, Endpoint, Socket, State,
     error::{Error, ErrorKind},
@@ -19,6 +21,10 @@ use crate::{
 #[derive(Clone)]
 pub(super) enum AttemptEndpoint {
     Connected(Socket),
+    #[cfg(feature = "rdma")]
+    Session(Arc<RdmaSession>),
+    #[cfg(feature = "rdma")]
+    Control(Arc<RdmaSocket>),
     Endpoint(Endpoint),
 }
 
@@ -27,6 +33,15 @@ pub(super) struct AttemptOptions<'a> {
     pub(super) connect_deadline: std::time::Instant,
     pub(super) remaining_acquire_attempts: u64,
     pub(super) avoided_remote_nics: Option<&'a HashSet<String>>,
+    #[cfg(feature = "rdma")]
+    pub(super) bandwidth: &'a mut AttemptBandwidth,
+}
+
+#[cfg(feature = "rdma")]
+#[derive(Default)]
+pub(super) struct AttemptBandwidth {
+    pub(super) attachment: SendReservations,
+    pub(super) payload: SendReservations,
 }
 
 /// How a failed attempt may be answered.
@@ -160,6 +175,16 @@ pub(super) async fn acquire_for_attempt(
 ) -> std::result::Result<Socket, AttemptFailure> {
     let endpoint = match attempt_endpoint {
         AttemptEndpoint::Connected(socket) => return Ok(socket),
+        #[cfg(feature = "rdma")]
+        AttemptEndpoint::Control(path) => return Ok(Socket::RDMA(path)),
+        #[cfg(feature = "rdma")]
+        AttemptEndpoint::Session(session) => {
+            return session
+                .acquire(Some(connect_deadline))
+                .await
+                .map(Socket::RDMA)
+                .map_err(AttemptFailure::acquire);
+        }
         AttemptEndpoint::Endpoint(endpoint) => endpoint,
     };
     let mut options = AcquireOptions {

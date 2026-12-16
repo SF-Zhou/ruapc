@@ -19,6 +19,8 @@ use std::sync::atomic::Ordering;
 #[cfg(feature = "metrics")]
 use std::time::Instant;
 
+use futures_util::FutureExt as _;
+
 use crate::{CallStatus, Context, Error, ErrorKind, Payload, State};
 
 /// Spawns a request handler with dispatch policies applied.
@@ -104,15 +106,13 @@ pub fn spawn_handler_with_status<F, Fut>(
         .server_method(method)
         .start_at(transport, start);
     let fut = f(ctx, payload);
-    tokio::spawn(async move {
-        // The guard lives inside the task: normal completion and panic
-        // both run its Drop.
-        let _guard = guard;
+    // Keep one copy of the handler future in the task. The callback owns the
+    // admission guard even if the task is cancelled before its first poll.
+    tokio::spawn(fut.map(move |_status| {
         #[cfg(feature = "metrics")]
-        method_call.finish(fut.await);
-        #[cfg(not(feature = "metrics"))]
-        fut.await;
-    });
+        method_call.finish(_status);
+        drop(guard);
+    }));
 }
 
 /// Reverts the bookkeeping of one in-flight handler; runs on completion
@@ -299,5 +299,33 @@ mod tests {
         // Give the guard drop a moment to run after the handler body.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert_eq!(state.server_inflight.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn cancelling_before_first_poll_releases_admission() {
+        #[cfg(feature = "metrics")]
+        let recorder = TestRecorder::new();
+        #[cfg(feature = "metrics")]
+        let _recording = metrics::set_default_local_recorder(&recorder);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = {
+            let _entered = runtime.enter();
+            let ctx = make_ctx(&tcp_config(), 30_000);
+            let state = ctx.state.clone();
+            spawn_handler_with_status(ctx, "TestSvc/x", Payload::Empty, |_, _| {
+                std::future::pending()
+            });
+            state
+        };
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 1);
+        // This current-thread runtime has never been driven.
+        drop(runtime);
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 0);
+        #[cfg(feature = "metrics")]
+        assert_completion(&recorder, "cancelled");
     }
 }

@@ -66,10 +66,12 @@ Their Rust trait and request types are crate-private.
 | `MemoryService/read_into_target` | Original request ID and `CopyOp` batch; source in `MsgMeta.read_regions` | `()` | Client RDMA-READs server buffers into its pinned target. |
 | `MemoryService/validate_read_source` | Original request ID | `()` | Post-READ validation serviced by the original borrowing future. |
 
-Every method reaches the original request's memory only when it arrives on the
-connection that request was sent on. A request that is gone, has no such
-attachment, or belongs to another connection returns the same `Timeout` error;
-a unary HTTP call therefore always fails that way. See
+Each method requires the original request's connection binding. Stream
+transports use the exact stream. RDMA application calls use their logical
+session, and health probes use the exact QP. A lookup returns `Timeout` if
+the original request or its required attachment is missing on that connection.
+Unary HTTP has no such binding, so `read_inline` and `validate_read_source`
+return `Timeout`. See
 [route binding](safe-boundaries.md#routes-belong-to-the-requests-connection).
 
 `validate_read_source` succeeds only with a fresh answer from the borrowing
@@ -85,9 +87,9 @@ and places packed bytes in that order. Stream writes use explicit ranges in
 layouts and validation handlers are in
 [rpc_transfer.rs](../ruapc/src/remote_memory/rpc_transfer.rs).
 
-`read_into_target` requires an established RDMA connection and advertised read
-regions. Unary HTTP reaches the registered method but lacks the connection and
-regions required to perform the transfer.
+`read_into_target` requires an established RDMA connection. It checks the
+reverse request's `MsgMeta.read_regions` before looking up the original write
+target. Empty regions return `MissingBufferInfo`, including on unary HTTP.
 
 For the meaning of a successful READ, future-driven validation, error-buffer contents,
 and source recovery, see
@@ -95,10 +97,9 @@ and source recovery, see
 
 ## RDMA: `RdmaService`
 
-With the `rdma` feature, `RdmaService` groups connection bootstrap, serialized
-payload transfer and health probes in one built-in service. Its six methods
-share the router and method directory; each group has its own transport
-prerequisites below. The crate-private trait, payload request types and probe
+With the `rdma` feature, `RdmaService` groups connection bootstrap, session
+maintenance, serialized payload transfer and health probes. Its methods share
+the router and method directory. Each group has its own transport prerequisites. The crate-private trait, payload request types and probe
 reply type are defined in
 [rdma_service.rs](../ruapc/src/rdma/rdma_service.rs).
 
@@ -106,7 +107,7 @@ reply type are defined in
 
 The connection pool uses these methods over the RDMA endpoint's declared
 bootstrap transport (`tcp`, `ws` or `http`).
-Peers must advertise bootstrap protocol version **4**.
+Peers must advertise bootstrap protocol version **5**.
 Bootstrap RPCs use the endpoint's full equivalent-address group; every address
 must share the acceptor's `State` and lease records. See
 [group identity](endpoints.md#identity-and-caller-obligations).
@@ -114,8 +115,9 @@ must share the acceptor's `State` and lease records. See
 | Method | Request | Success value | Purpose |
 |---|---|---|---|
 | `RdmaService/discover` | `()` | `RdmaPeerAdvertisement` | Protocol version and currently connectable devices. |
-| `RdmaService/prepare_connection` | `PrepareConnectionRequest` | `PrepareConnectionResponse` | Acceptor QP endpoint, lease, and actual limits. |
+| `RdmaService/prepare_connection` | `PrepareConnectionRequest` | `PrepareConnectionResponse` | Open or join a session and return its token, acceptor QP endpoint, lease and actual limits. |
 | `RdmaService/cancel_connection` | `ConnectionLease` | `()` | Best-effort rollback of a prepared connection before activation. |
+| `RdmaService/drain_path` | Session token, accepted path ID and remaining grace in ms | `()` | Stop new session sends on this path and schedule its closure. Repeating the notice preserves the original deadline. |
 
 The advertisement carries device load, directional limits, ports, and GIDs.
 A lease contains `attempt_id` and `accepted_connection_id`. See
@@ -123,6 +125,17 @@ A lease contains `attempt_id` and `accepted_connection_id`. See
 lease expiry, and rollback; wire types live in
 [rdma_service.rs](../ruapc/src/rdma/rdma_service.rs) and
 [endpoint.rs](../ruapc/src/rdma/endpoint.rs).
+
+### Session maintenance
+
+These methods run over a specific established RDMA path. The receiver derives
+the [session](rdma-connection.md#logical-sessions) from that path.
+
+| Method | Request | Success value | Purpose |
+|---|---|---|---|
+| `RdmaService/activate_path` | `()` | `()` | Publish a physically verified staged replacement at the acceptor. |
+| `RdmaService/retire_path` | Acceptor connection ID (`u64`) | `()` | Close a failed sibling. A stale ID has no effect. |
+| `RdmaService/read_regions` | `{ request_id, read_timeout_limited }` | `Vec<RemoteBufferInfo>` | Ask a live borrowing future for source regions registered on this path's NIC. |
 
 ### Payload transfer
 
@@ -160,7 +173,8 @@ This source-retention protocol does not extend to application attachments.
 ### Health probe
 
 With the `rdma` feature, both sides of an established RDMA connection use this
-method to check that specific connection. It rejects other transports.
+method to check that specific connection. Calling the probe through an RDMA
+endpoint selects a path and binds both the probe and validation to that path. It rejects other transports.
 
 | Method | Request | Success value | Purpose |
 |---|---|---|---|

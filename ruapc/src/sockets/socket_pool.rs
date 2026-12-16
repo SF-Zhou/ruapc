@@ -346,17 +346,10 @@ impl SocketPool {
         &self,
         connection_id: u64,
         socket: &std::sync::Arc<RdmaSocket>,
-    ) -> Result<()> {
-        match &self.rdma {
-            Some(pool) => {
-                pool.rdma_receive_observed(connection_id, socket);
-                Ok(())
-            }
-            None => Err(Error::new(
-                ErrorKind::InvalidArgument,
-                "RDMA is not enabled".into(),
-            )),
-        }
+    ) -> bool {
+        self.rdma
+            .as_ref()
+            .is_some_and(|pool| pool.rdma_receive_observed(connection_id, socket))
     }
 
     /// Stops the socket pool and initiates connection cleanup.

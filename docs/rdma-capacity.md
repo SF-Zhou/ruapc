@@ -73,7 +73,11 @@ release that storage budget. DMA ownership follows
 
 ## Large-payload admission and cleanup
 
-The encoder serializes each message once into registered storage. Messages
+Each send attempt serializes the message directly into registered storage. If
+the QP closes during encoding, a session response can start a fresh attempt
+on a surviving QP before the transport accepts the response. Large sends
+that retry on the same local port reuse the bandwidth already reserved for
+their payload. A larger encoding reserves the additional bytes. Messages
 within `max_msg_size` grow one contiguous buffer and keep the inline format.
 Past that limit, further bytes go to appended chunks (64 KiB to 4 MiB,
 following the encoded length) instead of being copied into larger buffers; one
@@ -172,9 +176,20 @@ queue. Connection closure wakes blocked admission tasks without closing the
 NIC semaphore used by other connections.
 
 `rdma.remote_memory.read_timeout_ms` defaults to 10000. Its budget starts
-before bandwidth admission and covers bandwidth, SQ/NIC permit waits and
-completion. The request's remaining budget independently limits the same
-stages; zero disables only the configured READ budget, not request deadlines.
+before attachment path selection and covers QP activation, remote key refresh
+(including sender-port admission), local RECV bandwidth, SQ/NIC permit waits
+and completion. A QP that closes or drains before the provider accepts the
+first WR can be replaced within that same budget. RECV bandwidth reservations
+are reused on the same local port during this retry. Once any WR is accepted,
+the executing QP owns the entire batch through settlement. The request's
+remaining budget independently limits the same stages. Setting the READ
+budget to zero leaves request deadlines in force.
+During key refresh the reader identifies which budget limits admission.
+The source enforces both its original deadline and the refresh deadline.
+If it refuses bandwidth in advance, it uses the reader's budget choice
+to distinguish `RdmaReadTimeout` from `Timeout`. Rounding the remaining
+RPC time to milliseconds cannot change that choice. An expired or missing
+source still returns `Timeout`.
 Normal server RPC contexts always carry a request deadline. An internal or
 low-level READ with neither deadline has no automatic expiry and must rely on
 completion or connection closure.
@@ -190,10 +205,9 @@ and retains exclusive completion authority. The registry prunes on a bounded
 registration cadence, including when idle sweeps are skipped. Temporary strong
 observations are dropped and failures notified outside the registry lock, so
 closing a result producer cannot invoke a waker under that lock.
-Only provider-accepted, unsettled WRs count: a
-batch is registered for the sweep after its first accepted post, so a suffix
-still waiting for admission neither arms the READ watchdog nor requests
-closure, while the caller's own deadline still bounds that wait. Request
+The sweep starts tracking a batch after its first provider-accepted post.
+Only accepted, unsettled WRs can trigger QP closure. While an unposted suffix
+waits for admission, the earlier READ or request deadline limits its wait. Request
 expiry in application remote-memory operations reports `Timeout` without
 itself closing the connection. An original client call using
 [`wait_for_write_buffers`](remote-memory.md#wait-for-write-destinations) or

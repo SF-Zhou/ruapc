@@ -1,6 +1,6 @@
 //! Shared RDMA device, queue-pair and socket setup.
 
-use std::{sync::Arc, sync::atomic::Ordering, time::Duration};
+use std::{sync::Arc, sync::atomic::Ordering};
 
 use ruapc_rdma::{
     DeviceInfo, Port, QpConnectionConfig, QueuePair, ibv_mtu, ibv_qp_cap, ibv_qp_init_attr,
@@ -10,9 +10,9 @@ use ruapc_rdma::{
 use super::super::path::RdmaPathInfo;
 use super::super::{
     DeviceSelection, RdmaConnectionConfig, RdmaConnectionLimits, RdmaDevice, RdmaQpEndpoint,
-    RdmaQueuePairConfig, RdmaSocket, RdmaSocketConfig, RegisterConn,
+    RdmaQueuePairConfig, RdmaSession, RdmaSocket, RdmaSocketConfig, RegisterConn,
 };
-use super::{ConnCountGuard, RdmaSocketPool};
+use super::{ConnCountGuard, PeerState, RdmaSocketPool};
 use crate::{Buffer, Error, ErrorKind, Result, State};
 
 // The poller stages at most this many more messages. Together the ingress
@@ -49,15 +49,11 @@ impl LocalConnection {
         pool: &RdmaSocketPool,
         state: &Arc<State>,
         path: RdmaPathInfo,
+        remote_domain: u64,
+        session: Arc<RdmaSession>,
+        outbound: Option<(&Arc<PeerState>, u64)>,
     ) -> Result<Arc<RdmaSocket>> {
-        let Self {
-            queue_pair,
-            config,
-            poller,
-            device_index,
-            ..
-        } = *self;
-        pool.register_socket(queue_pair, state, &poller, &config, path, device_index)
+        pool.register_socket(*self, state, path, remote_domain, session, outbound)
             .map_err(|err| at_stage("register socket", err))
     }
 }
@@ -73,8 +69,7 @@ impl RdmaSocketPool {
         &self,
         device_index: usize,
         selection: &DeviceSelection,
-        peer_limits: RdmaConnectionLimits,
-        traffic_class: u8,
+        config: RdmaConnectionConfig,
     ) -> Result<Box<LocalConnection>> {
         let device = self.devices.get(device_index).ok_or_else(|| {
             Error::new(
@@ -82,9 +77,6 @@ impl RdmaSocketPool {
                 format!("local RDMA device index {device_index} is unavailable"),
             )
         })?;
-        let config = self
-            .resolve_connection_config(device, peer_limits, traffic_class)
-            .map_err(|err| at_stage("negotiate limits", err))?;
         let (poller, reservation) = self
             .pollers
             .reserve(
@@ -257,6 +249,7 @@ impl RdmaSocketPool {
             ));
         }
         Ok(RdmaQpEndpoint {
+            registration_domain: device.registration_domain,
             qp_num: qp.qp_num(),
             port_num,
             gid_index,
@@ -346,15 +339,22 @@ impl RdmaSocketPool {
     }
 
     /// Wraps a connected QueuePair, pre-posts receives and registers it with the poller.
-    pub(super) fn register_socket(
+    fn register_socket(
         &self,
-        queue_pair: super::super::poller::ReservedQueuePair,
+        local: LocalConnection,
         state: &Arc<State>,
-        poller: &super::super::poller::DevicePoller,
-        config: &RdmaConnectionConfig,
         path: RdmaPathInfo,
-        device_index: usize,
+        remote_domain: u64,
+        session: Arc<RdmaSession>,
+        outbound: Option<(&Arc<PeerState>, u64)>,
     ) -> Result<Arc<RdmaSocket>> {
+        let LocalConnection {
+            queue_pair,
+            config,
+            poller,
+            device_index,
+            ..
+        } = local;
         let ring_bytes = config.recv_queue_len as usize * config.max_msg_size as usize;
         let (ring_reservation, ring_total) =
             super::super::poller::RingReservation::add(&self.ring_bytes, ring_bytes);
@@ -376,8 +376,7 @@ impl RdmaSocketPool {
 
         let send_window = (config.recv_queue_len / 2).max(1);
         let (tx, rx) = tokio::sync::mpsc::channel::<Buffer>(PENDING_SEND_CAPACITY);
-        let read_timeout = (self.config.remote_memory.read_timeout_ms > 0)
-            .then(|| Duration::from_millis(self.config.remote_memory.read_timeout_ms));
+        let read_timeout = self.config.remote_memory.read_timeout();
         let read_permits = self
             .read_permits
             .get(device_index)
@@ -397,12 +396,17 @@ impl RdmaSocketPool {
                 )
             })?
             .bandwidth_limiter(path.local.port_num)?;
-        let socket = Arc::new(RdmaSocket::new(
+        let (failure, failed) = tokio::sync::oneshot::channel();
+        let socket = RdmaSocket::new(
             queue_pair,
             self.buffer_pool.clone(),
             tx,
             poller.waker(),
             RdmaSocketConfig {
+                remote_domain,
+                accepted_id: outbound.map(|(_, id)| id),
+                failure: Some(failure),
+                session,
                 max_msg_size: config.max_msg_size as usize,
                 max_large_msg_size: config.max_large_msg_size as usize,
                 max_inflight_large_bytes: self.config.connection.max_inflight_large_bytes as usize,
@@ -413,7 +417,7 @@ impl RdmaSocketPool {
                 bandwidth_limiter,
                 sq_read_cap: (config.qp.max_send_wr / 2).max(1),
             },
-        ));
+        );
 
         let receive_stage = |posted: usize| {
             format!(
@@ -433,38 +437,68 @@ impl RdmaSocketPool {
                     .map_err(|err| at_stage(&receive_stage(posted), err.into()))
             })
             .collect::<Result<Vec<_>>>()?;
-        poller.register(
-            RegisterConn {
-                socket: socket.clone(),
-                state: state.clone(),
-                pending_receiver: rx,
-                recv_submitted: u64::from(config.recv_queue_len),
-                recv_buf_size: config.max_msg_size as usize,
-                send_window,
-                msg_aggregation: self.config.connection.msg_aggregation,
-                supervisor_guard: self.task_supervisor.start_async_task(),
-                ring_reservation,
-                conn_count_guard: ConnCountGuard::acquire(&self.conn_counts, device_index),
-            },
-            || {
-                for (posted, buf) in receive_buffers.into_iter().enumerate() {
-                    socket
-                        .queue_pair
-                        .recv(buf)
-                        .map_err(|err| at_stage(&receive_stage(posted), err.into()))?;
-                }
-                Ok(())
-            },
-        )?;
+        // Membership must be installed before the poller can observe a
+        // completion. Routing still requires publication or activation.
+        socket.session.attach(&socket)?;
+        poller
+            .register(
+                RegisterConn {
+                    socket: socket.clone(),
+                    state: state.clone(),
+                    pending_receiver: rx,
+                    recv_submitted: u64::from(config.recv_queue_len),
+                    recv_buf_size: config.max_msg_size as usize,
+                    send_window,
+                    msg_aggregation: self.config.connection.msg_aggregation,
+                    supervisor_guard: self.task_supervisor.start_async_task(),
+                    ring_reservation,
+                    conn_count_guard: ConnCountGuard::acquire(&self.conn_counts, device_index),
+                },
+                || {
+                    for (posted, buf) in receive_buffers.into_iter().enumerate() {
+                        socket
+                            .queue_pair
+                            .recv(buf)
+                            .map_err(|err| at_stage(&receive_stage(posted), err.into()))?;
+                    }
+                    Ok(())
+                },
+            )
+            .inspect_err(|_| socket.set_error())?;
 
-        // The shutdown watcher must not retain a failed/rolled-back QP after
-        // its poller entry is drained. The poller owns the live socket.
+        // A failure wakes this task even when maintenance and probes are
+        // disabled. Keep no strong QP reference while awaiting teardown or
+        // contacting another path.
         let weak_socket = Arc::downgrade(&socket);
-        let task_supervisor = self.task_supervisor.start_async_task();
+        let weak_state = Arc::downgrade(state);
+        let session = Arc::downgrade(&socket.session);
+        let accepted_id = socket.accepted_id;
+        let peer = outbound.map(|(peer, _)| Arc::downgrade(peer));
+        let guard = self.task_supervisor.start_async_task();
         tokio::spawn(async move {
-            task_supervisor.stopped().await;
-            if let Some(socket) = weak_socket.upgrade() {
-                socket.set_error();
+            tokio::select! {
+                biased;
+                () = guard.stopped() => {
+                    if let Some(socket) = weak_socket.upgrade() {
+                        socket.set_error();
+                    }
+                }
+                result = failed => {
+                    let Ok(notify_peer) = result else { return };
+                    let Some(state) = weak_state.upgrade() else { return };
+                    let Some(pool) = state.socket_pool.rdma_pool() else { return };
+                    if let Some(peer) = peer.and_then(|peer| peer.upgrade())
+                        && (peer.needs_connections()
+                            || weak_socket.upgrade().is_some_and(|s| peer.contains_active(&s)))
+                    {
+                        pool.schedule_reconcile(&peer, &state);
+                    }
+                    if notify_peer && let Some(session) = session.upgrade() {
+                        pool.task_supervisor.handle().try_spawn(async move {
+                            session.notify_retired(accepted_id, state).await;
+                        });
+                    }
+                }
             }
         });
         Ok(socket)

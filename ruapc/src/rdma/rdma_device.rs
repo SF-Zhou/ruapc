@@ -9,7 +9,7 @@ use ruapc_rdma::{ActiveDevice, Context, DeviceInfo, ProtectionDomain};
 
 use super::RdmaBandwidthLimiter;
 use super::RdmaSocketPoolConfig;
-use crate::{Error, ErrorKind, Result};
+use crate::{Error, ErrorKind, Result, task::next_conn_id};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct BandwidthLimitConfig {
@@ -21,6 +21,8 @@ struct BandwidthLimitConfig {
 /// One configured RDMA device and its shared runtime resources.
 pub struct RdmaDevice {
     index: usize,
+    /// Process-unique identity of this device's PD and registration slot.
+    pub(super) registration_domain: u64,
     inner: Arc<ActiveDevice>,
     info: ArcSwap<DeviceInfo>,
     bandwidth_config: OnceLock<BandwidthLimitConfig>,
@@ -32,6 +34,7 @@ impl RdmaDevice {
         let info = Arc::new(inner.info().clone());
         Self {
             index,
+            registration_domain: next_conn_id(),
             inner: Arc::new(inner),
             info: ArcSwap::from(info),
             bandwidth_config: OnceLock::new(),
