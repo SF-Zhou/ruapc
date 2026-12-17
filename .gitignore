@@ -2,3 +2,8 @@
 /Cargo.lock
 __pycache__/
 *.profraw
+
+# Keep local benchmark runs out of source control.
+/ruapc-demo/.benchmarks-local/
+/ruapc-demo/benchmarks/*.csv
+/ruapc-demo/benchmarks/rdma-manager-*.md

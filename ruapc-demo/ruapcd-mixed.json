@@ -1,0 +1,23 @@
+{
+  "buffer_pool_memory": 1073741824,
+  "rdma": {
+    "path": {
+      "device_filter": [
+        "mlx5_0"
+      ]
+    },
+    "peers": {
+      "connections_per_peer": 8,
+      "min_connections_per_remote_nic": 8
+    },
+    "connection": {
+      "recv_queue_len": 32
+    },
+    "polling": {
+      "poll_spin_us": 50,
+      "poll_threads_per_device": 8,
+      "dispatch_workers": 16
+    }
+  },
+  "rdma_manager_lanes": 12
+}
