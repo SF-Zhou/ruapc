@@ -48,9 +48,10 @@ credits, including error/flush CQEs from unsignaled SENDs:
 Both peers can fill their DATA windows before either processes the other's
 ACKs. The poller reserves the last of its `A` peer credits for a standalone
 ACK that confirms at least one standalone ACK from the opposite direction.
-Activation, keepalives and ACKs that confirm only DATA cannot spend that
-reserve. Local completions still gate all `A` slots. Piggybacking either
-kind of confirmation on a DATA SEND consumes only a DATA slot.
+Activation, empty keepalives and ACKs that confirm only DATA cannot spend
+that reserve. A keepalive carrying a standalone ACK confirmation can use
+it. Local completions still gate all `A` slots. Piggybacking either kind
+of confirmation on a DATA SEND consumes only a DATA slot.
 
 On a healthy connection, once all posted messages and completions have
 arrived, both peers cannot have `A` unconfirmed standalone ACKs. If they
