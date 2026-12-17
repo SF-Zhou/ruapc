@@ -19,7 +19,7 @@ use super::controller::PeerController;
 use super::placement::next_connection_action;
 use super::reconcile::RetryBackoff;
 use super::{PathKey, RdmaSocket, RdmaSocketPool, Stripe};
-use crate::rdma::RdmaPeerPoolConfig;
+use crate::rdma::{RdmaPeerPoolConfig, session::best_route};
 
 /// Connection stripes of one peer, guarded by a *synchronous* mutex that
 /// only writers and bookkeeping take: critical sections must stay short and
@@ -240,12 +240,12 @@ impl PeerState {
             _ => {
                 let start = self.next_stripe.fetch_add(1, Ordering::Relaxed) % stripes.len();
                 let (head, tail) = stripes.split_at(start);
-                tail.iter()
+                let paths = tail
+                    .iter()
                     .chain(head)
                     .map(|stripe| &stripe.socket)
-                    .filter(|socket| allowed(socket))
-                    .min_by_key(|socket| socket.route_rank())
-                    .map(Socket::from)
+                    .filter(|socket| allowed(socket));
+                best_route(paths, |socket| socket.route_rank()).map(Socket::from)
             }
         }
     }
@@ -484,18 +484,28 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(a.route_rank(), b.route_rank());
+        let select = || a.session.select().unwrap().conn_id;
+        let first = select();
+        let second = select();
+        assert_ne!(first, second);
         for _ in 0..3 {
             assert_eq!(pick(), a.conn_id);
             assert_eq!(pick(), b.conn_id);
+            assert_eq!(select(), first);
+            assert_eq!(select(), second);
         }
         let slot = a.pending_sender.try_reserve().unwrap();
         assert_eq!(pick(), b.conn_id);
         assert_eq!(pick(), b.conn_id);
+        assert_eq!(select(), b.conn_id);
+        assert_eq!(select(), b.conn_id);
         // Keep the queued path preferred over a newly published path that
         // has yet to prove its reachability.
         b.reset_path_verified();
         assert_eq!(pick(), a.conn_id);
         assert_eq!(pick(), a.conn_id);
+        assert_eq!(select(), a.conn_id);
+        assert_eq!(select(), a.conn_id);
         b.mark_path_verified();
         drop(slot);
         assert!(

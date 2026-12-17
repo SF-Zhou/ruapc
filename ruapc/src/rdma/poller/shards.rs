@@ -10,7 +10,7 @@ use foldhash::fast::RandomState;
 use super::{ConnReservation, DevicePoller, Dispatcher, PollerConfig, budget::Demand};
 use crate::{
     Error, Result,
-    rdma::{RdmaConnectionConfig, RdmaDevice, path::RdmaCqLoad},
+    rdma::{RdmaConnectionConfig, RdmaDevice, RdmaPollingConfig, path::RdmaCqLoad},
 };
 
 /// Lazily-created CQ/poll-thread shards, keyed by device name. Connections
@@ -18,7 +18,11 @@ use crate::{
 /// them, before QP creation or peer negotiation. All shards share one fixed
 /// dispatcher worker pool; the configured thread count bounds CPU usage.
 #[derive(Default)]
-pub struct DevicePollers(Mutex<PollersInner>);
+pub struct DevicePollers {
+    inner: Mutex<PollersInner>,
+    #[cfg(target_os = "linux")]
+    locality: Vec<Option<crate::rdma::numa::Locality>>,
+}
 
 #[derive(Default)]
 struct PollersInner {
@@ -33,6 +37,14 @@ pub(super) struct DeviceShards {
 }
 
 impl DevicePollers {
+    pub(crate) fn new(_devices: &[RdmaDevice], _polling: &RdmaPollingConfig) -> Self {
+        Self {
+            inner: Mutex::default(),
+            #[cfg(target_os = "linux")]
+            locality: crate::rdma::numa::poller_locality(_devices, _polling),
+        }
+    }
+
     /// Select and reserve as one setup operation. Creating each configured
     /// shard lazily spreads even a small number of connections across cores.
     pub(crate) fn reserve(
@@ -44,7 +56,7 @@ impl DevicePollers {
     ) -> Result<(Arc<DevicePoller>, ConnReservation)> {
         let name = device.info().name.clone();
         let demand = Demand::connection(connection);
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         let dispatcher = inner
             .dispatcher
             .get_or_insert_with(|| {
@@ -62,6 +74,8 @@ impl DevicePollers {
                 &format!("{name}.{index}"),
                 config,
                 dispatcher,
+                #[cfg(target_os = "linux")]
+                self.locality.get(device.index()).copied().flatten(),
             ) {
                 Ok(poller) => {
                     tracing::info!(
@@ -94,7 +108,7 @@ impl DevicePollers {
     }
 
     pub(crate) fn report(&self) -> Vec<RdmaCqLoad> {
-        let inner = self.0.lock().unwrap();
+        let inner = self.inner.lock().unwrap();
         let mut result = Vec::new();
         for (device, entry) in &inner.devices {
             for (shard, poller) in entry.shards.iter().enumerate() {

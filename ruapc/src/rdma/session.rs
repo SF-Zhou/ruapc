@@ -19,6 +19,27 @@ use crate::{Client, Error, ErrorKind, MsgMeta, Result, State, task::next_conn_id
 
 type Members = Vec<(u64, Weak<RdmaSocket>)>;
 
+/// Prefer the first minimum in the caller's rotated order. A verified,
+/// idle path is unbeatable, so leave later weak members untouched.
+#[inline]
+pub(super) fn best_route<T>(
+    mut paths: impl Iterator<Item = T>,
+    rank: impl Fn(&T) -> (u8, usize, u64, u64),
+) -> Option<T> {
+    let mut best = paths.next()?;
+    let mut best_rank = rank(&best);
+    while best_rank != (0, 0, 0, 0)
+        && let Some(path) = paths.next()
+    {
+        let candidate = rank(&path);
+        if candidate < best_rank {
+            best = path;
+            best_rank = candidate;
+        }
+    }
+    Some(best)
+}
+
 pub(crate) struct RdmaSession {
     /// Server-issued join token, never accepted from a data-plane frame.
     pub(crate) token: [u64; 2],
@@ -116,12 +137,12 @@ impl RdmaSession {
             }
             n => self.cursor.fetch_add(1, Ordering::Relaxed) % n,
         };
-        members[start..]
+        let paths = members[start..]
             .iter()
             .chain(&members[..start])
             .filter_map(|(_, member)| member.upgrade())
-            .filter(|s| s.is_active() && s.state.is_ok())
-            .min_by_key(|s| s.route_rank())
+            .filter(|s| s.is_active() && s.state.is_ok());
+        best_route(paths, |s| s.route_rank())
     }
 
     pub(crate) fn activated(&self) {
@@ -227,5 +248,49 @@ impl RdmaSession {
                 result => return result,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_idle_path_stops_further_weak_upgrades() {
+        let busy = Arc::new(1u64);
+        let idle = Arc::new(0);
+        let other = Arc::new(0);
+        let members = [
+            Weak::new(),
+            Arc::downgrade(&busy),
+            Arc::downgrade(&idle),
+            Arc::downgrade(&other),
+        ];
+        let mut visited = 0;
+        let paths = members.iter().filter_map(|member| {
+            visited += 1;
+            member.upgrade()
+        });
+        let chosen = best_route(paths, |load| (0, 0, 0, **load)).unwrap();
+        assert!(Arc::ptr_eq(&chosen, &idle));
+        assert_eq!(visited, 3);
+    }
+
+    #[test]
+    fn busy_paths_keep_rank_priority_and_first_equal_in_rotated_order() {
+        let ranks = [
+            (1, 0, 0, 0),
+            (0, 1, 0, 0),
+            (0, 0, 3, 0),
+            (0, 0, 2, 1),
+            (0, 0, 2, 2),
+            (0, 0, 2, 1),
+        ];
+        for start in 0..ranks.len() {
+            let paths = (start..ranks.len()).chain(0..start);
+            let expected = paths.clone().min_by_key(|&i| ranks[i]);
+            assert_eq!(best_route(paths, |&i| ranks[i]), expected);
+        }
+        assert_eq!(best_route(std::iter::empty::<usize>(), |&i| ranks[i]), None);
     }
 }

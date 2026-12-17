@@ -105,12 +105,6 @@ pub struct RdmaSocketPool {
     /// indexed like `devices`. Drives least-connections
     /// placement and is advertised to peers via `RdmaPeerAdvertisement`.
     conn_counts: Arc<Vec<AtomicUsize>>,
-    /// Per local RDMA device budget of in-flight RDMA READ work requests
-    /// (`rdma.remote_memory.max_inflight_read_wrs`), indexed like
-    /// `devices` and shared by every connection on the
-    /// device — the congestion control for read traffic (server-side
-    /// `remote_read` and client-side `read_into_target` alike).
-    read_permits: Vec<Arc<tokio::sync::Semaphore>>,
     /// Inbound (accepted) connections, for path reporting and the
     /// port-down watchdog; dead entries are pruned opportunistically.
     inbound: std::sync::Mutex<Vec<Weak<RdmaSocket>>>,
@@ -162,7 +156,14 @@ impl RdmaSocketPool {
     ) -> Result<Self> {
         config.validate()?;
         for device in devices.iter() {
-            device.configure_bandwidth_limit(&config)?;
+            device.configure_admission(&config.remote_memory)?;
+            let load = device.load(0);
+            tracing::info!(
+                device = %load.device,
+                read_wr_limit = load.read_wr_limit,
+                read_bytes_per_sec_limit = ?load.read_bytes_per_sec_limit,
+                "RDMA READ admission configured"
+            );
         }
         let task_supervisor = TaskSupervisor::create();
         start_device_refresher(devices.clone(), &task_supervisor);
@@ -174,16 +175,9 @@ impl RdmaSocketPool {
                 max_retries: 2,
             },
             task_supervisor,
-            pollers: DevicePollers::default(),
+            pollers: DevicePollers::new(&devices, &config.polling),
             peers: PeerMap::default(),
             conn_counts: Arc::new((0..devices.len()).map(|_| AtomicUsize::new(0)).collect()),
-            read_permits: (0..devices.len())
-                .map(|_| {
-                    Arc::new(tokio::sync::Semaphore::new(
-                        config.remote_memory.max_inflight_read_wrs as usize,
-                    ))
-                })
-                .collect(),
             inbound: std::sync::Mutex::new(Vec::new()),
             accept_leases: dashmap::DashMap::default(),
             lease_sweeper_started: AtomicBool::new(false),
@@ -721,6 +715,31 @@ mod session_tests {
             })
             .await
             .expect("both QPs must join and activate on both sides")
+        }
+
+        /// Issue one READ on the chosen QP without session rerouting.
+        async fn read_on(&self, (reader, peer): &(Arc<RdmaSocket>, Arc<RdmaSocket>)) -> Result<()> {
+            use crate::remote_memory::WriteTarget;
+            use ruapc_memory::{BufferSet, CopyBatch, CopyOp, RemoteSpace};
+
+            const LEN: usize = 4096;
+            let mut source = self.server.state().buffer_pool.allocate(LEN).unwrap();
+            source.set_len(LEN);
+            source.fill(0xa5);
+            let regions = [source.remote_buffer_info(peer.queue_pair.device_index)?];
+            let remote = RemoteSpace::new(&regions)?;
+            let mut destination = self.context.state.buffer_pool.allocate(LEN).unwrap();
+            destination.set_len(LEN);
+            destination.fill(0);
+            let target = WriteTarget::new(BufferSet::new(vec![destination]));
+            let ops = [CopyOp::new(0, 0, LEN as u64)];
+            let batch = CopyBatch::new(&ops)?;
+            reader
+                .read_into_target(&remote, &batch, target.clone(), None)
+                .await?;
+            let returned = target.seal(None).await.unwrap();
+            assert_eq!(returned[0].as_slice(), source.as_slice());
+            Ok(())
         }
 
         async fn start(&mut self, len: u32) -> (JoinHandle<Result<String>>, Gate) {
@@ -1765,6 +1784,62 @@ mod session_tests {
             .unwrap();
         assert!(!first.state.is_ok());
         assert_eq!((reply.rpc_nonce, reply.read_nonce), (17, 42));
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sibling_qps_share_32_default_read_credits_and_resume_on_completion() {
+        let fixture = Fixture::new().await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+        let first = &paths[0].0;
+        let sibling = &paths[1].0;
+
+        // Hold half the NIC credits through each QP, leaving both SQs idle.
+        let mut left = first.read_credits.hold_device_capacity();
+        assert_eq!(left.num_permits(), 32);
+        drop(left.split(16).unwrap());
+        let mut right = sibling.read_credits.hold_device_capacity();
+        assert_eq!(right.num_permits(), 16);
+        let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
+        let report = pool.path_report().await;
+        let device = &report.devices[first.queue_pair.device_index];
+        assert_eq!(device.read_wr_limit, 32);
+        assert_eq!(device.read_wrs_in_use, 32);
+        let mut read = Box::pin(fixture.read_on(&paths[0]));
+        assert!(futures_util::poll!(&mut read).is_pending());
+        assert!(!first.read_credits.is_idle());
+        assert_eq!(first.queue_pair.pending_read_count(), 0);
+
+        // Releasing a single credit on the sibling admits the waiting READ.
+        // Its completion must return that same credit for the sibling's READ.
+        drop(right.split(1).unwrap());
+        timeout(WAIT, read).await.unwrap().unwrap();
+        timeout(WAIT, fixture.read_on(&paths[1]))
+            .await
+            .unwrap()
+            .unwrap();
+        drop((left, right));
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sibling_qps_share_read_bandwidth_independently_of_send() {
+        let mut config = small_rdma_config();
+        let memory = &mut config.rdma.as_mut().unwrap().remote_memory;
+        memory.bandwidth_limit_ratio = 1e-15;
+        memory.bandwidth_limit_max_wait_ms = 0;
+        let fixture = Fixture::with_config(config, Router::default()).await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+
+        // At one byte per second the first READ consumes the idle burst.
+        fixture.read_on(&paths[0]).await.unwrap();
+        let error = fixture.read_on(&paths[1]).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::RdmaRateLimited);
+        let first = &paths[0].0.bandwidth_limiter;
+        let sibling = &paths[1].0.bandwidth_limiter;
+        sibling.reserve_send(4096, None).await.unwrap();
+        let error = first.reserve_send(4096, None).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::RdmaRateLimited);
         fixture.shutdown().await;
     }
 

@@ -149,6 +149,10 @@ impl RdmaConnectionTuningConfig {
 #[derive(Deserialize, Serialize, Debug, PartialEq, Eq, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct RdmaPollingConfig {
+    /// On Linux, prefer CPUs local to each NIC for its CQ threads. The
+    /// standalone daemon also places and sizes its runtime at startup.
+    /// Defaults to true. Disable to keep the inherited CPU policy.
+    pub numa_affinity: bool,
     /// Requested entries per CQ shard, clamped to the device limit.
     /// Admission uses the actual capacity returned by the provider.
     pub device_cq_len: u32,
@@ -169,6 +173,7 @@ pub struct RdmaPollingConfig {
 impl Default for RdmaPollingConfig {
     fn default() -> Self {
         Self {
+            numa_affinity: true,
             device_cq_len: 65_536,
             poll_spin_us: 50,
             poll_threads_per_device: 1,
@@ -212,6 +217,14 @@ pub struct RdmaPathPolicyConfig {
     /// Connectivity domains used to match local and remote NIC addresses.
     pub subnets: RdmaSubnetDomains,
     pub subnet_policy: RdmaSubnetPolicy,
+}
+
+impl RdmaPathPolicyConfig {
+    pub(crate) fn allows_device_name(&self, name: &str, prefer_rxe: bool) -> bool {
+        (!prefer_rxe || name.starts_with("rxe"))
+            && (self.device_filter.is_empty() || self.device_filter.iter().any(|item| item == name))
+            && !self.device_exclude.iter().any(|item| item == name)
+    }
 }
 
 /// Connection counts, admission limits and handshake lease settings.
@@ -352,10 +365,12 @@ pub struct RdmaRemoteMemoryConfig {
     /// READ admission and completion budget in milliseconds. Zero disables
     /// this budget; the request deadline still applies.
     pub read_timeout_ms: u64,
-    /// Shared in-flight RDMA READ work-request limit per local NIC.
+    /// Shared in-flight READ work requests per local NIC across all ports
+    /// and QPs. Defaults to 32. Every WR in a chain consumes one credit.
     pub max_inflight_read_wrs: u32,
-    /// Fraction of nominal port bandwidth available to remote I/O.
-    /// Zero disables bandwidth limiting.
+    /// Sustained remote I/O payload rate as a fraction of active port
+    /// bandwidth, independently per direction. Defaults to 0.95. Zero
+    /// disables bandwidth shaping and keeps the READ concurrency limit.
     pub bandwidth_limit_ratio: f64,
     /// Bandwidth burst tolerance in milliseconds. Values below 1 ms are
     /// raised to 1 ms, the timer resolution of bandwidth waits.
@@ -382,9 +397,11 @@ impl RdmaRemoteMemoryConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.max_inflight_read_wrs == 0 {
+        if self.max_inflight_read_wrs == 0
+            || self.max_inflight_read_wrs as usize > tokio::sync::Semaphore::MAX_PERMITS
+        {
             return Err(invalid_config(
-                "rdma.remote_memory.max_inflight_read_wrs must be nonzero",
+                "rdma.remote_memory.max_inflight_read_wrs must be nonzero and fit a semaphore",
             ));
         }
         if !self.bandwidth_limit_ratio.is_finite()
@@ -726,6 +743,19 @@ mod tests {
         }
         .validate()
         .unwrap();
+    }
+
+    #[test]
+    fn read_admission_defaults_apply_to_partial_configurations() {
+        for json in [
+            r#"{}"#,
+            r#"{"remote_memory":{}}"#,
+            r#"{"remote_memory":{"read_timeout_ms":10}}"#,
+        ] {
+            let config: RdmaSocketPoolConfig = serde_json::from_str(json).unwrap();
+            assert_eq!(config.remote_memory.max_inflight_read_wrs, 32);
+            assert_eq!(config.remote_memory.bandwidth_limit_ratio, 0.95);
+        }
     }
 
     #[test]

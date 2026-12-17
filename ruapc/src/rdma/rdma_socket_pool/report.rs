@@ -6,23 +6,17 @@ use std::{
 };
 
 use super::{RdmaSocket, RdmaSocketPool};
-use crate::rdma::{RdmaDeviceLoad, RdmaPathEntry, RdmaPathReport, StripePhase};
+use crate::rdma::{RdmaPathEntry, RdmaPathReport, StripePhase};
 
 impl RdmaSocketPool {
     /// Snapshot of every live connection with its NIC pair and phase, plus
-    /// per-device connection counts.
+    /// per-device connection counts and READ admission budgets.
     pub(crate) async fn path_report(&self) -> RdmaPathReport {
         let devices = self
             .devices
             .iter()
             .enumerate()
-            .map(|(index, device)| RdmaDeviceLoad {
-                device: device.info().name.clone(),
-                connections: self
-                    .conn_counts
-                    .get(index)
-                    .map_or(0, |count| count.load(Ordering::Acquire)),
-            })
+            .map(|(index, device)| device.load(self.conn_counts[index].load(Ordering::Acquire)))
             .collect();
 
         let mut paths = Vec::new();

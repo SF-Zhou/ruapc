@@ -70,6 +70,9 @@ async fn test_rdma_path_report() {
         .find(|d| d.device == path.local.device)
         .unwrap();
     assert!(load.connections >= 1);
+    assert_eq!(load.read_wr_limit, 32);
+    assert_eq!(load.read_wrs_in_use, 0);
+    assert!(load.read_bytes_per_sec_limit.is_some_and(|rate| rate > 0));
 
     // Server side: the mirrored inbound path, including the client's
     // device name (carried in the connect request).

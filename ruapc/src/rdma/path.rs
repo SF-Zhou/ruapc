@@ -99,13 +99,23 @@ pub struct RdmaPathEntry {
     pub phase: StripePhase,
 }
 
-/// Live connection count of one local RDMA device.
+/// Connections and READ admission on one local RDMA device.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RdmaDeviceLoad {
     /// RDMA device name.
     pub device: String,
     /// Live connections (outbound + inbound) on this device.
     pub connections: usize,
+    /// Device-wide limit across all QPs, ports and CQ shards.
+    #[serde(default)]
+    pub read_wr_limit: u32,
+    /// Reserved or posted READ work requests still holding device credit.
+    #[serde(default)]
+    pub read_wrs_in_use: u32,
+    /// Aggregate payload bytes/s across usable ports with known rates.
+    /// Each port is limited independently. None disables bandwidth shaping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_bytes_per_sec_limit: Option<u64>,
 }
 
 /// One CQ shard's admission and QP registry. Reservations include QPs
@@ -134,7 +144,7 @@ pub struct RdmaCqLoad {
 pub struct RdmaPathReport {
     /// CQ shard capacities and current reserved completion credits.
     pub completion_queues: Vec<RdmaCqLoad>,
-    /// Per-device live connection counts.
+    /// Per-device connection counts and READ admission budgets.
     pub devices: Vec<RdmaDeviceLoad>,
     /// Every live connection with its path.
     pub paths: Vec<RdmaPathEntry>,
