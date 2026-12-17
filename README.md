@@ -244,6 +244,10 @@ See [prerequisites](CONTRIBUTING.md#prerequisites) and
 devices, and the [connection guide](docs/rdma-connection.md) for bootstrap and
 path configuration.
 
+On Linux, multiple business processes can share the same client RDMA pool
+through [ruapcd](docs/rdma-manager.md). Set `SocketPoolConfig::rdma_manager_sock`
+and keep the same service methods, endpoints and borrowed buffers.
+
 ## Run the demos
 
 The [demo quick start](ruapc-demo/README.md#quick-start) runs a service host and

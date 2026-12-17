@@ -2,7 +2,9 @@
 
 This guide describes workload definitions, measurement controls and comparison
 methods. For a separately running server and client, use the
-[demo load commands](../ruapc-demo/README.md#load-testing).
+[demo load commands](../ruapc-demo/README.md#load-testing). The
+[paired manager benchmark](../ruapc-demo/README.md#comparing-direct-and-managed-rdma)
+compares direct and shared RDMA with verified calls in separate processes.
 
 <a id="allocator"></a>
 

@@ -78,6 +78,17 @@ priority over direct senders. Payload-transfer RPCs use the same queue. Queue
 bounds and deadline admission are in
 [pending business sends](rdma-capacity.md#pending-business-sends).
 
+### NUMA placement on Linux
+
+With `rdma.polling.numa_affinity` enabled (default), each CQ thread
+intersects its inherited CPU set with the CPUs on the NIC's NUMA node.
+It keeps the original mask when topology is unavailable or the local set
+cannot accommodate the configured CQ threads on that node plus one CPU.
+The kernel can balance the threads within the mask. This hint never
+widens the allowed set or changes memory policy. Set the option to
+`false` to retain externally managed placement. The standalone
+[manager](rdma-manager.md#data-workers) also sizes its runtime at startup.
+
 ## Receive dispatch
 
 The poll thread never parses RPC frames. One receive completion consumes one
@@ -94,6 +105,12 @@ at that threshold, a one-shot Tokio task handles the batch. These are routing
 thresholds, not hard queue limits: concurrent pollers may observe the same
 backlog before enqueueing. A stopped worker causes its queued-send attempt
 to fail and the batch to be dropped.
+
+With a continuously ready queue a worker yields to Tokio after eight
+batches. Nonblocking receives can otherwise keep the runtime thread busy
+indefinitely, delaying handlers and other dispatch tasks on that thread.
+The worker finishes each batch and publishes the ready replies before
+yielding.
 
 After a batch, a worker keeps checking its queue for `rdma.polling.dispatch_spin_us`
 (default 50 microseconds),

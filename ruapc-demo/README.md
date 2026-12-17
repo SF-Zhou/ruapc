@@ -122,9 +122,11 @@ cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 --rpc wri
 
 `read` attaches an immutable client source, asks the server to read it and checks
 the returned CRC32C. `write` supplies client destinations, asks the server to fill
-them and checks their CRC32C against the response. `--buffer-size` accepts 0 through
-67108864 bytes (64 MiB), inclusive. Both operations work with TCP, WebSocket,
-typed HTTP and RDMA.
+them and checks their CRC32C against the response. `--rpc write-lent` also checks
+the CRC32C and verifies that `with_write_buffer_mut` returns the original address
+and length to the caller. `--buffer-size` accepts 0 through 67108864 bytes
+(64 MiB), inclusive. All three workloads work with TCP, WebSocket, typed HTTP
+and RDMA.
 
 [`client.rs`](src/bin/client.rs) shows how to allocate buffers, set their logical
 lengths and reuse them across calls; see the [remote-memory API guide](../docs/remote-memory.md)
@@ -145,28 +147,44 @@ records successful-call latency and reports mean, min, max and percentiles.
 The modes are mutually exclusive and use the same workload implementation.
 
 ```bash
-# Fixed-concurrency load, with no warmup:
+# Fixed-concurrency load with no warmup
 cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 \
   --stress --coroutines 128 --secs 10
 
-# Serial echo latency, with a 16-byte payload:
+# Serial echo latency with a 16-byte payload
 cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 \
   --bench --coroutines 1 --payload-size 16 --secs 10 --warmup-secs 2
 
-# Verified 1 MiB writes into client buffers:
+# Target 20,000 requests per second with up to 32 simultaneous calls
+cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 \
+  --bench --offered-rps 20000 --coroutines 32 --payload-size 16 --secs 10 --warmup-secs 2
+
+# Verified 1 MiB writes into client buffers
 cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 \
   --bench --rpc write --buffer-size 1048576 --coroutines 32 --secs 10 --warmup-secs 2
 ```
 
-`--secs` includes warmup: both bench commands request 2 seconds of warmup
+`--secs` includes warmup. The benchmark examples request 2 seconds of warmup
 and 8 seconds of measurement. In bench mode it must exceed `--warmup-secs`.
-Stress mode has no warmup. Each coroutine waits for its call before issuing
-another. Requests enter warmup or measurement by their start time; in-flight
+Stress mode has no warmup. By default each coroutine issues its next call as
+soon as its current one completes. Requests enter warmup or measurement by
+their start time. In-flight
 calls can finish after `--secs` and still contribute to the result. The final
-`measured` duration includes this tail and excludes warmup; throughput divides
+`measured` duration includes this tail and excludes warmup. Throughput divides
 successful measured calls by that duration.
 Warmup calls are excluded from reported counts and latency, but any failed
 call, including one during warmup, makes the final exit status nonzero.
+
+With `--bench --offered-rps N`, one process schedules N arrivals per second
+on a fixed timeline and distributes them round-robin across its coroutines.
+Warmup and latency use the **scheduled arrival**. A late coroutine takes
+only its latest due arrival and skips any earlier missed turns. The client
+stops issuing at the end of the window. The `arrivals` line reports the
+scheduled count, unissued arrivals and P99 delay before dispatch. Unissued
+arrivals never called the service and contribute no latency sample. Check
+them alongside throughput and latency under overload. Pacing yields to
+Tokio near each deadline and costs CPU. Compare paced runs at the same
+rate and concurrency.
 
 Echo uses `--value` for individual calls and stress, and a generated string of
 `--payload-size` bytes for bench. Read/write use `--buffer-size` per coroutine.
@@ -192,7 +210,7 @@ and server transfer buffers, accounting for the pool's
 [size classes and backing blocks](../ruapc-bufpool/README.md#allocation).
 Workload preparation fails if its buffers cannot be allocated.
 
-RDMA connections require the `rdma` Cargo feature, a C compiler, `pkg-config`,
+Direct RDMA connections require the `rdma` Cargo feature, a C compiler, `pkg-config`,
 libclang and the libibverbs development package. At runtime it needs an active RDMA
 device and sufficient locked-memory allowance. See
 [CONTRIBUTING.md](../CONTRIBUTING.md#rdma-tests) for Soft-RoCE setup.
@@ -222,9 +240,8 @@ cargo run -p ruapc-demo --features rdma --bin server -- --no-rdma --listen-mode 
 
 `--no-rdma` is available only in RDMA-enabled server builds. A build without
 the feature needs neither this flag nor RDMA libraries. The client enables
-RDMA automatically only for a `<bootstrap>+rdma://` endpoint. Builds without
-the feature still parse that endpoint format, but report an error when making
-a call.
+RDMA automatically only for a `<bootstrap>+rdma://` endpoint. A Linux client
+without the feature can use these endpoints through `ruapcd`.
 
 Feature-enabled server/client builds also expose `--rdma-devices` (a
 comma-separated local allowlist), `--poll-threads`, `--conns-per-peer`,
@@ -233,6 +250,131 @@ comma-separated local allowlist), `--poll-threads`, `--conns-per-peer`,
 Device names are local to each peer; omit the allowlist for automatic selection.
 See [RDMA connection setup](../docs/rdma-connection.md) for path selection and
 configuration details.
+
+### Running a client through ruapcd
+
+Keep the RDMA server running. On Linux, start one local manager before the
+client processes and keep it running until they exit. Select the device on
+the manager. Use a private directory shared only with trusted clients.
+See [the manager guide](../docs/rdma-manager.md) for container setup, memory
+ownership and process lifetime.
+
+```bash
+mkdir -p -m 700 "$HOME"/.ruapc-demo
+printf '%s\n' '{"rdma":{"path":{"device_filter":["mlx5_0"]}}}' >"$HOME"/.ruapc-demo/daemon.json
+cargo run --release -p ruapc --features rdma --bin ruapcd -- \
+  --sock "$HOME"/.ruapc-demo/control.sock --config "$HOME"/.ruapc-demo/daemon.json
+```
+
+In another terminal, pass the socket path as `--rdma-manager-sock`. This sets
+`SocketPoolConfig::rdma_manager_sock`. The client uses the same endpoint, typed
+calls and buffers allocated through `ctx.state.buffer_pool` as the direct example.
+The client can use the default build without libibverbs.
+The demo passes this option directly to the pool. A plain TCP, WebSocket
+or HTTP endpoint still uses its normal transport with this pool.
+
+```bash
+cargo run --release -p ruapc-demo --bin client -- tcp+rdma://127.0.0.1:8000 \
+  --rdma-manager-sock "$HOME"/.ruapc-demo/control.sock --rpc write-lent --buffer-size 1048576
+```
+
+### Comparing direct and managed RDMA
+
+For small echo calls, start with the [four-QP example](ruapcd-throughput.json).
+For mixed workloads, try the [eight-QP example](ruapcd-mixed.json).
+Set the device filter to match your host.
+
+Run [bench_rdma.py](bench_rdma.py) from the workspace root on one Linux RDMA
+host with Python 3, `numactl` and access to the child processes' `/proc` files.
+Choose a fresh output directory and consecutive logical CPUs on the device's
+NUMA node starting at `--cpu-base`. The script assigns `--cores-per-process`
+CPUs (default 4) each to the server, manager and up to four client processes,
+in that order. A single-client case therefore needs 12 CPUs at the defaults,
+and a four-client case needs 24. The manager's CPUs stay unused in direct runs.
+
+```bash
+cargo build --release -p ruapc -p ruapc-demo --features rdma --bins
+python3 ruapc-demo/bench_rdma.py --device mlx5_0 --numa-node 0 --cpu-base 0 \
+  --output target/managed-bench/run1 --rounds 3 --warmup 1 --seconds 2
+```
+
+Each trial starts fresh processes with MessagePack payloads and the same
+release client binary. The script alternates the order of direct and managed
+runs each round. `--seconds` specifies the measurement window after warmup.
+The manager has a 1 GiB pool limit to cover four clients at the default
+256 MiB per process.
+
+Use repeated `--case` arguments for a subset. For example, compare 16-byte
+echo calls at 256 and 2048 coroutines in one process, then 256 coroutines
+in each of four processes.
+
+```bash
+python3 ruapc-demo/bench_rdma.py --device mlx5_0 --numa-node 0 --cpu-base 0 \
+  --output target/managed-bench/run2 --cores-per-process 4 --worker-threads 3 \
+  --conns-per-peer 4 --manager-lanes 2 --poll-threads 2 --dispatch-workers 32 \
+  --recv-queue-len 16 --case echo16-c256 --case echo16-c2048 --case echo16-p4-c256
+```
+
+- `--conns-per-peer` sets the RDMA stripe target per direct client or per
+  shared manager (default 1). With four clients, the example targets 16 QPs
+  in direct mode and 4 in managed mode.
+- `--manager-lanes` sets the top-level `rdma_manager_lanes` field in
+  `daemon.json`. Choose 1–16 submission/completion ring pairs between each
+  client and the manager. Omitting the option or passing 0 lets `ruapcd` choose.
+- `--manager-workers` sets `rdma_manager_workers`. Choose 1–64 data workers
+  shared by all clients or 0 for [automatic placement](../docs/rdma-manager.md#data-workers).
+  Use `--daemon-workers` to set the number of Tokio threads independently.
+- `--offered-rps` schedules the same arrival rate **per client process**.
+  The script checks the arrival counts against the verified calls in each
+  process. Its CSV and summary include total `offered`, total `unissued`
+  and the largest process P99 dispatch delay in `delay_p99_us`.
+- `--worker-threads` selects Tokio workers per process (default 3).
+  Use `--sdk-workers` and `--daemon-workers` to tune the managed client and
+  daemon independently. For a larger host see the [small RPC configuration](../docs/rdma-manager.md#tuning-small-rpcs).
+  The server, direct clients and manager share the same settings for
+  `--poll-threads` (up to 1 CQ poll thread per device by default),
+  `--poll-spin-us` (50 µs), `--dispatch-workers` (32 tasks) and
+  `--recv-queue-len` (8 posted receives per connection, range 2–64).
+
+`echo16-p4` runs four clients with eight coroutines each. `mixed-p4` runs echo,
+read, write and write-lent in separate processes with four coroutines each.
+
+The summary shows median throughput, its range and median latency percentiles
+across rounds. For simultaneous processes, each trial sums the individual
+rates and takes the largest per-process value for each percentile. Client
+measurement windows start independently. Consult the individual logs for the
+per-method rates and latency distributions. CRC32C verification and server
+write-pattern generation contribute to measured time.
+
+`results.csv` also records server-side RDMA connection activations and sums
+client resource usage including the manager. `Pss` and `VmPin` are Linux
+proportional resident memory and pinned memory snapshots in KiB.
+`cpu_cores` estimates user plus kernel CPU time per elapsed second in the
+middle half of the measurement window. Each trial saves commands, logs and
+per-process resources, listing the manager first when present. A failed
+request, missing RDMA activation or unexpected client-side ownership of a
+verbs device fails the run.
+
+### Checking managed client recovery
+
+To check recovery over a longer run, use [soak_manager.py](benchmarks/soak_manager.py)
+with the default metrics feature and a fresh output directory. Reserve seven
+CPU groups on the selected NUMA node (28 consecutive CPUs at the defaults).
+The following example runs for a day. Choose an interval that leaves time
+for process startup and cleanup.
+
+```bash
+python3 -B ruapc-demo/benchmarks/soak_manager.py --device mlx5_0 --numa-node 0 \
+  --cpu-base 0 --seconds 86400 --interval 30 --output target/managed-bench/soak1
+```
+
+Four SDKs run echo, read, write and write-lent. Each wave starts a fifth
+SDK, waits for active transfers and sends that child `SIGKILL`. The runner
+checks the surviving SDKs for progress and successful calls, tracks daemon
+file descriptors and checks for idle arena and READ credit recovery at exit.
+Inspect `samples.jsonl` for snapshots, process CPU time and total CPU time
+used in the server and daemon CPU sets. `summary.json` includes completed and
+skipped waves. The runner skips missed start times to avoid bursts.
 
 ## Source layout and validation
 

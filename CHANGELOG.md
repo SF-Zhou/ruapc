@@ -7,6 +7,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ## [Unreleased]
 
 ### Changed
+- Share [READ credits](docs/rdma-capacity.md#nic-limits) on each registered
+  RDMA device. Report credit use and payload rate limits, update existing
+  QPs on link speed changes and charge sub-nanosecond transfers. Defaults
+  remain 32 outstanding READ WRs per NIC and 95% of link speed per port.
+- **Breaking** The [Linux manager](docs/rdma-manager.md) and SDK now use
+  local protocol `RUAIPC12`. Upgrade them together. A configurable
+  [worker watchdog](docs/rdma-manager.md#worker-watchdog) detects stalls
+  even if the application runtime is blocked. The daemon leases
+  request IDs per lane. Up to 16 ring pairs share less than 4 MiB per SDK
+  state. The SDK scales the number of active lanes with demand.
+  The daemon groups small calls into registered SEND buffers and publishes
+  replies in batches to their original lanes. Shared buffers support direct
+  SEND and READ. The daemon places replies in a separate RX pool using the
+  actual response size. Idle request and reply pools can return registrations
+  while the SDK remains connected.
+  Memory submissions reuse templates. During mixed workloads the manager
+  can separate traffic classes within each NIC pair and registration
+  domain. Upgrade the server too
+  for ingress-aware responses and reverse calls. The daemon schedules
+  bulk requests per device and direction through adaptive windows.
+- Bound managed callbacks by the original request deadline and release
+  completion slots when an IPC lane aborts. Protect admission capacity for
+  less busy clients and nested work under contention.
+- Schedule competing processes with equal weights and charge queued bulk work
+  by estimated bytes. Place Linux CQ pollers near their NICs by default
+  when the allowed CPU set has room. The standalone manager reserves CPU
+  headroom when choosing its runtime worker count.
+- Add optional [read-only manager diagnostics](docs/rdma-manager.md#read-only-diagnostics)
+  through `ruapcctl` and a separate local socket. Expose
+  [manager and per-device READ metrics](docs/metrics.md#linux-rdma-manager) and add
+  `--offered-rps` to the [demo benchmark](ruapc-demo/README.md) for measuring
+  scheduled arrivals, skipped requests and dispatch delay.
 - Prevent both RDMA peers from exhausting their standalone ACK credits
   while waiting for data acknowledgements on small receive queues.
 - **Breaking** RDMA bootstrap protocol v5 introduces typed session and

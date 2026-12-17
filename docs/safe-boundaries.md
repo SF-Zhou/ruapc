@@ -241,14 +241,14 @@ The validity proof still depends on the live source borrow, not the clock or
 waiter membership alone. A positive probe is not a local CQ-issued completion
 token or a remote DMA completion lease.
 
-Request IDs use a wrapping `u64` counter local to each `State`'s waiter. The
-protocol assumes that an ID is not reused while an earlier request or probe
-with that ID can still affect the result. At one million ID allocations per
-second, a full counter cycle takes about 585,000 years. Wraparound is therefore
-treated as unreachable in practice, without a runtime exhaustion guard.
-Deadlines further limit stale probes in normal operation, but do not themselves
-prevent ID reuse. This is an engineering assumption, not an enforced
-non-wrapping guarantee.
+The validation protocol assumes that a request ID cannot be reused while
+an earlier request or probe can still affect the result. The waiter in each
+`State` allocates IDs from a checked `u64` sequence. It skips all
+[blocks leased to local clients](rdma-manager.md#request-identity), including
+unused IDs after disconnect. Exhaustion rejects another block and a direct
+allocation at the end of the sequence panics before wraparound. The same
+numeric ID can exist in a different state. Connection binding and a positive
+answer from the borrowing future remain essential.
 
 Planned follow-up: once Rust stabilizes `!Forget` with the required destruction
 guarantees, make borrowing request futures non-forgettable and simplify
@@ -311,6 +311,102 @@ The [large-payload protocol](#large-payload-source-ownership) retains separate
 serialized sources until finish or successful QP destruction. It does not
 extend that source-retention contract to application read attachments or
 `remote_write` sources.
+
+## Managed client ownership
+
+The [Linux manager](rdma-manager.md) and its local applications form one
+trust domain. The socket, descriptors and writable mappings must be protected
+from other processes. The grant protocol assumes cooperative participants.
+It cannot make an adversarial local process safe. Neither peer may fork and
+continue allocating from the same inherited state.
+
+The IPC rings occupy a separate size-sealed mapping. Each lane has one
+producer and one consumer per direction. A lane-local lock serializes
+publication in the local process. Request IDs are disjoint across lanes.
+A callback stays on its parent's lane, including any later grant recovery.
+The client ticket reserves its slot until return or drop. Completing the
+slot withdraws it from further probes and transfers any RX view to the
+stored result. Dropping the ticket also releases an unread result.
+Release publication makes initialized bytes visible to an acquiring
+reader. Its release of consumed space authorizes reuse only after copying.
+The wakeup bit shares the cursor word so a waiter either observes progress
+or arms the next publication. The socket wakeup itself conveys no ownership
+or DMA completion evidence. IPC never borrows slices into recycled slots.
+
+A managed client suballocates shared blocks. The daemon registers the data
+area in the same device order as its RDMA pool. Attachment descriptors use an
+arena ID, offset and logical length. The daemon resolves these only in the
+sending connection's arena table and derives keys for the selected path.
+The descriptor alone supplies no CPU access to borrowed sources. The
+[buffer pool](../ruapc-bufpool/README.md#managed-pools-on-linux) owns mapping,
+sealing and atomic grant details.
+
+Request staging retires as a complete idle pool. The SDK
+must account for every byte in public free nodes. Under its arena table
+write lock the daemon independently checks that it exclusively owns every
+staging arena. Each imported vector belongs to one pool, and its claim
+holds the head arena until even the last non-head buffer drops. A single
+claim therefore excludes retirement of every member. Borrowed application
+sources keep their original mapping lifetime.
+
+- **Serialized requests.** A separate grant owns the shared staging buffer.
+  The SDK holds it for the call and seals it on return or drop. Each send
+  attempt claims the exact region before touching its reserved prefix.
+  Reframing and timeout refresh change only that prefix. A retry before
+  acceptance can claim the original payload again. An accepted SEND moves
+  the view to the queue or SQ, where a gathered WR holds every participating
+  buffer through completion or successful QP destruction. A copying path
+  can release the view once copying finishes. An offered READ source uses
+  the [large-payload lifetime](#large-payload-source-ownership). Neither
+  consuming a descriptor nor receiving an RPC reply settles outstanding
+  DMA. The SDK defers recycling while any claim remains.
+- **Reused requests.** An ordinary SEND response can reuse a request
+  allocation only after forwarding has ended and a new exclusive claim
+  succeeds. The SDK checks the receipt's generation and length and
+  recovers the grant before exposing bytes.
+- **Daemon RX storage.** A separate [per-state mapping](../ruapc-bufpool/README.md#managed-pools-on-linux)
+  has a read-only data prefix on the SDK side. The daemon checks the
+  request ID and connection before choosing the pool. An offer transfers
+  the allocation to the owned READ plan. Publication requires successful
+  READ completion and positive finish confirmation. A SEND can instead
+  copy a complete demultiplexed payload into an available allocation.
+  Only the completion matching the current waiter, connection and route
+  can commit its publication. A racing loss or a local enqueue failure
+  revokes an unclaimed publication. If a reader has already acquired the
+  bytes, only the last view can return the allocation. The SDK validates
+  offset, generation and length and takes the publication **before**
+  matching the ticket, so a late reply also returns its storage. An idle
+  sweep can deregister the whole pool only after all readers and DMA
+  holds have released their allocations. A surviving view retains the
+  mapping across disconnect. No SDK allocator can reuse its backing.
+- **Borrowed sources.** The original call publishes the initial read ranges.
+  A post-READ validation or a request to export keys on a replacement path
+  needs a fresh round trip through the original borrowing future. Its mailbox
+  has no source pointer. Dropping a call removes the mailbox route and
+  forgetting the future leaves it unable to answer. A connection, waiter,
+  descriptor or delayed answer to another probe cannot validate a new READ.
+  The same source-reuse limitations described above apply across processes.
+- **Destination vectors.** The client moves the whole vector into a grant,
+  leaving lent slots empty. One shared atomic word orders a daemon claim
+  against the owner's seal. A claim imports only the exact ordered vector.
+  The final imported buffer releases the claim, so a posted READ retains
+  ownership until actual settlement. A later claim is possible only before
+  sealing. Cancellation is safe even if its IPC notification is delayed.
+- **Recovery.** A failed call may expose recovered memory without valid
+  results. The client can request closure of a pending READ's path after
+  grace expires. Only a released claim authorizes recovery. Abandoning
+  recovery preserves the hold. A single SDK task per state checks outstanding
+  sealed grants across lanes and both pools on one timer. It returns recovered
+  vectors to waiting calls and releases abandoned ones, even after the link
+  closes. If the task stops with a live waiter, the waiter resumes checking
+  the same sealed grant. An abandoned allocation may remain held indefinitely
+  if the runtime stops before settlement. Losing the daemon terminates live
+  clients. Restart creates fresh connections and arenas.
+- **Callbacks.** A reverse handler's own transfer lends its local vector
+  exclusively to the daemon. The callback token resolves the original
+  server metadata and session. The application sees logical region lengths
+  with addresses and keys cleared. The daemon runs the ordinary transfer,
+  validation and completion rules before returning the vector.
 
 ## Validation
 

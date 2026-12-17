@@ -66,6 +66,53 @@ out while the server is still executing the same request. An unknown framed
 request records `method_not_found` on the server and returns
 `ErrorKind::InvalidArgument` to the client.
 
+## Linux RDMA manager
+
+The SDK's recorder covers the client RPC. Applications embedding
+`ruapc::managed::serve` install their own recorder in the daemon process.
+With the default `metrics` feature, the bundled `ruapcd` installs a recorder
+only when [the admin socket](rdma-manager.md#read-only-diagnostics) is enabled.
+It tracks the manager and RDMA READ series below. In `ruapcctl stats --json`,
+`value` holds the counter value or histogram sum. Histograms include a
+`count` and encode duration sums as integer nanoseconds. The text `metrics`
+view displays durations in seconds. Per-SDK counts disappear on disconnect.
+The admin snapshot reports physical resources separately. Group clients
+by `account` for process scheduling and use `id` for an SDK connection.
+`rx_bytes` counts registered reply storage, independently of SDK
+`staging_bytes` and application buffers. See [capacity](rdma-manager.md#capacity).
+
+| Recorder key | Type | Meaning |
+|---|---|---|
+| `ruapc.managed.bulk.window.units` | Histogram | Software window at submission for each admitted bulk attempt |
+| `ruapc.managed.bulk.admission.seconds` | Histogram | Scheduling time including queueing for admitted bulk attempts |
+| `ruapc.managed.requests.total` | Counter | Requests by admission `path` |
+| `ruapc.managed.drain.frames` | Histogram | Complete IPC frames per nonempty drain, including controls |
+| `ruapc.managed.drain.duration.seconds` | Histogram | Time handling a decoded drain, ending before the next read |
+| `ruapc.managed.submission.frames` | Histogram | Requests accepted together by a synchronous submission |
+| `ruapc.managed.completion.frames` | Histogram | Short replies grouped for a single lane by a dispatch worker |
+| `ruapc.rdma.read.posted.total` | Counter | READ WRs accepted by the provider |
+| `ruapc.rdma.read.bytes.total` | Counter | Payload bytes in READ plans observed to complete successfully |
+| `ruapc.rdma.read.rate_limited.total` | Counter | Attempts refused by the payload rate limiter |
+| `ruapc.rdma.read.wait.seconds` | Histogram | Time spent waiting by READ stage |
+
+READ series use a local `device` label and also apply to direct RDMA.
+Wait stages distinguish payload pacing (`bandwidth`), send queue space
+(`sq`), device credits (`nic`) and time from the final post to observing
+the batch result (`completion`). Interrupted waits contribute elapsed time.
+The first three stages sample contention. A single operation can wait
+multiple times. Use the byte counter for useful payload throughput and
+NIC counters for wire traffic.
+
+Each incoming call or transfer counts once. The `inline` path binds a
+session completion slot and accepts a packed buffer or shared frames. The `forwarded` path
+uses general forwarding, including fallback before transport acceptance.
+The `rejected` path reports a refusal by the daemon's admission budget.
+Use the SDK's completed-call metrics to measure outcomes.
+
+The poller can combine pending SENDs again. A completion group can split
+when the reply ring is full. Count actual WRs and CQEs separately when
+profiling the device.
+
 ## Prometheus
 
 Add a recorder compatible with RuaPC's `metrics` 0.24 dependency. Enable the

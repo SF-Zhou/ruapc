@@ -84,7 +84,20 @@ closure. Accepted messages are not checked for expiry at dequeue time. See
 [poller scheduling](qp-registry.md#bounded-drains-and-maintenance) for FIFO
 refill and priority.
 
-This is a message-count limit on the send queue, not a process-memory limit.
+With aggregation enabled, a daemon worker can gather adjacent frames in
+shared client buffers directly into a SEND. The poller can also gather
+queued frames in FIFO order. Both respect the QP's SGE limit and the
+smaller of 64 KiB and the receive buffer. Each SEND consumes one credit.
+A QP with one SGE can still use copying aggregation in the poller.
+Gathered and single shared-buffer SENDs are signaled so an idle QP can
+release the corresponding grants.
+
+When the send window is full, the worker reserves one ingress slot per
+shared frame before publishing any of them. An incomplete reservation
+publishes nothing. Once accepted, the poller can regroup the frames.
+Credits still count actual WRs.
+
+The send queue is bounded by message count.
 Caller-owned serialization buffers waiting for admission are outside it.
 Posted WRs use the separate SEND window. Large serialized sources retain their
 byte budget independently of send-queue slots. Draining a queue slot does not
@@ -93,7 +106,13 @@ release that storage budget. DMA ownership follows
 
 ## Large-payload admission and cleanup
 
-Each send attempt serializes the message directly into registered storage. If
+A [managed request](rdma-manager.md#request-submission) can arrive already
+serialized in registered storage. Its large-message reservation covers
+the original buffer size class including reserved headroom, plus any
+registered tail allocation. If that reservation cannot fit, the ordinary
+encoder tries its own chunked allocation under the same budget.
+
+For ordinary calls each send attempt serializes directly into registered storage. If
 the QP closes during encoding, a session response can start a fresh attempt
 on a surviving QP before the transport accepts the response. Large sends
 that retry on the same local port reuse the bandwidth already reserved for
@@ -125,6 +144,12 @@ encoded size, while one serializer write larger than 4 MiB can round up to
 16 MiB or 64 MiB; size `max_inflight_large_bytes` with that rounding in mind.
 The default 128 MiB admits one maximum-size message. Payload READs use the
 existing READ permits and bandwidth admission.
+
+A [managed reply](rdma-manager.md#response-delivery) can place the READ
+directly in the daemon's RX pool for that SDK state. It pays the same
+rounded transport charge through READ completion and finish confirmation.
+At publication the RX pool retains the allocation independently until
+the last SDK view drops. Failed READs follow the same quarantine rule.
 
 Each connection admits at most 128 active outgoing and 128 active incoming
 transfers, plus at most 128 pending offer acknowledgements. An outgoing send
@@ -189,11 +214,58 @@ CQ space even when it can no longer release memory.
 
 ## READ admission and failure
 
+### NIC limits
+
+Configure the process that issues the READ. For a managed client this is
+`ruapcd` when the server calls `remote_write`, and the server when it calls
+`remote_read`. A large payload is read by its receiver. The following
+fragment shows the defaults in `SocketPoolConfig`.
+
+```json
+{
+  "rdma": {
+    "remote_memory": {
+      "max_inflight_read_wrs": 32,
+      "bandwidth_limit_ratio": 0.95
+    }
+  }
+}
+```
+
+One local RDMA device owns the READ credits for all its ports, QPs, peers
+and CQ shards. All SDKs connected to one daemon share these credits.
+Independently opened devices in separate runtimes or daemons have separate
+budgets. Each WR in a chain needs a credit, even within a single RPC.
+
 Every posted READ holds both a per-connection SQ permit (`K`) and a shared
 per-local-NIC permit (`H`, default 32). The SQ permit is acquired first so a
 congested connection does not reserve NIC capacity while waiting for its own
 queue. Connection closure wakes blocked admission tasks without closing the
 NIC semaphore used by other connections.
+
+Each port shapes sustained payload throughput to the configured fraction
+of its active link speed. A 200 Gb/s link admits 23,750,000,000 bytes/s
+at the default ratio. A multiport NIC partitions its total budget by link
+speed. Adding QPs or GIDs cannot multiply a port's rate. The reader charges
+the sum of the planned segment lengths to the receive budget before
+acquiring credits. The source has an independent send budget. Protocol
+overhead and traffic from other runtimes can raise wire counters above this
+payload rate.
+
+The port refresher runs every 15 seconds. A successful refresh updates
+existing QPs in place and preserves previously reserved link time. Down
+ports and ports with unknown speed reject new reservations. A ratio of
+zero disables shaping and allows active links with unknown speed. The WR
+limit still applies.
+
+Reservations allow a burst of `bandwidth_limit_burst_ms` (at least 1 ms)
+or one complete transfer plan, whichever is larger. Short measurement
+windows may exceed the sustained rate. A reservation requiring more than
+`bandwidth_limit_max_wait_ms` (default 1000) fails with `RdmaRateLimited`
+unless a tighter deadline applies. A zero wait limit allows immediate
+reservations only.
+
+### Deadlines and settlement
 
 `rdma.remote_memory.read_timeout_ms` defaults to 10000. Its budget starts
 before attachment path selection and covers QP activation, remote key refresh
@@ -275,6 +347,12 @@ and [read validation and recovery](safe-boundaries.md#application-read-source-va
 
 ## Introspection and implementation
 
+`State::rdma_path_report().devices` reports each NIC's `read_wr_limit`,
+`read_wrs_in_use` (reserved and posted) and `read_bytes_per_sec_limit`
+(sum across usable ports with known speeds, absent when disabled). Inspect
+the state that owns the physical QPs. Startup logs include the configured
+limits under `RDMA READ admission configured`.
+
 `State::rdma_path_report().completion_queues` exposes actual CQ capacity,
 reserved entries/connections, live `registered_qps`, `next_sequence_floor`
 and fixed `sequence_bits = 62`. Reserved connections include setup and retired
@@ -286,6 +364,8 @@ The implementation and adjacent tests are in
 [poller/budget.rs](../ruapc/src/rdma/poller/budget.rs),
 [poller routing](../ruapc/src/rdma/poller/mod.rs),
 [shard selection](../ruapc/src/rdma/poller/shards.rs),
+[device budgets](../ruapc/src/rdma/rdma_device.rs),
+[bandwidth reservations](../ruapc/src/rdma/rate_limiter.rs),
 [READ execution](../ruapc/src/rdma/rdma_socket/read.rs) and
 [READ admission and credits](../ruapc/src/rdma/rdma_socket/read/credits.rs), with
 [deadline tracking](../ruapc/src/rdma/rdma_socket/read/pending.rs) in the core.
