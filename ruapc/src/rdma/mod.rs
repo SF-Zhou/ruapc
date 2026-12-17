@@ -41,6 +41,8 @@ mod poller;
 pub(crate) use poller::{DevicePollers, PollerConfig, RegisterConn};
 
 mod session;
+#[cfg(target_os = "linux")]
+pub(crate) use session::ManagedTraffic;
 pub(crate) use session::RdmaSession;
 
 mod rdma_socket;

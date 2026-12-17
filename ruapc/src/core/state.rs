@@ -182,16 +182,50 @@ impl State {
     /// Dispatches requests with an incoming deadline, or delivers responses to
     /// their waiter. Messages with neither flag are logged and ignored.
     pub(crate) fn handle_recv(self: &Arc<Self>, socket: &Socket, msg: Message) -> Result<()> {
+        self.handle_recv_in_batch(
+            socket,
+            msg,
+            #[cfg(all(feature = "rdma", target_os = "linux"))]
+            None,
+        )
+    }
+
+    pub(crate) fn handle_recv_in_batch(
+        self: &Arc<Self>,
+        socket: &Socket,
+        msg: Message,
+        #[cfg(all(feature = "rdma", target_os = "linux"))] batch: Option<
+            &mut crate::managed::ReplyBatch,
+        >,
+    ) -> Result<()> {
         #[cfg(feature = "rdma")]
         if let Socket::RDMA(path) = socket {
             path.validate_received_binding(&msg.meta)?;
         }
         if msg.meta.is_req() {
             let ctx = Context::server_ctx(self, socket, msg.meta);
+            #[cfg(all(feature = "rdma", target_os = "linux"))]
+            if let Some(parent) = ctx.msg_meta.parent_msgid
+                && !self.router.has_method(&ctx.msg_meta.method)
+                && let Some(conn_id) = ctx.conn_id()
+                && let Some((route, deadline)) = self.waiter.managed_route(parent, conn_id)
+            {
+                // The relative wire budget starts at arrival and may extend
+                // past the original request while the callback is in transit.
+                let mut ctx = ctx;
+                ctx.deadline = Some(ctx.deadline.map_or(deadline, |d| d.min(deadline)));
+                route.callback(ctx, msg.payload);
+                return Ok(());
+            }
             self.router.dispatch(ctx, msg.payload);
         } else if msg.meta.is_rsp() {
-            self.waiter
-                .post(msg.meta.msgid, socket.received_rpc_id(&msg.meta), msg);
+            self.waiter.post_response(
+                msg.meta.msgid,
+                socket.received_rpc_id(&msg.meta),
+                msg,
+                #[cfg(all(feature = "rdma", target_os = "linux"))]
+                batch,
+            );
         } else {
             tracing::warn!("invalid msg type {:?}", msg.meta);
         }

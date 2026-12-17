@@ -415,9 +415,9 @@ impl RdmaSocket {
 
     /// READs `source` into the attached destinations of an original call.
     ///
-    /// The whole destination set moves into the plan, and its recovery stays
-    /// with the target: the set returns there once DMA has settled, whether
-    /// this transfer succeeds, fails or its handler is cancelled.
+    /// The whole destination set moves into the plan. DMA settlement returns
+    /// it to the target or releases its managed claim, whether this transfer
+    /// succeeds, fails or its handler is cancelled.
     async fn read_target_attempt(
         self: &Arc<Self>,
         source: &RemoteSpace<'_>,
@@ -430,22 +430,17 @@ impl RdmaSocket {
         if ops.byte_count() == 0 {
             return Ok(());
         }
-        // Planning only borrows the layout, so an invalid plan or a busy or
-        // sealed target fails before admission. The destinations change hands
-        // afterwards: no await separates their checkout from the plan that
-        // owns their way back.
+        // Validate the layout before admission. Destination ownership is
+        // checked at checkout afterwards. No await separates checkout from
+        // the plan that owns their way back.
         let reads = target.plan_read(|layout| {
             build_planned_reads(source, layout, ops, self.queue_pair.gather_limit())
         })?;
         self.admit_reads(&reads, admission).await?;
         let (mut posting, status) = target.start_read(Arc::downgrade(self), |destinations| {
-            match self
-                .queue_pair
-                .prepare_recoverable_reads(destinations.into_buffers(), reads)
-            {
-                Ok((posting, status, recovery)) => Ok(((posting, status), recovery)),
-                Err((error, buffers)) => Err((plan_error(error), buffers)),
-            }
+            self.queue_pair
+                .prepare_recoverable_reads(destinations, reads)
+                .map_err(|(error, buffers)| (plan_error(error), buffers))
         })?;
         let count = posting.remaining();
         if let Err(error) = self.post_reads(&mut posting, admission).await {

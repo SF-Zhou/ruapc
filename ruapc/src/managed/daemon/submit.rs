@@ -1,0 +1,736 @@
+//! Immutable endpoint and reusable metadata for a lane's request template.
+use std::vec::Drain;
+
+use super::*;
+use crate::{Socket, client::wire_timeout_ms, managed::ids::Issued, sockets::AcquireOptions};
+use ruapc_wire::{
+    RdmaBinding,
+    frame::{append_message, prepend_message},
+};
+
+type Pending<'a> = Drain<'a, (Control, Bytes)>;
+
+// Keep the first frame inline. A group needs a heap allocation only
+// after a second shared frame has been claimed and bound to a waiter.
+#[derive(Default)]
+struct Gather {
+    first: Option<Buffer>,
+    frames: Vec<Buffer>,
+    bytes: usize,
+}
+
+impl Gather {
+    fn push(&mut self, buffer: Buffer, capacity: usize) {
+        self.bytes += buffer.len();
+        if let Some(first) = self.first.take() {
+            self.frames.reserve_exact(capacity);
+            self.frames.push(first);
+        } else if self.frames.is_empty() {
+            self.first = Some(buffer);
+            return;
+        }
+        self.frames.push(buffer);
+    }
+
+    fn submit(self, path: &RdmaSocket, meta: &MsgMeta, end: Instant) -> Result<bool> {
+        match self.first {
+            Some(buffer) => path.try_submit_frames(meta, buffer, end),
+            None => path.try_submit_gather(meta, self.frames.into_boxed_slice(), end),
+        }
+    }
+}
+
+// Validate the descriptor once, before the first admission decision. A queue
+// miss changes how we execute the call, never its origin or traffic charge.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Packed,
+    Gather,
+    Worker,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RequestPlan {
+    pub len: usize,
+    pub connect_by: Instant,
+    pub parent: Option<Instant>,
+    pub progress: bool,
+    mode: Mode,
+    pub traffic: ManagedTraffic,
+}
+
+impl RequestPlan {
+    pub(super) fn new(request: &Submission, inline: usize, callback: bool) -> Result<Self> {
+        let len = request_len(request.shared.as_ref(), inline)?;
+        // A full MessagePack call bypasses the fixed descriptor decoder.
+        if let Some(memory) = &request.memory
+            && (memory.read.len() > crate::MAX_REGIONS || memory.write.len() > crate::MAX_REGIONS)
+        {
+            return Err(ErrorKind::InvalidCopyOp.into());
+        }
+        let parent = request.parent_deadline.map(|d| Deadline(d).instant());
+        let mode = match request.shared {
+            _ if callback || request.memory.is_some() => Mode::Worker,
+            None if len < SHARE_AT => Mode::Packed,
+            Some(_) if inline == 0 && len <= SLOT_BYTES => Mode::Gather,
+            _ => Mode::Worker,
+        };
+        let traffic = match request.memory.as_deref() {
+            Some(m) if !m.write.is_empty() => ManagedTraffic::WriteTarget,
+            Some(m) if !m.read.is_empty() => ManagedTraffic::ReadSource,
+            _ => ManagedTraffic::Request,
+        };
+        Ok(Self {
+            traffic,
+            len,
+            connect_by: Deadline(request.connect_by).instant(),
+            parent,
+            progress: callback || parent.is_some(),
+            mode,
+        })
+    }
+
+    pub(super) fn demand(
+        self,
+        source: u64,
+        writes: Option<&SpaceLayout>,
+        charge: u64,
+    ) -> Option<(u64, u64)> {
+        // A parent may need nested work to finish. It must not hold the
+        // device's window while the child waits on that same window.
+        if self.progress
+            || (self.len <= SLOT_BYTES
+                && matches!(self.traffic, ManagedTraffic::Request)
+                && charge == 0)
+        {
+            return None;
+        }
+        Some((
+            (self.len as u64).saturating_add(source.max(charge)),
+            writes.map_or(0, SpaceLayout::total),
+        ))
+    }
+}
+
+pub(super) enum Resume {
+    Fresh,
+    // The queue did not accept this attempt. Its timeout is already running.
+    Deferred(Instant),
+    Failed(Error, String),
+}
+
+pub(super) struct PendingRequest {
+    pub call: Call,
+    pub plan: RequestPlan,
+    pub payload: Bytes,
+    pub resume: Resume,
+}
+
+pub(super) enum Operation {
+    Request(Box<PendingRequest>),
+    Transfer {
+        token: u64,
+        regions: Vec<Region>,
+        ops: Vec<CopyOp>,
+        direction: Direction,
+    },
+}
+
+pub(super) struct Prepared {
+    spec: Template,
+    meta: MsgMeta,
+    session: bool,
+}
+
+impl Prepared {
+    pub(super) fn new(spec: Template) -> Self {
+        let mut flags = MsgFlags::IsReq;
+        if spec.use_msgpack {
+            flags |= MsgFlags::UseMessagePack;
+        }
+        let mut meta = MsgMeta {
+            method: spec.method.to_string(),
+            flags,
+            ..Default::default()
+        };
+        meta.set_rdma_binding(RdmaBinding::Session);
+        Self {
+            session: RdmaSocket::application_binding(&spec.method) == RdmaBinding::Session,
+            spec,
+            meta,
+        }
+    }
+
+    /// Consume a ready prefix or hand exactly one call to normal admission.
+    /// Never wait for another descriptor or look past a control operation.
+    pub(super) fn submit(
+        &mut self,
+        base: &Context,
+        peer: &Arc<Peer>,
+        ids: &mut Issued,
+        pending: &mut Pending<'_>,
+    ) -> Result<()> {
+        let (control, data) = &pending.as_slice()[0];
+        let Op(Descriptor::Submit { request, .. }) = control else {
+            unreachable!()
+        };
+        let id = request.id;
+        let plan = RequestPlan::new(request, data.len(), false)?;
+        if plan.mode != Mode::Worker
+            && self.session
+            && let Some(Ok(Socket::RDMA(path))) = base
+                .state
+                .socket_pool
+                .try_acquire(&self.spec.endpoint, AcquireOptions::default())
+            && self.submit_ready(base, peer, ids, pending, &path, plan)?
+        {
+            return Ok(());
+        }
+        ids.accept(id)?;
+        let frame = pending.next().unwrap();
+        let Some(permit) = peer.admit(id, plan.len, plan.progress) else {
+            return Ok(());
+        };
+        self.forward(base, peer, frame, permit, plan, Resume::Fresh)
+    }
+
+    fn submit_ready(
+        &mut self,
+        base: &Context,
+        peer: &Arc<Peer>,
+        ids: &mut Issued,
+        pending: &mut Pending<'_>,
+        path: &RdmaSocket,
+        first: RequestPlan,
+    ) -> Result<bool> {
+        const MAX_FRAMES: usize = 16;
+        let Op(Descriptor::Submit { template, .. }) = pending.as_slice()[0].0 else {
+            unreachable!()
+        };
+        let preferred = path.session.managed_path(path, first.traffic);
+        // Each template is reused, including after mixed traffic stops.
+        self.meta
+            .flags
+            .set(MsgFlags::PreferRdmaIngress, preferred.is_some());
+        let path = preferred.as_deref().unwrap_or(path);
+        let direct = first.mode == Mode::Gather;
+        let limit = SHARE_AT.min(path.max_msg_size);
+        let mut packed = if direct {
+            None
+        } else {
+            let Ok(mut buffer) = path.rdmabuf_pool.allocate(limit) else {
+                return Ok(false);
+            };
+            buffer.set_len(0);
+            Some(buffer)
+        };
+        let mut gather = Gather::default();
+        let table = base
+            .state
+            .waiter
+            .completions
+            .get_or_init(Completions::default);
+        let conn = path.rpc_id(RdmaBinding::Session);
+        let now = Instant::now();
+        let end = now
+            .checked_add(self.spec.timeout)
+            .ok_or_else(|| invalid("template timeout overflow"))?;
+        let end = first.parent.map_or(end, |d| d.min(end));
+        if end <= now {
+            return Ok(false);
+        }
+        self.meta.timeout_ms = wire_timeout_ms(end.saturating_duration_since(now));
+        // A nested call has its own parent's budget. Send it alone.
+        let aggregate = base
+            .state
+            .socket_pool
+            .rdma_pool()
+            .is_some_and(|p| p.config.connection.msg_aggregation);
+        let max = if first.progress || !aggregate {
+            1
+        } else if direct {
+            MAX_FRAMES.min(path.queue_pair.gather_limit())
+        } else {
+            MAX_FRAMES
+        };
+        let mut ready = [const { None }; MAX_FRAMES];
+        let mut count = 0;
+        for (control, data) in pending.as_slice().iter().take(max) {
+            let Op(Descriptor::Submit {
+                template: key,
+                request,
+            }) = control
+            else {
+                break;
+            };
+            if *key != template {
+                break;
+            }
+            let plan = if count == 0 {
+                first
+            } else {
+                RequestPlan::new(request, data.len(), false)?
+            };
+            if plan.mode != first.mode
+                || (count > 0 && plan.progress)
+                || plan.connect_by <= Instant::now()
+            {
+                break;
+            }
+            let id = request.id;
+            // A single shared frame can use the full RQ. Aggregates share
+            // the poller's 64 KiB cap to bound head-of-line blocking.
+            let room = match &packed {
+                Some(buffer) => limit - buffer.len(),
+                None if count == 0 => path.max_msg_size,
+                None => path
+                    .max_msg_size
+                    .min(SLOT_BYTES)
+                    .saturating_sub(gather.bytes),
+            };
+            if plan.len >= room {
+                break;
+            }
+            let consume = ids.validate(id)?;
+            let Ok(permit) = peer.reserve(plan.len, plan.progress) else {
+                break;
+            };
+            self.meta.msgid = id;
+            let ticket = if let Some(region) = request.shared {
+                let Some(buffer) = self.direct_frame(peer, region, room) else {
+                    break;
+                };
+                let Some(ticket) = table.prepare_shared(id, conn, end, peer, region) else {
+                    break;
+                };
+                gather.push(buffer, max.min(pending.len()));
+                ticket
+            } else {
+                let buffer = packed.as_mut().unwrap();
+                let start = buffer.len();
+                if append_message(buffer, &self.meta, EncodedPayload(data)).is_err()
+                    || buffer.len() > limit
+                {
+                    buffer.set_len(start);
+                    break;
+                }
+                let Some(ticket) = table.prepare(id, conn, end, peer) else {
+                    buffer.set_len(start);
+                    break;
+                };
+                ticket
+            };
+            consume();
+            ready[count] = Some((ticket, permit, plan));
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(false);
+        }
+        // One SEND or queue acceptance covers every ID. Until that point
+        // dropping the tickets withdraws even racing completions.
+        let sent = match packed {
+            Some(buffer) => path.try_submit_frames(&self.meta, buffer, end),
+            None => gather.submit(path, &self.meta, end),
+        };
+        for (ticket, permit, plan) in ready.into_iter().take(count).flatten() {
+            let frame = pending.next().unwrap();
+            if matches!(sent, Ok(true)) {
+                ticket.commit(permit);
+                continue;
+            }
+            drop(ticket);
+            if Instant::now() >= end {
+                let Op(Descriptor::Submit { request, .. }) = frame.0 else {
+                    unreachable!()
+                };
+                drop(permit);
+                peer.respond(request.id, Err(ErrorKind::Timeout.into()));
+                continue;
+            }
+            let resume = match &sent {
+                Ok(false) => Resume::Deferred(end),
+                Err(err) => Resume::Failed(err.clone(), path.path.remote.device.clone()),
+                Ok(true) => unreachable!(),
+            };
+            self.forward(base, peer, frame, permit, plan, resume)?;
+        }
+        #[cfg(feature = "metrics")]
+        if matches!(sent, Ok(true)) {
+            peer.metrics.submitted(count);
+        }
+        Ok(true)
+    }
+
+    // The scratch prefix is the only writable part of an unaccepted
+    // attempt. Every miss drops the complete claim before worker fallback.
+    fn direct_frame(&self, peer: &Peer, region: Region, room: usize) -> Option<Buffer> {
+        let mut buffer = peer.arenas.claim(&[region]).ok()?.pop()?;
+        let skip = prepend_message(&self.meta, &mut buffer, HEADROOM).ok()??;
+        buffer.trim_imported_prefix(skip).ok()?;
+        (buffer.len() <= room).then_some(buffer)
+    }
+
+    fn forward(
+        &self,
+        base: &Context,
+        peer: &Arc<Peer>,
+        (control, payload): (Control, Bytes),
+        permit: Permit,
+        plan: RequestPlan,
+        resume: Resume,
+    ) -> Result<()> {
+        let Op(Descriptor::Submit { request, .. }) = control else {
+            unreachable!()
+        };
+        let id = request.id;
+        let spec = &self.spec;
+        let call = Call {
+            request,
+            route: Route::Peer(spec.endpoint.clone()),
+            method: spec.method.clone(),
+            timeout: spec.timeout,
+            max_retries: spec.max_retries,
+            use_msgpack: spec.use_msgpack,
+        };
+        peer.forward(
+            base,
+            id,
+            Operation::Request(Box::new(PendingRequest {
+                call,
+                plan,
+                payload,
+                resume,
+            })),
+            permit,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BufferPool, Waiter, managed::stream::test_sender};
+    use ruapc_bufpool::managed::WriteGrant;
+
+    #[test]
+    fn plans_classify_wire_storage_separately_from_process_and_device_admission() {
+        let mut request = Submission {
+            id: 42,
+            connect_by: Deadline::new(Instant::now() + Duration::from_secs(10)).0,
+            parent_deadline: None,
+            shared: None,
+            memory: None,
+        };
+        let plan = |req: &Submission, n| RequestPlan::new(req, n, false).unwrap();
+        let small = plan(&request, SHARE_AT - 1);
+        assert_eq!(small.mode, Mode::Packed);
+        assert!(!small.progress);
+        assert!(small.demand(0, None, 0).is_none());
+        let large = plan(&request, SLOT_BYTES + 1);
+        assert_eq!(large.mode, Mode::Worker);
+        assert_eq!(large.demand(0, None, 0), Some((SLOT_BYTES as u64 + 1, 0)));
+        let callback = RequestPlan::new(&request, SLOT_BYTES + 1, true).unwrap();
+        assert!(callback.progress && callback.demand(0, None, 0).is_none());
+        let region = Region {
+            arena: 1,
+            offset: 0,
+            len: (SHARE_AT + HEADROOM) as u64,
+            grant: 1,
+        };
+        request.shared = Some(region);
+        assert_eq!(plan(&request, 0).mode, Mode::Gather);
+        request.memory = Some(Box::new(ruapc_wire::ipc::Memory {
+            read: vec![region],
+            write: vec![region],
+            charge: 6000,
+        }));
+        let memory = plan(&request, 0);
+        assert_eq!(memory.mode, Mode::Worker);
+        assert!(matches!(memory.traffic, ManagedTraffic::WriteTarget));
+        assert_eq!(
+            memory.demand(4096, layout(&[region]).unwrap().as_ref(), 6000),
+            Some((SHARE_AT as u64 + 6000, region.len))
+        );
+        request.parent_deadline = Some(request.connect_by);
+        assert!(plan(&request, 0).demand(4096, None, 6000).is_none());
+        request.memory.as_mut().unwrap().read = vec![region; crate::MAX_REGIONS + 1];
+        assert!(RequestPlan::new(&request, 0, false).is_err());
+    }
+
+    fn peer_with_arenas(tx: Sender, arenas: Arc<ArenaServer>) -> Arc<Peer> {
+        Peer::new(
+            Worker::test(),
+            CancellationToken::new(),
+            tx,
+            arenas,
+            Admission::default(),
+            crate::managed::daemon::reply::pair().0,
+            #[cfg(feature = "metrics")]
+            crate::metrics::Metrics::default().managed(),
+        )
+    }
+
+    fn staging(arenas: &Arc<ArenaServer>) -> Arc<BufferPool> {
+        let (local, remote) = UnixStream::pair().unwrap();
+        let server = arenas.clone();
+        std::thread::spawn(move || server.serve(remote).unwrap());
+        BufferPool::managed(local, 4 << 20)
+    }
+
+    fn request(pool: &Arc<BufferPool>, tag: u8) -> WriteGrant {
+        let mut buffer = pool.allocate(HEADROOM + SHARE_AT).unwrap();
+        buffer.set_len(HEADROOM + SHARE_AT);
+        buffer.fill(tag);
+        WriteGrant::new(vec![buffer]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn inherited_deadlines_allow_nested_work_through_the_soft_reserve() {
+        let connection = crate::rdma::test_utils::RdmaConnection::establish().await;
+        let base = &connection.context;
+        let (tx, _stream, _socket, _reader) = test_sender();
+        let mut peer = peer_with_arenas(tx, ArenaServer::new(vec![], 0));
+        let pool = Shared::new(1);
+        Arc::get_mut(&mut peer).unwrap().slots = pool.client();
+        let other = pool.client();
+        let _held = peer.slots.acquire(MAX_CALLS as u32 - 4).unwrap();
+        let _low = other.acquire(1).unwrap();
+        let start = base.state.waiter.reserve_ids().unwrap();
+        let mut ids = Issued::new(start);
+        let endpoint =
+            crate::Endpoint::rdma(Transport::TCP, ["127.0.0.1:1".parse().unwrap()]).unwrap();
+        let mut spec = Prepared::new(Template {
+            endpoint: endpoint.clone(),
+            method: "Nested/check".into(),
+            timeout: Duration::from_secs(5),
+            max_retries: 1,
+            use_msgpack: true,
+        });
+        let by = Deadline::new(Instant::now() + Duration::from_secs(5));
+        // No worker task runs until this thread yields, so queued IDs are
+        // visible immediately. Ordinary roots must fail on all three paths.
+        for nested in [false, true] {
+            let deadline = nested.then_some(by);
+            let id = start + u64::from(nested) * 3;
+            let request = |id, memory| Submission {
+                id,
+                memory,
+                shared: None,
+                connect_by: by.0,
+                parent_deadline: deadline.map(|d| d.0),
+            };
+            let frame = |id, memory| {
+                (
+                    Op(Descriptor::Submit {
+                        template: 0,
+                        request: request(id, memory),
+                    }),
+                    Bytes::new(),
+                )
+            };
+            let mut ready = vec![frame(id, None)];
+            let accepted = spec
+                .submit_ready(
+                    base,
+                    &peer,
+                    &mut ids,
+                    &mut ready.drain(..),
+                    &connection.socket,
+                    RequestPlan::new(&request(id, None), 0, false).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(accepted, nested);
+            let mut fallback = vec![frame(id + 1, Some(Box::default()))];
+            spec.submit(base, &peer, &mut ids, &mut fallback.drain(..))
+                .unwrap();
+            assert_eq!(peer.calls.contains_key(&(id + 1)), nested);
+            let plain = Control::Call(Call {
+                request: request(id + 2, None),
+                route: Route::Peer(endpoint.clone()),
+                method: spec.spec.method.clone(),
+                timeout: spec.spec.timeout,
+                max_retries: 1,
+                use_msgpack: true,
+            });
+            peer.receive(base, plain, Bytes::new()).unwrap();
+            assert_eq!(peer.calls.contains_key(&(id + 2)), nested);
+        }
+        assert!(peer.slots.progress(1).is_err());
+        peer.stop.cancel();
+        base.state.waiter.cancel_managed(&peer, None);
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shared_prefix_rolls_back_every_claim_and_preserves_each_request() {
+        let mut config = crate::rdma::test_utils::small_rdma_config();
+        let rdma = config.rdma.as_mut().unwrap();
+        rdma.connection.qp.max_send_sge = 2;
+        rdma.connection.msg_aggregation = true;
+        let mut router = crate::Router::default();
+        let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
+        router.add_method::<(), ()>(
+            "Shared/check",
+            Box::new(move |ctx, payload| {
+                tx.send((ctx.msg_meta.msgid, payload.to_vec())).unwrap();
+                Ok(())
+            }),
+        );
+        let server = crate::Server::create(router, &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let base = Context::create(&config).unwrap();
+        let endpoint = crate::Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        base.state
+            .socket_pool
+            .acquire(&endpoint, &base.state)
+            .await
+            .unwrap();
+        let mut spec = Prepared::new(Template {
+            endpoint,
+            method: "Shared/check".into(),
+            timeout: Duration::from_secs(u64::from(u32::MAX)),
+            max_retries: 0,
+            use_msgpack: true,
+        });
+        let registrars = base
+            .state
+            .rdma_devices
+            .iter()
+            .map(|d| d.registrar())
+            .collect();
+        let arenas = ArenaServer::new(registrars, 4 << 20);
+        let pool = staging(&arenas);
+        let mut grants = [request(&pool, 1), request(&pool, 2)];
+        let [first, second] = grants.each_ref().map(|g| g.regions()[0]);
+        let (tx, _stream, _socket, _reader) = test_sender();
+        let peer = peer_with_arenas(tx.clone(), arenas.clone());
+        let foreign = peer_with_arenas(tx, ArenaServer::new(vec![], 0));
+        assert!(spec.direct_frame(&foreign, first, SLOT_BYTES).is_none());
+        assert!(spec.direct_frame(&peer, first, SHARE_AT).is_none());
+        spec.meta.method = "x".repeat(HEADROOM);
+        assert!(spec.direct_frame(&peer, first, SLOT_BYTES).is_none());
+        spec.meta.method = spec.spec.method.to_string();
+
+        let waiter = &base.state.waiter;
+        let start = waiter.reserve_ids().unwrap();
+        let mut ids = Issued::new(start);
+        let frame = |n, region| {
+            (
+                Op(Descriptor::Submit {
+                    template: 0,
+                    request: Submission {
+                        id: start + n,
+                        shared: Some(region),
+                        memory: None,
+                        connect_by: Deadline::new(Instant::now() + Duration::from_secs(5)).0,
+                        parent_deadline: None,
+                    },
+                }),
+                Bytes::new(),
+            )
+        };
+        let mut bad = vec![frame(0, first), frame(0, second)];
+        let err = spec
+            .submit(&base, &peer, &mut ids, &mut bad.drain(..))
+            .unwrap_err();
+        assert!(err.msg.contains("replayed request ID"));
+        assert!(!waiter.contains_message_id(start));
+        assert_eq!(peer.slots.available(), MAX_CALLS);
+        assert!(arenas.claim(&[first]).is_ok());
+
+        let mut good = vec![frame(1, first), frame(2, second), frame(3, first)];
+        let mut pending = good.drain(..);
+        spec.submit(&base, &peer, &mut ids, &mut pending).unwrap();
+        assert_eq!(pending.len(), 1);
+        ids.accept(start + 3).unwrap();
+        assert_eq!(peer.slots.available(), MAX_CALLS - 2);
+        assert!(peer.calls.is_empty());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut arrived = [
+                received.recv().await.unwrap(),
+                received.recv().await.unwrap(),
+            ];
+            arrived.sort_by_key(|(id, _)| *id);
+            for (tag, (id, body)) in [1, 2].into_iter().zip(arrived) {
+                assert_eq!(id, start + u64::from(tag));
+                assert_eq!(body, vec![tag; SHARE_AT]);
+                waiter.cancel_managed(&peer, Some(id));
+            }
+            for grant in &mut grants {
+                while grant.try_recover().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(peer.slots.available(), MAX_CALLS);
+        assert!(spec.direct_frame(&peer, first, SLOT_BYTES).is_none());
+        base.state.socket_pool.stop();
+        server.stop();
+        tokio::join!(base.state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test]
+    async fn only_a_settled_matching_request_can_back_a_medium_send_reply() {
+        let (tx, _stream, _socket, mut reader) = test_sender();
+        let arenas = ArenaServer::new(vec![], 4 << 20);
+        let pool = staging(&arenas);
+        let peer = peer_with_arenas(tx, arenas.clone());
+        let waiter = Waiter::default();
+        let table = waiter.completions.get_or_init(Completions::default);
+        let start = waiter.reserve_ids().unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+
+        for n in 0..4 {
+            let id = start + n;
+            let mut grant = request(&pool, 1);
+            let region = grant.regions()[0];
+
+            let hold = (n == 0).then(|| arenas.claim(&[region]).unwrap());
+            let len = if n == 1 {
+                SHARE_AT - 1
+            } else if n == 2 {
+                region.len as usize + 1
+            } else {
+                SHARE_AT
+            };
+            let ticket = table.prepare_shared(id, 7, end, &peer, region).unwrap();
+            assert!(waiter.managed_route(id, 8).is_none());
+            let (route, _) = waiter.managed_route(id, 7).unwrap();
+            assert_eq!(route.request, Some(region));
+            let reply = Bytes::from(vec![9; len]);
+            // A network reply can race transport acceptance.
+            waiter.post(
+                id,
+                Some(7),
+                Message::new(MsgMeta::default(), reply.clone().into()),
+            );
+            ticket.commit(peer.slots.acquire(1).unwrap());
+            let mut buf = bytes::BytesMut::new();
+            reader.read(&mut buf, ring::CAPACITY).unwrap();
+            let (control, data) = ruapc_wire::ipc::decode_frame::<Control>(&mut buf)
+                .unwrap()
+                .unwrap();
+            assert!(buf.is_empty());
+            drop(hold);
+            let recovered = grant.try_recover().unwrap().pop().unwrap();
+            if n == 3 {
+                assert!(
+                    matches!(control, Op(Descriptor::SharedReply { id: actual, grant, len, .. })
+                if actual == id && grant == region.grant && len as usize == SHARE_AT)
+                );
+                assert!(data.is_empty());
+                assert_eq!(&recovered[..len], &reply[..]);
+                assert!(recovered[len..].iter().all(|&b| b == 1));
+            } else {
+                assert!(
+                    matches!(control, Op(Descriptor::Reply { id: actual, .. }) if actual == id)
+                );
+                assert_eq!(data, reply);
+                assert!(recovered.iter().all(|&b| b == 1));
+            }
+        }
+    }
+}

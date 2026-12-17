@@ -30,6 +30,9 @@ const SPILL_BACKLOG: usize = 16;
 /// routing threshold, not a hard limit: pollers can enqueue concurrently.
 const MAX_WORKER_BACKLOG: usize = 32;
 
+/// Bound consecutive nonblocking receives, even on a continuously busy CQ.
+const BATCHES_PER_TURN: usize = 8;
+
 /// One worker's mpsc queue and unfinished-batch count, shared by the pollers.
 struct DispatchWorker {
     tx: tokio::sync::mpsc::UnboundedSender<DispatchBatch>,
@@ -131,7 +134,7 @@ impl Dispatcher {
 
         // Workers saturated beyond the backlog threshold: fall back to a
         // one-shot task doing the same work rather than blocking.
-        tokio::spawn(async move { run_dispatch_batch(batch) });
+        tokio::spawn(async move { DispatchScratch::default().run(batch) });
     }
 
     /// Sends one batch to the chosen worker, keeping its backlog counter
@@ -153,45 +156,71 @@ async fn run_worker(
     backlog: Arc<std::sync::atomic::AtomicUsize>,
     spin: Duration,
 ) {
+    let mut scratch = DispatchScratch::default();
     let mut spin_until = Instant::now();
+    let mut batches = 0;
     loop {
         let batch = match rx.try_recv() {
             Ok(batch) => batch,
             Err(TryRecvError::Disconnected) => return,
             Err(TryRecvError::Empty) if Instant::now() < spin_until => {
+                batches = 0;
                 tokio::task::yield_now().await;
                 continue;
             }
-            Err(TryRecvError::Empty) => match rx.recv().await {
-                Some(batch) => batch,
-                None => return,
-            },
+            Err(TryRecvError::Empty) => {
+                batches = 0;
+                let Some(batch) = rx.recv().await else { return };
+                batch
+            }
         };
-        run_dispatch_batch(batch);
+        scratch.run(batch);
         backlog.fetch_sub(1, Ordering::Release);
         if !spin.is_zero() {
             spin_until = Instant::now() + spin;
         }
+        // try_recv bypasses Tokio's cooperative budget. A perpetually
+        // nonempty queue can otherwise strand other dispatch workers or
+        // freshly woken handlers on this runtime thread for seconds.
+        batches += 1;
+        if batches == BATCHES_PER_TURN {
+            batches = 0;
+            tokio::task::yield_now().await;
+        }
     }
 }
 
-/// Handles one batch of dispatched buffers on a runtime worker thread.
-fn run_dispatch_batch(batch: DispatchBatch) {
-    for item in batch {
-        dispatch_item(item);
-    }
+/// Only the dispatcher holds parsed replies. Keep batching outside the
+/// CQ poller and flush before returning to the runtime.
+#[derive(Default)]
+struct DispatchScratch {
+    #[cfg(target_os = "linux")]
+    replies: crate::managed::ReplyBatch,
 }
 
-/// Handles one dispatched buffer: frame walk + parse + routing to the
-/// router (requests) or waiter (responses) on a runtime worker thread.
-fn dispatch_item((state, socket, frames): DispatchItem) {
-    let result = decode_frames(&frames, |bytes| {
-        state.handle_recv(&socket, Message::parse(bytes)?)
-    });
-    if let Err(error) = result {
-        tracing::warn!(%error, "invalid RDMA message frame");
-        if let Socket::RDMA(socket) = socket {
-            socket.set_error();
+impl DispatchScratch {
+    fn run(&mut self, batch: DispatchBatch) {
+        for item in batch {
+            self.dispatch_item(item);
+        }
+        #[cfg(target_os = "linux")]
+        self.replies.flush();
+    }
+
+    fn dispatch_item(&mut self, (state, socket, frames): DispatchItem) {
+        let result = decode_frames(&frames, |bytes| {
+            state.handle_recv_in_batch(
+                &socket,
+                Message::parse(bytes)?,
+                #[cfg(target_os = "linux")]
+                Some(&mut self.replies),
+            )
+        });
+        if let Err(error) = result {
+            tracing::warn!(%error, "invalid RDMA message frame");
+            if let Socket::RDMA(socket) = socket {
+                socket.set_error();
+            }
         }
     }
 }
@@ -201,6 +230,26 @@ mod tests {
     use super::decode_frames;
     use crate::{Error, ErrorKind};
     use bytes::Bytes;
+
+    #[tokio::test]
+    async fn hot_dispatch_yields_with_ready_batches_still_queued() {
+        use super::{Arc, BATCHES_PER_TURN, Duration, Ordering, run_worker};
+        use std::sync::atomic::AtomicUsize;
+
+        let count = BATCHES_PER_TURN + 1;
+        let backlog = Arc::new(AtomicUsize::new(count));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..count {
+            tx.send(Vec::new()).unwrap();
+        }
+        drop(tx);
+        let worker = run_worker(rx, backlog.clone(), Duration::ZERO);
+        tokio::pin!(worker);
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        assert_eq!(backlog.load(Ordering::Acquire), 1);
+        worker.await;
+        assert_eq!(backlog.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn callback_preserves_typed_rdma_error_and_stops_before_the_next_frame() {

@@ -19,6 +19,8 @@ use tokio::{
 
 use super::protocol::{Control, MAX_CALLS, Op, SLOT_BYTES};
 use crate::{ErrorKind, Result};
+#[cfg(feature = "rdma")]
+use crate::{MsgFlags, Payload};
 
 // A full logical queue of short descriptors fits in the link's
 // aggregate storage. A busy lane can still encounter byte backpressure.
@@ -296,6 +298,69 @@ impl Sender {
         Ok(())
     }
 
+    // Never wait for a client from network dispatch. Even a Normal payload
+    // can be a slice of a registered, batched receive or hold READ credit.
+    // Copy just this frame after admission, only when the ring is full.
+    #[cfg(feature = "rdma")]
+    pub(super) fn send_received(&self, control: Control, data: crate::Payload) -> Result<()> {
+        if let Some(head) = self.0.try_frame(control, &data)? {
+            let permit = self
+                .0
+                .credit
+                .clone()
+                .try_acquire_many_owned((head.len() + data.len()).max(MIN_CREDIT) as u32)
+                .map_err(|_| ErrorKind::Overloaded)?;
+            self.0.publish(Some(Frame {
+                head,
+                data: Bytes::copy_from_slice(&data),
+                _permit: permit,
+            }))?;
+        }
+        Ok(())
+    }
+
+    /// Send available inline replies with one lock and one publication per
+    /// batch. On pressure the suffix follows the normal nonblocking path,
+    /// including a per-request failure through reserved control credit.
+    #[cfg(feature = "rdma")]
+    pub(super) fn send_received_batch(&self, frames: &mut Vec<(u64, MsgFlags, Payload)>) {
+        let mut sent = 0;
+        while frames.len() - sent > 1 {
+            let end = (sent + MAX_BATCH).min(frames.len());
+            let mut queue = self.0.queue.lock().unwrap();
+            if self.0.credit.is_closed() || !queue.pending.is_empty() {
+                break;
+            }
+            let Ok(mut batch) = queue.writer.batch() else {
+                break;
+            };
+            let mut scratch = [0; ipc::INLINE_DESCRIPTOR];
+            for &(id, flags, ref payload) in &frames[sent..end] {
+                let reply = Descriptor::Reply { id, flags };
+                let Ok(head) = reply.encode(payload.len(), &mut scratch) else {
+                    break;
+                };
+                if !batch.try_write(head, payload) {
+                    break;
+                }
+                sent += 1;
+            }
+            let wake = batch.publish();
+            drop(queue);
+            if wake {
+                self.0.wake();
+            }
+            if sent != end {
+                break;
+            }
+        }
+        for (id, flags, payload) in frames.drain(..).skip(sent) {
+            if let Err(error) = self.send_received(Op(Descriptor::Reply { id, flags }), payload) {
+                self.notify(Control::Failed { id, error });
+            }
+        }
+    }
+
     async fn enqueue(&self, head: Bytes, data: Bytes) -> Result<()> {
         // A minimum charge also caps the number of queued short frames.
         let _permit = self
@@ -350,6 +415,32 @@ impl Stream {
     ) -> Result<()> {
         self.run_decoder(active_poll, move |buf| Self::decode(buf, &mut receive))
             .await
+    }
+
+    /// Deliver only complete frames, preserving order across control and data.
+    /// Drain the reusable vector synchronously. Never wait for a full batch.
+    #[cfg(feature = "rdma")]
+    pub(super) async fn run_batches(
+        self,
+        active_poll: bool,
+        mut receive: impl FnMut(&mut Vec<(Control, Bytes)>) -> Result<()>,
+    ) -> Result<()> {
+        let mut batch = Vec::new();
+        self.run_decoder(active_poll, move |buf| {
+            let frames = Self::decode(buf, |control, bytes| {
+                if batch.capacity() == 0 {
+                    batch.reserve_exact(MAX_BATCH);
+                }
+                batch.push((control, bytes));
+                Ok(())
+            })?;
+            if frames != 0 {
+                receive(&mut batch)?;
+                batch.clear();
+            }
+            Ok(frames)
+        })
+        .await
     }
 
     fn decode(
@@ -506,6 +597,117 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn queued_network_frames_release_their_owner_and_never_wait_for_credit() {
+        let ((tx, _stream), (_peer, _reader)) = pair();
+        let reply = || {
+            Op(Descriptor::Reply {
+                id: 42,
+                flags: MsgFlags::IsRsp,
+            })
+        };
+        // Fill the ring and leave the reader idle.
+        tx.send_received(reply(), Bytes::from(vec![1; CAPACITY - 16]).into())
+            .unwrap();
+        let memory = Arc::<[u8]>::from(vec![2; 64 * 1024]);
+        let frame = || Bytes::from_owner(memory.clone()).slice(15..30).into();
+        tx.send_received(reply(), frame()).unwrap();
+        assert_eq!(Arc::strong_count(&memory), 1);
+        let available = tx.0.credit.available_permits();
+        let _other =
+            tx.0.credit
+                .clone()
+                .try_acquire_many_owned(available as u32)
+                .unwrap();
+        assert_eq!(
+            tx.send_received(reply(), frame()).unwrap_err().kind,
+            ErrorKind::Overloaded
+        );
+        assert_eq!(Arc::strong_count(&memory), 1);
+        let queue = tx.0.queue.lock().unwrap();
+        assert_eq!(queue.pending.len(), 1);
+        assert_eq!(&queue.pending[0].data[..], &[2; 15]);
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn inline_batch_can_span_multiple_publications_with_a_single_tail() {
+        let ((tx, _stream), (_peer, mut reader)) = pair();
+        assert!(reader.reader.wait_for_data());
+        let count = 2 * MAX_BATCH + 1;
+        let mut frames = (0..count as u64)
+            .map(|id| (id, MsgFlags::IsRsp, Payload::Empty))
+            .collect();
+        tx.send_received_batch(&mut frames);
+        assert!(frames.is_empty());
+        assert!(frames.capacity() >= count);
+        let mut buf = BytesMut::new();
+        assert_eq!(
+            reader.reader.read(&mut buf, CAPACITY).unwrap().0,
+            16 * count
+        );
+        for expected in 0..count as u64 {
+            let (control, payload) = ipc::decode_frame::<Control>(&mut buf).unwrap().unwrap();
+            assert!(matches!(control, Op(Descriptor::Reply { id, .. }) if id == expected));
+            assert!(payload.is_empty());
+        }
+        assert!(buf.is_empty());
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn inline_batch_under_pressure_never_holds_network_bytes_or_retries_the_prefix() {
+        let ((tx, _stream), (_peer, mut reader)) = pair();
+        let memory = Arc::<[u8]>::from(vec![7; 64 * 1024]);
+        let mut frames = (1..=3)
+            .map(|id| {
+                (
+                    id,
+                    MsgFlags::IsRsp,
+                    Bytes::from_owner(memory.clone()).slice(..16).into(),
+                )
+            })
+            .collect::<Vec<_>>();
+        // Only one frame fits. The second uses the final regular credit and
+        // the third needs a failure notification through control credit.
+        tx.send_received(
+            Op(Descriptor::Reply {
+                id: 0,
+                flags: MsgFlags::IsRsp,
+            }),
+            Bytes::from(vec![0; CAPACITY - 48]).into(),
+        )
+        .unwrap();
+        let _held =
+            tx.0.credit
+                .clone()
+                .try_acquire_many_owned((QUEUE_BYTES - MIN_CREDIT) as u32)
+                .unwrap();
+        tx.send_received_batch(&mut frames);
+        assert!(frames.is_empty());
+        assert_eq!(Arc::strong_count(&memory), 1);
+        let mut buf = BytesMut::new();
+        assert_eq!(
+            reader.reader.read(&mut buf, CAPACITY).unwrap(),
+            (CAPACITY, true)
+        );
+        tx.0.publish(None).unwrap();
+        reader.reader.read(&mut buf, CAPACITY).unwrap();
+        for expected in 0..3 {
+            let (control, data) = ipc::decode_frame::<Control>(&mut buf).unwrap().unwrap();
+            assert!(matches!(control, Op(Descriptor::Reply { id, .. }) if id == expected));
+            if expected != 0 {
+                assert_eq!(data.as_ref(), &[7; 16]);
+            }
+        }
+        let (control, data) = ipc::decode_frame::<Control>(&mut buf).unwrap().unwrap();
+        assert!(
+            matches!(control, Control::Failed { id: 3, error } if error.kind == ErrorKind::Overloaded)
+        );
+        assert!(buf.is_empty() && data.is_empty());
+    }
+
     #[tokio::test]
     async fn direct_submissions_and_shared_completions_use_fixed_descriptors() {
         let ((tx, _stream), (_peer, mut reader)) = pair();
@@ -541,6 +743,42 @@ mod tests {
             assert_eq!(data, payload);
         }
         assert!(buf.is_empty());
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn batched_submissions_keep_order_and_dispatch_the_last_frame_immediately() {
+        let ((sender, _stream), (_peer, reader)) = pair();
+        for id in 0..=MAX_BATCH as u64 {
+            sender.notify(Op(Descriptor::Cancel { id }));
+        }
+        let (done, mut observed) = mpsc::channel(3);
+        let task = tokio::spawn(reader.run_batches(true, move |batch| {
+            let address = batch.as_ptr() as usize;
+            let mut ids = Vec::new();
+            for (control, body) in batch.drain(..) {
+                let Op(Descriptor::Cancel { id }) = control else {
+                    panic!()
+                };
+                assert!(body.is_empty());
+                ids.push(id);
+            }
+            done.try_send((address, ids)).unwrap();
+            Ok(())
+        }));
+        timeout(Duration::from_secs(2), async {
+            let (address, first) = observed.recv().await.unwrap();
+            assert_eq!(first, (0..MAX_BATCH as u64).collect::<Vec<_>>());
+            assert_eq!(
+                observed.recv().await,
+                Some((address, vec![MAX_BATCH as u64]))
+            );
+            sender.notify(Op(Descriptor::Cancel { id: 9000 }));
+            assert_eq!(observed.recv().await, Some((address, vec![9000])));
+        })
+        .await
+        .unwrap();
+        task.abort();
     }
 
     #[tokio::test]

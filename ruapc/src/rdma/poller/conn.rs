@@ -475,11 +475,9 @@ impl ConnState {
     /// making aggregation actively relieve the window pressure that caused
     /// the queueing.
     ///
-    /// Aggregation needs a fallible pool allocation for the scratch
-    /// buffer; when the pool is exhausted the flush falls back to a
-    /// pool-allocation-free *gather-list* send of the same run, keeping the
-    /// aggregation (and its per-WR credit savings) intact under memory
-    /// pressure.
+    /// Gather shared buffers directly where the QP supports this. Ordinary
+    /// frames coalesce into spare capacity or a scratch buffer, falling
+    /// back to a gather list under memory pressure.
     fn flush_pending(&mut self, finished: u64, ack: &mut Option<u32>) -> Result<()> {
         let agg_cap = self.recv_buf_size.min(MAX_AGG_BYTES);
         loop {
@@ -524,6 +522,21 @@ impl ConnState {
                 // message): post directly, no allocation needed.
                 let buf = self.pending_sends.pop_front().unwrap();
                 self.post_data(buf, ack)?;
+                continue;
+            }
+
+            // Gather an already-bound run directly from client arenas. One
+            // signaled WR retains all claims. Never wait to fill a batch.
+            let gather = count.min(self.socket.queue_pair.gather_limit());
+            if gather >= 2
+                && self
+                    .pending_sends
+                    .iter()
+                    .take(gather)
+                    .any(Buffer::is_imported)
+            {
+                let frames = self.pending_sends.drain(..gather).collect();
+                self.post_gather(frames, ack)?;
                 continue;
             }
 

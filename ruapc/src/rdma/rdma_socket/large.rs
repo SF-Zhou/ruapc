@@ -433,7 +433,33 @@ impl RdmaSocket {
             .clone()
             .try_acquire_many_owned(u32::try_from(capacity)?)
             .map_err(|_| Error::kind(ErrorKind::Overloaded))?;
-        let mut buffer = self.rdmabuf_pool.allocate(len)?;
+        // The offer has already passed binding, layout and size checks.
+        // Never choose a local application's memory from a request ID alone.
+        #[cfg(target_os = "linux")]
+        let (shared, destination) = if offer.meta.is_rsp()
+            && let Some((route, by)) = state
+                .waiter
+                .managed_route(offer.meta.msgid, self.rpc_id(offer.meta.rdma_binding()))
+        {
+            let shared = route.read_destination(len, capacity, by).await;
+            if !state
+                .waiter
+                .pending_on_connection(offer.meta.msgid, self.rpc_id(offer.meta.rdma_binding()))
+            {
+                drop(shared);
+                self.confirm_payload(offer.transfer_id, state).await?;
+                return Ok(());
+            }
+            shared.unzip()
+        } else {
+            (None, None)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let shared = None;
+        let mut buffer = match shared {
+            Some(buffer) => buffer,
+            None => self.rdmabuf_pool.allocate(len)?,
+        };
         buffer.set_len(len);
         let mut destination_budget = DestinationBudget {
             socket: self.clone(),
@@ -458,6 +484,24 @@ impl RdmaSocket {
             if offer.meta.timeout_ms == 0 {
                 return Ok(());
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(destination) = destination {
+            self.validate_received_binding(&offer.meta)?;
+            // The owned READ settled and finish was confirmed. Release the
+            // transport budget and transfer the buffer into the SDK's RX pool.
+            let ReceivedPayload {
+                buffer,
+                _permit: permit,
+            } = received;
+            drop(permit);
+            destination.deliver(
+                &state.waiter,
+                self.rpc_id(offer.meta.rdma_binding()),
+                offer.meta,
+                buffer,
+            );
+            return Ok(());
         }
         let payload = Bytes::from_owner(received);
         state.handle_recv(

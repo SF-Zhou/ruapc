@@ -131,6 +131,16 @@ impl ReadCredits {
         self.unpolled_on_drop = count;
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sq_exhausted(&self) -> bool {
+        self.sq.available_permits() == 0
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn device_exhausted(&self) -> bool {
+        self.device.available_permits() == 0
+    }
+
     pub(crate) fn is_idle(&self) -> bool {
         self.sq.available_permits() == self.cap
     }
@@ -157,6 +167,23 @@ mod tests {
         let (sq, device) = credits.acquire(None).await.unwrap();
         sq.forget();
         device.forget();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_queue_pressure_and_shared_device_pressure_are_independent() {
+        let device = Arc::new(Semaphore::new(2));
+        let first = ReadCredits::new(device.clone(), 1);
+        let sibling = ReadCredits::new(device, 2);
+        let held = first.acquire(None).await.unwrap();
+        assert!(first.sq_exhausted());
+        assert!(!first.device_exhausted());
+        assert!(!sibling.sq_exhausted());
+        let other = sibling.acquire(None).await.unwrap();
+        assert!(first.device_exhausted() && sibling.device_exhausted());
+        assert!(!sibling.sq_exhausted());
+        drop((held, other));
+        assert!(!first.sq_exhausted() && !first.device_exhausted());
     }
 
     #[tokio::test]

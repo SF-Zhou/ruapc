@@ -214,6 +214,16 @@ impl RdmaBandwidthLimiter {
         tat.saturating_sub(duration_nanos(self.send.start.elapsed())) / 1_000
     }
 
+    /// Only reservations beyond the configured burst count as congestion.
+    #[cfg(target_os = "linux")]
+    pub(super) fn backlogged(&self, inbound: bool) -> bool {
+        let limiter = if inbound { &self.recv } else { &self.send };
+        let tat = limiter.tat_nanos.load(Ordering::Relaxed);
+        tat != 0
+            && tat.saturating_sub(duration_nanos(limiter.start.elapsed()))
+                > duration_nanos(self.burst)
+    }
+
     pub(crate) async fn reserve_send(
         &self,
         bytes: u64,
@@ -362,6 +372,12 @@ mod tests {
         );
         let tat = limiter.send.tat_nanos.load(Ordering::Relaxed);
         assert!(limiter.send_debt_us() > 0);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(limiter.backlogged(false));
+            assert!(!limiter.backlogged(true));
+            assert_eq!(limiter.recv.tat_nanos.load(Ordering::Relaxed), 0);
+        }
         assert_eq!(limiter.send.tat_nanos.load(Ordering::Relaxed), tat);
     }
 
