@@ -1,5 +1,8 @@
 //! Request execution: validate, acquire/send with retries, receive exactly once.
 
+mod body;
+
+use body::{Direct, Prepared, RequestBody, SendPath};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -9,7 +12,7 @@ use crate::{
     core::ContextEndpoint,
     error::{Error, ErrorKind},
     msg::{MsgFlags, MsgMeta},
-    remote_memory::{ReadSource, ReadSourceService, WriteTarget, serve_read_source},
+    remote_memory::{ReadSource, ReadSourceService, WriteTarget},
     task::MemoryRoutes,
 };
 #[cfg(feature = "metrics")]
@@ -21,7 +24,7 @@ use ruapc_wire::RdmaBinding;
 
 use super::attempt::{
     AttemptCycle, AttemptEndpoint, AttemptFailure, AttemptOptions, acquire_for_attempt,
-    capped_deadline, export_attached_regions, wire_timeout_ms,
+    capped_deadline, wire_timeout_ms,
 };
 
 use super::Client;
@@ -122,8 +125,12 @@ impl Client {
                 .call(self, ctx, req, read_attachment, write_target, method_name)
                 .await;
         }
+        let body = Direct {
+            request: req,
+            read: read_attachment,
+        };
         let sent = self
-            .send_with_retries(ctx, req, read_attachment, write_target, method_name)
+            .send_with_retries(ctx, &body, write_target, method_name)
             .await?;
         // Never retry after send: a missing response cannot tell us whether
         // the peer executed the request.
@@ -132,17 +139,13 @@ impl Client {
 
     /// Acquires a socket and sends the request, retrying only failures that
     /// provably occur before the request reaches the wire.
-    async fn send_with_retries<'a, 's, Req>(
+    async fn send_with_retries<'a, 's, B: RequestBody>(
         &self,
         ctx: &'a Context,
-        req: &Req,
-        read_attachment: ReadAttachment<'s>,
+        body: &'s B,
         write_target: Option<&Arc<WriteTarget>>,
         method_name: &str,
-    ) -> Result<SentRequest<'a, 's>, Error>
-    where
-        Req: Serialize + JsonSchema,
-    {
+    ) -> Result<SentRequest<'a, 's, B::Response>, Error> {
         let connect_deadline = capped_deadline(
             std::time::Instant::now(),
             self.connect_timeout,
@@ -167,14 +170,18 @@ impl Client {
             }
         };
         let mut cycle = AttemptCycle::new(u64::from(self.max_retries) + 1);
+        if let Some(failure) = body.previous_failure()
+            && !cycle.note_failure(&failure)
+        {
+            return Err(failure.error);
+        }
         #[cfg(feature = "rdma")]
         let mut bandwidth = super::attempt::AttemptBandwidth::default();
         loop {
             let result = self
                 .try_send(
                     ctx,
-                    req,
-                    read_attachment,
+                    body,
                     write_target,
                     method_name,
                     AttemptOptions {
@@ -211,18 +218,14 @@ impl Client {
     /// connection setup does not eat into the response budget; it is
     /// returned as a [`Receiver`](crate::Receiver) whose drop (on send
     /// failure) removes the entry again.
-    async fn try_send<'a, 's, Req>(
+    async fn try_send<'a, 's, B: RequestBody>(
         &self,
         ctx: &'a Context,
-        req: &Req,
-        read_attachment: ReadAttachment<'s>,
+        body: &'s B,
         write_target: Option<&Arc<WriteTarget>>,
         method_name: &str,
         attempt: AttemptOptions<'_>,
-    ) -> std::result::Result<SentRequest<'a, 's>, AttemptFailure>
-    where
-        Req: Serialize + JsonSchema,
-    {
+    ) -> Result<SentRequest<'a, 's, B::Response>, AttemptFailure> {
         let AttemptOptions {
             endpoint,
             connect_deadline,
@@ -255,9 +258,19 @@ impl Client {
             return Err(AttemptFailure::deadline());
         }
 
-        let (read_regions, write_regions) =
-            export_attached_regions(&socket, read_attachment.buffers(), write_target)?;
-        let read_bytes = read_attachment.charge_bytes;
+        let path = SendPath {
+            socket: &socket,
+            state: &ctx.state,
+            #[cfg(feature = "rdma")]
+            binding,
+            #[cfg(feature = "rdma")]
+            payload: &mut bandwidth.payload,
+        };
+        let Prepared {
+            read_regions,
+            write_regions,
+            read_bytes,
+        } = body.prepare(&path, write_target, response_deadline).await?;
         if let Err(err) = socket
             .reserve_rdma_send_bandwidth(
                 read_bytes,
@@ -283,14 +296,15 @@ impl Client {
         // attempt can never be answered. The waiter entry is created holding
         // both memory routes: reverse handlers can reach the source mailbox
         // and the pinned destinations as soon as the request ID exists.
-        let (read_source, mut source) = read_attachment.source.map(serve_read_source).unzip();
+        let (read_source, mut source) = body.serve().unzip();
         #[cfg(feature = "rdma")]
         if let (Some(service), Socket::RDMA(_)) = (&mut source, &socket) {
             service.set_admitted_ports(bandwidth.attachment.clone(), read_bytes);
         }
         // Response waiting uses the periodic sweep. A full transport queue
         // separately bounds admission by this same absolute deadline.
-        let (msgid, receiver) = ctx.state.waiter.alloc_until(
+        let (msgid, receiver) = body.register(
+            &ctx.state.waiter,
             response_deadline,
             MemoryRoutes {
                 read_source,
@@ -318,15 +332,7 @@ impl Client {
         };
         // Publication can precede send completion. Serve reverse requests while
         // sending as well as while waiting for the business response.
-        let sending = socket.send_with_reservations(
-            &mut meta,
-            req,
-            &ctx.state,
-            #[cfg(feature = "rdma")]
-            binding,
-            #[cfg(feature = "rdma")]
-            &mut bandwidth.payload,
-        );
+        let sending = body.send(path, &mut meta);
         if let Err(err) = ReadSourceService::drive_optional(source.as_mut(), sending).await {
             // Closure and expiry can race while waiting for capacity. An
             // exhausted response budget must not start another send attempt.
@@ -395,18 +401,19 @@ where
 }
 
 /// A successfully sent request attempt, waiting for its response.
-struct SentRequest<'a, 's> {
-    receiver: Receiver<'a>,
+struct SentRequest<'a, 's, T> {
+    receiver: Receiver<'a, T>,
     /// The attempt's borrowed read source, if it attached one.
     source: Option<ReadSourceService<'s>>,
 }
 
-impl SentRequest<'_, '_> {
+impl<T> SentRequest<'_, '_, T> {
     /// Waits for the response while still answering source requests.
-    async fn recv(self) -> Result<Message, Error> {
+    async fn recv(self) -> Result<T, Error> {
         let Self {
             receiver,
             mut source,
+            ..
         } = self;
         ReadSourceService::drive_optional(source.as_mut(), receiver.recv()).await
     }
