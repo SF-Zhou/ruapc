@@ -40,6 +40,8 @@ pub struct State {
     pub(crate) socket_pool: SocketPool,
     /// Shared buffer pool for transports and application memory attachments.
     pub buffer_pool: Arc<BufferPool>,
+    #[cfg(target_os = "linux")]
+    pub(crate) manager: Option<crate::managed::Manager>,
     /// Configured RDMA devices, in buffer-pool registration order.
     #[cfg(feature = "rdma")]
     pub rdma_devices: Arc<[RdmaDevice]>,
@@ -68,6 +70,18 @@ impl State {
         mut router: Router,
         config: &SocketPoolConfig,
     ) -> Result<(Arc<Self>, DropGuard)> {
+        #[cfg(all(feature = "rdma", target_os = "linux"))]
+        let local;
+        #[cfg(all(feature = "rdma", target_os = "linux"))]
+        let config = if config.rdma_manager_sock.is_some() {
+            local = SocketPoolConfig {
+                rdma: None,
+                ..config.clone()
+            };
+            &local
+        } else {
+            config
+        };
         config.validate()?;
         #[cfg(feature = "rdma")]
         let rdma_devices = Self::discover_rdma_devices(config);
@@ -78,10 +92,25 @@ impl State {
             .collect();
         #[cfg(not(feature = "rdma"))]
         let registrars = Vec::new();
-        let buffer_pool = ruapc_bufpool::BufferPoolBuilder::new(registrars)
-            .max_memory(config.buffer_pool_memory)
-            .build();
+        #[cfg(target_os = "linux")]
+        let connection = config
+            .rdma_manager_sock
+            .as_deref()
+            .map(|path| crate::managed::Manager::connect(path, config.buffer_pool_memory))
+            .transpose()?;
+        let local_pool = || {
+            ruapc_bufpool::BufferPoolBuilder::new(registrars)
+                .max_memory(config.buffer_pool_memory)
+                .build()
+        };
 
+        #[cfg(target_os = "linux")]
+        let (manager, buffer_pool) = match connection {
+            Some((manager, pool)) => (Some(manager), pool),
+            None => (None, local_pool()),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let buffer_pool = local_pool();
         router.build_open_api()?;
         let http_base_path = config.normalized_http_base_path()?;
         if !http_base_path.is_empty() {
@@ -104,6 +133,8 @@ impl State {
 
         let state = Self {
             router,
+            #[cfg(target_os = "linux")]
+            manager,
             waiter,
             socket_pool,
             buffer_pool,
@@ -115,6 +146,10 @@ impl State {
             max_inflight_requests: config.max_inflight_requests,
         };
         let state = Arc::new(state);
+        #[cfg(target_os = "linux")]
+        if let Some(manager) = &state.manager {
+            manager.start(Arc::downgrade(&state))?;
+        }
         let drop_guard = state.drop_guard();
         Ok((state, drop_guard))
     }

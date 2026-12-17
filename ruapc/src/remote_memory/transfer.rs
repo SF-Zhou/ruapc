@@ -19,6 +19,8 @@ use crate::{
 #[derive(Clone, Copy)]
 enum Connection<'a> {
     Stream(&'a Socket),
+    #[cfg(target_os = "linux")]
+    Managed(&'a crate::managed::Manager, crate::managed::CallbackRoute),
     #[cfg(feature = "rdma")]
     Rdma(ReadRoute<'a>),
 }
@@ -72,6 +74,11 @@ fn connection(ctx: &Context) -> Result<Connection<'_>> {
     }
     match &ctx.endpoint {
         ContextEndpoint::Connected(socket) => Ok(Connection::Stream(socket)),
+        #[cfg(target_os = "linux")]
+        ContextEndpoint::ManagedCallback(token) => Ok(Connection::Managed(
+            ctx.state.manager.as_ref().ok_or(ErrorKind::NotConnected)?,
+            *token,
+        )),
         _ => Err(Error::new(
             ErrorKind::NotConnected,
             "remote memory transfers require a connected handler context".into(),
@@ -121,14 +128,26 @@ impl<'ctx, 'ops> PreparedRead<'ctx, 'ops> {
         self.0
     }
 
-    async fn execute(self) -> std::result::Result<Vec<Buffer>, RemoteIoError> {
-        if self.0.ops.byte_count() == 0 {
-            return Ok(self.0.local.into_buffers());
-        }
-        match self.0.socket {
-            Connection::Stream(_) => rpc_transfer::read(self).await,
-            #[cfg(feature = "rdma")]
-            Connection::Rdma(route) => route.read_remote(self).await,
+    // Prove Send at the transport boundary so downstream service futures
+    // need not recursively check the entire socket and poller graph.
+    #[expect(clippy::manual_async_fn, reason = "explicit Send bound for callers")]
+    fn execute(
+        self,
+    ) -> impl Future<Output = std::result::Result<Vec<Buffer>, RemoteIoError>> + Send {
+        async move {
+            if self.0.ops.byte_count() == 0 {
+                return Ok(self.0.local.into_buffers());
+            }
+            match self.0.socket {
+                Connection::Stream(_) => rpc_transfer::read(self).await,
+                #[cfg(target_os = "linux")]
+                Connection::Managed(manager, token) => manager
+                    .transfer(token, self.0, crate::managed::Direction::Read)
+                    .await?
+                    .ok_or_else(|| Error::kind(ErrorKind::BuffersInUse).into()),
+                #[cfg(feature = "rdma")]
+                Connection::Rdma(route) => route.read_remote(self).await,
+            }
         }
     }
 }
@@ -138,17 +157,32 @@ impl<'ctx, 'ops> PreparedWrite<'ctx, 'ops> {
         self.0
     }
 
-    async fn execute(self) -> std::result::Result<WriteReceipt, RemoteIoError> {
-        let sources = if self.0.ops.byte_count() == 0 {
-            BufferAvailability::Available(self.0.local.into_buffers())
-        } else {
-            match self.0.socket {
-                Connection::Stream(socket) => rpc_transfer::write(self, socket).await?,
-                #[cfg(feature = "rdma")]
-                Connection::Rdma(_) => rpc_transfer::write_via_read(self).await?,
-            }
-        };
-        Ok(WriteReceipt::new(sources))
+    // Prove Send at the transport boundary so downstream service futures
+    // need not recursively check the entire socket and poller graph.
+    #[expect(clippy::manual_async_fn, reason = "explicit Send bound for callers")]
+    fn execute(
+        self,
+    ) -> impl Future<Output = std::result::Result<WriteReceipt, RemoteIoError>> + Send {
+        async move {
+            let sources = if self.0.ops.byte_count() == 0 {
+                BufferAvailability::Available(self.0.local.into_buffers())
+            } else {
+                match self.0.socket {
+                    Connection::Stream(socket) => rpc_transfer::write(self, socket).await?,
+                    #[cfg(target_os = "linux")]
+                    Connection::Managed(manager, token) => manager
+                        .transfer(token, self.0, crate::managed::Direction::Write)
+                        .await?
+                        .map_or(
+                            BufferAvailability::Unavailable,
+                            BufferAvailability::Available,
+                        ),
+                    #[cfg(feature = "rdma")]
+                    Connection::Rdma(_) => rpc_transfer::write_via_read(self).await?,
+                }
+            };
+            Ok(WriteReceipt::new(sources))
+        }
     }
 }
 

@@ -151,7 +151,6 @@ impl From<&ErrorKind> for CallStatus {
             TcpSendMsgFailed | TcpRecvMsgFailed | WebSocketSendFailed | WebSocketRecvFailed
             | HttpWaitRspFailed | HttpBuildReqFailed | HttpSendReqFailed | RdmaSendFailed
             | RdmaRecvFailed => Self::TransportError,
-            #[cfg(feature = "rdma")]
             RdmaError(_) => Self::TransportError,
             Unknown(_) => Self::InternalError,
         }

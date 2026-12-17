@@ -28,8 +28,8 @@ use super::Client;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ReadAttachment<'a> {
-    source: Option<&'a ReadSource<'a>>,
-    charge_bytes: u64,
+    pub(crate) source: Option<&'a ReadSource<'a>>,
+    pub(crate) charge_bytes: u64,
 }
 
 impl<'a> ReadAttachment<'a> {
@@ -41,7 +41,7 @@ impl<'a> ReadAttachment<'a> {
         }
     }
 
-    fn buffers(self) -> &'a [Buffer] {
+    pub(crate) fn buffers(self) -> &'a [Buffer] {
         self.source.map_or(&[], |source| source.buffers())
     }
 }
@@ -113,6 +113,15 @@ impl Client {
             target.check_region_limit()?;
         }
 
+        #[cfg(target_os = "linux")]
+        if let Some(manager) = &ctx.state.manager
+            && (matches!(&ctx.endpoint, ContextEndpoint::Endpoint(ep) if ep.transport() == crate::Transport::RDMA)
+                || matches!(ctx.endpoint, ContextEndpoint::ManagedCallback(_)))
+        {
+            return manager
+                .call(self, ctx, req, read_attachment, write_target, method_name)
+                .await;
+        }
         let sent = self
             .send_with_retries(ctx, req, read_attachment, write_target, method_name)
             .await?;
@@ -148,6 +157,8 @@ impl Client {
             ContextEndpoint::RdmaControl(path) => AttemptEndpoint::Control(path.clone()),
             ContextEndpoint::Connected(socket) => AttemptEndpoint::Connected(socket.clone()),
             ContextEndpoint::Endpoint(endpoint) => AttemptEndpoint::Endpoint(endpoint.clone()),
+            #[cfg(target_os = "linux")]
+            ContextEndpoint::ManagedCallback(_) => return Err(ErrorKind::NotConnected.into()),
             ContextEndpoint::Invalid => {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,

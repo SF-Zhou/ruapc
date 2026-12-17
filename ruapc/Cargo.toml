@@ -52,8 +52,7 @@ metrics = { workspace = true, optional = true }
 openapiv3.workspace = true
 rmp-serde.workspace = true
 schemars.workspace = true
-serde.workspace = true
-serde-inline-default.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 socket2.workspace = true
 thin-vec.workspace = true
@@ -88,4 +87,7 @@ name = "remote_memory"
 harness = false
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["thread"] }
+rustix = { workspace = true, features = ["time", "net", "rand"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["process"] }
