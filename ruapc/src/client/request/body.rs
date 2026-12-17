@@ -1,4 +1,5 @@
-//! Payload-specific operations for one network attempt.
+//! Payload-specific operations for one network attempt. Both kinds of
+//! request use the same retry, admission, and source-service lifecycle.
 
 use std::{sync::Arc, time::Instant};
 
@@ -15,6 +16,8 @@ use crate::{
     remote_memory::{ReadSourceSender, ReadSourceService, WriteTarget, serve_read_source},
     task::MemoryRoutes,
 };
+#[cfg(all(feature = "rdma", target_os = "linux"))]
+use crate::{managed, rdma::RdmaSocket, remote_memory::serve_managed_source};
 #[cfg(feature = "rdma")]
 use ruapc_wire::RdmaBinding;
 
@@ -29,16 +32,33 @@ pub(super) struct SendPath<'a> {
     pub(super) payload: &'a mut SendReservations,
 }
 
+#[cfg(all(feature = "rdma", target_os = "linux"))]
+impl<'a> SendPath<'a> {
+    fn rdma(&self) -> Result<&'a Arc<RdmaSocket>> {
+        match self.socket {
+            Socket::RDMA(path) => Ok(path),
+            _ => Err(crate::ErrorKind::NotConnected.into()),
+        }
+    }
+}
+
 pub(super) struct Prepared {
     pub(super) read_regions: ThinVec<RemoteBufferInfo>,
     pub(super) write_regions: ThinVec<RemoteBufferInfo>,
     pub(super) read_bytes: u64,
+    #[cfg(all(feature = "rdma", target_os = "linux"))]
+    pub(super) dispatch: Option<Box<managed::Reservation>>,
 }
 
 pub(super) trait RequestBody {
     type Response;
 
     fn previous_failure(&self) -> Option<AttemptFailure> {
+        None
+    }
+
+    #[cfg(all(feature = "rdma", target_os = "linux"))]
+    fn preferred_path(&self, _path: &RdmaSocket) -> Option<Arc<RdmaSocket>> {
         None
     }
 
@@ -81,6 +101,8 @@ impl<Req: Serialize> RequestBody for Direct<'_, Req> {
             read_regions,
             write_regions,
             read_bytes: self.read.charge_bytes,
+            #[cfg(all(feature = "rdma", target_os = "linux"))]
+            dispatch: None,
         })
     }
 
@@ -108,6 +130,65 @@ impl<Req: Serialize> RequestBody for Direct<'_, Req> {
                 #[cfg(feature = "rdma")]
                 path.payload,
             )
+            .await
+    }
+}
+
+#[cfg(all(feature = "rdma", target_os = "linux"))]
+impl RequestBody for managed::Forward {
+    type Response = managed::Completion;
+
+    // A failed synchronous SEND already consumed a pre-acceptance attempt.
+    fn previous_failure(&self) -> Option<AttemptFailure> {
+        let (error, nic) = self.failed.as_ref()?;
+        Some(AttemptFailure::send(error.clone(), Some(nic.clone())))
+    }
+
+    fn preferred_path(&self, path: &RdmaSocket) -> Option<Arc<RdmaSocket>> {
+        path.session.managed_path(path, self.traffic)
+    }
+
+    async fn prepare(
+        &self,
+        path: &SendPath<'_>,
+        _target: Option<&Arc<WriteTarget>>,
+        deadline: Instant,
+    ) -> std::result::Result<Prepared, AttemptFailure> {
+        let rdma = path.rdma()?;
+        let dispatch = self
+            .schedule(rdma, path.binding, deadline)
+            .await
+            .map_err(|err| {
+                AttemptFailure::send(err, path.socket.rdma_remote_device().map(str::to_owned))
+            })?;
+        Ok(Prepared {
+            read_regions: self
+                .attachments
+                .initial_regions(rdma.queue_pair.device_index)?,
+            write_regions: self.attachments.write_regions(),
+            read_bytes: self.charge,
+            dispatch,
+        })
+    }
+
+    fn serve(&self) -> Option<(ReadSourceSender, ReadSourceService<'_>)> {
+        self.attachments
+            .has_reads()
+            .then(|| serve_managed_source(self.attachments.clone(), self.attachments.source_len()))
+    }
+
+    fn register<'a>(
+        &self,
+        waiter: &'a Waiter,
+        deadline: Instant,
+        routes: MemoryRoutes,
+    ) -> (u64, Receiver<'a, Self::Response>) {
+        waiter.alloc_managed(deadline, routes, self.attachments.clone())
+    }
+
+    async fn send(&self, path: SendPath<'_>, meta: &mut MsgMeta) -> Result<()> {
+        path.rdma()?
+            .send_forwarded(path.binding, meta, self, path.state, path.payload)
             .await
     }
 }

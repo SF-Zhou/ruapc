@@ -6,13 +6,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 use crate::{
-    Error, Message, Receiver,
+    Error, Message, Receiver, Result,
     remote_memory::{ReadSourceSender, WriteTarget},
 };
 
-/// The result delivered through the waiter channel: either a response, or an
-/// eager error (e.g. the connection carrying the request was closed).
-pub(crate) type WaiterResult = std::result::Result<Message, Error>;
+#[cfg(all(feature = "rdma", target_os = "linux"))]
+use crate::managed::{Attachments, Completion, Completions, Peer, Permit, Receipt, ReplyBatch};
 
 /// Allocates a process-wide unique connection id.
 ///
@@ -30,36 +29,82 @@ pub(crate) fn next_conn_id() -> u64 {
 /// entry and reachable only from the connection that carries the request.
 #[derive(Default)]
 pub(crate) struct MemoryRoutes {
-    /// Mailbox of the future that borrows the request's read source.
+    /// Mailbox of the borrowing future. Carries no buffer references and
+    /// cannot itself confirm that the read source is still valid.
     pub(crate) read_source: Option<ReadSourceSender>,
-    /// Write destinations shared with reverse-RPC writers.
+    /// Write destinations shared with reverse-RPC writers. During a READ
+    /// the QP owns the target's buffers.
     pub(crate) write_target: Option<Arc<WriteTarget>>,
 }
 
-/// Entry stored in the waiter's id_map for each pending request.
-struct WaiterEntry {
-    /// Routes source operations to the borrowing request future. This carries
-    /// no buffer references and cannot itself confirm source validity.
-    read_source: Option<ReadSourceSender>,
-    /// Destination target shared with reverse-RPC writers; the original call
-    /// keeps its own reference. During a READ, the QP owns the target's buffers.
-    write_target: Option<Arc<WriteTarget>>,
-    /// Drop memory holds before waking the receiver on every completion path.
-    sender: oneshot::Sender<WaiterResult>,
-    /// The connection that can complete the request or access its memory
-    /// routes. Teardown eagerly fails the waiters bound to that connection.
+/// Each wire ID binds once. Check the connection and deadline while the
+/// entry is locked. Local unary HTTP responses keep the binding unset.
+pub(crate) struct Binding {
     conn_id: Option<NonZeroU64>,
-    /// Coarse expiry: the entry is dropped by the periodic sweep once the
-    /// deadline passed, waking the waiting task with a timeout error.
-    ///
-    /// A shared sweep avoids per-request timer registration. Expiry is
-    /// checked every [`Waiter::SWEEP_INTERVAL`], subject to scheduler delay.
-    deadline: Instant,
+    pub(crate) deadline: Instant,
+}
+
+impl Binding {
+    pub(crate) fn new(deadline: Instant) -> Self {
+        Self {
+            conn_id: None,
+            deadline,
+        }
+    }
+
+    pub(crate) fn bind(&mut self, conn_id: u64) -> Option<Instant> {
+        let conn_id = NonZeroU64::new(conn_id).expect("connection IDs start at one");
+        (*self.conn_id.get_or_insert(conn_id) == conn_id).then_some(self.deadline)
+    }
+
+    pub(crate) fn matches(&self, conn: Option<u64>) -> bool {
+        self.conn_id.map(NonZeroU64::get) == conn
+    }
+}
+
+/// A connection failure only targets bound attempts. Expiry also covers
+/// attempts that are still waiting for transport admission.
+#[derive(Clone, Copy)]
+pub(crate) enum FailureScope {
+    Connection(u64),
+    Expired(Instant),
+}
+
+impl FailureScope {
+    pub(crate) fn matches(self, binding: &Binding) -> bool {
+        match self {
+            Self::Connection(id) => binding.matches(Some(id)),
+            Self::Expired(now) => binding.deadline <= now,
+        }
+    }
+}
+
+pub(crate) struct Pending<T> {
+    pub(crate) routes: MemoryRoutes,
+    sender: oneshot::Sender<Result<T>>,
+}
+
+impl<T> Pending<T> {
+    fn new(routes: MemoryRoutes) -> (Self, oneshot::Receiver<Result<T>>) {
+        let (sender, rx) = oneshot::channel();
+        (Self { routes, sender }, rx)
+    }
+
+    pub(crate) fn finish(self, result: Result<T>) {
+        // Release memory holds before waking the receiver on every path.
+        drop(self.routes);
+        let _ = self.sender.send(result);
+    }
+}
+
+struct WaiterEntry {
+    binding: Binding,
+    pending: Pending<Message>,
 }
 
 /// Response waiter for correlating RPC requests with responses.
 ///
-/// Assigns message IDs and stores one response channel per pending request.
+/// Assigns message IDs and stores one completion route per pending request.
 ///
 /// A request's remote-memory routes (its read-source mailbox and pinned write
 /// target) are stored alongside the channel sender from the moment its ID
@@ -69,6 +114,8 @@ struct WaiterEntry {
 pub struct Waiter {
     index: AtomicU64,
     id_map: dashmap::DashMap<u64, WaiterEntry, RandomState>,
+    #[cfg(all(feature = "rdma", target_os = "linux"))]
+    pub(crate) completions: std::sync::OnceLock<Completions>,
 }
 
 /// RAII guard for automatic cleanup of waiter entries.
@@ -83,6 +130,8 @@ pub struct WaiterCleaner<'a> {
 
 enum WaiterOwner<'a> {
     Borrowed(&'a Waiter),
+    #[cfg(all(feature = "rdma", target_os = "linux"))]
+    Managed(&'a Completions),
     #[cfg(feature = "rdma")]
     Owned(Arc<Waiter>),
     Disarmed,
@@ -101,6 +150,8 @@ impl Drop for WaiterCleaner<'_> {
     fn drop(&mut self) {
         match &self.waiter {
             WaiterOwner::Borrowed(waiter) => waiter.remove(self.msgid),
+            #[cfg(all(feature = "rdma", target_os = "linux"))]
+            WaiterOwner::Managed(table) => table.withdraw(self.msgid),
             #[cfg(feature = "rdma")]
             WaiterOwner::Owned(waiter) => waiter.remove(self.msgid),
             WaiterOwner::Disarmed => {}
@@ -123,17 +174,7 @@ impl Waiter {
         deadline: Instant,
         routes: MemoryRoutes,
     ) -> (u64, Receiver<'_>) {
-        let (msgid, response) = self.alloc_entry(deadline, routes);
-        (
-            msgid,
-            Receiver::new(
-                response,
-                WaiterCleaner {
-                    waiter: WaiterOwner::Borrowed(self),
-                    msgid,
-                },
-            ),
-        )
+        self.alloc_entry(deadline, routes, WaiterOwner::Borrowed(self))
     }
 
     /// Keeps the waiter alive for a supervised transport response observer.
@@ -143,97 +184,209 @@ impl Waiter {
         self: &Arc<Self>,
         deadline: Instant,
     ) -> (u64, Receiver<'static>) {
-        let (msgid, response) = self.alloc_entry(deadline, MemoryRoutes::default());
-        (
-            msgid,
-            Receiver::new(
-                response,
-                WaiterCleaner {
-                    waiter: WaiterOwner::Owned(self.clone()),
-                    msgid,
-                },
-            ),
+        self.alloc_entry(
+            deadline,
+            MemoryRoutes::default(),
+            WaiterOwner::Owned(self.clone()),
         )
     }
 
-    fn alloc_entry(
+    #[cfg(all(feature = "rdma", target_os = "linux"))]
+    pub(crate) fn alloc_managed(
         &self,
         deadline: Instant,
         routes: MemoryRoutes,
-    ) -> (u64, oneshot::Receiver<WaiterResult>) {
-        // The source-validation protocol assumes no reuse while earlier
-        // requests or probes can still matter; see docs/safe-boundaries.md.
-        let msgid = self.index.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
+        route: Arc<Attachments>,
+    ) -> (u64, Receiver<'_, Completion>) {
+        // The SDK's request ID is stable. Only the first network waiter
+        // may use the leased ID on the wire.
+        let msgid = route.first_id().unwrap_or_else(|| self.next_id());
+        let table = self.completions.get_or_init(Default::default);
+        let (pending, rx) = Pending::new(routes);
+        table.attach(msgid, deadline, route, pending);
+        let cleanup = WaiterCleaner {
+            waiter: WaiterOwner::Managed(table),
+            msgid,
+        };
+        (msgid, Receiver::new(rx, cleanup))
+    }
+
+    // A lease reserves identities, never waiter entries. In particular,
+    // losing a link cannot put any of its unused identities back in circulation.
+    #[cfg(all(feature = "rdma", target_os = "linux"))]
+    pub(crate) fn reserve_ids(&self) -> Result<u64> {
+        use crate::managed::{ID_ALIGN, ID_COUNT};
+        self.index
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                id.checked_next_multiple_of(ID_ALIGN)?.checked_add(ID_COUNT)
+            })
+            .map(|id| id.next_multiple_of(ID_ALIGN))
+            .map_err(|_| crate::ErrorKind::Overloaded.into())
+    }
+
+    fn reserve(&self, count: u64) -> Option<u64> {
+        self.index
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                v.checked_add(count)
+            })
+            .ok()
+    }
+
+    fn next_id(&self) -> u64 {
+        // Read-source validation relies on never reusing an earlier attempt.
+        self.reserve(1)
+            .expect("RPC request identity space exhausted")
+    }
+
+    fn alloc_entry<'a>(
+        &self,
+        deadline: Instant,
+        routes: MemoryRoutes,
+        waiter: WaiterOwner<'a>,
+    ) -> (u64, Receiver<'a>) {
+        let msgid = self.next_id();
+        let (pending, rx) = Pending::new(routes);
         self.id_map.insert(
             msgid,
             WaiterEntry {
-                read_source: routes.read_source,
-                sender: tx,
-                write_target: routes.write_target,
-                conn_id: None,
-                deadline,
+                binding: Binding::new(deadline),
+                pending,
             },
         );
-        (msgid, rx)
+        (msgid, Receiver::new(rx, WaiterCleaner { waiter, msgid }))
     }
 
     /// Completes a request only on the connection that carries it. Local
     /// unary HTTP responses use `None` for their unbound waiter.
     pub fn post(&self, msgid: u64, conn_id: Option<u64>, result: Message) {
-        if let Some((_, entry)) = self.id_map.remove_if(&msgid, |_, entry| {
-            entry.conn_id.map(NonZeroU64::get) == conn_id
-        }) {
-            drop(entry.read_source);
-            drop(entry.write_target);
-            let _ = entry.sender.send(Ok(result));
+        self.post_response(
+            msgid,
+            conn_id,
+            result,
+            #[cfg(all(feature = "rdma", target_os = "linux"))]
+            None,
+        );
+    }
+
+    pub(crate) fn post_response(
+        &self,
+        msgid: u64,
+        conn_id: Option<u64>,
+        result: Message,
+        #[cfg(all(feature = "rdma", target_os = "linux"))] batch: Option<&mut ReplyBatch>,
+    ) {
+        #[cfg(all(feature = "rdma", target_os = "linux"))]
+        let result = if let (Some(slots), Some(conn)) = (self.completions.get(), conn_id) {
+            match slots.post_inline(msgid, conn, batch, result) {
+                None => return,
+                Some(message) => message,
+            }
+        } else {
+            result
+        };
+        if let Some((_, entry)) = self
+            .id_map
+            .remove_if(&msgid, |_, entry| entry.binding.matches(conn_id))
+        {
+            entry.pending.finish(Ok(result));
         } else {
             tracing::warn!(msgid, ?conn_id, "no matching waiter for response");
+        }
+    }
+
+    /// A completed READ can only publish to the exact daemon route that
+    /// supplied its destination. A losing receipt is dropped.
+    #[cfg(all(feature = "rdma", target_os = "linux"))]
+    pub(crate) fn post_managed(
+        &self,
+        conn_id: u64,
+        meta: crate::MsgMeta,
+        route: &Arc<Attachments>,
+        receipt: Result<Receipt>,
+    ) {
+        let id = meta.msgid;
+        if !self
+            .completions
+            .get()
+            .is_some_and(|slots| slots.post_shared(id, conn_id, route, meta.flags, receipt))
+        {
+            tracing::warn!(id, conn_id, "no matching managed waiter for receipt");
         }
     }
 
     /// Binds a pending request to the connection it is sent on.
     ///
     /// Called by the socket `send` implementations right before queueing a
-    /// request. A no-op when the entry no longer exists (already completed
-    /// or expired).
+    /// request. Once bound, a different connection cannot take over the
+    /// same attempt. Completed and expired entries are ignored.
     pub fn bind_connection(&self, msgid: u64, conn_id: u64) {
         self.bind_connection_deadline(msgid, conn_id);
     }
 
     /// Bind and capture the admission budget under the same table lookup.
     pub(crate) fn bind_connection_deadline(&self, msgid: u64, conn_id: u64) -> Option<Instant> {
-        let mut entry = self.id_map.get_mut(&msgid)?;
-        entry.conn_id = Some(NonZeroU64::new(conn_id).expect("connection IDs start at one"));
-        Some(entry.deadline)
+        #[cfg(all(feature = "rdma", target_os = "linux"))]
+        if let Some(deadline) = self
+            .completions
+            .get()
+            .and_then(|slots| slots.bind(msgid, conn_id))
+        {
+            return Some(deadline);
+        }
+        self.id_map.get_mut(&msgid)?.binding.bind(conn_id)
     }
 
-    /// Fails every pending request bound to `conn_id` with `err`.
-    ///
-    /// Called when a connection dies so that in-flight requests fail
-    /// eagerly instead of sitting until the coarse timeout sweep.
+    /// Fails waiters bound to this connection eagerly on teardown.
     pub fn fail_connection(&self, conn_id: u64, err: &Error) {
-        // Collect first: sending consumes the oneshot sender, which cannot
-        // be moved out of `retain`'s `&mut` closure.
-        let msgids: Vec<u64> = self
+        self.fail_matching(FailureScope::Connection(conn_id), err);
+    }
+
+    // Complete outside the shard lock. A completion can wake a task or
+    // return a descriptor to an IPC ring.
+    fn fail_matching(&self, scope: FailureScope, err: &Error) {
+        #[cfg(all(feature = "rdma", target_os = "linux"))]
+        if let Some(slots) = self.completions.get() {
+            slots.fail(scope, err);
+        }
+        let ids: Vec<u64> = self
             .id_map
             .iter()
-            .filter(|entry| entry.conn_id.is_some_and(|id| id.get() == conn_id))
+            .filter(|entry| scope.matches(&entry.binding))
             .map(|entry| *entry.key())
             .collect();
-        for msgid in msgids {
-            if let Some((_, entry)) = self.id_map.remove_if(&msgid, |_, entry| {
-                entry.conn_id.is_some_and(|id| id.get() == conn_id)
-            }) {
-                drop(entry.read_source);
-                drop(entry.write_target);
-                let _ = entry.sender.send(Err(err.clone()));
+        for id in ids {
+            if let Some((_, entry)) = self
+                .id_map
+                .remove_if(&id, |_, entry| scope.matches(&entry.binding))
+            {
+                entry.pending.finish(Err(err.clone()));
             }
+        }
+    }
+
+    // Only after transport acceptance. A response that removed the entry
+    // first still reaches the original receiver. No callback can be lost
+    // between replacing the sender and disarming the receiver's cleanup.
+    #[cfg(all(feature = "rdma", target_os = "linux"))]
+    pub(crate) fn handoff(&self, route: &Arc<Attachments>, slot: &mut Option<Permit>) -> bool {
+        self.completions
+            .get()
+            .is_some_and(|slots| slots.handoff(route, slot))
+    }
+
+    #[cfg(all(feature = "rdma", target_os = "linux"))]
+    pub(crate) fn cancel_managed(&self, peer: &Peer, id: Option<u64>) {
+        if let Some(slots) = self.completions.get() {
+            slots.cancel(peer, id);
         }
     }
 
     /// Checks if a message ID is currently being waited on.
     pub fn contains_message_id(&self, msgid: u64) -> bool {
+        #[cfg(all(feature = "rdma", target_os = "linux"))]
+        if self.completions.get().is_some_and(|s| s.contains(msgid)) {
+            return true;
+        }
         self.id_map.contains_key(&msgid)
     }
 
@@ -245,25 +398,47 @@ impl Waiter {
     }
 
     pub(crate) fn deadline_on_connection(&self, msgid: u64, conn_id: u64) -> Option<Instant> {
-        self.on_connection(msgid, conn_id)
-            .map(|entry| entry.deadline)
+        self.on_connection(msgid, conn_id, |_, deadline| Some(deadline))
     }
 
-    /// The pending entry, if its request was sent on exactly this connection.
-    /// Memory and deadline lookups borrow this entry. Responses check the
-    /// same identity under the lock that removes the entry.
-    fn on_connection(
+    /// Clone only the selected route while holding the entry lock. A
+    /// synchronous daemon submission has a deadline but no memory mailbox.
+    fn on_connection<T>(
         &self,
         msgid: u64,
         conn_id: u64,
-    ) -> Option<dashmap::mapref::one::Ref<'_, u64, WaiterEntry>> {
-        self.id_map
-            .get(&msgid)
-            .filter(|entry| entry.conn_id.is_some_and(|id| id.get() == conn_id))
+        lookup: impl Fn(Option<&MemoryRoutes>, Instant) -> Option<T>,
+    ) -> Option<T> {
+        #[cfg(all(feature = "rdma", target_os = "linux"))]
+        if let Some(value) = self
+            .completions
+            .get()
+            .and_then(|slots| slots.lookup(msgid, conn_id, &lookup))
+        {
+            return value;
+        }
+        let entry = self.id_map.get(&msgid)?;
+        if !entry.binding.matches(Some(conn_id)) {
+            return None;
+        }
+        lookup(Some(&entry.pending.routes), entry.binding.deadline)
+    }
+
+    #[cfg(all(feature = "rdma", target_os = "linux"))]
+    pub(crate) fn managed_route(
+        &self,
+        msgid: u64,
+        conn_id: u64,
+    ) -> Option<(Arc<Attachments>, Instant)> {
+        self.completions.get()?.route(msgid, conn_id)
     }
 
     /// Number of requests currently waiting for a response.
     pub fn pending_count(&self) -> usize {
+        #[cfg(all(feature = "rdma", target_os = "linux"))]
+        if let Some(slots) = self.completions.get() {
+            return self.id_map.len() + slots.len();
+        }
         self.id_map.len()
     }
 
@@ -275,9 +450,9 @@ impl Waiter {
         msgid: u64,
         conn_id: u64,
     ) -> Option<(ReadSourceSender, Instant)> {
-        let entry = self.on_connection(msgid, conn_id)?;
-        let source = entry.read_source.clone()?;
-        Some((source, entry.deadline))
+        self.on_connection(msgid, conn_id, |routes, deadline| {
+            Some((routes?.read_source.clone()?, deadline))
+        })
     }
 
     /// Returns a clone of the pending request's pinned write target, or
@@ -285,7 +460,7 @@ impl Waiter {
     /// request uses another connection than `conn_id`. Writers share this
     /// target; RDMA moves its buffers into QP ownership.
     pub(crate) fn write_target(&self, msgid: u64, conn_id: u64) -> Option<Arc<WriteTarget>> {
-        self.on_connection(msgid, conn_id)?.write_target.clone()
+        self.on_connection(msgid, conn_id, |routes, _| routes?.write_target.clone())
     }
 
     fn remove(&self, msgid: u64) {
@@ -298,7 +473,10 @@ impl Waiter {
     /// Drops all entries whose deadline has passed; their waiting tasks wake
     /// with a timeout error. Called periodically by the sweeper task.
     pub fn expire(&self, now: Instant) {
-        self.id_map.retain(|_, entry| entry.deadline > now);
+        self.fail_matching(
+            FailureScope::Expired(now),
+            &Error::kind(crate::ErrorKind::Timeout),
+        );
     }
 
     /// Spawns the periodic expiry sweeper for this waiter. The task exits
@@ -333,6 +511,20 @@ mod tests {
     use ruapc_memory::{BufferSet, ReadSource};
     use std::sync::Arc;
 
+    #[cfg(all(feature = "rdma", target_os = "linux"))]
+    #[test]
+    fn an_exhausted_lease_cannot_wrap_the_waiter_or_consume_direct_ids() {
+        let waiter = Waiter::default();
+        waiter
+            .index
+            .store(u64::MAX - crate::managed::ID_COUNT, Ordering::Relaxed);
+        assert!(waiter.reserve_ids().is_err());
+        assert_eq!(waiter.reserve(1), Some(u64::MAX - crate::managed::ID_COUNT));
+        waiter.index.store(u64::MAX, Ordering::Relaxed);
+        assert!(waiter.reserve_ids().is_err());
+        assert_eq!(waiter.reserve(1), None);
+    }
+
     fn writes(target: &Arc<WriteTarget>) -> MemoryRoutes {
         MemoryRoutes {
             write_target: Some(target.clone()),
@@ -342,6 +534,33 @@ mod tests {
 
     fn later() -> Instant {
         Instant::now() + Duration::from_secs(30)
+    }
+
+    #[tokio::test]
+    async fn only_the_matching_winner_can_commit_a_reply() {
+        let waiter = Waiter::default();
+        let end = later();
+        let (id, rx) = waiter.alloc_until(end, MemoryRoutes::default());
+        assert_eq!(waiter.bind_connection_deadline(id, 42), Some(end));
+        assert_eq!(waiter.bind_connection_deadline(id, 42), Some(end));
+        assert_eq!(waiter.bind_connection_deadline(id, 41), None);
+        waiter.post(id, Some(41), Message::default());
+        waiter.post(id, None, Message::default());
+        assert_eq!(waiter.pending_count(), 1);
+
+        let mut winner = Message::default();
+        winner.meta.method = "winner".into();
+        waiter.post(id, Some(42), winner);
+        waiter.post(id, Some(42), Message::default());
+        waiter.expire(end);
+        assert_eq!(rx.recv().await.unwrap().meta.method, "winner");
+        assert_eq!(waiter.pending_count(), 0);
+
+        let (id, rx) = waiter.alloc(Duration::from_secs(30));
+        waiter.bind_connection(id, 42);
+        drop(rx);
+        waiter.post(id, Some(42), Message::default());
+        assert_eq!(waiter.pending_count(), 0);
     }
 
     #[test]

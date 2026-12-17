@@ -137,6 +137,36 @@ impl Client {
         sent.recv().await
     }
 
+    #[cfg(all(feature = "rdma", target_os = "linux"))]
+    pub(crate) async fn forward(
+        &self,
+        ctx: &Context,
+        method: &str,
+        forward: &crate::managed::Forward,
+        slot: &mut Option<crate::managed::Permit>,
+    ) -> crate::Result<Option<crate::managed::Completion>> {
+        use crate::remote_memory::WriteTargetOwner;
+        let target = forward
+            .attachments
+            .has_writes()
+            .then(|| WriteTargetOwner::new(WriteTarget::managed(forward.attachments.clone())));
+        let mut sent = self
+            .send_with_retries(ctx, forward, target.as_deref(), method)
+            .await?;
+        slot.as_mut().expect("forward admission").dispatch = sent.dispatch.take();
+        // Even after a suspended SEND, the same data worker serializes
+        // this handoff, removal of the local cancellation token and the
+        // next lane control. Keep active memory services on the worker.
+        if sent.source.is_none()
+            && target.is_none()
+            && ctx.state.waiter.handoff(&forward.attachments, slot)
+        {
+            sent.receiver.disarm();
+            return Ok(None);
+        }
+        sent.recv().await.map(Some)
+    }
+
     /// Acquires a socket and sends the request, retrying only failures that
     /// provably occur before the request reaches the wire.
     async fn send_with_retries<'a, 's, B: RequestBody>(
@@ -250,6 +280,27 @@ impl Client {
             avoided_remote_nics,
         )
         .await?;
+        // Route before exporting regions or reserving bandwidth. On a
+        // retry keep the pool's selection and its failed-NIC exclusions.
+        #[cfg(feature = "rdma")]
+        let preferred = if binding == RdmaBinding::Session && avoided_remote_nics.is_none() {
+            match (&ctx.endpoint, &socket) {
+                (ContextEndpoint::RdmaSession(ingress, _), _)
+                    if ctx.msg_meta.flags.contains(MsgFlags::PreferRdmaIngress) =>
+                {
+                    ingress.session.preferred_ingress(&ingress.path)
+                }
+                #[cfg(target_os = "linux")]
+                (ContextEndpoint::Endpoint(_), Socket::RDMA(path)) => body.preferred_path(path),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        #[cfg(feature = "rdma")]
+        let prefer_ingress = preferred.is_some();
+        #[cfg(feature = "rdma")]
+        let socket = preferred.map(Socket::RDMA).unwrap_or(socket);
         // The response budget starts once a connection is available, still
         // capped by the parent context's remaining deadline (nested RPCs).
         let now = std::time::Instant::now();
@@ -270,6 +321,8 @@ impl Client {
             read_regions,
             write_regions,
             read_bytes,
+            #[cfg(all(feature = "rdma", target_os = "linux"))]
+            dispatch,
         } = body.prepare(&path, write_target, response_deadline).await?;
         if let Err(err) = socket
             .reserve_rdma_send_bandwidth(
@@ -312,6 +365,8 @@ impl Client {
             },
         );
         let mut flags = MsgFlags::IsReq;
+        #[cfg(feature = "rdma")]
+        flags.set(MsgFlags::PreferRdmaIngress, prefer_ingress);
         if self.use_msgpack {
             flags |= MsgFlags::UseMessagePack;
         }
@@ -344,7 +399,12 @@ impl Client {
                 socket.rdma_remote_device().map(str::to_owned),
             ));
         }
-        Ok(SentRequest { receiver, source })
+        Ok(SentRequest {
+            receiver,
+            source,
+            #[cfg(all(feature = "rdma", target_os = "linux"))]
+            dispatch,
+        })
     }
 }
 
@@ -402,6 +462,8 @@ where
 
 /// A successfully sent request attempt, waiting for its response.
 struct SentRequest<'a, 's, T> {
+    #[cfg(all(feature = "rdma", target_os = "linux"))]
+    dispatch: Option<Box<crate::managed::Reservation>>,
     receiver: Receiver<'a, T>,
     /// The attempt's borrowed read source, if it attached one.
     source: Option<ReadSourceService<'s>>,

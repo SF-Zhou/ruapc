@@ -15,6 +15,8 @@ pub(crate) mod transfer;
 mod write_target;
 
 pub(crate) use data::IncomingData;
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+pub(crate) use read_source::serve_managed_source;
 pub(crate) use read_source::{ReadSourceSender, ReadSourceService, serve_read_source};
 pub use reply::{BufferAvailability, BufferReply, ResultBufferReply, WriteReceipt};
 pub(crate) use rpc_transfer::MemoryService;

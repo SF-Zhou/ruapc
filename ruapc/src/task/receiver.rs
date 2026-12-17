@@ -16,7 +16,12 @@ impl<'a, T> Receiver<'a, T> {
         Self { response, cleanup }
     }
 
-    /// Receives the response.
+    #[cfg(all(feature = "rdma", target_os = "linux"))]
+    pub(crate) fn disarm(self) {
+        self.cleanup.disarm();
+    }
+
+    /// Receives the response, including a possible shared receipt on daemon calls.
     ///
     /// This method waits for a response to arrive through the channel.
     /// Once notified, the cleanup guard releases its waiter owner without

@@ -771,6 +771,38 @@ mod session_tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn affinity_skips_foreign_sessions_and_draining_paths() {
+        use crate::rdma::ManagedTraffic;
+        let fixture = Fixture::new().await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+        let (out, incoming) = &paths[0];
+        let session = &out.session;
+        assert!(session.managed_path(out, ManagedTraffic::Request).is_none());
+        assert!(
+            session
+                .managed_path(incoming, ManagedTraffic::ReadSource)
+                .is_none()
+        );
+        assert!(
+            session
+                .preferred_ingress(&Arc::downgrade(incoming))
+                .is_none()
+        );
+        let ingress = Arc::downgrade(out);
+        assert!(Arc::ptr_eq(
+            &session.preferred_ingress(&ingress).unwrap(),
+            out
+        ));
+        out.mark_draining();
+        assert!(out.state.is_ok());
+        assert!(session.preferred_ingress(&ingress).is_none());
+        assert_eq!(session.select().unwrap().conn_id, paths[1].0.conn_id);
+        drop(paths);
+        fixture.shutdown().await;
+    }
+
     async fn reply_after_path_loss(len: u32) {
         let mut fixture = Fixture::new().await;
         let paths = fixture.connect(&fixture.endpoint).await;

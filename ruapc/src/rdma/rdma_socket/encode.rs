@@ -11,8 +11,14 @@ use ruapc_wire::{
     RdmaBinding,
     frame::{HEADER_LEN, encode_header},
 };
+#[cfg(test)]
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+
+#[cfg(target_os = "linux")]
+use crate::managed::HEADROOM;
+#[cfg(target_os = "linux")]
+use ruapc_wire::{EncodedPayload, frame::prepend_message};
 
 use super::RdmaSocket;
 use crate::{Buffer, BufferPool, Error, ErrorKind, MsgMeta, Result, msg::SendMsg};
@@ -49,6 +55,15 @@ impl Encoded {
         // Only inline sends refresh in place; a chunked message is transferred
         // by the offer RPC, which carries its metadata separately.
         debug_assert!(self.chunks.is_empty());
+        #[cfg(target_os = "linux")]
+        if self.buffer.is_imported() {
+            // Leave the payload at its original offset for a possible retry.
+            let skip = prepend_message(meta, &mut self.buffer, self.payload_offset)?
+                .ok_or(ErrorKind::SerializeFailed)?;
+            self.buffer.trim_imported_prefix(skip)?;
+            self.payload_offset -= skip;
+            return Ok(());
+        }
         // Typical metadata fits on the stack; this runs for every
         // window-blocked send whose remaining budget changed while queued.
         let mut stack = [0u8; 512];
@@ -101,11 +116,81 @@ struct GrowingMessage<'a> {
 }
 
 impl RdmaSocket {
-    pub(super) fn serialize_msg<P: Serialize>(
+    #[cfg(target_os = "linux")]
+    pub(super) fn frame_shared(
         &self,
         binding: RdmaBinding,
         meta: &mut MsgMeta,
-        payload: &P,
+        mut buffer: Buffer,
+        tail: &[u8],
+    ) -> Result<Encoded> {
+        meta.set_rdma_binding(binding);
+        let copy = |meta: &mut MsgMeta, storage: &[u8]| {
+            self.serialize_msg(
+                binding,
+                meta,
+                [EncodedPayload(&storage[HEADROOM..]), EncodedPayload(tail)],
+            )
+        };
+        let Some(skip) = prepend_message(meta, &mut buffer, HEADROOM)? else {
+            // A long method name or attachment list can exceed the reservation.
+            return copy(meta, &buffer);
+        };
+        let len = buffer.len() - skip + tail.len();
+        let mut chunks = Vec::new();
+        let permit = if len <= self.max_msg_size {
+            if !tail.is_empty() {
+                // This QP's inline limit exceeds the SDK split point.
+                return copy(meta, &buffer);
+            }
+            None
+        } else {
+            if len > self.max_large_msg_size {
+                return Err(Error::new(
+                    ErrorKind::SerializeFailed,
+                    "message exceeds negotiated RDMA message limit".into(),
+                ));
+            }
+            // Charge the allocation class, including the unused prefix. A
+            // normal chunked encoding may still fit a tight connection budget.
+            let mut bytes = BufferPool::allocation_capacity(buffer.len())?;
+            if !tail.is_empty() {
+                bytes += BufferPool::allocation_capacity(tail.len())?;
+            }
+            let permit = match self
+                .large
+                .send_bytes
+                .clone()
+                .try_acquire_many_owned(bytes as u32)
+            {
+                Ok(permit) => permit,
+                Err(TryAcquireError::Closed) => return Err(ErrorKind::ConnectionClosed.into()),
+                Err(TryAcquireError::NoPermits) => return copy(meta, &buffer),
+            };
+            if !tail.is_empty() {
+                let mut chunk = self.rdmabuf_pool.allocate(tail.len())?;
+                chunk.set_len(tail.len());
+                chunk.copy_from_slice(tail);
+                chunks.push(chunk);
+                buffer[skip..skip + HEADER_LEN].copy_from_slice(&encode_header(len - HEADER_LEN)?);
+            }
+            Some(permit)
+        };
+        buffer.trim_imported_prefix(skip)?;
+        Ok(Encoded {
+            binding,
+            buffer,
+            chunks,
+            payload_offset: HEADROOM - skip,
+            permit,
+        })
+    }
+
+    pub(super) fn serialize_msg(
+        &self,
+        binding: RdmaBinding,
+        meta: &mut MsgMeta,
+        payload: impl ruapc_wire::EncodePayload + Copy,
     ) -> Result<Encoded> {
         meta.set_rdma_binding(binding);
         let mut message = GrowingMessage {
@@ -312,6 +397,95 @@ mod tests {
     use crate::{Message, MsgFlags, rdma::test_utils::RdmaConnection};
 
     const INLINE: usize = 16 * 1024;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shared_attempts_preserve_body_address_and_match_the_normal_wire_format() {
+        use ruapc_bufpool::managed::{ArenaServer, WriteGrant};
+        use std::os::unix::net::UnixStream;
+
+        let connection = RdmaConnection::establish().await;
+        let socket = &connection.socket;
+        let (client, daemon) = UnixStream::pair().unwrap();
+        let pool = BufferPool::managed(client, 4 << 20);
+        let server = ArenaServer::new(Vec::new(), 4 << 20);
+        let worker = server.clone();
+        std::thread::spawn(move || worker.serve(daemon).unwrap());
+        let mut meta = MsgMeta {
+            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
+            method: "test/echo".into(),
+            timeout_ms: u32::MAX,
+            ..Default::default()
+        };
+        let budget = &socket.large.send_bytes;
+        let available = budget.available_permits();
+        for size in [8192, 65533, 1 << 20] {
+            let value = "r".repeat(size);
+            let mut bytes = Vec::new();
+            ruapc_wire::EncodePayload::encode_payload(&value, meta.flags, &mut bytes).unwrap();
+            let first = bytes.len().min((1 << 20) - HEADROOM);
+            let mut original = pool.allocate(HEADROOM + first).unwrap();
+            original.set_len(HEADROOM);
+            original.extend_from_slice(&bytes[..first]).unwrap();
+            let mut grant = WriteGrant::new(vec![original]).unwrap();
+            let claim = || server.claim(grant.regions()).unwrap().pop().unwrap();
+            let attempt = |mut meta: MsgMeta| {
+                let view = claim();
+                let addr = view.as_ptr().wrapping_add(HEADROOM);
+                let encoded = socket
+                    .frame_shared(RdmaBinding::Session, &mut meta, view, &bytes[first..])
+                    .unwrap();
+                assert_eq!(
+                    concatenated(&encoded),
+                    frame::encode(&meta, &value).unwrap().as_ref()
+                );
+                if encoded.buffer.is_imported() {
+                    assert_eq!(
+                        encoded.buffer.as_ptr().wrapping_add(encoded.payload_offset),
+                        addr
+                    );
+                }
+                encoded
+            };
+            meta.timeout_ms = u32::MAX;
+            let mut encoded = attempt(meta.clone());
+            assert!(encoded.buffer.is_imported());
+            if size == 8192 {
+                let addr = encoded.buffer.as_ptr().wrapping_add(encoded.payload_offset);
+                meta.timeout_ms = 1;
+                encoded.refresh_timeout(&meta).unwrap();
+                assert_eq!(
+                    encoded.buffer.as_ptr().wrapping_add(encoded.payload_offset),
+                    addr
+                );
+                assert_eq!(
+                    &*encoded.buffer,
+                    frame::encode(&meta, &value).unwrap().as_ref()
+                );
+            } else {
+                let cost = BufferPool::allocation_capacity(HEADROOM + first).unwrap()
+                    + encoded.chunks.iter().map(Buffer::capacity).sum::<usize>();
+                assert_eq!(available - budget.available_permits(), cost);
+            }
+            drop(encoded);
+            assert_eq!(budget.available_permits(), available);
+            meta.msgid = u64::MAX;
+            assert!(attempt(meta.clone()).buffer.is_imported());
+            let mut long = meta.clone();
+            long.method = "m".repeat(HEADROOM + 1);
+            assert!(!attempt(long).buffer.is_imported());
+            if size == 65533 {
+                // The original 16 KiB plus 64 KiB chunked path still fits.
+                let held = budget
+                    .try_acquire_many((available - (128 << 10)) as u32)
+                    .unwrap();
+                assert!(!attempt(meta.clone()).buffer.is_imported());
+                drop(held);
+            }
+            assert!(grant.try_recover().is_some());
+        }
+        connection.shutdown().await;
+    }
 
     #[tokio::test]
     async fn draining_a_path_only_reclassifies_its_storage_failure() {

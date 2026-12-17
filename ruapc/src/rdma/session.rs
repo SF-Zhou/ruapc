@@ -11,13 +11,74 @@ use std::{
 
 use arc_swap::ArcSwap;
 use ruapc_wire::RdmaBinding;
-use serde::Serialize;
 use tokio::sync::Notify;
 
 use super::{RdmaService, RdmaSocket, SendReservations};
-use crate::{Client, Error, ErrorKind, MsgMeta, Result, State, task::next_conn_id};
+use crate::{Client, Error, ErrorKind, MsgFlags, MsgMeta, Result, State, task::next_conn_id};
 
-type Members = Vec<(u64, Weak<RdmaSocket>)>;
+type Member = (u64, Weak<RdmaSocket>);
+
+#[derive(Clone, Default)]
+struct Members {
+    all: Vec<Member>,
+    #[cfg(target_os = "linux")]
+    groups: Vec<PathGroup>,
+}
+
+// Publish the class partitions with the same snapshot as ordinary routes.
+// Only membership changes allocate or update the weak member lists.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct PathGroup {
+    path: super::RdmaPathInfo,
+    remote_domain: u64,
+    activity: Arc<Activity>,
+    members: Vec<Member>,
+}
+
+#[cfg(target_os = "linux")]
+impl PathGroup {
+    fn matches(&self, path: &super::RdmaPathInfo, remote_domain: u64) -> bool {
+        self.remote_domain == remote_domain
+            && self.path.local == path.local
+            && self.path.remote == path.remote
+    }
+}
+
+impl Members {
+    fn attach(
+        &mut self,
+        member: Member,
+        #[cfg(target_os = "linux")] path: &super::RdmaPathInfo,
+        #[cfg(target_os = "linux")] remote_domain: u64,
+    ) {
+        #[cfg(target_os = "linux")]
+        if let Some(group) = self
+            .groups
+            .iter_mut()
+            .find(|g| g.matches(path, remote_domain))
+        {
+            group.members.push(member.clone());
+        } else {
+            self.groups.push(PathGroup {
+                path: path.clone(),
+                remote_domain,
+                activity: Arc::new(Activity::new()),
+                members: vec![member.clone()],
+            });
+        }
+        self.all.push(member);
+    }
+
+    fn detach(&mut self, path_id: u64) {
+        self.all.retain(|(id, _)| *id != path_id);
+        #[cfg(target_os = "linux")]
+        self.groups.retain_mut(|group| {
+            group.members.retain(|(id, _)| *id != path_id);
+            !group.members.is_empty()
+        });
+    }
+}
 
 /// Prefer the first minimum in the caller's rotated order. A verified,
 /// idle path is unbeatable, so leave later weak members untouched.
@@ -40,6 +101,66 @@ pub(super) fn best_route<T>(
     Some(best)
 }
 
+/// Only managed requests are classified. A write target includes the
+/// reverse RPC which initiates a READ on the client.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) enum ManagedTraffic {
+    Request,
+    ReadSource,
+    WriteTarget,
+}
+
+#[cfg(target_os = "linux")]
+struct Activity {
+    epoch: Instant,
+    last_ms: [std::sync::atomic::AtomicU64; 3],
+    cursor: [AtomicUsize; 3],
+}
+
+#[cfg(target_os = "linux")]
+impl Activity {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            last_ms: Default::default(),
+            cursor: Default::default(),
+        }
+    }
+
+    /// Class information is advisory. Refresh each timestamp at most once
+    /// per millisecond and forget idle classes after a few round trips.
+    fn group(
+        &self,
+        traffic: ManagedTraffic,
+        now: Instant,
+        width: usize,
+    ) -> Option<std::ops::Range<usize>> {
+        const ACTIVE_MS: u64 = 4;
+        let ms = now.saturating_duration_since(self.epoch).as_millis() as u64 + 1;
+        let index = traffic as usize;
+        let last = &self.last_ms[index];
+        if last.load(Ordering::Relaxed) < ms {
+            last.fetch_max(ms, Ordering::Relaxed);
+        }
+        let recent = |i: usize| {
+            let at = self.last_ms[i].load(Ordering::Relaxed);
+            at != 0 && ms.saturating_sub(at) < ACTIVE_MS
+        };
+        let mut rank = 0;
+        let mut count = 1;
+        for i in 0..self.last_ms.len() {
+            if i != index && recent(i) {
+                rank += usize::from(i < index);
+                count += 1;
+            }
+        }
+        // Split the current snapshot in registration order. With fewer
+        // paths than traffic classes, keep ordinary load balancing.
+        (count > 1 && width >= count).then(|| rank * width / count..(rank + 1) * width / count)
+    }
+}
+
 pub(crate) struct RdmaSession {
     /// Server-issued join token, never accepted from a data-plane frame.
     pub(crate) token: [u64; 2],
@@ -59,7 +180,7 @@ impl fmt::Debug for RdmaSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RdmaSession")
             .field("conn_id", &self.conn_id)
-            .field("members", &self.members.load().len())
+            .field("members", &self.members.load().all.len())
             .finish_non_exhaustive()
     }
 }
@@ -74,7 +195,7 @@ impl RdmaSession {
             token,
             conn_id: next_conn_id(),
             state,
-            members: ArcSwap::from_pointee(Vec::new()),
+            members: ArcSwap::from_pointee(Members::default()),
             closed: Mutex::new(false),
             multiple: AtomicBool::new(false),
             cursor: AtomicUsize::new(0),
@@ -93,8 +214,15 @@ impl RdmaSession {
             return Err(ErrorKind::ConnectionClosed.into());
         }
         let mut members = (**self.members.load()).clone();
-        members.push((socket.conn_id, Arc::downgrade(socket)));
-        self.multiple.store(members.len() > 1, Ordering::Relaxed);
+        members.attach(
+            (socket.conn_id, Arc::downgrade(socket)),
+            #[cfg(target_os = "linux")]
+            &socket.path,
+            #[cfg(target_os = "linux")]
+            socket.remote_domain,
+        );
+        self.multiple
+            .store(members.all.len() > 1, Ordering::Relaxed);
         self.members.store(Arc::new(members));
         Ok(())
     }
@@ -104,14 +232,15 @@ impl RdmaSession {
     pub(crate) fn detach(&self, path_id: u64) {
         let mut closed = self.closed.lock().unwrap();
         let current = self.members.load();
-        if !current.iter().any(|(id, _)| *id == path_id) {
+        if !current.all.iter().any(|(id, _)| *id == path_id) {
             return;
         }
         let mut members = (**current).clone();
-        members.retain(|(id, _)| *id != path_id);
-        let last = members.is_empty();
+        members.detach(path_id);
+        let last = members.all.is_empty();
         *closed = last;
-        self.multiple.store(members.len() > 1, Ordering::Relaxed);
+        self.multiple
+            .store(members.all.len() > 1, Ordering::Relaxed);
         self.members.store(Arc::new(members));
         drop(closed);
         self.changed.notify_waiters();
@@ -124,9 +253,66 @@ impl RdmaSession {
         }
     }
 
+    /// Keep the peer pool's complete endpoint, session and NIC choice.
+    /// Only stripe *within* a matching path. None preserves the ordinary
+    /// acquisition, including whenever a preferred member is unhealthy.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn managed_path(
+        &self,
+        acquired: &RdmaSocket,
+        traffic: ManagedTraffic,
+    ) -> Option<Arc<RdmaSocket>> {
+        if !self.multiple.load(Ordering::Relaxed) || !std::ptr::eq(self, acquired.session.as_ref())
+        {
+            return None;
+        }
+        let members = self.members.load();
+        let pair = members
+            .groups
+            .iter()
+            .find(|g| g.matches(&acquired.path, acquired.remote_domain))?;
+        let range = pair
+            .activity
+            .group(traffic, Instant::now(), pair.members.len())?;
+        let group = &pair.members[range];
+        let start =
+            pair.activity.cursor[traffic as usize].fetch_add(1, Ordering::Relaxed) % group.len();
+        let (head, tail) = group.split_at(start);
+        let inbound = matches!(traffic, ManagedTraffic::WriteTarget);
+        let healthy = |p: &RdmaSocket| {
+            p.is_active() && p.state.is_ok() && p.is_path_verified() && !p.state.is_suspect()
+        };
+        let paths = tail
+            .iter()
+            .chain(head)
+            .filter_map(|(_, p)| p.upgrade())
+            .filter(|p| healthy(p))
+            .map(|p| (p.managed_qp_rank(inbound), p));
+        let (rank, preferred) = best_route(paths, |(rank, _)| *rank)?;
+        // Defer to the pool's selection when it avoids a local queue. A
+        // single busy QP must not throttle unrelated paths on this NIC.
+        if rank.0 != 0
+            && preferred.conn_id != acquired.conn_id
+            && healthy(acquired)
+            && acquired.managed_qp_rank(inbound).0 == 0
+        {
+            return None;
+        }
+        Some(preferred)
+    }
+
+    pub(crate) fn preferred_ingress(&self, origin: &Weak<RdmaSocket>) -> Option<Arc<RdmaSocket>> {
+        origin.upgrade().filter(|path| {
+            std::ptr::eq(self, path.session.as_ref())
+                && path.is_active()
+                && path.state.is_ok()
+                && !path.state.is_suspect()
+        })
+    }
+
     /// Only published or activated sockets may initiate traffic.
     pub(crate) fn select(&self) -> Option<Arc<RdmaSocket>> {
-        let members = self.members.load();
+        let members = &self.members.load().all;
         let start = match members.len() {
             0 => return None,
             1 => {
@@ -167,7 +353,7 @@ impl RdmaSession {
             if let Some(path) = self.select() {
                 return Ok(path);
             }
-            if self.members.load().is_empty() {
+            if self.members.load().all.is_empty() {
                 return Err(ErrorKind::ConnectionClosed.into());
             }
             tokio::time::timeout_at(deadline.into(), changed)
@@ -180,6 +366,7 @@ impl RdmaSession {
     pub(super) fn member(&self, accepted_id: u64) -> Option<Arc<RdmaSocket>> {
         self.members
             .load()
+            .all
             .iter()
             .filter_map(|(_, path)| path.upgrade())
             .find(|path| path.accepted_id == accepted_id)
@@ -200,22 +387,22 @@ impl RdmaSession {
     }
 
     /// A failed submission can choose another member. Acceptance is final.
-    pub(crate) async fn respond<P: Serialize>(
+    pub(crate) async fn respond(
         &self,
         origin: &Weak<RdmaSocket>,
         meta: &mut MsgMeta,
-        payload: &P,
+        payload: impl ruapc_wire::EncodePayload + Copy,
         state: &Arc<State>,
         deadline: Option<Instant>,
     ) -> Result<()> {
         let mut reservations = SendReservations::default();
+        let prefer_ingress = meta.flags.contains(MsgFlags::PreferRdmaIngress);
+        meta.flags.remove(MsgFlags::PreferRdmaIngress);
         loop {
-            let origin = if self.multiple.load(Ordering::Relaxed) {
-                None
+            let origin = if prefer_ingress || !self.multiple.load(Ordering::Relaxed) {
+                self.preferred_ingress(origin)
             } else {
-                origin
-                    .upgrade()
-                    .filter(|path| path.is_active() && path.state.is_ok())
+                None
             };
             let path = match origin {
                 Some(path) => path,
@@ -254,6 +441,76 @@ impl RdmaSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn class_partition_is_per_nic_pair_and_registration_domain() {
+        use super::super::{RdmaNicInfo, RdmaPathInfo};
+        use ManagedTraffic::*;
+        let nic = |device: &str| RdmaNicInfo {
+            device: device.to_owned(),
+            port_num: 1,
+            gid_index: 0,
+            ip: None,
+        };
+        let a = RdmaPathInfo {
+            local: nic("left"),
+            remote: nic("right"),
+            same_connectivity_domain: true,
+        };
+        let b = RdmaPathInfo {
+            local: nic("other"),
+            ..a.clone()
+        };
+        let mut members = Members::default();
+        for (id, path, domain) in [(1, &a, 7), (2, &a, 7), (3, &b, 7), (4, &b, 7), (5, &a, 8)] {
+            members.attach((id, Weak::new()), path, domain);
+        }
+        let [first, second, foreign] = members.groups.as_slice() else {
+            panic!()
+        };
+        let now = Instant::now();
+        let group = |g: &PathGroup, traffic| {
+            let range = g.activity.group(traffic, now, g.members.len())?;
+            Some(g.members[range.start].0)
+        };
+        assert_eq!(group(first, Request), None);
+        assert_eq!(group(first, WriteTarget), Some(2));
+        assert_eq!(group(first, Request), Some(1));
+        // No class activity leaks across NICs or registration domains.
+        assert_eq!(group(second, WriteTarget), None);
+        assert_eq!(group(second, Request), Some(3));
+        assert_eq!(group(second, WriteTarget), Some(4));
+        assert_eq!(group(foreign, WriteTarget), None);
+        let mut updated = members.clone();
+        updated.detach(2);
+        updated.detach(5);
+        assert_eq!(updated.all.len(), 3);
+        assert_eq!(updated.groups.len(), 2);
+        assert_eq!(group(&updated.groups[0], Request), None);
+        assert_eq!(group(&updated.groups[1], Request), Some(3));
+        assert_eq!(group(first, WriteTarget), Some(2));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mixed_groups_are_disjoint_and_expire_independently() {
+        use ManagedTraffic::*;
+        use std::time::Duration;
+        let state = Activity::new();
+        let group =
+            |kind, ms, width| state.group(kind, state.epoch + Duration::from_millis(ms), width);
+        assert_eq!(group(Request, 0, 4), None);
+        assert_eq!(group(Request, 1, 4), None);
+        assert_eq!(group(WriteTarget, 1, 4), Some(2..4));
+        assert_eq!(group(Request, 1, 4), Some(0..2));
+        assert_eq!(group(ReadSource, 1, 4), Some(1..2));
+        assert_eq!(group(WriteTarget, 1, 4), Some(2..4));
+        assert_eq!(group(Request, 1, 4), Some(0..1));
+        assert_eq!(group(Request, 2, 2), None);
+        assert_eq!(group(Request, 5, 4), None);
+        assert_eq!(group(ReadSource, 9, 4), None);
+    }
 
     #[test]
     fn first_idle_path_stops_further_weak_upgrades() {

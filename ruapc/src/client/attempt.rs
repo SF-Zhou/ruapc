@@ -274,7 +274,7 @@ fn split_connection_deadline(
 
 /// The effective response budget as it travels on the wire (rounded up to
 /// whole milliseconds so a nonzero budget never becomes zero).
-pub(super) fn wire_timeout_ms(timeout: Duration) -> u32 {
+pub(crate) fn wire_timeout_ms(timeout: Duration) -> u32 {
     let millis = timeout.as_nanos().div_ceil(1_000_000);
     u32::try_from(millis).unwrap_or(u32::MAX)
 }

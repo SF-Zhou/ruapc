@@ -17,6 +17,10 @@ pub(super) const HANDSHAKE: Duration = Duration::from_secs(5);
 pub(super) const MAX_CALLS: usize = 4096;
 pub(super) const SLOT_BYTES: usize = 64 * 1024;
 pub(super) const SHARE_AT: usize = 4 * 1024;
+// Inline replies still need a demultiplexing copy. For short SENDs copying
+// through the ring was cheaper than a second grant transaction.
+#[cfg(feature = "rdma")]
+pub(super) const SHARE_SEND_REPLY_AT: usize = 64 * 1024;
 // A request awaiting a reverse call must never tie up its application's pool.
 pub(super) const MAX_STAGING: usize = 64 << 20;
 pub(super) const STAGING_IDLE: Duration = Duration::from_secs(30);

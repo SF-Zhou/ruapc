@@ -25,6 +25,11 @@
 //! | `ruapc.data.frames.total` | counter | `direction` |
 //! | `ruapc.data.bytes.total` | counter | `direction` |
 //! | `ruapc.data.frames.discarded.total` | counter | |
+//! | `ruapc.managed.requests.total` | counter | `path` |
+//! | `ruapc.managed.drain.frames` | histogram | |
+//! | `ruapc.managed.drain.duration.seconds` | histogram | |
+//! | `ruapc.managed.submission.frames` | histogram | |
+//! | `ruapc.managed.completion.frames` | histogram | |
 
 use std::{
     sync::{Arc, OnceLock},
@@ -336,6 +341,66 @@ impl MethodCache {
     }
 }
 
+/// Bounded, per-daemon handles. One observation per ready group avoids
+/// looking up per-method labels in the ring or dispatch workers.
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+pub(crate) struct ManagedMetrics {
+    window: Histogram,
+    scheduling: Histogram,
+    drain: Histogram,
+    duration: Histogram,
+    submission: Histogram,
+    completion: Histogram,
+    inline: Counter,
+    forwarded: Counter,
+    rejected: Counter,
+}
+
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+impl ManagedMetrics {
+    fn new() -> Self {
+        Self {
+            window: histogram!("ruapc.managed.bulk.window.units"),
+            scheduling: histogram!("ruapc.managed.bulk.admission.seconds"),
+            drain: histogram!("ruapc.managed.drain.frames"),
+            duration: histogram!("ruapc.managed.drain.duration.seconds"),
+            submission: histogram!("ruapc.managed.submission.frames"),
+            completion: histogram!("ruapc.managed.completion.frames"),
+            inline: counter!("ruapc.managed.requests.total", "path" => "inline"),
+            forwarded: counter!("ruapc.managed.requests.total", "path" => "forwarded"),
+            rejected: counter!("ruapc.managed.requests.total", "path" => "rejected"),
+        }
+    }
+
+    pub(crate) fn dispatched(&self, limit: usize, start: Instant) {
+        self.window.record(limit as f64);
+        self.scheduling.record(start.elapsed().as_secs_f64());
+    }
+
+    pub(crate) fn drained(&self, count: usize, start: Instant) {
+        let elapsed = start.elapsed();
+        self.drain.record(count as f64);
+        self.duration.record(elapsed.as_secs_f64());
+    }
+
+    pub(crate) fn submitted(&self, frames: usize) {
+        self.inline.increment(frames as u64);
+        self.submission.record(frames as f64);
+    }
+
+    pub(crate) fn completions(&self, frames: usize) {
+        self.completion.record(frames as f64);
+    }
+
+    pub(crate) fn forwarded(&self) {
+        self.forwarded.increment(1);
+    }
+
+    pub(crate) fn rejected(&self) {
+        self.rejected.increment(1);
+    }
+}
+
 /// Per-[`State`](crate::State) instrumentation helpers.
 ///
 /// Storage belongs to the user-installed [`metrics::Recorder`].
@@ -344,9 +409,18 @@ pub(crate) struct Metrics {
     server_methods: MethodCache,
     client_methods: MethodCache,
     data: OnceLock<DataMetrics>,
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    managed: OnceLock<Arc<ManagedMetrics>>,
 }
 
 impl Metrics {
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    pub(crate) fn managed(&self) -> Arc<ManagedMetrics> {
+        self.managed
+            .get_or_init(|| Arc::new(ManagedMetrics::new()))
+            .clone()
+    }
+
     /// Interned per-method server-side metrics.
     pub(crate) fn server_method(&self, method: &str) -> Arc<MethodMetrics> {
         self.server_methods.intern(Side::Server, method)
@@ -410,6 +484,38 @@ mod tests {
             })
             .unwrap_or_else(|| panic!("metric {name} not found"))
             .3
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    #[test]
+    fn managed_counts_requests_separately_from_batches() {
+        let snapshot = record(|metrics| {
+            let lane = metrics.managed();
+            assert!(Arc::ptr_eq(&lane, &metrics.managed()));
+            lane.drained(8, Instant::now());
+            lane.submitted(4);
+            lane.submitted(1);
+            lane.forwarded();
+            lane.rejected();
+            lane.completions(3);
+        });
+        for (path, count) in [("inline", 5), ("forwarded", 1), ("rejected", 1)] {
+            assert!(
+                matches!(find(&snapshot, "ruapc.managed.requests.total", Some(("path", path))),
+                DebugValue::Counter(value) if *value == count)
+            );
+        }
+        for (metric, count) in [
+            ("drain.frames", 1),
+            ("drain.duration.seconds", 1),
+            ("submission.frames", 2),
+            ("completion.frames", 1),
+        ] {
+            assert!(
+                matches!(find(&snapshot, &format!("ruapc.managed.{metric}"), None),
+                DebugValue::Histogram(values) if values.len() == count)
+            );
+        }
     }
 
     #[test]

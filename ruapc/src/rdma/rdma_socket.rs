@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use ruapc_rdma::ibv_send_flags;
 use ruapc_wire::RdmaBinding;
+#[cfg(test)]
 use serde::Serialize;
 use tokio::sync::{Notify, mpsc::Sender, oneshot};
 
@@ -265,7 +266,7 @@ impl RdmaSocket {
         error
     }
 
-    async fn send_closed(&self, binding: RdmaBinding) {
+    pub(crate) async fn send_closed(&self, binding: RdmaBinding) {
         if binding == RdmaBinding::Session {
             let closed = self.session_send_closed.notified();
             if self.is_active() && self.state.is_ok() {
@@ -427,6 +428,33 @@ impl Drop for RdmaSocket {
 }
 
 impl RdmaSocket {
+    /// Compare verified siblings on the same port. They already share
+    /// link pacing and device READ credits. Demote busy QPs first, then
+    /// prefer free READ SQ space, a shorter SEND queue and a lighter window.
+    #[cfg(target_os = "linux")]
+    pub(super) fn managed_qp_rank(&self, inbound: bool) -> (u8, usize, u64, u64) {
+        let read_full = inbound && self.read_credits.sq_exhausted();
+        let queued = self.pending_sender.max_capacity() - self.pending_sender.capacity();
+        let window = self.state.window_pressure();
+        let busy = read_full || queued != 0 || window >= (7 << 29);
+        (
+            u8::from(busy),
+            usize::from(read_full),
+            queued as u64,
+            window,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn port_backlogged(&self, inbound: bool) -> bool {
+        self.bandwidth_limiter.backlogged(inbound)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn device_read_pressure(&self) -> bool {
+        self.read_credits.device_exhausted()
+    }
+
     /// Lower is better. Prefer paths verified by traffic, demote a timed-out
     /// probe even before its close threshold, then compare local backpressure.
     /// This is advisory: ranking never reserves a queue entry or a credit.
@@ -538,11 +566,56 @@ impl RdmaSocket {
         .await
     }
 
-    pub(crate) async fn send_on_path<P: Serialize>(
+    pub(crate) async fn send_on_path(
         self: &Arc<Self>,
         binding: RdmaBinding,
         meta: &mut MsgMeta,
-        payload: &P,
+        payload: impl ruapc_wire::EncodePayload + Copy,
+        state: &Arc<State>,
+        response_deadline: Option<Instant>,
+        reservations: &mut SendReservations,
+    ) -> Result<()> {
+        self.send_encoded(
+            binding,
+            meta,
+            |meta| self.serialize_msg(binding, meta, payload),
+            state,
+            response_deadline,
+            reservations,
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn send_forwarded(
+        self: &Arc<Self>,
+        binding: RdmaBinding,
+        meta: &mut MsgMeta,
+        forward: &crate::managed::Forward,
+        state: &Arc<State>,
+        reservations: &mut SendReservations,
+    ) -> Result<()> {
+        self.send_encoded(
+            binding,
+            meta,
+            |meta| match forward.claim_payload()? {
+                Some(buffer) => self.frame_shared(binding, meta, buffer, &forward.payload),
+                None => {
+                    self.serialize_msg(binding, meta, ruapc_wire::EncodedPayload(&forward.payload))
+                }
+            },
+            state,
+            None,
+            reservations,
+        )
+        .await
+    }
+
+    async fn send_encoded(
+        self: &Arc<Self>,
+        binding: RdmaBinding,
+        meta: &mut MsgMeta,
+        encode: impl FnOnce(&mut MsgMeta) -> Result<encode::Encoded>,
         state: &Arc<State>,
         response_deadline: Option<Instant>,
         reservations: &mut SendReservations,
@@ -558,7 +631,7 @@ impl RdmaSocket {
         let request = SendRequest::bind(meta, &state.waiter, self.rpc_id(binding));
         self.check_route(binding)?;
         let request = request?;
-        let encoded = self.serialize_msg(binding, meta, payload)?;
+        let encoded = encode(meta)?;
         self.check_route(binding)?;
         let deadline = request.deadline().or(response_deadline);
         if encoded.len() > self.max_msg_size {
@@ -589,40 +662,15 @@ impl RdmaSocket {
         request: &SendRequest<'_>,
         deadline: Option<Instant>,
     ) -> Result<()> {
-        // Do not consume a send-window credit for an already expired request.
-        request.check()?;
         let binding = encoded.binding;
         {
             let _submission = self.begin_submission(binding)?;
-            match self.state.try_acquire() {
-                SendPermit::Granted { window_tail } => {
-                    // Invariant: a fully consumed send window must contain at
-                    // least one signaled WR, otherwise its slots stay stranded
-                    // (unsignaled completions are only swept by later signaled
-                    // ones) and the connection stalls until the 5s keepalive.
-                    // Direct sends within the window make the window-tail send
-                    // signaled; pending flushes (the other way credits get
-                    // consumed) are always signaled by the poll thread.
-                    let posted = if window_tail {
-                        self.queue_pair
-                            .send_signaled(encoded.buffer, ibv_send_flags::IBV_SEND_SIGNALED)
-                    } else {
-                        self.queue_pair
-                            .send(encoded.buffer, ibv_send_flags::IBV_SEND_SIGNALED)
-                    };
-                    // The window credit cannot be refunded: a rejected WR never
-                    // completes or gets acknowledged, so the window would shrink
-                    // permanently. Fail the connection like the poller's posts do;
-                    // the request was not accepted and remains retryable.
-                    posted.map_err(|e| {
-                        self.set_error();
-                        Error::new(ErrorKind::RdmaSendFailed, e.to_string())
-                    })?;
-                    return Ok(());
-                }
-                SendPermit::Error => return Err(ErrorKind::ConnectionClosed.into()),
-                SendPermit::Full => {}
-            }
+            // Do not consume a send-window credit for an expired request.
+            request.check()?;
+            let Some(buffer) = self.try_post(encoded.buffer)? else {
+                return Ok(());
+            };
+            encoded.buffer = buffer;
         }
         // Window exhausted: hand the framed message to the poll
         // thread, which flushes (and opportunistically aggregates)
@@ -637,16 +685,159 @@ impl RdmaSocket {
         if meta.timeout_ms != old_timeout {
             encoded.refresh_timeout(meta)?;
         }
-        request.check()?;
         let _submission = self.begin_submission(binding)?;
+        request.check()?;
+        self.enqueue(slot, encoded.buffer)
+    }
+
+    // Direct and managed traffic must consume exactly the same window
+    // credits and use the same selective signaling and failure rules.
+    // Hold the submission gate across the last deadline check and post.
+    fn try_post(&self, buffer: Buffer) -> Result<Option<Buffer>> {
+        match self.state.try_acquire() {
+            SendPermit::Granted { window_tail } => {
+                // Invariant: a fully consumed send window must contain at
+                // least one signaled WR, otherwise its slots stay stranded
+                // (unsignaled completions are only swept by later signaled
+                // ones) and the connection stalls until the 5s keepalive.
+                // Direct sends within the window make the window-tail send
+                // signaled; pending flushes (the other way credits get
+                // consumed) are always signaled by the poll thread.
+                // A shared request can be the last send on this lane.
+                // Settle its client grant without waiting for another WR.
+                let posted = if window_tail || buffer.is_imported() {
+                    self.queue_pair
+                        .send_signaled(buffer, ibv_send_flags::IBV_SEND_SIGNALED)
+                } else {
+                    self.queue_pair
+                        .send(buffer, ibv_send_flags::IBV_SEND_SIGNALED)
+                };
+                // The window credit cannot be refunded: a rejected WR never
+                // completes or gets acknowledged, so the window would shrink
+                // permanently. Fail the connection like the poller's posts do;
+                // the request was not accepted and remains retryable.
+                posted.map_err(|e| {
+                    self.set_error();
+                    Error::new(ErrorKind::RdmaSendFailed, e.to_string())
+                })?;
+                return Ok(None);
+            }
+            SendPermit::Error => return Err(ErrorKind::ConnectionClosed.into()),
+            SendPermit::Full => {}
+        }
+        Ok(Some(buffer))
+    }
+
+    fn enqueue(&self, slot: tokio::sync::mpsc::Permit<'_, Buffer>, buffer: Buffer) -> Result<()> {
         if !self.state.is_ok() {
             return Err(ErrorKind::ConnectionClosed.into());
         }
-        slot.send(encoded.buffer);
+        slot.send(buffer);
         // The poll thread may be sleeping; enqueueing a pending send
         // produces no completion event, so wake it explicitly.
         self.wake_poller();
         Ok(())
+    }
+
+    /// Each frame already has a completion slot bound to this session.
+    /// A full queue is a pre-acceptance miss for the entire buffer.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_submit_frames(
+        &self,
+        meta: &MsgMeta,
+        buffer: Buffer,
+        deadline: Instant,
+    ) -> Result<bool> {
+        let _submission = self.begin_framed_send(meta, buffer.len())?;
+        if !Self::timeout_matches(meta, deadline) {
+            return Ok(false);
+        }
+        if let Some(buffer) = self.try_post(buffer)? {
+            use tokio::sync::mpsc::error::TrySendError;
+            match self.pending_sender.try_reserve() {
+                Ok(slot) if Self::timeout_matches(meta, deadline) => self.enqueue(slot, buffer)?,
+                Ok(_) => return Ok(false),
+                Err(TrySendError::Full(())) => return Ok(false),
+                Err(TrySendError::Closed(())) => return Err(ErrorKind::ConnectionClosed.into()),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Gather independently claimed frames under a single window credit.
+    /// If the window is full, reserve a queue slot for *every* frame before
+    /// publishing any of them. The poller can regroup queued frames.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_submit_gather(
+        &self,
+        meta: &MsgMeta,
+        frames: Box<[Buffer]>,
+        deadline: Instant,
+    ) -> Result<bool> {
+        if !(2..=self.queue_pair.gather_limit()).contains(&frames.len()) {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
+        let _submission = self.begin_framed_send(meta, frames.iter().map(Buffer::len).sum())?;
+        if !Self::timeout_matches(meta, deadline) {
+            return Ok(false);
+        }
+        match self.state.try_acquire() {
+            SendPermit::Error => return Err(ErrorKind::ConnectionClosed.into()),
+            SendPermit::Granted { .. } => {
+                // Always signaled. The QP holds every imported buffer until
+                // completion, even if the application cancels the entire group.
+                self.queue_pair.send_gather(frames, None).map_err(|e| {
+                    self.set_error();
+                    Error::new(ErrorKind::RdmaSendFailed, e.to_string())
+                })?;
+            }
+            SendPermit::Full => {
+                use tokio::sync::mpsc::error::TrySendError;
+                let slots = match self.pending_sender.try_reserve_many(frames.len()) {
+                    Ok(slots) => slots,
+                    Err(TrySendError::Full(())) => return Ok(false),
+                    Err(TrySendError::Closed(())) => return Err(ErrorKind::ConnectionClosed.into()),
+                };
+                if !self.state.is_ok() {
+                    return Err(ErrorKind::ConnectionClosed.into());
+                }
+                if !Self::timeout_matches(meta, deadline) {
+                    return Ok(false);
+                }
+                // From the first publication on, acceptance is final for
+                // the whole group. No fallible step may restart a suffix.
+                for (slot, frame) in slots.zip(frames.into_vec()) {
+                    slot.send(frame);
+                }
+                self.wake_poller();
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn begin_framed_send(
+        &self,
+        meta: &MsgMeta,
+        len: usize,
+    ) -> Result<Option<RwLockReadGuard<'_, ()>>> {
+        let binding = RdmaBinding::Session;
+        if is_payload_method(&meta.method)
+            || Self::application_binding(&meta.method) != binding
+            || len > self.max_msg_size
+        {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
+        self.begin_submission(binding)
+    }
+
+    // All frames share one budget. Re-encode with the remaining time if
+    // the original metadata became stale before transport acceptance.
+    #[cfg(target_os = "linux")]
+    fn timeout_matches(meta: &MsgMeta, deadline: Instant) -> bool {
+        crate::client::wire_timeout_ms(deadline.saturating_duration_since(Instant::now()))
+            == meta.timeout_ms
+            && meta.timeout_ms != 0
     }
 }
 
@@ -654,6 +845,20 @@ impl RdmaSocket {
 mod tests {
     use super::*;
     use tokio::sync::Semaphore;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn pending_send_demotes_only_the_qp() {
+        let connection = crate::rdma::test_utils::RdmaConnection::establish().await;
+        let path = &connection.socket;
+        let held = path.pending_sender.try_reserve().unwrap();
+        assert_eq!(path.managed_qp_rank(false).0, 1);
+        assert_eq!(path.managed_qp_rank(true).0, 1);
+        assert!(!path.port_backlogged(false));
+        assert!(!path.device_read_pressure());
+        drop(held);
+        connection.shutdown().await;
+    }
 
     #[tokio::test]
     async fn queue_reservation_wakes_on_connection_close_without_closing_shared_nic() {

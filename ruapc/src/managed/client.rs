@@ -58,6 +58,8 @@ struct Link {
     staging_used: Arc<AtomicBool>,
     staging: Arc<BufferPool>,
     reclaimer: Reclaimer,
+    #[cfg(all(feature = "rdma", feature = "test-support"))]
+    shared_replies: std::sync::atomic::AtomicU64,
     tx: Sender,
     calls: slots::Calls,
     deadlines: deadline::Deadlines,
@@ -247,6 +249,8 @@ impl Manager {
                     staging_used: staging_used.clone(),
                     staging: staging.clone(),
                     reclaimer: reclaimer.clone(),
+                    #[cfg(all(feature = "rdma", feature = "test-support"))]
+                    shared_replies: Default::default(),
                     tx,
                     calls,
                     deadlines: Default::default(),
@@ -410,6 +414,8 @@ impl Manager {
         // Dropping this future seals it even if Cancel is delayed in the ring.
         let work = pin!(ReadSourceService::drive_optional(driver.as_mut(), exchange));
         let response = link.deadlines.run(&ticket, end.into(), work).await?;
+        #[cfg(all(feature = "rdma", feature = "test-support"))]
+        let from_shared = !matches!(response, reply::Response::Inline(..));
         let (flags, body) = match response {
             reply::Response::Inline(flags, data) | reply::Response::Rx(flags, data) => {
                 (flags, data)
@@ -420,6 +426,10 @@ impl Manager {
                 len,
             } => (flags, reply::recover(grant, generation, len)?),
         };
+        #[cfg(all(feature = "rdma", feature = "test-support"))]
+        if from_shared {
+            link.shared_replies.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(Message::new(
             MsgMeta {
                 flags,
@@ -427,6 +437,14 @@ impl Manager {
             },
             body.into(),
         ))
+    }
+
+    #[cfg(all(feature = "rdma", feature = "test-support"))]
+    pub(super) fn shared_replies(&self) -> u64 {
+        self.links
+            .iter()
+            .map(|link| link.shared_replies.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// A reverse handler owns both its READ destination and its WRITE source.
@@ -627,6 +645,8 @@ mod tests {
             staging_used: Default::default(),
             staging: BufferPool::new(vec![]),
             reclaimer: Reclaimer::new(),
+            #[cfg(all(feature = "rdma", feature = "test-support"))]
+            shared_replies: Default::default(),
             tx,
             calls: slots::Calls::new(0).unwrap(),
             deadlines: Default::default(),

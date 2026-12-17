@@ -54,6 +54,7 @@ use std::{
 
 use foldhash::fast::RandomState;
 use ruapc_rdma::{CompChannel, Completion, CompletionBatch, CompletionQueue, poll_readable2};
+use thin_vec::ThinVec;
 
 use budget::{CqBudget, CqDrain, Demand};
 use conn::ConnState;
@@ -157,7 +158,9 @@ impl std::fmt::Debug for PollerShared {
 #[derive(Default)]
 struct SharedInner {
     /// Registered connections awaiting pickup by the poll thread.
-    incoming: Vec<RegisterConn>,
+    /// ThinVec keeps this usually empty inbox one word wide and bounds
+    /// Send/Sync trait expansion on the poller -> socket -> state cycle.
+    incoming: ThinVec<RegisterConn>,
 }
 
 /// CQ credits owned from before QP creation through destruction. Owners
@@ -1072,6 +1075,7 @@ mod tests {
     }
 
     struct SocketTestConfig {
+        send_sge: u32,
         capacity: usize,
         window: u32,
         aggregate: bool,
@@ -1081,6 +1085,7 @@ mod tests {
     impl Default for SocketTestConfig {
         fn default() -> Self {
             Self {
+                send_sge: 1,
                 capacity: 4,
                 window: 1,
                 aggregate: false,
@@ -1105,7 +1110,7 @@ mod tests {
             qp: RdmaQueuePairConfig {
                 max_send_wr: 4,
                 max_recv_wr: 4,
-                max_send_sge: 1,
+                max_send_sge: pending.send_sge,
                 max_recv_sge: 1,
                 max_inline_data: 0,
             },
@@ -1116,7 +1121,7 @@ mod tests {
             cap: ruapc_rdma::ibv_qp_cap {
                 max_send_wr: 4,
                 max_recv_wr: 4,
-                max_send_sge: 1,
+                max_send_sge: pending.send_sge,
                 max_recv_sge: 1,
                 ..Default::default()
             },
@@ -2307,6 +2312,160 @@ mod tests {
             drop(sending);
             drop(response);
             poll_loop.shutdown_cleanup();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn gathered_shared_frames_retain_both_grants_until_one_send_completion() {
+        for immediate in [false, true] {
+            check_shared_completion(immediate).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn check_shared_completion(immediate: bool) {
+        use ruapc_bufpool::managed::{ArenaServer, WriteGrant};
+        use std::os::unix::net::UnixStream;
+
+        let devices = make_rdma_devices();
+        let device = &devices[0];
+        let (poller, mut poll_loop) = manual_poller(device.context());
+        let registrars = || devices.iter().map(|device| device.registrar()).collect();
+        let pool = BufferPool::new(registrars());
+        let (state, _stop) = State::create(
+            Router::default(),
+            &SocketPoolConfig {
+                rdma: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let socket = register_socket_with_config(
+            &poller,
+            device,
+            &pool,
+            &state,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            SocketTestConfig {
+                aggregate: true,
+                send_sge: 2,
+                ..Default::default()
+            },
+        );
+        let peer = register_idle_socket(&poller, device, &pool, &state);
+        connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
+        assert!(poll_loop.drain_incoming(false));
+        peer.queue_pair.recv(pool.allocate(1024).unwrap()).unwrap();
+
+        let (client, daemon) = UnixStream::pair().unwrap();
+        let staging = BufferPool::managed(client, 4 << 20);
+        let arenas = ArenaServer::new(registrars(), 4 << 20);
+        let worker = arenas.clone();
+        std::thread::spawn(move || worker.serve(daemon).unwrap());
+        socket.mark_active();
+        let issue = || {
+            [b"left".as_slice(), b"right"].map(|word| {
+                let mut buffer = staging.allocate(512).unwrap();
+                buffer.set_len(256);
+                buffer.extend_from_slice(word).unwrap();
+                WriteGrant::new(vec![buffer]).unwrap()
+            })
+        };
+        let claim = |grants: &[WriteGrant]| {
+            grants
+                .iter()
+                .map(|grant| {
+                    let mut view = arenas.claim(grant.regions()).unwrap().pop().unwrap();
+                    view.trim_imported_prefix(256).unwrap();
+                    view
+                })
+                .collect::<Box<[_]>>()
+        };
+        // Saturate the wire timeout so test preemption cannot change it.
+        let deadline = Instant::now() + Duration::from_secs(u64::from(u32::MAX));
+        let mut meta = crate::MsgMeta {
+            method: "Echo/echo".into(),
+            ..Default::default()
+        };
+        let mut grants = issue();
+        if immediate {
+            assert!(
+                !socket
+                    .try_submit_gather(&meta, claim(&grants), deadline)
+                    .unwrap()
+            );
+            meta.timeout_ms = u32::MAX;
+            assert!(
+                socket
+                    .try_submit_gather(&meta, claim(&grants), deadline)
+                    .unwrap()
+            );
+        } else {
+            for buffer in claim(&grants).into_vec() {
+                socket.pending_sender.try_send(buffer).unwrap();
+            }
+            poll_loop.maintain_connections(Instant::now(), false, false);
+        }
+        assert_eq!(socket.state.try_acquire(), SendPermit::Full);
+        assert!(
+            poll_loop.conns[&socket.queue_pair.qp_num()]
+                .pending_sends
+                .is_empty()
+        );
+        // A copy into a temporary aggregate would release both claims here.
+        assert!(grants.iter_mut().all(|grant| grant.try_recover().is_none()));
+
+        let mut cursor = ruapc_rdma::CompletionCursor::default();
+        let mut storage = CompletionBatch::<1>::new();
+        let (mut sent, mut received) = (false, false);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !sent || !received {
+                if let Some(wc) = poller.cq().poll_batch(&mut storage).unwrap().next() {
+                    assert!(wc.info().succ());
+                    if wc.qp_num() == socket.queue_pair.qp_num() {
+                        assert!(!sent && !wc.info().is_recv());
+                        poll_loop.dispatch(wc, &mut Vec::new());
+                        assert!(grants.iter_mut().all(|grant| grant.try_recover().is_some()));
+                        sent = true;
+                    } else {
+                        let done = peer.queue_pair.complete(wc, &mut cursor).unwrap();
+                        let data = done.buffer.unwrap().into_single().unwrap();
+                        assert_eq!(&data[..done.wc.byte_len as usize], b"leftright");
+                        received = true;
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        if immediate {
+            // The sole credit cannot return before the peer ACK. A partial
+            // queue reservation must leave the whole prefix retryable.
+            let tx = &socket.pending_sender;
+            let cap = tx.max_capacity();
+            let reserved = tx.try_reserve_many(cap - 1).unwrap();
+            grants = issue();
+            assert!(
+                !socket
+                    .try_submit_gather(&meta, claim(&grants), deadline)
+                    .unwrap()
+            );
+            assert_eq!(tx.capacity(), 1);
+            drop(reserved);
+            assert!(
+                socket
+                    .try_submit_gather(&meta, claim(&grants), deadline)
+                    .unwrap()
+            );
+            assert_eq!(tx.capacity(), cap - 2);
+            assert!(grants.iter_mut().all(|grant| grant.try_recover().is_none()));
+        }
+        poll_loop.shutdown_cleanup();
+        if immediate {
+            assert!(grants.iter_mut().all(|grant| grant.try_recover().is_some()));
         }
     }
 

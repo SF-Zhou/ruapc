@@ -14,12 +14,14 @@ use ruapc_bufpool::RemoteBufferInfo;
 use ruapc_memory::SpaceLayout;
 use ruapc_memory::{BufferSet, CopyBatch, RangeCursor};
 #[cfg(feature = "rdma")]
-use ruapc_rdma::ReadRecovery;
+use ruapc_rdma::{ReadPosting, ReadRecovery, ReadStatus};
 use thin_vec::ThinVec;
 
 #[cfg(target_os = "linux")]
 mod managed;
 
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+use crate::managed::Attachments;
 #[cfg(feature = "rdma")]
 use crate::rdma::RdmaSocket;
 use crate::{Buffer, Error, ErrorKind, Result, Socket, msg::frame::DataPlacement};
@@ -27,6 +29,10 @@ use crate::{Buffer, Error, ErrorKind, Result, Socket, msg::frame::DataPlacement}
 /// Most destination buffers that one direct read fills. A range that crosses
 /// more is filled by several reads.
 const DIRECT_READ_SLICES: usize = 16;
+
+#[cfg(feature = "rdma")]
+type PreparedRead =
+    std::result::Result<(ReadPosting, ReadStatus, ReadRecovery), (Error, Vec<Buffer>)>;
 
 /// The owned destination shared by the original call and the peer's writers:
 /// data frames on stream connections, reverse-RPC handlers on RDMA.
@@ -134,6 +140,10 @@ enum Destinations {
     /// has been sealed and any active daemon claim has been released.
     #[cfg(target_os = "linux")]
     Granted(managed::Granted),
+    /// Daemon-side capability. It cannot be used for CPU copies or turned
+    /// into buffers until the READ has passed admission.
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    Managed(Arc<Attachments>),
     /// A READ plan on `socket` owns the set until `recovery` returns it.
     #[cfg(feature = "rdma")]
     Reading {
@@ -170,6 +180,17 @@ impl WriteTarget {
         Self::with_frames(buffers, FrameProgress::default())
     }
 
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    pub(crate) fn managed(attachments: Arc<Attachments>) -> Arc<Self> {
+        Arc::new(Self {
+            total_len: attachments.write_layout().total(),
+            state: Mutex::new(TargetState {
+                destinations: Destinations::Managed(attachments),
+                frames: FrameProgress::default(),
+            }),
+        })
+    }
+
     /// Installs a reverse read's local scatter plan. Only packed frames may
     /// advance it, and its destinations are never advertised to the peer.
     pub fn expecting(buffers: BufferSet, batch: &CopyBatch<'_>) -> Arc<Self> {
@@ -200,6 +221,10 @@ impl WriteTarget {
     /// Checks the attached destination space before the request publishes it.
     pub fn check_region_limit(&self) -> Result<()> {
         let mut state = self.state.lock().unwrap();
+        #[cfg(all(target_os = "linux", feature = "rdma"))]
+        if let Destinations::Managed(attachments) = &state.destinations {
+            return Ok(attachments.write_layout().check_region_limit()?);
+        }
         Ok(state
             .destinations
             .available()?
@@ -212,6 +237,10 @@ impl WriteTarget {
         let mut state = self.state.lock().unwrap();
         if state.frames.packed.is_some() {
             return Ok(ThinVec::new());
+        }
+        #[cfg(all(target_os = "linux", feature = "rdma"))]
+        if let Destinations::Managed(attachments) = &state.destinations {
+            return Ok(attachments.write_regions());
         }
         socket.export_regions(state.destinations.available()?.buffers())
     }
@@ -313,6 +342,10 @@ impl WriteTarget {
     #[cfg(feature = "rdma")]
     pub fn plan_read<T>(&self, plan: impl FnOnce(&SpaceLayout) -> Result<T>) -> Result<T> {
         let mut state = self.state.lock().unwrap();
+        #[cfg(target_os = "linux")]
+        if let Destinations::Managed(attachments) = &state.destinations {
+            return plan(attachments.write_layout());
+        }
         plan(state.destinations.available()?.layout())
     }
 
@@ -320,28 +353,41 @@ impl WriteTarget {
     /// copies and competing READs until its recovery returns the set.
     ///
     /// `prepare` is synchronous. Its error returns every buffer, which leaves
-    /// the target available. A prepared plan leaves `recovery` here, so the
-    /// set comes back after settlement even if the reading handler is gone.
+    /// the target available. A local plan leaves `recovery` here. For a
+    /// managed plan, settlement drops the imported buffers and releases the
+    /// claim. Both paths work even if the reading handler is gone.
     /// `socket` is the connection to close when the original call stops
     /// waiting for that READ.
     #[cfg(feature = "rdma")]
-    pub fn start_read<T>(
+    pub fn start_read(
         &self,
         socket: Weak<RdmaSocket>,
-        prepare: impl FnOnce(BufferSet) -> std::result::Result<(T, ReadRecovery), (Error, Vec<Buffer>)>,
-    ) -> Result<T> {
+        prepare: impl FnOnce(Vec<Buffer>) -> PreparedRead,
+    ) -> Result<(ReadPosting, ReadStatus)> {
         let mut state = self.state.lock().unwrap();
         let destinations = &mut state.destinations;
+        #[cfg(target_os = "linux")]
+        if let Destinations::Managed(attachments) = destinations {
+            let (posting, status, recovery) =
+                prepare(attachments.claim()?).map_err(|(error, _buffers)| error)?;
+            // The original buffers stay in the client. Discard this receiver
+            // so settlement drops the imported vector before publishing
+            // success. The last imported buffer releases the shared claim,
+            // including on cancellation, early failure and QP teardown.
+            drop(recovery);
+            attachments.track_read(socket, posting.handle());
+            return Ok((posting, status));
+        }
         destinations.available()?;
         let Destinations::Available(buffers) =
             std::mem::replace(destinations, Destinations::Sealed)
         else {
             unreachable!("the set was available under this lock");
         };
-        match prepare(buffers) {
-            Ok((prepared, recovery)) => {
+        match prepare(buffers.into_buffers()) {
+            Ok((posting, status, recovery)) => {
                 *destinations = Destinations::Reading { recovery, socket };
-                Ok(prepared)
+                Ok((posting, status))
             }
             Err((error, buffers)) => {
                 *destinations = Destinations::Available(BufferSet::new(buffers));
@@ -372,6 +418,8 @@ impl WriteTarget {
             Destinations::Available(buffers) => Some(buffers.into_buffers()),
             #[cfg(target_os = "linux")]
             Destinations::Granted(granted) => Some(granted.recover(grace).await),
+            #[cfg(all(target_os = "linux", feature = "rdma"))]
+            Destinations::Managed(_) => None,
             #[cfg(feature = "rdma")]
             Destinations::Reading {
                 mut recovery,
@@ -395,6 +443,8 @@ impl WriteTarget {
             Destinations::Available(buffers) => Some(buffers.into_buffers()),
             #[cfg(target_os = "linux")]
             Destinations::Granted(mut granted) => granted.try_recover(),
+            #[cfg(all(target_os = "linux", feature = "rdma"))]
+            Destinations::Managed(_) => None,
             #[cfg(feature = "rdma")]
             Destinations::Reading { mut recovery, .. } => recovery.try_recv(),
             Destinations::Sealed => None,
@@ -570,7 +620,7 @@ mod tests {
             );
             assert_eq!(
                 stale_handler
-                    .start_read::<()>(Weak::new(), |_| panic!("sealed targets start no READ"))
+                    .start_read(Weak::new(), |_| panic!("sealed targets start no READ"))
                     .unwrap_err()
                     .kind,
                 ErrorKind::BuffersInUse
@@ -600,12 +650,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::InvalidCopyOp);
         let error = target
-            .start_read::<()>(Weak::new(), |destinations| {
-                assert_eq!(destinations.layout().total(), 8);
-                Err((
-                    Error::kind(ErrorKind::InvalidCopyOp),
-                    destinations.into_buffers(),
-                ))
+            .start_read(Weak::new(), |destinations| {
+                assert_eq!(SpaceLayout::from_buffers(&destinations).total(), 8);
+                Err((Error::kind(ErrorKind::InvalidCopyOp), destinations))
             })
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::InvalidCopyOp);
@@ -640,7 +687,7 @@ mod tests {
         );
         assert_eq!(
             target
-                .start_read::<()>(Weak::new(), |_| panic!("busy targets start no READ"))
+                .start_read(Weak::new(), |_| panic!("busy targets start no READ"))
                 .unwrap_err()
                 .kind,
             ErrorKind::BuffersInUse

@@ -20,6 +20,8 @@ use tokio::{
     time::timeout_at,
 };
 
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+use crate::managed::Attachments;
 #[cfg(feature = "rdma")]
 use crate::rdma::{RdmaBandwidthLimiter, SendReservations};
 use crate::{Error, ErrorKind, Result, msg::frame::MAX_DATA_LEN};
@@ -40,11 +42,28 @@ struct GatherWork {
     frame: Mutex<Option<ReservedFrame>>,
 }
 
+/// Only the caller's process owns the borrow. The daemon can authorize a
+/// round trip to that process, but cannot confirm the borrow itself.
+enum Source<'a> {
+    Borrowed(&'a ReadSource<'a>),
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    Managed(Arc<Attachments>),
+}
+
+#[derive(Debug)]
+enum Validation {
+    Confirmed,
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    Forward(Arc<Attachments>),
+}
+
 #[cfg(feature = "rdma")]
 #[derive(Debug)]
 enum RegionExport {
     Ready(Vec<RemoteBufferInfo>),
     WaitUntil(Instant),
+    #[cfg(target_os = "linux")]
+    Forward(Arc<Attachments>),
 }
 
 #[derive(Debug)]
@@ -59,7 +78,7 @@ enum SourceRequest {
     },
     Validate {
         deadline: Instant,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<Validation>,
     },
     Gather {
         deadline: Instant,
@@ -71,7 +90,6 @@ enum SourceRequest {
 
 impl SourceRequest {
     fn handle(self, service: &mut ReadSourceService<'_>) {
-        let source = service.source;
         match self {
             #[cfg(feature = "rdma")]
             Self::Regions {
@@ -92,7 +110,11 @@ impl SourceRequest {
             }
             Self::Validate { deadline, reply } => {
                 if Instant::now() < deadline {
-                    let _ = reply.send(());
+                    let _ = reply.send(match &service.source {
+                        Source::Borrowed(_) => Validation::Confirmed,
+                        #[cfg(all(target_os = "linux", feature = "rdma"))]
+                        Source::Managed(route) => Validation::Forward(route.clone()),
+                    });
                 }
             }
             Self::Gather {
@@ -107,7 +129,12 @@ impl SourceRequest {
                         .upgrade()
                         .and_then(|work| work.frame.lock().unwrap().take())
                 {
-                    let result = append(source, ranges, frame).map(|bytes| (bytes, permit));
+                    let result = match &service.source {
+                        Source::Borrowed(source) => append(source, ranges, frame),
+                        #[cfg(all(target_os = "linux", feature = "rdma"))]
+                        Source::Managed(_) => Err(source_unavailable()),
+                    }
+                    .map(|bytes| (bytes, permit));
                     let _ = reply.send(result);
                 }
             }
@@ -139,7 +166,7 @@ pub(crate) struct ReadSourceSender {
 /// Only the original request future drives it, so source requests are answered
 /// exactly while that future is polled with its borrow.
 pub(crate) struct ReadSourceService<'a> {
-    source: &'a ReadSource<'a>,
+    source: Source<'a>,
     requests: mpsc::Receiver<SourceRequest>,
     #[cfg(feature = "rdma")]
     bandwidth: Option<(SendReservations, u64)>,
@@ -149,11 +176,25 @@ pub(crate) struct ReadSourceService<'a> {
 pub(crate) fn serve_read_source<'a>(
     source: &'a ReadSource<'a>,
 ) -> (ReadSourceSender, ReadSourceService<'a>) {
+    serve_source(Source::Borrowed(source), source.layout().total())
+}
+
+/// Device admission stays with the network request. The original borrowing
+/// future in the client must still answer every validation and key refresh.
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+pub(crate) fn serve_managed_source(
+    attachments: Arc<Attachments>,
+    source_len: u64,
+) -> (ReadSourceSender, ReadSourceService<'static>) {
+    serve_source(Source::Managed(attachments), source_len)
+}
+
+fn serve_source(source: Source<'_>, source_len: u64) -> (ReadSourceSender, ReadSourceService<'_>) {
     let (sender, requests) = mpsc::channel(SOURCE_REQUEST_CAPACITY);
     (
         ReadSourceSender {
             requests: sender,
-            source_len: source.layout().total(),
+            source_len,
         },
         ReadSourceService {
             source,
@@ -207,6 +248,12 @@ impl ReadSourceSender {
             }
             match export {
                 RegionExport::Ready(regions) => return Ok(regions),
+                #[cfg(target_os = "linux")]
+                RegionExport::Forward(route) => {
+                    return self
+                        .forward(deadline, route.regions(device, deadline))
+                        .await;
+                }
                 // Keep the source free to answer other probes or finish its
                 // business call. Only a fresh poll after admission exports keys.
                 RegionExport::WaitUntil(ready) => tokio::select! {
@@ -220,12 +267,39 @@ impl ReadSourceSender {
     /// A fresh reply validates only READs completed before this probe was sent.
     pub(crate) async fn validate(&self, deadline: Instant) -> Result<()> {
         let (reply, response) = oneshot::channel();
-        self.request(
-            SourceRequest::Validate { deadline, reply },
-            response,
-            deadline,
-        )
-        .await
+        let validation = self
+            .request(
+                SourceRequest::Validate { deadline, reply },
+                response,
+                deadline,
+            )
+            .await?;
+        match validation {
+            Validation::Confirmed => Ok(()),
+            #[cfg(all(target_os = "linux", feature = "rdma"))]
+            Validation::Forward(route) => self.forward(deadline, route.validate(deadline)).await,
+        }
+    }
+
+    /// Wait outside the daemon mailbox so another reverse operation can make
+    /// progress. A retry or a completed call closes this attempt's mailbox.
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    async fn forward<T>(
+        &self,
+        deadline: Instant,
+        request: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        if Instant::now() >= deadline {
+            return Err(source_unavailable());
+        }
+        tokio::select! {
+            biased;
+            () = self.requests.closed() => Err(source_unavailable()),
+            result = timeout_at(deadline.into(), request) => match result {
+                Ok(result) if Instant::now() < deadline => result,
+                _ => Err(source_unavailable()),
+            }
+        }
     }
 
     /// Logical length of the source space. Lets a handler reject a batch
@@ -336,7 +410,12 @@ impl ReadSourceService<'_> {
         if ready > Instant::now() {
             return Ok(RegionExport::WaitUntil(ready));
         }
-        self.source
+        let source = match &self.source {
+            Source::Borrowed(source) => source,
+            #[cfg(target_os = "linux")]
+            Source::Managed(route) => return Ok(RegionExport::Forward(route.clone())),
+        };
+        source
             .buffers()
             .iter()
             .map(|buffer| {

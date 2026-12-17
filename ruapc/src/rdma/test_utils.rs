@@ -126,16 +126,13 @@ impl RdmaConnection {
                         len: 1,
                     }],
                 };
-                match self
-                    .socket
+                self.socket
                     .queue_pair
-                    .prepare_recoverable_reads(destinations.into_buffers(), vec![read])
-                {
-                    Ok((posting, _status, recovery)) => Ok((posting, recovery)),
-                    Err((error, buffers)) => Err((error.into(), buffers)),
-                }
+                    .prepare_recoverable_reads(destinations, vec![read])
+                    .map_err(|(error, buffers)| (error.into(), buffers))
             })
             .expect("available destinations registered with this connection's device")
+            .0
     }
 
     pub(crate) async fn shutdown(self) {

@@ -86,6 +86,11 @@ harness = false
 name = "remote_memory"
 harness = false
 
+[[bin]]
+name = "ruapcd"
+path = "src/bin/ruapcd.rs"
+required-features = ["rdma"]
+
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["time", "net", "rand"] }
 
