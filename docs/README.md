@@ -10,6 +10,7 @@ run `cargo doc -p ruapc --no-deps --open`.
 | Understand the service and remote-memory design through a complete example | [Project README](../README.md#example) |
 | Define a service and make a typed call | [Quick start](../ruapc/README.md#quick-start) |
 | Address one server through multiple equivalent addresses | [Server endpoints](endpoints.md) |
+| Share RDMA resources across Linux client processes and containers | [Client communication manager](rdma-manager.md) |
 | Run examples, HTTP calls or verified load tests | [Demo](../ruapc-demo/README.md) |
 | Attach buffers, copy logical ranges and recover memory | [Remote memory](remote-memory.md) |
 | Allocate and register buffers | [Buffer pool](../ruapc-bufpool/README.md) |
@@ -36,6 +37,7 @@ Each guide owns a distinct part of the design. Start at
 | RDMA bootstrap, negotiation, paths and peer maintenance | [Connection lifecycle](rdma-connection.md) |
 | WRIDs, completion authority and QPN reuse | [Completion identity](wrid.md) |
 | Queue/byte budgets, READ admission and CQ credit retirement | [Capacity](rdma-capacity.md) |
+| Managed submissions, scheduling, grant reuse and RPC completions | [Virtual queues](rdma-manager.md#virtual-queues) |
 | CQ routing, dispatch, bounded drains and shutdown | [Poller](qp-registry.md) |
 | Service declaration rules and generated API | [Service macro](../ruapc-macro/src/lib.rs) |
 

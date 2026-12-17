@@ -172,7 +172,14 @@ for source validation, cancellation and ownership guarantees.
 
 ## Optional RDMA support
 
-RDMA is disabled by default. Enable it in your dependency:
+Linux applications can use a local
+[client communication manager](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-manager.md)
+by setting `SocketPoolConfig::rdma_manager_sock` to its Unix socket path.
+This works with the default client build. The manager owns the devices,
+sessions and memory registrations. Losing the established manager connection
+terminates the client process.
+
+For direct RDMA, servers and the `ruapcd` binary, enable the `rdma` feature.
 
 ```toml
 ruapc = { version = "0.2.0-alpha.9", features = ["rdma"] }

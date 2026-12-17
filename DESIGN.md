@@ -37,6 +37,7 @@ the dependencies retain buffer ownership and completion authority.
 |---|---|
 | `client` | Settings, attachments, connection acquisition, retries and response decoding |
 | `core` | Contexts, listeners, method registration and handler admission |
+| `managed` | Linux [virtual queues](docs/rdma-manager.md#virtual-queues), request planning, shared workers, process scheduling, RX delivery and callback routing |
 | `msg` | Owned messages and payloads, delegating codecs to `ruapc-wire` |
 | `sockets` | Concrete transports, connection queues, maps and closure |
 | `remote_memory` | Context transfer APIs, reverse RPCs, stream data frames, write targets and completion witnesses |
@@ -87,8 +88,12 @@ request hot path selects directly from published paths. See
 ## Request lifecycle
 
 1. Generated methods enter `client/call.rs`. Plain and buffer-returning calls
-   use the same executor in `client/request.rs`; the result type selects the
-   response contract.
+   use the same executor in `client/request.rs`. Direct and forwarded
+   requests supply statically dispatched bodies in `client/request/body.rs`.
+   The body selects the payload, region export, source driver and response
+   type. Both use the same network attempt cycle. A [ready managed
+   template](docs/rdma-manager.md#response-delivery) can submit a batch
+   synchronously before handing any unaccepted work to that cycle.
 2. The call checks attachment region limits before acquiring a connection for
    its endpoint.
    The transport pool tries the group's equivalent addresses within the
@@ -153,6 +158,7 @@ the payload view without copying.
 |---|---|
 | TCP, HTTP/2 stream, RDMA | `[RUA!: 4B][body_len: 4B][meta_len: 4B][meta][payload]` |
 | TCP, HTTP/2 stream data | `[RUAD: 4B][body_len: 4B][head_len: 4B][head][raw bytes]` |
+| [Local manager ring](docs/rdma-manager.md#data-flow-and-resource-sizing) | 16–64 byte descriptor with optional memory extension and inline bytes, or `[control_len: 4B][inline_len: 4B][named MessagePack control][inline bytes]` |
 | WebSocket binary message | one shared frame of either kind per binary message |
 | Unary HTTP | JSON bodies; routing comes from the URL |
 

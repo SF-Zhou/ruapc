@@ -55,6 +55,26 @@ and then suspect paths. They compare queued messages, local port bandwidth
 already reserved for sends, and the fraction of the SEND window in use.
 Ties rotate. A new QP can return a response for an older request in its session.
 
+The Linux [RDMA manager](rdma-manager.md) first groups session members by
+NIC pair and remote registration domain. It partitions each group in
+registration order when multiple traffic classes have submitted work there
+in the last four milliseconds. The classes are ordinary RPCs, requests with
+read sources and requests with write targets. A request with both belongs
+to the last class. Four matching QPs and three active classes give a
+1 / 1 / 2 split. The manager selects verified healthy members using SEND
+queue depth, window pressure and, for write targets, READ queue availability.
+If the preferred class is busy and the pool chose a healthy idle path, it
+keeps the pool's choice. A single class, too few members, an unavailable
+group or a retry avoiding a failed NIC also preserves ordinary selection.
+The [device window](rdma-manager.md#capacity) uses separate congestion
+signals shared across QPs.
+
+For grouped submissions the `PreferRdmaIngress` flag asks the peer to send
+replies and reverse calls on the ingress QP while it remains healthy.
+Session binding and failover still apply. Upgrade the server and manager
+together. An older server may send those replies through competing queues
+and severely delay memory operations.
+
 When a QP fails, its own waiters fail immediately. Waiters for session RPCs
 remain live until a response, cancellation, deadline or loss of the last
 member. If only a prepared QP remains, responses and reverse calls can wait

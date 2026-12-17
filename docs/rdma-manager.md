@@ -1,0 +1,638 @@
+# Sharing a client RDMA pool on Linux
+
+Use one `ruapcd` for a group of **mutually trusted** applications on one
+Linux host. The ordinary server accepts its normal RDMA connections. Only
+the client side needs a daemon.
+
+```text
+client A ── shared rings + data arenas ──┐
+                                         ruapcd ── RDMA session ── server
+client B ── shared rings + data arenas ──┘
+```
+
+## Virtual queues
+
+Each SDK state sees a user-space RDMA interface at RPC granularity. Its
+submission and completion rings carry descriptors for calls, replies and
+control operations. Applications keep using typed methods and borrowing
+buffers. Only the daemon holds verbs handles and resolves shared offsets
+to registered addresses on a selected device.
+
+| Stage | Scope | Evidence and effect |
+|---|---|---|
+| Publish a descriptor | SDK lane | A cursor update makes bytes visible. Draining those bytes only releases ring space. |
+| Schedule a request | Daemon | The [admission budgets](#capacity) bound retained work and let competing processes share device capacity. |
+| Select a path | Endpoint session | [Traffic groups](rdma-connection.md) can separate ordinary RPCs, reads and writes while reusing one session. |
+| Accept a SEND | Transport | Posting or queue acceptance ends the retry window. One SEND may carry several RPCs. |
+| Complete a logical call | Daemon and SDK | A matching response or failure resolves one request slot. Replies may arrive out of order. |
+| Return a shared buffer | Allocating pool | A sealed grant must have no live claim. The last SDK view returns an RX buffer. Posted memory stays held through [DMA settlement](safe-boundaries.md#managed-client-ownership). |
+
+A physical CQ event and a logical completion have different meanings.
+For example, an 8 KiB request and a second shared request may travel in
+one gathered SEND. Its completion releases the transport's claims. The
+two RPCs still have independent IDs, deadlines and cancellation. A response
+that races that SEND completion can use the ring while the request grant
+remains busy. Cancelling either RPC cannot release the other's memory.
+
+## Start and configure
+
+Build the daemon with verbs support. Build the application with the normal
+`ruapc` dependency. A Linux client needs no Cargo feature for management,
+no RDMA device, and no libibverbs. The server and daemon need the
+[RDMA prerequisites](../CONTRIBUTING.md#prerequisites). Use matching versions
+of the three components so reverse calls carry the parent request ID and
+the server honors the ingress preference for mixed traffic.
+Upgrade the Linux SDK and daemon together. They check the local IPC version
+(`RUAIPC12`) during connection setup. Incompatible versions fail before allocation.
+
+```bash
+cargo build --release -p ruapc --features rdma --bin ruapcd --bin ruapcctl
+install -d -m 0700 /run/ruapc
+printf '%s\n' '{"buffer_pool_memory":1073741824,"rdma":{"path":{"device_filter":["mlx5_0"]}}}' > /run/ruapc/config.json
+target/release/ruapcd --sock /run/ruapc/manager.sock --config /run/ruapc/config.json
+```
+
+Choose a directory writable by the service user and a device on this host.
+The optional JSON file is a `SocketPoolConfig`. Include `"rdma":{}` for
+default RDMA settings when supplying a file. Omitting the file selects
+`SocketPoolConfig::default()`. An empty device set or a recursive manager
+configuration fails startup. `TOKIO_WORKER_THREADS` selects the daemon's
+runtime worker count. Tune this separately from CQ polling.
+
+```rust
+use ruapc::{Context, Result, SocketPoolConfig};
+
+fn client_context() -> Result<Context> {
+    let config = SocketPoolConfig {
+        rdma_manager_sock: Some("/run/ruapc/manager.sock".into()),
+        ..Default::default()
+    };
+    Ok(Context::create(&config)?
+        .with_endpoint("tcp+rdma://192.0.2.1:8000".parse()?))
+}
+```
+
+Call this inside a Tokio runtime. Reuse the context, derive other endpoints
+with `with_endpoint`, or use `Context::create_with_router` for callbacks.
+Keep using the same generated methods, `Client` settings and buffer wrappers.
+Allocate attachments from **that context's** `state.buffer_pool`. Another
+state has its own arena namespace even if both states use the same socket.
+An attachment from an unrelated pool fails before network submission.
+
+A configured state connects once during creation, replaces the local buffer
+allocator and suppresses local device discovery even in a verbs-enabled
+build. Its `rdma` settings have no effect. `tcp+rdma`, `ws+rdma` and
+`http+rdma` use the manager. Plain TCP, WebSocket and HTTP calls still
+use their normal sockets. Leave the option unset on servers and on direct
+clients. Device reports and local RDMA resources live in the daemon.
+
+### Read-only diagnostics
+
+To enable diagnostics, add `--admin-sock /run/ruapc/admin.sock` to the
+daemon command above. Use a separate socket in a private directory. Keep
+it out of application containers when only the operator needs access.
+The socket has mode `0600` and exposes process IDs, endpoints and resource
+usage. Each connection receives one JSON snapshot, limited to 8 MiB.
+Queries use no SDK slots or QPs.
+
+```bash
+target/release/ruapcctl --sock /run/ruapc/admin.sock health
+target/release/ruapcctl --sock /run/ruapc/admin.sock clients --sample-ms 1000
+target/release/ruapcctl --sock /run/ruapc/admin.sock devices --sample-ms 1000
+target/release/ruapcctl --sock /run/ruapc/admin.sock connections
+target/release/ruapcctl --sock /run/ruapc/admin.sock stats --json
+```
+
+- `health` exits unsuccessfully if the daemon fails to respond or the
+  [watchdog](#worker-watchdog) lacks a recent successful worker probe.
+  With the watchdog disabled it checks only the local socket. Check remote
+  reachability separately.
+- `clients` identifies each SDK state by ID within the daemon instance.
+  States in one process share an `ACCOUNT`. PIDs use the daemon's PID
+  namespace and may be absent. Slots are weighted admission units.
+  `APP_BYTES` and `STAGING_BYTES` show application and request arenas.
+  `RX_BYTES` shows the registered capacity of the daemon's reply pool. Requests count admissions and
+  refusals, including transfers. Measure completed RPCs at the SDK.
+- `devices` and `connections` show device limits, usage and paths.
+  `metrics` shows [counters and wait summaries](metrics.md#linux-rdma-manager).
+  A build without the `metrics` feature still reports live resources.
+- `stats --json` returns the complete snapshot. Text `stats`, `clients` and
+  `devices` support `--sample-ms` for rates from two snapshots of the same
+  daemon instance. Resource values may change during collection.
+
+### Tuning small RPCs
+
+The [throughput example](../ruapc-demo/ruapcd-throughput.json) targets a
+single NIC and a busy application. It uses four QPs per endpoint, four CQ
+pollers per device, 16 dispatch tasks, eight receives per QP and twelve IPC
+lanes per SDK. With 16 Tokio threads the daemon selects eight data workers.
+Edit the device filter for the host. The per-NIC minimum in this example
+assumes a single remote NIC. Review it before using several NICs.
+
+For a client NUMA node with 28 physical cores, one starting point is to
+give the daemon 20 cores and the application eight disjoint cores. Keep both
+on the NIC's NUMA node. For example, with CPUs 0–27 on node 0, run the
+following command from the workspace root after creating the private socket
+directory.
+
+```bash
+TOKIO_WORKER_THREADS=16 numactl -C 0-19 -m 0 target/release/ruapcd \
+  --sock /run/ruapc/manager.sock --config ruapc-demo/ruapcd-throughput.json
+```
+
+Run the application on CPUs 20–27 with eight Tokio workers. The application
+still configures only `rdma_manager_sock`. Give the server its own cores and
+CQ pollers. For the demo server and direct client use
+`--worker-threads 22 --conns-per-peer 4 --poll-threads 4 --dispatch-workers 16 --recv-queue-len 8 --poll-spin-us 50`.
+For a fair comparison give the direct client the combined client-side CPU
+set. Include the daemon in CPU and memory measurements. Twelve lanes
+map 3 MiB plus 6 KiB of shared ring storage per client. The two processes
+map the same pages. Private slot tables and buffers consume additional memory.
+
+The daemon chooses the number of lanes per client. Set `rdma_manager_lanes`
+to 1–16 to override it. With zero or an omitted field, one QP uses one lane.
+For larger pools, the automatic count is the smallest of ten, three times
+the QP target, and two thirds of the daemon's Tokio worker count rounded
+down, with a minimum of one. Fewer lanes reduce mapping and scheduling costs
+for many small clients. The daemon selects a healthy RDMA path for each
+submission independently of its IPC lane. See the
+[manager metrics](metrics.md#linux-rdma-manager) for submission and reply
+group sizes, admission outcomes and drain times.
+
+### Tuning mixed traffic
+
+The [mixed traffic example](../ruapc-demo/ruapcd-mixed.json) keeps one
+session per endpoint group and targets eight QPs on one NIC. It uses eight
+pollers, 32 receive slots per QP and twelve IPC lanes. With 16 Tokio threads
+the daemon selects twelve data workers. Change the device filter on each
+host. For a multi-NIC host, review the per-NIC minimum before starting.
+
+Use the same launch command as above with `ruapcd-mixed.json`. Give the
+server the matching `--conns-per-peer 8 --poll-threads 8 --recv-queue-len 32`.
+Start with this profile when small RPCs compete with bulk reads and writes.
+The [session routing policy](rdma-connection.md) lets a single active class
+reuse all paths. The extra QPs and deeper RQs increase receive storage
+even at low load. Check client and server pool capacity before increasing
+connections to many endpoints.
+
+### Data workers
+
+Set `rdma_manager_workers` on the daemon to choose 1–64 data workers for
+the entire process. With zero or an omitted field, the daemon uses the
+smallest of twice the per-peer QP target, lanes per SDK and Tokio thread
+count, with a minimum of one. The count stays fixed for the daemon's lifetime.
+A data worker is a Tokio task. It can move between runtime threads.
+
+| Setting | Scope | Work |
+|---|---|---|
+| `rdma_manager_lanes` | Per SDK state | Independent ring pairs and wakeup sockets |
+| `rdma_manager_workers` | Per daemon | Drive lane I/O, submissions and callbacks |
+| `TOKIO_WORKER_THREADS` | Per runtime | Run data workers, network dispatch and control tasks |
+| `rdma.polling.dispatch_workers` | RDMA dispatch | Decode network frames and deliver completions |
+| `rdma.polling.poll_threads_per_device` | Per device | Poll hardware CQs |
+
+On Linux the standalone daemon applies the [NUMA placement
+policy](qp-registry.md#numa-placement-on-linux) before starting Tokio.
+It prefers the allowed CPUs on the selected NICs' nodes when there is
+room for the CQ threads, the requested runtime workers (at least one)
+and one or two spare CPUs. With known topology and spinning enabled,
+automatic runtime sizing reserves one CPU per configured CQ thread plus
+up to two more for other work, capped at half the available parallelism.
+An explicit `TOKIO_WORKER_THREADS` wins. Setting
+`rdma.polling.numa_affinity` to `false` disables both adjustments.
+An embedded daemon leaves the application's runtime unchanged.
+
+Each SDK's lanes run on successive workers in rotation. Lane zero also
+rotates between SDKs to spread light traffic. For example, with twelve
+lanes and four workers, a single worker drives lanes 0, 4 and 8 of the
+first SDK and lanes 3, 7 and 11 of the next one. Any lane can submit on
+any healthy QP selected for its endpoint.
+
+A worker keeps a wake-driven ready queue. A parked reader retains its
+socket and partial frame. Only a readiness notification, cancellation or
+other wake makes it runnable again. Each active reader yields after at
+most 128 frames or one read of up to 64 KiB. The worker charges polls
+against Tokio's cooperative budget and yields after 32 inbox arrivals or
+finished operations. Each SDK shares one control task for setup, shutdown
+and periodic maintenance, plus a blocking arena thread. No per-lane
+maintenance timer polls idle rings.
+
+For the four-QP example, try `"rdma_manager_workers": 4` when one or
+a few SDKs keep the link busy and CPU use matters. Start with automatic
+sizing for many concurrent SDKs. Increase the worker count if competing
+SDKs see long waits while runtime threads are available. Measure CPU,
+mixed traffic and high percentiles together. A worker can have many
+operations in flight. Their admission limits apply across all workers.
+
+## Containers and process lifetime
+
+- Bind-mount the same **directory** into both containers. Use the local path
+  to the socket in each container. Give both processes the same effective
+  host UID and restrict access to the directory. The socket mode is 0600.
+  Keep the same Linux time namespace so monotonic deadlines agree.
+- Unix descriptor passing supplies sealed memfds. Shared `/dev/shm`, matching
+  virtual addresses and a shared IPC namespace are unnecessary. Allow Unix
+  stream sockets, descriptor passing, memfd seals and shared mappings. Only
+  the daemon needs access to the RDMA devices, the remote server and
+  adequate locked memory. Use a kernel supporting `F_SEAL_FUTURE_WRITE`.
+- Start the daemon before the applications. Wait for readiness, then create
+  contexts. A missing socket or failed handshake returns a creation error.
+  Shut down all clients first. SIGINT and SIGTERM remove the daemon socket.
+  The daemon refuses to overwrite an existing path. After a crash, the
+  supervisor should remove a stale socket only after confirming the old
+  instance is gone.
+- Losing an established manager stream while state is live terminates the
+  client process with exit code 70. Restart the daemon and clients together.
+  A remote RPC or RDMA connection failure remains an ordinary RPC error.
+  The manager never replays an accepted request after an ambiguous failure.
+
+### Worker watchdog
+
+`rdma_manager_watchdog_ms` is a daemon setting. The default is 30000 ms.
+Set it to zero to omit the watchdog task, heartbeat sockets and SDK
+monitor threads. The daemon advertises the setting during the handshake.
+Upgrade the daemon and SDK together.
+
+Once per third of the timeout the daemon submits a probe to each IPC data
+worker. All acknowledgements must arrive within a common budget of two
+thirds of the timeout. Only a complete round triggers a heartbeat on a
+separate Unix stream per SDK state. A failed round terminates the manager
+service with an error. The standalone daemon can exit without joining
+a stuck runtime thread. Each SDK monitors its stream on a dedicated
+blocking thread, independent of its Tokio runtime. While the state is live,
+a lost stream or a full timeout without a heartbeat triggers exit code 70.
+Have the supervisor record this status. The SDK skips synchronous logging
+on this path so a blocked logger cannot delay termination.
+Allow for scheduler stalls when choosing a timeout.
+
+An idle worker can answer immediately. Slow remote calls, pending DMA and
+bandwidth waits do not have to finish for the probe to succeed. Heartbeats
+carry no DMA completion authority. CQ and network progress have their own
+[deadlines and settlement rules](rdma-capacity.md#deadlines-and-settlement).
+A supervisor must restart the affected processes, including an unresponsive
+daemon that cannot run its own timers.
+
+## Data flow and resource sizing
+
+The daemon uses the initial Unix stream to pass a dedicated arena growth
+socket, a separate [reply mapping](#response-delivery) and a size-sealed
+memfd for IPC rings. Each lane uses one pair of byte rings in that memfd, one for submissions and one for completions. Each direction
+also carries control operations and inline bytes. Each lane has its own
+Unix stream for wakeups and EOF detection. Lane zero reuses the original
+stream. Loss of any lane closes the whole link. The rings consume no NIC
+registration or pool credit.
+
+A lightly loaded application reuses lane zero. The SDK includes another
+lane in the submission rotation for every eight occupied admission slots.
+This applies even on a single Tokio worker because the daemon can process
+other lanes concurrently. The configured lane count caps this rotation.
+The active set shrinks as pressure falls. The SDK
+allocates each lane's private request slots and deadline alarms on first use.
+
+Lane zero has its own receive task. The SDK distributes the remaining
+lanes across one additional task per four lanes, rounding up and capping
+the number of additional tasks at the Tokio worker count. For example,
+twelve lanes use four tasks on eight Tokio workers and two tasks on one.
+All lanes keep listening for disconnects and late completions.
+Responses, cancellation, probes and nested calls follow their parent lane.
+All lanes of a state share application, request and reply storage.
+Scheduling accounts are shared across states of one process. Each SDK
+sends a process-wide 128-bit nonce at setup. The SDK regenerates it when
+the process ID changes. It conveys no authority over buffers, routes or
+calls. Use a fresh state after a fork. The manager trusts cooperating SDKs
+to use the same nonce for the lifetime of one process.
+
+For repeated calls to an RDMA endpoint, the SDK installs an immutable
+template on first use. Its key includes the complete address group, method,
+response timeout, retry count and payload codec. The first submission follows
+the definition on the same FIFO. Each lane has 256 template positions. A
+collision, more than 16 addresses, a method longer than 256 bytes or a reverse
+call uses a full named MessagePack control. Submissions can include a memory
+extension with two counts, an explicit send charge and the ordered read and
+write spaces. Each space has at most 64 regions. The decoder checks both
+counts before allocating or consuming a frame.
+Both forms carry the same submission fields. The daemon derives one
+request plan from them, including the logical size, traffic class, parent
+deadline and eligibility for synchronous submission. A full SEND queue
+can move work to a worker while preserving the original permit and running
+response deadline. Only a callback or an inherited deadline qualifies
+as progress for a parent. Network metadata remains named MessagePack.
+
+| Local operation | Header bytes | Contents |
+|---|---:|---|
+| Submit | 32 | Template index, ID, inline length and monotonic connection and parent deadlines |
+| Shared request grant on Submit | +32 | Arena, offset, length and grant generation |
+| Memory extension | +16 plus 32 per region | Read and write region counts, charge in bytes, read regions then write regions |
+| READ validation | 32 | ID, token and monotonic deadline |
+| Validation result | 16 | Token and result |
+| Close pending READ | 16 | ID |
+| Inline reply | 16 | ID, flags and inline length |
+| Reused request buffer | 32 | ID, flags, grant generation and payload length |
+| RX reply | 32 | ID, flags, publication generation, offset and payload length |
+| Cancel | 16 | ID |
+
+A sender publishes the header and optional bytes together when space is
+available. A full ring queues the frame locally. Subsequent frames, including
+cancellation, stay behind it. Each reader copies up to 64 KiB into local
+storage per turn, then returns that space to the producer. A turn decodes
+at most 128 frames. A large frame can span several turns.
+
+Both sides yield between batches and arm socket notifications when idle.
+After more than 250 µs without a read, the next isolated read returns
+straight to waiting. A second read within 250 µs opens a 40 µs polling
+window. Gaps up to 120 µs keep reopening it. For sustained gaps above
+120 µs and up to 250 µs the reader polls after two of every eight reads
+to check whether the traffic has picked up again.
+
+### Request identity
+
+Each IPC lane receives its own block of 2³² IDs from the daemon's waiter
+during the handshake. The low 12 bits select one of 4096 SDK slots.
+Successive uses of a slot advance by 4096. When any slot enters the last
+sixteenth of the block, the SDK asynchronously requests another block.
+A delayed submission can still use its original block. If all available
+slots run out before renewal, a new call returns `Overloaded`.
+
+The daemon checks block membership and increasing IDs within each slot
+before admission. A reservation allocates no network waiter. After connection
+acquisition and bandwidth admission, the first waiter uses the SDK's full ID.
+If an attempt that already allocated a waiter fails before transport
+acceptance, its retry gets a fresh network ID. The original ID still routes
+the SDK completion. Daemon control calls and retries draw from the same
+allocator outside the leased blocks. The SDK compares all 64 bits before
+accepting a reply or probe. It releases the slot when the call returns or
+is dropped, even if the reply arrived earlier. The slot stores the reply
+and task waker directly. A completed slot rejects late probes and duplicate
+replies.
+
+For calls with more than 75 ms left, the SDK records a wakeup in the
+reserved slot. A lane with registered alarms checks every 25 ms for
+approaching deadlines. The sweep parks when no alarms remain. The
+calling task arms an exact Tokio timer for the remaining
+wait, including any delay publishing to a full ring. Short budgets use the
+exact timer immediately. All paths keep the original absolute deadline.
+Only the original task can service a borrowed read source.
+
+The daemon keeps one starting ID per previous block, up to 65,536 entries
+(512 KiB) per lane. At the limit it retires only blocks that all slots have
+passed. If it cannot retire any block, or the global allocator cannot issue
+another block, it rejects renewal and closes the link.
+
+### Request submission
+
+The SDK serializes each request once with the chosen codec. Below 4 KiB
+it sends the bytes on the ring. At 4 KiB it moves the prefix into a shared
+buffer and writes subsequent bytes there directly. A large serializer write
+can go straight into shared storage. Incremental growth can copy previously
+written bytes. The ring carries a descriptor with arena ID, offset, logical
+length and grant generation. It can also carry up to 4 KiB of trailing
+bytes when a request just exceeds an allocation class of 256 KiB or larger.
+This avoids rounding a 1 MiB body plus framing to a 4 MiB buffer.
+
+With a ready session, the daemon can group up to 16 adjacent requests using
+the same template. It stops at a different template, a control operation or
+a change between inline and shared storage. Calls with a parent deadline go
+alone. Setting `rdma.connection.msg_aggregation` to false disables grouping.
+No request waits for a batch to fill.
+
+- **Inline requests.** The daemon appends the frames directly into one
+  registered buffer, up to 4 KiB or the negotiated SEND limit.
+- **Shared requests.** The daemon claims each buffer separately and writes
+  the frame header and metadata into 256 bytes reserved before the payload.
+  It excludes unused space from the SEND. A single submission can carry
+  up to 64 KiB of request data if the frame fits the negotiated SEND limit.
+  Multiple buffers can be
+  [gathered into one SEND](rdma-capacity.md#pending-business-sends) up to
+  both the QP's SGE limit and the smaller of 64 KiB and the receive buffer.
+  Larger requests go through scheduling and can still use the shared
+  buffer directly. Beyond the SEND limit the daemon offers the body for
+  READ, with any trailing bytes in a separate registered region.
+
+The daemon reserves each request ID and completion route before SEND or
+queue acceptance. Queue pressure or stale timeout metadata can send the
+calls back through normal admission before acceptance. Each request keeps
+its own deadline, waiter and [ownership rules](safe-boundaries.md#managed-client-ownership).
+
+If staging allocation fails, the SDK continues encoding into ordinary ring
+storage. Long metadata, a split payload that fits an inline SEND or a tight
+large-message storage budget can require the daemon to copy into its usual
+transport buffers. Both sides charge the complete payload, including any
+inline tail, against request admission.
+
+Use attachments for bulk data. Their contents stay in shared arenas, with
+the NIC accessing the daemon's registration directly. Synchronous arena
+growth uses the dedicated blocking socket so it can progress even when
+the application's Tokio worker is allocating the buffer.
+
+### Response delivery
+
+For ready template submissions without a memory extension, the lane reuses
+the method metadata and reserves a completion slot bound to the full
+message ID and session.
+The daemon follows the direct client's SEND window and signaling rules.
+This path creates no per-call forwarding task or response channel. Shared
+requests install their grant identities before SEND. Inline requests
+materialize the callback and large-reply state on first use, so even an
+unexpected offer can still use a shared destination.
+
+All daemon lanes share one table of 4096 buckets. Each has four inline
+slots. A collision filling the bucket sends the call through the worker,
+which can extend the same bucket under the original admission limit.
+The worker inserts its memory routes before publishing the wire ID.
+A suspended submission, a memory call and a directly posted SEND all check
+the full ID and connection in this table. The table retains the route to the worker
+until handoff or completion. The ordinary client map remains
+available for the daemon's own protocol RPCs. A response, connection
+failure or timeout racing a synchronous SEND is held until acceptance.
+Acceptance delivers the winning result once. Rejection withdraws the slot
+before processing any retry. A retry after slot publication uses a fresh
+wire ID and preserves the SDK's original ID. Cancellation is serialized
+with submission by the lane.
+
+For other calls the lane registers cancellation before reading the next
+descriptor. Its worker drives the forwarding future through connection
+setup, bandwidth admission and SEND. A suspended call resumes on that same
+worker. Once accepted, a call without live memory services can hand its
+permit directly to its completion slot, including after a suspended send.
+The worker serializes handoff with cancellation. If a retry used a new
+network ID, a reply raced the handoff, or the call needs a read source or
+write target, the worker continues driving the original future.
+
+The daemon checks the response's ID and connection before forwarding.
+A batched receive can contain responses for several applications. Each SDK
+gets just its payload and the flags required for decoding. It never receives
+the whole NIC receive buffer, unrelated metadata or remote keys.
+
+During a CQ drain, the dispatch worker groups small inline completions by
+destination lane. It publishes a ready FIFO prefix with one cursor update
+and flushes before yielding. A batch holds at most 128 replies across 16
+lanes. The daemon returns the request's admission credit before publishing
+the reply, so an SDK that immediately submits its next request can reuse
+the credit. The bounded batch and the local send backlog account for the
+remaining delivery work. DMA holds follow their own settlement rules.
+Full rings use the normal per-call backlog and error path.
+
+Every managed completion carries inline bytes, a receipt for a reused
+request grant or a publication in the SDK's RX pool. A worker and a
+synchronous submitter use the same response check and delivery rules.
+The daemon chooses storage from the actual payload length at receive time.
+The request contains no reply hint or destination. The SDK decodes a
+shared response directly from a `Bytes` view. Deserializing owned values
+can still allocate or copy data.
+
+| Network delivery | How the response reaches the SDK |
+|---|---|
+| Ordinary SEND below 4 KiB | Inline ring payload |
+| Ordinary SEND from 4 KiB | Reuse the request grant if it fits and a new exclusive claim succeeds. Otherwise use the ring, with the additional RX option below. |
+| Ordinary SEND from 64 KiB without a reusable grant | Copy only this payload from the receive batch into an available RX buffer. A cold miss uses the ring and can start background registration. |
+| Large-payload offer from 4 KiB | READ into the SDK's RX pool after checking the offer, waiter and connection. Publish only after READ completion and positive `finish` confirmation. |
+
+The network chooses SEND or offer from the complete framed size and
+negotiated limits. For an offer the daemon can register new RX storage on
+a blocking worker within the request deadline. No SDK round trip is needed.
+When the pool cannot serve a live call, the usual transport allocation and
+ring delivery remain available. A failed growth suppresses new registration
+jobs for the same or larger capacity for 50 ms. Warm allocations still work.
+An expired waiter requires only transfer cleanup.
+
+The SDK takes each RX publication exactly once, even when the call was
+cancelled in flight. An unread completion drops its view. The final view
+returns the allocation through an atomic sidecar slot without a ring
+message. See [ownership rules](safe-boundaries.md#managed-client-ownership)
+for cancellation, publication races and DMA settlement.
+
+### Capacity
+
+| Resource | Scope |
+|---|---|
+| RDMA sessions, stripes, connection establishment and retry policy | One shared client state, keyed by the [complete endpoint](endpoints.md) |
+| READ concurrency and throughput | All clients share the daemon's [NIC limits](rdma-capacity.md#nic-limits) for READs issued by the daemon |
+| CQ capacity and path selection | The daemon's [RDMA settings](rdma-capacity.md) across all clients |
+| Application buffers | One grow-only set of [1–64 MiB data arenas](../ruapc-bufpool/README.md#managed-pools-on-linux) per connected state, capped by the client's `buffer_pool_memory` |
+| Aggregate application arena capacity | Daemon `buffer_pool_memory`, across all clients and outstanding DMA holds |
+| Serialized request staging | Additional, lazy pool. Each state caps it at the smaller of 64 MiB and the client's `buffer_pool_memory`. Across all states the daemon caps it at the smaller of 64 MiB and its own `buffer_pool_memory` |
+| Registered reply storage | Lazy RX pool per SDK state, capped by the smaller of 64 MiB and the client's `buffer_pool_memory`. All RX registrations together have a separate daemon `buffer_pool_memory` budget. |
+| Transport and internal RDMA buffers | A separate daemon pool with the same `buffer_pool_memory` limit |
+| Outstanding work | 4096 slots per SDK state, per process and across the manager, including callbacks. Each request consumes one slot per started 64 KiB of serialized payload, minimum one |
+| IPC rings | Under 4 MiB per client, including 512 bytes of cursor storage per lane. Private slot and template tables are additional |
+| Local send backlog per direction, shared across lanes | Two maximum IPC frames in bytes, with a minimum charge limiting the queue to 8192 entries. A separate 8 MiB control reserve admits up to 16384 small notifications |
+| IPC frame | Up to 1 MiB of control and 64 MiB of serialized payload, subject to the RDMA peer's own limits |
+
+The manager groups all lanes and states of a process together. Processes
+with no work hold no slots. One process can use all 4096 slots when alone.
+When several processes are active and a request would leave fewer than
+256 slots, accounts already using at least their equal share receive
+`Overloaded`. The share uses a concurrent estimate of active accounts.
+When an account below its share cannot fit one request, the daemon briefly
+protects enough returning slots for that request. For up to 2 ms, accounts
+at or above the rejection threshold must leave those slots available.
+Another rejection cannot extend this turn. Successful admission for the
+waiting account ends it early. The original failed submission returns
+`Overloaded` and is never queued for replay. Callbacks, inherited-deadline
+calls and transfers needed to finish existing work bypass the soft limits.
+Hard limits always apply. Nothing preempts accepted work or guarantees
+a minimum rate for a new arrival.
+
+In addition, the daemon schedules bulk work across all SDKs using a pair
+of software windows per local RDMA device. Scheduling starts on the selected
+path before region export, port admission and waiter allocation. It uses the
+attempt's response deadline. A closing or draining session path wakes
+queued calls before waiter publication. A failed attempt returns its
+reservation before retrying on another path. The winning attempt holds it
+until local completion or cancellation. These units grant no hardware
+credits and provide no evidence of DMA completion.
+
+- Root calls with attachments, an explicit byte charge or more than 64 KiB
+  of serialized request data participate. Short RPCs, callbacks and requests
+  carrying an inherited deadline skip this wait so they can make progress.
+- The estimate adds the request size, the larger of the source size and
+  send charge, and the destination size. It charges one unit per started
+  64 KiB. The scheduler deducts the full estimate from each process's deficit
+  so a 16 MiB transfer costs four times as much as a 4 MiB transfer.
+  Occupancy is capped at 64 units per call to fit the smallest window.
+  The larger direction selects the
+  window, with ties going to SEND. A duplex call cannot hold one window
+  while waiting for another.
+- Waiting processes share a window by deficit round robin. All states of one
+  process share a FIFO and receive 16 units per visit. An eligible head retains
+  its turn until enough capacity returns. Cancellation removes queued work
+  or returns an already assigned reservation.
+- Each window starts at 256 units. At intervals of at least 1 ms with
+  at least four submissions, the daemon checks device READ credit exhaustion
+  for inbound work and bandwidth debt separately for each sampled port.
+  A quarter of samples showing exhausted credits or a quarter showing debt
+  **on every sampled port** reduces the window by a quarter, down to 64.
+  With no exhausted credits and at least one debt-free port it grows by 16
+  up to 1024. Otherwise it stays constant. A busy individual QP affects
+  [path selection](rdma-connection.md) only. A gap of 100 ms resets
+  the estimator. The daemon never revokes outstanding work to shrink a window.
+
+Each direction shares a [ring budget](../ruapc-bufpool/README.md#ipc-rings)
+across lanes. A single lane gets 1 MiB in each direction. With 12 lanes,
+each ring has 128 KiB. Without a memory extension, 4096 submissions
+with a request grant need 256 KiB of descriptor space. Region lists can span
+additional drains. A busy lane can still fill its
+own ring, especially with inline bytes. Larger frames span several reads.
+IPC admission counts logical calls across connections, while a single RDMA
+SEND can carry multiple RPC frames. Changing physical QP depth or negotiating
+a smaller frame does not change local ring size.
+
+A peer must keep draining both directions. SDK sends wait for local queue
+credit. If the reply ring fills, the daemon takes local credit before copying
+just the affected payload out of the receive buffer. Without credit it
+reports `Overloaded` through the control reserve. The remote handler may
+already have executed. The SDK never retries that response failure.
+Cancellation and validation also use the control reserve. Exhausting it
+breaks the link and triggers the same exit policy as a disconnect.
+
+Account for the four independent daemon budgets, registration overhead,
+CQ/QP resources, mapping metadata and queued RPC payloads. Application
+and request pools use the SDK's dedicated growth socket. The RX pool
+uses a separate sparse mapping with a 128 MiB data range per SDK state
+to accommodate alignment. The daemon registers only the roots it needs.
+`rx_bytes` measures their capacity. A reply must fit one contiguous
+allocation. For example, 1 MiB plus five codec bytes requires 4 MiB.
+An aggregate budget can prevent growth even when an SDK has room.
+
+The SDK checks for idle request staging every 30 seconds. The daemon
+independently checks the RX pool on the same interval. After an interval
+without use, a blocking worker can release all registrations and capacity
+of that pool if every allocation has returned. Live views and outstanding
+DMA keep the pool installed. The sparse RX mapping remains until disconnect
+and the last view drops. Touched pages can stay resident after deregistration.
+Application mappings stay installed for the life of the connection.
+See [managed pools](../ruapc-bufpool/README.md#managed-pools-on-linux).
+
+Sharing typically reduces QPs and pinned transport memory for many processes.
+It adds local scheduling, serialization of control data, and extra validation
+round trips for reads. Dedicated client arenas can offset the memory savings.
+Measure verified throughput, tail latency, pinned memory, CPU time and live
+QPs together with the [paired benchmark](../ruapc-demo/README.md#comparing-direct-and-managed-rdma).
+The port limiter applies across clients. Equal-weight scheduling shares
+estimated demand while clients queue. It cannot guarantee equal wire
+throughput across routes or override the device's physical READ limits.
+
+## Reverse calls
+
+For an application RPC issued on an incoming RDMA session, the server sends
+`MsgMeta.parent_msgid` from the original request. A reverse request has its
+own independent `msgid`. The daemon checks the exact session, parent waiter
+and deadline, then sends the callback only to that waiter's local client.
+The callback and its nested operations use the earlier of the local parent
+deadline and the callback deadline derived from the wire timeout.
+A private callback token lets that client reply, run nested calls and issue
+remote transfers on the original session. No extra session or service-name
+registry is required. The normal router applies admission, deadlines and
+panic handling. Built-in memory and transport methods stay in the daemon.
+After parent removal, a new callback cannot be routed to that client.
+
+Reverse calls enter the parent lane's worker after admission. The same
+worker can process nested requests and confirmations while a callback
+waits. A failure releases its normal admission before queuing an error
+reply. Up to 4096 such best-effort error replies can be pending across the
+daemon. Exhausting that reserve can leave the caller waiting for its
+deadline. A stopped SDK releases its own waiters, subject to the usual
+[DMA recovery rules](safe-boundaries.md#managed-client-ownership).
+
+See [the safety contract](safe-boundaries.md#managed-client-ownership)
+for source validation, exclusive destination grants and cancellation.
