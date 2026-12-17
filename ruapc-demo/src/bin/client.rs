@@ -6,6 +6,8 @@ use ruapc_demo::{
     app::{PoolOptions, RuntimeOptions, init_tracing},
     crc32c_of, fill_pattern,
 };
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::{
     num::NonZeroUsize,
     sync::{
@@ -37,6 +39,11 @@ struct Args {
     #[arg(long, default_value = "")]
     http_base_path: String,
 
+    /// Use the local ruapcd socket for RDMA endpoints.
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    rdma_manager_sock: Option<PathBuf>,
+
     /// Run a throughput workload with periodic progress.
     #[arg(long, conflicts_with = "bench")]
     stress: bool,
@@ -52,6 +59,10 @@ struct Args {
     /// Number of concurrent load workers.
     #[arg(long, default_value = "32")]
     coroutines: NonZeroUsize,
+
+    /// Schedule this many arrivals per second across all benchmark workers.
+    #[arg(long, requires = "bench", value_parser = clap::value_parser!(u64).range(1..=1_000_000_000))]
+    offered_rps: Option<u64>,
 
     /// Echo payload size in bytes (bench mode).
     #[arg(long, default_value = "1024")]
@@ -80,6 +91,11 @@ impl Args {
     fn validate(&self) -> Result<()> {
         let message = if self.bench && self.secs <= self.warmup_secs {
             "--secs must be larger than --warmup-secs in bench mode"
+        } else if self
+            .offered_rps
+            .is_some_and(|r| self.secs.checked_mul(r).is_none())
+        {
+            "offered request count exceeds u64"
         } else if self.buffer_size > 64 * 1024 * 1024 {
             "--buffer-size must not exceed 64 MiB"
         } else {
@@ -91,6 +107,8 @@ impl Args {
     fn context(&self) -> Result<Context> {
         let enable_rdma = self.endpoint.transport() == ruapc::Transport::RDMA;
         let mut config = self.pool.config(enable_rdma);
+        #[cfg(target_os = "linux")]
+        config.rdma_manager_sock.clone_from(&self.rdma_manager_sock);
         config.http_base_path.clone_from(&self.http_base_path);
         Ok(Context::create(&config)?.with_endpoint(self.endpoint.clone()))
     }
@@ -104,6 +122,8 @@ enum Rpc {
     Read,
     /// Server writes into the client's buffers and returns their CRC32C.
     Write,
+    /// Lend the write destination and check its address, length and CRC32C.
+    WriteLent,
 }
 
 // Each worker owns one operation; prepared buffers are reused across calls.
@@ -124,6 +144,7 @@ enum Operation {
         buffers: Option<Vec<Buffer>>,
         len: usize,
     },
+    WriteLent(Buffer),
 }
 
 impl<'a> Workload<'a> {
@@ -150,6 +171,7 @@ impl<'a> Workload<'a> {
                 buffers: Some(vec![allocate(ctx, buffer_size)?]),
                 len: buffer_size,
             },
+            Rpc::WriteLent => Operation::WriteLent(allocate(ctx, buffer_size)?),
         };
         Ok(Self { client, operation })
     }
@@ -176,6 +198,22 @@ impl<'a> Workload<'a> {
                     .read_crc(ctx, &ReadCrcReq {})
                     .await?;
                 verify_crc(crc, *expected_crc)
+            }
+            Operation::WriteLent(destination) => {
+                let len = destination.len();
+                let address = destination.as_ptr().addr();
+                let response = self
+                    .client
+                    .with_write_buffer_mut(destination)
+                    .write_crc(ctx, &WriteCrcReq { len })
+                    .await;
+                if destination.as_ptr().addr() != address || destination.len() != len {
+                    return Err(Error::new(
+                        ErrorKind::BuffersInUse,
+                        "lent write did not restore the original destination".into(),
+                    ));
+                }
+                verify_crc(crc32c_of([destination]), *response?.response())
             }
             Operation::Write { buffers, len } => {
                 let destination = match buffers.take() {
@@ -247,6 +285,50 @@ fn histogram() -> Histogram<u64> {
     Histogram::new(3).expect("three significant digits is a valid histogram configuration")
 }
 
+/// Worker i owns arrivals i, i+stride, ... on the shared monotonic clock.
+/// A busy worker takes only its latest due arrival. Missed slots remain
+/// visible in the offered count without an unbounded queue or catch-up burst.
+struct Schedule {
+    next: u64,
+    stride: u64,
+    rate: u64,
+}
+
+impl Schedule {
+    fn at(&self, ordinal: u64) -> Duration {
+        Duration::from_nanos_u128((u128::from(ordinal) * 1_000_000_000).div_ceil(self.rate.into()))
+    }
+
+    fn take_due(&mut self, elapsed: Duration) -> Option<Duration> {
+        let latest = (elapsed.as_nanos() * u128::from(self.rate) / 1_000_000_000) as u64;
+        let skipped = latest.checked_sub(self.next)? / self.stride;
+        let ordinal = self.next + skipped * self.stride;
+        self.next = ordinal.saturating_add(self.stride);
+        Some(self.at(ordinal))
+    }
+
+    async fn arrival(&mut self, start: Instant, duration: Duration) -> Option<Duration> {
+        let target = self.at(self.next).min(duration);
+        loop {
+            let elapsed = start.elapsed();
+            if elapsed >= duration {
+                return None;
+            }
+            if let Some(due) = self.take_due(elapsed) {
+                return Some(due);
+            }
+            // Tokio timers are millisecond-granularity. Yield near a deadline
+            // so the runtime can keep polling other RPCs on the same worker.
+            let remaining = target - elapsed;
+            if remaining > Duration::from_millis(2) {
+                tokio::time::sleep(remaining - Duration::from_millis(2)).await;
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+}
+
 async fn load_test(args: Args, ctx: Context) -> Result<()> {
     let counters = Arc::new(Counters::default());
     let ready = Arc::new(tokio::sync::Barrier::new(args.coroutines.get()));
@@ -283,18 +365,38 @@ async fn load_test(args: Args, ctx: Context) -> Result<()> {
                 seed as u64,
             )?;
             let mut latencies = args.bench.then(histogram);
+            let mut schedule = args.offered_rps.map(|rate| Schedule {
+                next: seed as u64,
+                stride: args.coroutines.get() as u64,
+                rate,
+            });
+            let mut delays = schedule.as_ref().map(|_| histogram());
             let mut first_error = None;
             ready.wait().await;
             // Start together after workload and histogram preparation.
             let start = *start.get_or_init(Instant::now);
             loop {
-                let sent = Instant::now();
-                let elapsed = sent.duration_since(start);
-                if elapsed >= duration {
-                    break;
-                }
+                let (sent, elapsed) = if let Some(schedule) = &mut schedule {
+                    let Some(planned) = schedule.arrival(start, duration).await else {
+                        break;
+                    };
+                    if planned >= warmup
+                        && let Some(hist) = &mut delays
+                    {
+                        let ns = (start.elapsed() - planned).as_nanos().min(u64::MAX.into());
+                        hist.record(ns as u64).map_err(std::io::Error::other)?;
+                    }
+                    (start + planned, planned)
+                } else {
+                    let sent = Instant::now();
+                    let elapsed = sent.duration_since(start);
+                    if elapsed >= duration {
+                        break;
+                    }
+                    (sent, elapsed)
+                };
                 let result = op.call(&ctx).await;
-                // Classify by request start time and include its full latency,
+                // Classify by arrival time and include full latency from arrival,
                 // even when an in-flight request finishes after the stop time.
                 if elapsed >= warmup {
                     counters.total.fetch_add(1, Ordering::Relaxed);
@@ -309,11 +411,12 @@ async fn load_test(args: Args, ctx: Context) -> Result<()> {
                     first_error.get_or_insert(error);
                 }
             }
-            Ok::<_, Error>((latencies, first_error, Instant::now()))
+            Ok::<_, Error>((latencies, delays, first_error, Instant::now()))
         });
     }
 
     let mut merged = histogram();
+    let mut delays = histogram();
     let mut first_error = None;
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     let (mut previous_total, mut previous_fails, mut last_tick) = (0, 0, Instant::now());
@@ -322,10 +425,13 @@ async fn load_test(args: Args, ctx: Context) -> Result<()> {
             Some(result) = tasks.join_next() => {
                 // On preparation failure, dropping JoinSet aborts workers
                 // still waiting at the barrier.
-                let (hist, error, end) = result.map_err(std::io::Error::other)??;
+                let (hist, delay, error, end) = result.map_err(std::io::Error::other)??;
                 finished = finished.max(end);
                 if let Some(hist) = hist {
                     merged.add(hist).map_err(std::io::Error::other)?;
+                }
+                if let Some(delay) = delay {
+                    delays.add(delay).map_err(std::io::Error::other)?;
                 }
                 first_error = first_error.or(error);
             }
@@ -358,6 +464,14 @@ async fn load_test(args: Args, ctx: Context) -> Result<()> {
         "requests: {} ok, {fails} fails, {rate:.0} req/s",
         total - fails
     );
+    if let Some(rps) = args.offered_rps {
+        let offered = (duration - warmup).as_secs() * rps;
+        tracing::info!(
+            "arrivals: {offered} offered, {} unissued, dispatch delay p99_us={:.1}",
+            offered - total,
+            delays.value_at_quantile(0.99) as f64 / 1_000.0,
+        );
+    }
     if args.rpc != Rpc::Echo {
         tracing::info!(
             "throughput: {:.1} MiB/s",
@@ -406,7 +520,7 @@ async fn async_main(args: Args) -> Result<()> {
             let response = client.greet(&ctx, &request).await?;
             tracing::info!("greet rsp: {response:?}");
         }
-        Rpc::Read | Rpc::Write => {
+        Rpc::Read | Rpc::Write | Rpc::WriteLent => {
             Workload::create(&client, args.rpc, &ctx, request, args.buffer_size, 0)?
                 .call(&ctx)
                 .await?;
@@ -418,4 +532,48 @@ async fn async_main(args: Args) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paced_workers_split_arrivals_without_rounding_drift() {
+        let mut a = Schedule {
+            next: 0,
+            stride: 2,
+            rate: 3,
+        };
+        let mut b = Schedule {
+            next: 1,
+            stride: 2,
+            rate: 3,
+        };
+        assert_eq!(a.take_due(Duration::ZERO), Some(Duration::ZERO));
+        assert_eq!(b.take_due(Duration::from_nanos(333_333_333)), None);
+        let first = Duration::from_nanos(333_333_334);
+        assert_eq!(b.take_due(first), Some(first));
+        assert_eq!(
+            a.take_due(Duration::from_secs(1)),
+            Some(Duration::from_nanos(666_666_667))
+        );
+        assert_eq!(
+            b.take_due(Duration::from_secs(1)),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn late_worker_skips_missed_turns_and_preserves_its_phase() {
+        let mut schedule = Schedule {
+            next: 1,
+            stride: 4,
+            rate: 1000,
+        };
+        let late = Duration::from_millis(102);
+        assert_eq!(schedule.take_due(late), Some(Duration::from_millis(101)));
+        assert_eq!(schedule.take_due(late), None);
+        assert_eq!(schedule.next, 105);
+    }
 }
