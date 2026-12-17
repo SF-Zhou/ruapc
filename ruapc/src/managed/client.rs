@@ -1,0 +1,744 @@
+mod deadline;
+mod reply;
+mod request;
+mod slots;
+mod templates;
+
+use super::{
+    Grant,
+    admission::Admission,
+    grant::Reclaimer,
+    protocol::*,
+    stream::{Credits, Sender, Stream},
+    watchdog::{Monitor, manager_lost},
+};
+use crate::{
+    Buffer, BufferPool, Client, Context, ErrorKind, Message, MsgFlags, MsgMeta, RemoteIoError,
+    Result, State,
+    client::ReadAttachment,
+    core::ContextEndpoint,
+    remote_memory::{
+        ReadSourceSender, ReadSourceService, WriteTarget, WriteTargetOwner, serve_read_source,
+        transfer::Transfer,
+    },
+};
+use bytes::Bytes;
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use ruapc_bufpool::managed::{WriteGrant, recv_stream, ring, rx};
+use serde::Serialize;
+use std::{
+    io::{Read, Write},
+    os::unix::net::UnixStream,
+    path::Path,
+    pin::pin,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
+
+struct Pending {
+    source: Option<ReadSourceSender>,
+}
+
+// Callback tokens belong to the lane that accepted the parent. All
+// operations on a callback, including nested calls, return to that lane.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CallbackRoute {
+    lane: usize,
+    token: u64,
+}
+
+struct Link {
+    lane: usize,
+    templates: templates::Templates,
+    rx: rx::Reader,
+    staging_used: Arc<AtomicBool>,
+    staging: Arc<BufferPool>,
+    reclaimer: Reclaimer,
+    tx: Sender,
+    calls: slots::Calls,
+    deadlines: deadline::Deadlines,
+}
+
+pub(crate) struct Manager {
+    watchdog: Option<Monitor>,
+    links: Box<[Arc<Link>]>,
+    streams: Mutex<Vec<Stream>>,
+    cursor: AtomicUsize,
+    slots: Admission,
+    stop: CancellationToken,
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RecoveryRoute {
+    reclaimer: Reclaimer,
+    sender: Option<Sender>,
+    id: u64,
+}
+
+impl RecoveryRoute {
+    pub(crate) fn track(&self, grant: WriteGrant) -> Grant {
+        self.reclaimer.track(grant)
+    }
+
+    pub(crate) fn close_read(&self) {
+        if let Some(tx) = &self.sender {
+            tx.notify(Op(Descriptor::CloseRead { id: self.id }));
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        Self {
+            sender: None,
+            reclaimer: Reclaimer::new(),
+            id: 0,
+        }
+    }
+}
+
+struct Cancel<'a> {
+    link: Option<&'a Link>,
+    id: u64,
+    published: bool,
+}
+impl Drop for Cancel<'_> {
+    fn drop(&mut self) {
+        if let Some(link) = self.link
+            && link.calls.cancel(self.id)
+            && self.published
+        {
+            link.tx.notify(Op(Descriptor::Cancel { id: self.id }));
+        }
+    }
+}
+
+// Keep a lightly loaded client on a small number of warm lanes. Use the
+// existing admission estimate, so a large transfer adds pressure just like
+// multiple small RPCs. This hint never reserves work or pins a physical QP.
+fn active_lanes(limit: usize, occupied: usize) -> usize {
+    // Even one SDK thread benefits from distributing concurrent calls
+    // over multiple daemon workers.
+    (1 + occupied / 8).min(limit)
+}
+
+// Keep lane zero's serial wakeup direct. Spread the other lanes over a
+// bounded number of tasks. Idle lanes stay armed on their own sockets
+// and the ready queue only visits lanes that received a notification.
+fn spawn_readers<F: Future<Output = ()> + Send + 'static>(
+    mut readers: impl ExactSizeIterator<Item = F>,
+    threads: usize,
+) {
+    tokio::spawn(readers.next().expect("at least one lane"));
+    let count = readers.len().div_ceil(4).min(threads);
+    let groups: Vec<_> = (0..count).map(|_| FuturesUnordered::new()).collect();
+    for (i, reader) in readers.enumerate() {
+        groups[i % count].push(reader);
+    }
+    for mut lanes in groups {
+        tokio::spawn(async move { while lanes.next().await.is_some() {} });
+    }
+}
+
+// A daemon in a sibling PID namespace may see PID 0 for unrelated clients.
+// Share one opaque scheduling identity across States in this process. This
+// is a fairness hint from a trusted SDK and grants no access to any arena.
+fn process_nonce() -> std::io::Result<ProcessNonce> {
+    use std::os::unix::fs::MetadataExt;
+
+    static SEED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let namespace = std::fs::metadata("/proc/self/ns/pid").map_or(0, |m| m.ino());
+    nonce_for(&SEED, std::process::id(), namespace)
+}
+
+fn nonce_for(seed: &[AtomicU64; 4], pid: u32, namespace: u64) -> std::io::Result<ProcessNonce> {
+    use rustix::rand::{GetRandomFlags, getrandom};
+
+    // Publish each random word together with its owner. A forked child
+    // refreshes inherited words without waiting on an inherited lock.
+    let mut nonce = ProcessNonce::default();
+    for (cell, dst) in seed.iter().zip(nonce.as_chunks_mut::<4>().0) {
+        let mut word = cell.load(Ordering::Relaxed);
+        while (word >> 32) as u32 != pid {
+            let mut bytes = [0; 4];
+            if getrandom(&mut bytes[..], GetRandomFlags::empty())? != bytes.len() {
+                continue;
+            }
+            let new = (u64::from(pid) << 32) | u64::from(u32::from_ne_bytes(bytes));
+            word = match cell.compare_exchange(word, new, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => new,
+                Err(published) => published,
+            };
+        }
+        *dst = (word as u32).to_le_bytes();
+    }
+    // A child in a new PID namespace can even have its parent's local PID.
+    for (dst, salt) in nonce.iter_mut().zip(namespace.to_le_bytes()) {
+        *dst ^= salt;
+    }
+    Ok(nonce)
+}
+
+fn open_growth(mut socket: &UnixStream) -> Result<UnixStream> {
+    socket.write_all(HELLO)?;
+    recv_stream(socket).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            // A daemon rejecting HELLO closes before passing any descriptors.
+            // Early shutdown looks the same, so include the expected version
+            // without claiming that a mismatch was the only possible cause.
+            crate::Error::new(ErrorKind::ConnectionClosed, format!(
+                "ruapcd closed during handshake (SDK expects {}). Check the daemon log and upgrade the SDK and daemon together",
+                String::from_utf8_lossy(HELLO)))
+        } else {
+            error.into()
+        }
+    })
+}
+
+impl Manager {
+    pub(crate) fn connect(path: &Path, max_memory: usize) -> Result<(Self, Arc<BufferPool>)> {
+        let mut socket = UnixStream::connect(path)?;
+        configure(&socket, Some(HANDSHAKE))?;
+        let growth = open_growth(&socket)?;
+        socket.write_all(&process_nonce()?)?;
+        let watchdog = Monitor::accept(&socket)?;
+        let limit = max_memory.min(MAX_STAGING);
+        socket.write_all(&(limit as u64).to_le_bytes())?;
+        let rx = rx::Reader::accept(&socket)?;
+        let rings = ring::accept_lanes(&socket)?;
+        let credits = Credits::default();
+        let reclaimer = Reclaimer::new();
+        let staging_used = Arc::new(AtomicBool::new(false));
+        let (application, staging) = BufferPool::managed_with_staging(growth, max_memory, limit);
+        let mut links = Vec::with_capacity(rings.len());
+        let mut streams = Vec::with_capacity(rings.len());
+        for (lane, pair) in rings.into_iter().enumerate() {
+            let mut start = [0; 8];
+            socket.read_exact(&mut start)?;
+            let calls = slots::Calls::new(u64::from_le_bytes(start))?;
+            let signal = if lane == 0 {
+                socket.try_clone()?
+            } else {
+                recv_stream(&socket)?
+            };
+            // The original socket is still used by the blocking handshake.
+            // Switch it to nonblocking only after all descriptors arrive.
+            links.push((signal, pair, calls));
+        }
+        let links = links
+            .into_iter()
+            .enumerate()
+            .map(|(lane, (signal, pair, calls))| {
+                configure(&signal, None)?;
+                let (tx, stream) = credits.open(tokio::net::UnixStream::from_std(signal)?, pair);
+                streams.push(stream);
+                Ok(Arc::new(Link {
+                    lane,
+                    templates: templates::Templates::default(),
+                    rx: rx.clone(),
+                    staging_used: staging_used.clone(),
+                    staging: staging.clone(),
+                    reclaimer: reclaimer.clone(),
+                    tx,
+                    calls,
+                    deadlines: Default::default(),
+                }))
+            })
+            .collect::<Result<Box<[_]>>>()?;
+        Ok((
+            Self {
+                watchdog,
+                links,
+                streams: Mutex::new(streams),
+                cursor: AtomicUsize::new(0),
+                slots: Admission::default(),
+                stop: CancellationToken::new(),
+            },
+            application,
+        ))
+    }
+
+    pub(crate) fn start(&self, state: Weak<State>) -> Result<()> {
+        if let Some(watchdog) = &self.watchdog {
+            watchdog.start(state.clone())?;
+        }
+        let streams = std::mem::take(&mut *self.streams.lock().unwrap());
+        assert_eq!(streams.len(), self.links.len());
+        let readers = self.links.iter().cloned().zip(streams).map(|(link, stream)| {
+            let stop = self.stop.clone();
+            let state = state.clone();
+            async move {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => {}
+                    () = link.deadlines.sweep() => unreachable!(),
+                    () = link.reclaim_staging(), if link.lane == 0 => unreachable!(),
+                    _ = stream.run(true, |control, data| link.receive(&state, control, data)) => {
+                        // EOF cannot establish DMA completion. Losing even
+                        // one lane invalidates the entire shared arena set.
+                        if state.upgrade().is_some() && !stop.is_cancelled() {
+                            manager_lost();
+                        }
+                    }
+                }
+            }
+        });
+        spawn_readers(
+            readers,
+            tokio::runtime::Handle::current().metrics().num_workers(),
+        );
+        Ok(())
+    }
+
+    fn choose(&self, endpoint: &ContextEndpoint) -> &Link {
+        if let ContextEndpoint::ManagedCallback(route) = endpoint {
+            return &self.links[route.lane];
+        }
+        let count = active_lanes(self.links.len(), MAX_CALLS - self.slots.available());
+        if count == 1 {
+            &self.links[0]
+        } else {
+            &self.links[self.cursor.fetch_add(1, Ordering::Relaxed) % count]
+        }
+    }
+
+    pub(crate) async fn call(
+        &self,
+        client: &Client,
+        ctx: &Context,
+        req: &impl Serialize,
+        attachment: ReadAttachment<'_>,
+        write_target: Option<&Arc<WriteTarget>>,
+        method: &str,
+    ) -> Result<Message> {
+        let connect = Instant::now() + client.connect_timeout;
+        let end = connect + client.timeout;
+        let end = ctx.deadline.map_or(end, |d| d.min(end));
+        let link = self.choose(&ctx.endpoint);
+        let pool = &ctx.state.buffer_pool;
+        let read: Vec<_> = attachment
+            .buffers()
+            .iter()
+            .map(|b| {
+                if !b.belongs_to(pool) {
+                    return Err(invalid(
+                        "managed sources must come from this context's buffer pool",
+                    ));
+                }
+                b.managed_region().map_err(invalid)
+            })
+            .collect::<Result<_>>()?;
+        let ticket = link.reserve()?;
+        let id = ticket.id();
+        let write = if let Some(target) = write_target {
+            target.grant(
+                pool,
+                RecoveryRoute {
+                    id,
+                    sender: Some(link.tx.clone()),
+                    reclaimer: link.reclaimer.clone(),
+                },
+            )?
+        } else {
+            Vec::new()
+        };
+        let flags = if client.use_msgpack {
+            MsgFlags::UseMessagePack
+        } else {
+            MsgFlags::empty()
+        };
+        let (data, grant) = request::encode(req, flags, &link.staging, &link.reclaimer)?;
+        let shared = grant.as_ref().map(|grant| grant.regions()[0]);
+        let len = request_len(shared.as_ref(), data.len())?;
+        let _slot = self.slots.acquire(request_slots(len))?;
+        if shared.is_some() && !link.staging_used.load(Ordering::Relaxed) {
+            link.staging_used.store(true, Ordering::Relaxed);
+        }
+        const _: () = assert!(crate::MAX_REGIONS == ruapc_wire::ipc::IPC_REGIONS);
+        if read.len() > crate::MAX_REGIONS || write.len() > crate::MAX_REGIONS {
+            return Err(ErrorKind::InvalidCopyOp.into());
+        }
+        let charge = attachment.charge_bytes;
+        let memory = (!read.is_empty() || !write.is_empty() || charge != 0).then(|| {
+            Box::new(ruapc_wire::ipc::Memory {
+                read,
+                write,
+                charge,
+            })
+        });
+        let request = Submission {
+            id,
+            shared,
+            memory,
+            connect_by: Deadline::new(connect).0,
+            parent_deadline: ctx.deadline.map(|by| Deadline::new(by).0),
+        };
+        let (source, mut driver) = attachment.source.map(serve_read_source).unzip();
+        // Pin each layer in the borrowing task so the read driver and deadline
+        // wrapper only move a reference to the future they poll.
+        let exchange = pin!(async {
+            let control = if let ContextEndpoint::Endpoint(peer) = &ctx.endpoint
+                && let Some(template) = link.templates.get(&link.tx, peer, method, client).await?
+            {
+                Op(Descriptor::Submit { template, request })
+            } else {
+                let route = match &ctx.endpoint {
+                    ContextEndpoint::Endpoint(peer) => Route::Peer(peer.clone()),
+                    ContextEndpoint::ManagedCallback(route) => Route::Callback(route.token),
+                    _ => return Err(ErrorKind::NotConnected.into()),
+                };
+                Control::Call(Call {
+                    request,
+                    route,
+                    timeout: client.timeout,
+                    max_retries: client.max_retries,
+                    use_msgpack: client.use_msgpack,
+                    method: method.into(),
+                })
+            };
+            link.exchange(&ticket, source, control, data).await
+        });
+        // The grant remains live across connection setup and any safe retry.
+        // Dropping this future seals it even if Cancel is delayed in the ring.
+        let work = pin!(ReadSourceService::drive_optional(driver.as_mut(), exchange));
+        let response = link.deadlines.run(&ticket, end.into(), work).await?;
+        let (flags, body) = match response {
+            reply::Response::Inline(flags, data) | reply::Response::Rx(flags, data) => {
+                (flags, data)
+            }
+            reply::Response::Reused {
+                flags,
+                generation,
+                len,
+            } => (flags, reply::recover(grant, generation, len)?),
+        };
+        Ok(Message::new(
+            MsgMeta {
+                flags,
+                ..Default::default()
+            },
+            body.into(),
+        ))
+    }
+
+    /// A reverse handler owns both its READ destination and its WRITE source.
+    /// Use the same exclusive grant for either, with the daemon responsible
+    /// for validation, verbs completion and releasing the imported vector.
+    pub(crate) async fn transfer(
+        &self,
+        callback: CallbackRoute,
+        work: Transfer<'_, '_>,
+        direction: Direction,
+    ) -> std::result::Result<Option<Vec<Buffer>>, RemoteIoError> {
+        let target = WriteTargetOwner::new(WriteTarget::new(work.local));
+        let transfer = async {
+            let link = &self.links[callback.lane];
+            let _slot = self.slots.acquire(1)?;
+            let ticket = link.reserve()?;
+            let id = ticket.id();
+            let route = RecoveryRoute {
+                id,
+                sender: Some(link.tx.clone()),
+                reclaimer: link.reclaimer.clone(),
+            };
+            let regions = target.grant(&work.ctx.state.buffer_pool, route)?;
+            let deadline = work.ctx.deadline.ok_or(ErrorKind::Timeout)?;
+            let request = Control::Transfer {
+                id,
+                token: callback.token,
+                regions,
+                direction,
+                ops: work.ops.ops().to_vec(),
+            };
+            let response = tokio::time::timeout_at(
+                deadline.into(),
+                link.exchange(&ticket, None, request, Bytes::new()),
+            )
+            .await
+            .map_err(|_| ErrorKind::Timeout)??;
+            if !matches!(response, reply::Response::Inline(..)) {
+                return Err(invalid("unexpected shared reply for transfer"));
+            }
+            Ok(())
+        }
+        .await;
+        let buffers = target.seal_now();
+        match transfer {
+            Ok(()) => Ok(buffers),
+            Err(e) => Err(RemoteIoError::new(e, buffers)),
+        }
+    }
+
+    pub(crate) async fn respond(
+        &self,
+        callback: CallbackRoute,
+        flags: MsgFlags,
+        response: &impl Serialize,
+    ) -> Result<()> {
+        self.links[callback.lane]
+            .tx
+            .send(
+                Control::Respond {
+                    token: callback.token,
+                    flags,
+                },
+                payload(response, flags)?,
+            )
+            .await
+    }
+}
+
+impl Link {
+    fn reserve(&self) -> Result<slots::Ticket<'_>> {
+        self.calls
+            .reserve(|start| self.tx.notify(Control::RenewIds { start }))
+    }
+
+    async fn exchange(
+        &self,
+        ticket: &slots::Ticket<'_>,
+        source: Option<ReadSourceSender>,
+        control: Control,
+        data: Bytes,
+    ) -> Result<reply::Response> {
+        let id = ticket.id();
+        ticket.insert(Pending { source });
+        let mut cancel = Cancel {
+            link: Some(self),
+            id,
+            published: false,
+        };
+        self.tx.send(control, data).await?;
+        cancel.published = true;
+        let result = ticket.response().await;
+        // Collecting a reply already retired the ID, even for an RPC error.
+        cancel.link = None;
+        result
+    }
+
+    fn receive(self: &Arc<Self>, state: &Weak<State>, control: Control, data: Bytes) -> Result<()> {
+        match control {
+            Control::Ids { start } if data.is_empty() => self.calls.install(start)?,
+            Op(Descriptor::Reply { id, flags }) => {
+                self.calls
+                    .complete(id, Ok(reply::Response::Inline(flags, data)));
+            }
+            Control::Failed { id, error } => {
+                self.calls.complete(id, Err(error));
+            }
+            Op(Descriptor::SharedReply {
+                id,
+                flags,
+                grant,
+                len,
+            }) => {
+                self.calls.complete(
+                    id,
+                    Ok(reply::Response::Reused {
+                        flags,
+                        generation: grant,
+                        len: len as usize,
+                    }),
+                );
+            }
+            Op(Descriptor::RxReply {
+                id,
+                flags,
+                generation,
+                offset,
+                len,
+            }) => {
+                // Take even a late reply. The last Bytes owner returns its
+                // slot, including when cancellation has withdrawn the ticket.
+                let body = self.rx.take(generation, offset, len).map_err(invalid)?;
+                self.calls
+                    .complete(id, Ok(reply::Response::Rx(flags, body)));
+            }
+            Op(Descriptor::Probe { id, token, by }) => {
+                let source = self
+                    .calls
+                    .with_mut(id, |call| call.source.clone())
+                    .flatten();
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let ok = match source {
+                        Some(mailbox) => mailbox.validate(Deadline(by).instant()).await.is_ok(),
+                        None => false,
+                    };
+                    tx.notify(Op(Descriptor::Confirm { token, ok }));
+                });
+            }
+            Control::Callback {
+                id,
+                token,
+                meta,
+                by,
+            } => {
+                if let Some(state) = state.upgrade() {
+                    let mut ctx = Context {
+                        state: state.clone(),
+                        drop_guard: None,
+                        endpoint: ContextEndpoint::ManagedCallback(CallbackRoute {
+                            lane: self.lane,
+                            token,
+                        }),
+                        deadline: Some(by.instant()),
+                        msg_meta: meta,
+                    };
+                    if self.calls.contains_key(&id) {
+                        state.router.dispatch(ctx, data.into());
+                    } else {
+                        tokio::spawn(async move {
+                            ctx.send_err_rsp(ErrorKind::Timeout.into()).await;
+                        });
+                    }
+                }
+            }
+            _ => return Err(invalid("unexpected manager control")),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn late_and_unread_rx_replies_both_return_their_storage() {
+        use crate::managed::stream::test_sender;
+        use ruapc_bufpool::managed::ArenaBudget;
+        let (a, b) = UnixStream::pair().unwrap();
+        let reader = std::thread::spawn(move || rx::Reader::accept(&b).unwrap());
+        let pool = rx::Pool::offer(&a, vec![], 1 << 20, ArenaBudget::new(1 << 20)).unwrap();
+        let (tx, _stream, _socket, _reader) = test_sender();
+        let link = Arc::new(Link {
+            lane: 0,
+            templates: Default::default(),
+            rx: reader.join().unwrap(),
+            staging_used: Default::default(),
+            staging: BufferPool::new(vec![]),
+            reclaimer: Reclaimer::new(),
+            tx,
+            calls: slots::Calls::new(0).unwrap(),
+            deadlines: Default::default(),
+        });
+        for cancel_first in [true, false] {
+            let ticket = link.reserve().unwrap();
+            let id = ticket.id();
+            ticket.insert(Pending { source: None });
+            let reply = pool.publish(pool.allocate(8192).unwrap()).unwrap();
+            let (generation, offset, len) = reply.descriptor();
+            reply.commit();
+            if cancel_first {
+                assert!(link.calls.cancel(id));
+            }
+            link.receive(
+                &Weak::new(),
+                Op(Descriptor::RxReply {
+                    id,
+                    flags: MsgFlags::IsRsp,
+                    generation,
+                    offset,
+                    len,
+                }),
+                Bytes::new(),
+            )
+            .unwrap();
+            assert_eq!(pool.release_idle(), cancel_first);
+            drop(ticket);
+            if !cancel_first {
+                assert!(pool.release_idle());
+            }
+            assert_eq!(pool.allocated_memory(), 0);
+        }
+    }
+
+    #[test]
+    fn concurrent_handshakes_share_one_nonce_and_child_refreshes_it() {
+        let seed = [const { AtomicU64::new(0) }; 4];
+        let original = std::thread::scope(|s| {
+            let joins: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| nonce_for(&seed, 21, 7).unwrap()))
+                .collect();
+            let current = nonce_for(&seed, 21, 7).unwrap();
+            for join in joins {
+                assert_eq!(join.join().unwrap(), current);
+            }
+            current
+        });
+        assert_ne!(nonce_for(&seed, 21, 8).unwrap(), original);
+        assert_ne!(nonce_for(&seed, 22, 7).unwrap(), original);
+        assert_ne!(nonce_for(&seed, 21, 7).unwrap(), original);
+    }
+
+    #[test]
+    fn early_handshake_eof_identifies_the_expected_protocol() {
+        let (client, mut daemon) = UnixStream::pair().unwrap();
+        let reject = std::thread::spawn(move || {
+            let mut hello = [0; HELLO.len()];
+            daemon.read_exact(&mut hello).unwrap();
+            assert_eq!(&hello, HELLO);
+        });
+        let err = open_growth(&client).unwrap_err();
+        reject.join().unwrap();
+        assert_eq!(err.kind, ErrorKind::ConnectionClosed);
+        assert!(err.msg.contains(std::str::from_utf8(HELLO).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn grouped_readers_notice_eof_even_on_dormant_lanes() {
+        use crate::managed::stream::test_sender;
+        use std::time::Duration;
+
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let initial = metrics.num_alive_tasks();
+        for (lanes, threads, tasks) in [(1, 1, 1), (12, 1, 2), (12, 8, 4)] {
+            let mut peers = Vec::new();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let readers = (0..lanes).map(|id| {
+                let (_, stream, peer, _) = test_sender();
+                peers.push(peer);
+                let tx = tx.clone();
+                async move {
+                    let err = stream.run(true, |_, _| unreachable!()).await.unwrap_err();
+                    tx.send((id, err.kind)).unwrap();
+                }
+            });
+            spawn_readers(readers, threads);
+            assert_eq!(metrics.num_alive_tasks(), initial + tasks);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::task::yield_now().await;
+                for id in (0..lanes).rev() {
+                    drop(peers.pop().unwrap());
+                    assert_eq!(rx.recv().await, Some((id, ErrorKind::ConnectionClosed)));
+                }
+                while metrics.num_alive_tasks() != initial {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn submission_width_follows_current_admission_pressure() {
+        for limit in 1..=ring::MAX_LANES {
+            assert_eq!(active_lanes(limit, 0), 1);
+            assert_eq!(active_lanes(limit, 7), 1);
+            assert_eq!(active_lanes(limit, 8), limit.min(2));
+            assert_eq!(active_lanes(limit, 63), limit.min(8));
+            assert_eq!(active_lanes(limit, MAX_CALLS), limit);
+            assert_eq!(active_lanes(limit, 1), 1);
+        }
+    }
+}

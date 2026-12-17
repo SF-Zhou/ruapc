@@ -29,6 +29,28 @@ pub struct SocketPoolConfig {
     pub listen_mode: ListenMode,
     /// Maximum memory of the shared buffer pool in bytes.
     pub buffer_pool_memory: usize,
+    /// Linux client-side RDMA manager socket. When configured, RDMA calls
+    /// and buffer allocation use this daemon. No local RDMA device is opened.
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdma_manager_sock: Option<std::path::PathBuf>,
+    /// Number of independent submission/completion ring pairs that ruapcd
+    /// offers to each SDK. Zero chooses 1–10 based on the peer pool and
+    /// Tokio thread count. Set 1–16 to override this on the daemon.
+    #[cfg(target_os = "linux")]
+    pub rdma_manager_lanes: usize,
+    /// Number of ruapcd data workers shared by all clients. Zero uses the
+    /// smallest of twice the per-peer QP target, the lane count and the
+    /// number of Tokio runtime threads.
+    /// Set 1–64 on the daemon to override the automatic count.
+    #[cfg(target_os = "linux")]
+    pub rdma_manager_workers: usize,
+    /// Daemon-wide IPC worker progress timeout in milliseconds. The daemon
+    /// supplies it to each SDK during connection setup. Missing heartbeats
+    /// make live clients exit with status 70. Defaults to 30 s. Set zero
+    /// on the daemon to disable probing and the extra SDK watchdog thread.
+    #[cfg(target_os = "linux")]
+    pub rdma_manager_watchdog_ms: u32,
     /// Maximum number of server-side requests processed concurrently across
     /// all methods, including built-in payload-transfer RPCs;
     /// excess requests are rejected immediately with an `Overloaded` error
@@ -52,6 +74,14 @@ impl Default for SocketPoolConfig {
         Self {
             listen_mode: ListenMode::TCP,
             buffer_pool_memory: DEFAULT_BUFFER_POOL_MEMORY,
+            #[cfg(target_os = "linux")]
+            rdma_manager_sock: None,
+            #[cfg(target_os = "linux")]
+            rdma_manager_lanes: 0,
+            #[cfg(target_os = "linux")]
+            rdma_manager_workers: 0,
+            #[cfg(target_os = "linux")]
+            rdma_manager_watchdog_ms: 30_000,
             max_inflight_requests: 0,
             http_base_path: String::new(),
             #[cfg(feature = "rdma")]

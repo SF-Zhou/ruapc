@@ -17,6 +17,9 @@ use ruapc_memory::{BufferSet, CopyBatch, RangeCursor};
 use ruapc_rdma::ReadRecovery;
 use thin_vec::ThinVec;
 
+#[cfg(target_os = "linux")]
+mod managed;
+
 #[cfg(feature = "rdma")]
 use crate::rdma::RdmaSocket;
 use crate::{Buffer, Error, ErrorKind, Result, Socket, msg::frame::DataPlacement};
@@ -127,6 +130,10 @@ impl FrameProgress {
 #[derive(Debug)]
 enum Destinations {
     Available(BufferSet),
+    /// Client's original buffers. CPU access is revoked until the grant
+    /// has been sealed and any active daemon claim has been released.
+    #[cfg(target_os = "linux")]
+    Granted(managed::Granted),
     /// A READ plan on `socket` owns the set until `recovery` returns it.
     #[cfg(feature = "rdma")]
     Reading {
@@ -351,7 +358,10 @@ impl WriteTarget {
     /// timer nor ERR state proves that DMA has stopped. Waiting holds only a
     /// weak connection reference, so it cannot delay QP destruction.
     /// Cancellation leaves the set with the READ, which then releases it.
-    #[cfg_attr(not(feature = "rdma"), allow(unused_variables))]
+    #[cfg_attr(
+        not(any(feature = "rdma", target_os = "linux")),
+        allow(unused_variables)
+    )]
     pub async fn seal(&self, grace: Option<Duration>) -> Option<Vec<Buffer>> {
         // A READ that has settled by now returns the set with or without a
         // grace period; once sealed, no other access can race its recovery.
@@ -360,6 +370,8 @@ impl WriteTarget {
         };
         match self.take() {
             Destinations::Available(buffers) => Some(buffers.into_buffers()),
+            #[cfg(target_os = "linux")]
+            Destinations::Granted(granted) => Some(granted.recover(grace).await),
             #[cfg(feature = "rdma")]
             Destinations::Reading {
                 mut recovery,
@@ -381,6 +393,8 @@ impl WriteTarget {
     pub fn seal_now(&self) -> Option<Vec<Buffer>> {
         match self.take() {
             Destinations::Available(buffers) => Some(buffers.into_buffers()),
+            #[cfg(target_os = "linux")]
+            Destinations::Granted(mut granted) => granted.try_recover(),
             #[cfg(feature = "rdma")]
             Destinations::Reading { mut recovery, .. } => recovery.try_recv(),
             Destinations::Sealed => None,

@@ -44,6 +44,8 @@ pub(crate) enum ContextEndpoint {
     RdmaControl(Arc<RdmaSocket>),
     /// One server's transport and equivalent addresses.
     Endpoint(Endpoint),
+    #[cfg(target_os = "linux")]
+    ManagedCallback(crate::managed::CallbackRoute),
 }
 
 impl ContextEndpoint {
@@ -216,6 +218,8 @@ impl Context {
                 MetricTransport::Rdma
             }
             ContextEndpoint::Endpoint(endpoint) => endpoint.transport().into(),
+            #[cfg(target_os = "linux")]
+            ContextEndpoint::ManagedCallback(_) => MetricTransport::Rdma,
             ContextEndpoint::Invalid => MetricTransport::Unknown,
         }
     }
@@ -307,6 +311,15 @@ impl Context {
             .remove(MsgFlags::IsReq | MsgFlags::IsFrameworkError);
         meta.flags.insert(MsgFlags::IsRsp | flags);
         match &mut self.endpoint {
+            #[cfg(target_os = "linux")]
+            ContextEndpoint::ManagedCallback(token) => {
+                self.state
+                    .manager
+                    .as_ref()
+                    .ok_or(ErrorKind::NotConnected)?
+                    .respond(*token, meta.flags, &rsp)
+                    .await
+            }
             #[cfg(feature = "rdma")]
             ContextEndpoint::RdmaSession(ingress, _) => {
                 ingress

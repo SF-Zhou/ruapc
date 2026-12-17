@@ -82,6 +82,9 @@ pub enum ErrorKind {
     /// RDMA-specific error (only available with "rdma" feature).
     #[cfg(feature = "rdma")]
     RdmaError(ruapc_rdma::ErrorKind),
+    /// RDMA provider error relayed to a client without local verbs.
+    #[cfg(not(feature = "rdma"))]
+    RdmaError(String),
     /// Unknown or unclassified error with a custom message.
     #[serde(untagged)]
     Unknown(String),

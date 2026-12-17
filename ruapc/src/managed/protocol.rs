@@ -1,0 +1,233 @@
+use std::{
+    io,
+    time::{Duration, Instant},
+};
+
+use crate::{CopyOp, Endpoint, Error, ErrorKind, MsgMeta, Result};
+pub(super) use Control::Op;
+use bytes::Bytes;
+use ruapc_bufpool::managed::Region;
+pub(super) use ruapc_wire::ipc::{Descriptor, Submission};
+use ruapc_wire::{EncodePayload, MsgFlags};
+use serde::{Deserialize, Serialize};
+
+pub(super) const HELLO: &[u8; 8] = b"RUAIPC12";
+pub(super) type ProcessNonce = [u8; 16];
+pub(super) const HANDSHAKE: Duration = Duration::from_secs(5);
+pub(super) const MAX_CALLS: usize = 4096;
+pub(super) const SLOT_BYTES: usize = 64 * 1024;
+pub(super) const SHARE_AT: usize = 4 * 1024;
+// A request awaiting a reverse call must never tie up its application's pool.
+pub(super) const MAX_STAGING: usize = 64 << 20;
+pub(super) const STAGING_IDLE: Duration = Duration::from_secs(30);
+// The daemon chooses the QP and writes the frame header after publication.
+pub(crate) const HEADROOM: usize = 256;
+// A few bytes of framing can push a large request into a 4x larger slab.
+// Keep a short overflow in the ring for the final rendezvous region.
+pub(super) const MIN_SPLIT: usize = 256 << 10;
+pub(super) const MAX_TAIL: usize = 4096;
+
+// Charge at least one slot, limiting both outstanding work and
+// the aggregate serialized payload retained by the data workers.
+pub(super) fn request_slots(bytes: usize) -> u32 {
+    bytes.div_ceil(SLOT_BYTES).clamp(1, MAX_CALLS + 1) as u32
+}
+
+// Both endpoints charge the serialized payload even if only the descriptor
+// traverses the ring. The claim checks membership and the exact length later.
+pub(super) fn request_len(shared: Option<&Region>, inline: usize) -> Result<usize> {
+    let Some(region) = shared else {
+        return Ok(inline);
+    };
+    if inline > MAX_TAIL
+        || (inline != 0 && region.len < MIN_SPLIT as u64)
+        || region.grant == 0
+        || region.len <= HEADROOM as u64
+        || region.len > ruapc_wire::frame::MAX_MSG_SIZE as u64
+    {
+        return Err(invalid("invalid shared payload descriptor"));
+    }
+    let len = region.len as usize - HEADROOM + inline;
+    if len > ruapc_wire::frame::MAX_MSG_SIZE {
+        return Err(invalid("shared payload exceeds IPC limit"));
+    }
+    Ok(len)
+}
+
+// Both processes run on the same node. Include IPC queuing in the budget,
+// without depending on wall-clock adjustments or the representation of Instant.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(super) struct Deadline(pub(super) u64);
+
+fn now_ns() -> u64 {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+impl Deadline {
+    pub(super) fn new(end: Instant) -> Self {
+        let now = now_ns();
+        Self(
+            now.saturating_add(
+                end.saturating_duration_since(Instant::now())
+                    .as_nanos()
+                    .try_into()
+                    .unwrap_or(u64::MAX),
+            ),
+        )
+    }
+    pub(super) fn instant(self) -> Instant {
+        Instant::now() + Duration::from_nanos(self.0.saturating_sub(now_ns()))
+    }
+}
+
+// Only complete, immutable peer routes can be installed. Bound both the
+// number and size of definitions independently of the IPC frame limit.
+pub(super) const TEMPLATES: usize = 256;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Template {
+    pub endpoint: Endpoint,
+    pub method: std::sync::Arc<str>,
+    pub timeout: Duration,
+    pub max_retries: u32,
+    pub use_msgpack: bool,
+}
+
+impl Template {
+    pub(super) fn fits(endpoint: &Endpoint, method: &str) -> bool {
+        endpoint.addrs().len() <= 16 && method.len() <= 256
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum Route {
+    Peer(Endpoint),
+    Callback(u64),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Call {
+    pub request: Submission,
+    pub route: Route,
+    pub method: std::sync::Arc<str>,
+    pub timeout: Duration,
+    pub max_retries: u32,
+    pub use_msgpack: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Direction {
+    Read,
+    Write,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum Control {
+    Call(Call),
+    Define {
+        template: u16,
+        spec: Template,
+    },
+    #[serde(skip)]
+    Op(Descriptor),
+    Transfer {
+        id: u64,
+        token: u64,
+        regions: Vec<Region>,
+        ops: Vec<CopyOp>,
+        direction: Direction,
+    },
+    Failed {
+        id: u64,
+        error: Error,
+    },
+    Callback {
+        id: u64,
+        token: u64,
+        meta: MsgMeta,
+        by: Deadline,
+    },
+    Respond {
+        token: u64,
+        flags: MsgFlags,
+    },
+    RenewIds {
+        start: u64,
+    },
+    Ids {
+        start: u64,
+    },
+}
+
+impl From<Descriptor> for Control {
+    fn from(value: Descriptor) -> Self {
+        Self::Op(value)
+    }
+}
+
+pub(super) fn payload(value: &impl Serialize, flags: MsgFlags) -> Result<Bytes> {
+    let mut bytes = Vec::new();
+    value.encode_payload(flags, &mut bytes)?;
+    Ok(bytes.into())
+}
+
+pub(super) fn invalid(reason: impl ToString) -> Error {
+    Error::new(ErrorKind::InvalidArgument, reason.to_string())
+}
+pub(super) fn configure(
+    socket: &std::os::unix::net::UnixStream,
+    timeout: Option<Duration>,
+) -> io::Result<()> {
+    socket.set_nonblocking(timeout.is_none())?;
+    socket.set_read_timeout(timeout)?;
+    socket.set_write_timeout(timeout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_accounts_for_large_payloads_and_empty_controls() {
+        assert_eq!(request_slots(0), 1);
+        assert_eq!(request_slots(65536), 1);
+        assert_eq!(request_slots(65537), 2);
+        assert_eq!(request_slots(64 << 20), 1024);
+        assert!(request_slots(usize::MAX) as usize > MAX_CALLS);
+    }
+
+    #[test]
+    fn shared_admission_counts_the_granted_body_and_bounded_tail() {
+        let mut region = Region {
+            arena: 1,
+            offset: 0,
+            len: MIN_SPLIT as u64,
+            grant: 4,
+        };
+        let slots = |region: &Region, inline| request_len(Some(region), inline).map(request_slots);
+        assert_eq!(slots(&region, HEADROOM).unwrap(), 4);
+        assert_eq!(slots(&region, HEADROOM + 1).unwrap(), 5);
+        assert!(slots(&region, MAX_TAIL + 1).is_err());
+        region.len = 4096;
+        assert!(slots(&region, 1).is_err());
+        region.grant = 0;
+        assert!(slots(&region, 0).is_err());
+        region.grant = 4;
+        for len in [0, HEADROOM as u64, u64::MAX] {
+            region.len = len;
+            assert!(slots(&region, 0).is_err());
+        }
+        region.len = ruapc_wire::frame::MAX_MSG_SIZE as u64;
+        assert!(slots(&region, HEADROOM + 1).is_err());
+    }
+
+    #[test]
+    fn relaying_a_monotonic_deadline_cannot_restart_the_timeout() {
+        let end = Instant::now() + Duration::from_secs(1);
+        let relayed = Deadline::new(end).instant();
+        assert!(relayed <= end);
+        let expired = Deadline::new(Instant::now() - Duration::from_millis(10));
+        assert!(expired.instant() <= Instant::now());
+    }
+}

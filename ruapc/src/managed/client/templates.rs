@@ -1,0 +1,263 @@
+//! A definition is queued once per link, before its first submission.
+//! A hash collision can only cause fallback, never route substitution.
+use std::hash::BuildHasher;
+
+use bytes::Bytes;
+use tokio::sync::OnceCell;
+
+use super::Sender;
+use crate::{
+    Client, Endpoint, Result,
+    managed::protocol::{Control, TEMPLATES, Template},
+};
+
+pub(super) struct Templates {
+    hash: foldhash::fast::RandomState,
+    slots: Box<[OnceCell<Template>]>,
+}
+
+impl Default for Templates {
+    fn default() -> Self {
+        Self {
+            hash: Default::default(),
+            slots: (0..TEMPLATES).map(|_| OnceCell::new()).collect(),
+        }
+    }
+}
+
+impl Templates {
+    pub(super) async fn get(
+        &self,
+        sender: &Sender,
+        endpoint: &Endpoint,
+        method: &str,
+        client: &Client,
+    ) -> Result<Option<u16>> {
+        if !Template::fits(endpoint, method) {
+            return Ok(None);
+        }
+        let key = (
+            endpoint,
+            method,
+            client.timeout,
+            client.max_retries,
+            client.use_msgpack,
+        );
+        let index = self.hash.hash_one(key) as usize % TEMPLATES;
+        let template = index as u16;
+        let spec = self.slots[index]
+            .get_or_try_init(|| async {
+                let spec = Template {
+                    endpoint: endpoint.clone(),
+                    method: method.into(),
+                    timeout: client.timeout,
+                    max_retries: client.max_retries,
+                    use_msgpack: client.use_msgpack,
+                };
+                sender
+                    .send(
+                        Control::Define {
+                            template,
+                            spec: spec.clone(),
+                        },
+                        Bytes::new(),
+                    )
+                    .await?;
+                Ok::<_, crate::Error>(spec)
+            })
+            .await?;
+        Ok((key
+            == (
+                &spec.endpoint,
+                spec.method.as_ref(),
+                spec.timeout,
+                spec.max_retries,
+                spec.use_msgpack,
+            ))
+            .then_some(template))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+    use bytes::BytesMut;
+    use ruapc_bufpool::managed::ring;
+    use tokio::{sync::Barrier, task::JoinSet};
+
+    use super::*;
+    use crate::managed::{
+        protocol::{Descriptor, Op, Submission},
+        stream::test_sender as pair,
+    };
+
+    fn controls(reader: &mut ring::Reader) -> Vec<Control> {
+        let mut input = BytesMut::new();
+        reader.read(&mut input, ring::CAPACITY).unwrap();
+        let mut frames = Vec::new();
+        while !input.is_empty() {
+            let (control, data) = ruapc_wire::ipc::decode_frame(&mut input).unwrap().unwrap();
+            assert!(data.is_empty());
+            frames.push(control);
+        }
+        frames
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_first_use_publishes_one_definition_before_all_submissions() {
+        const CALLERS: usize = 32;
+        let (sender, _stream, _peer, mut reader) = pair();
+        let templates = Arc::new(Templates::default());
+        let endpoint: Endpoint = "tcp+rdma://127.0.0.1:80,127.0.0.1:81".parse().unwrap();
+        let client = Client {
+            timeout: Duration::from_millis(350),
+            max_retries: 7,
+            use_msgpack: false,
+            ..Client::default()
+        };
+        let barrier = Arc::new(Barrier::new(CALLERS));
+        let mut jobs = JoinSet::new();
+        for id in 1..=CALLERS as u64 {
+            let (sender, templates, barrier) = (sender.clone(), templates.clone(), barrier.clone());
+            let (endpoint, client) = (endpoint.clone(), client.clone());
+            jobs.spawn(async move {
+                barrier.wait().await;
+                let template = templates
+                    .get(&sender, &endpoint, "echo", &client)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                sender
+                    .send(
+                        Op(Descriptor::Submit {
+                            template,
+                            request: Submission {
+                                memory: None,
+                                id,
+                                connect_by: id,
+                                parent_deadline: None,
+                                shared: None,
+                            },
+                        }),
+                        Bytes::new(),
+                    )
+                    .await
+                    .unwrap();
+            });
+        }
+        while let Some(job) = jobs.join_next().await {
+            job.unwrap();
+        }
+        let frames = controls(&mut reader);
+        let [Control::Define { template, spec }, submissions @ ..] = frames.as_slice() else {
+            panic!("first frame must define the template");
+        };
+        assert_eq!(spec.endpoint, endpoint);
+        assert_eq!(spec.method.as_ref(), "echo");
+        assert_eq!(spec.timeout, client.timeout);
+        assert_eq!(spec.max_retries, client.max_retries);
+        assert_eq!(spec.use_msgpack, client.use_msgpack);
+        assert_eq!(submissions.len(), CALLERS);
+        for frame in submissions {
+            assert!(
+                matches!(frame, Op(Descriptor::Submit { template: index, .. }) if index == template)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn collisions_compare_every_template_parameter_without_replacing_the_owner() {
+        let (sender, _stream, _peer, mut reader) = pair();
+        let templates = Templates::default();
+        let endpoint: Endpoint = "tcp+rdma://127.0.0.1:80".parse().unwrap();
+        let other: Endpoint = "tcp+rdma://127.0.0.1:80,127.0.0.1:81".parse().unwrap();
+        let client = Client::default();
+        let original = templates
+            .get(&sender, &endpoint, "echo", &client)
+            .await
+            .unwrap()
+            .unwrap();
+        let spec = templates.slots[original as usize].get().unwrap();
+        // Force every lookup to collide regardless of the random hash seed.
+        for slot in &templates.slots {
+            slot.get_or_init(|| async { spec.clone() }).await;
+        }
+        let mut timeout = client.clone();
+        timeout.timeout *= 2;
+        let mut retries = client.clone();
+        retries.max_retries += 1;
+        let mut codec = client.clone();
+        codec.use_msgpack = !codec.use_msgpack;
+        for (peer, method, settings) in [
+            (&other, "echo", &client),
+            (&endpoint, "ping", &client),
+            (&endpoint, "echo", &timeout),
+            (&endpoint, "echo", &retries),
+            (&endpoint, "echo", &codec),
+        ] {
+            assert_eq!(
+                templates
+                    .get(&sender, peer, method, settings)
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        // connect_by is carried on each Submit and is not part of the definition.
+        let settings = Client {
+            connect_timeout: Duration::from_millis(10),
+            ..client
+        };
+        assert_eq!(
+            templates
+                .get(&sender, &endpoint, "echo", &settings)
+                .await
+                .unwrap(),
+            Some(original)
+        );
+        assert!(
+            matches!(controls(&mut reader).as_slice(), [Control::Define { template, .. }] if *template == original)
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_routes_fall_back_without_occupying_a_slot() {
+        let (sender, _stream, _peer, mut reader) = pair();
+        let templates = Templates::default();
+        let client = Client::default();
+        let peer = |n: u16| {
+            let addrs = (1..=n).map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+            Endpoint::rdma(crate::Transport::TCP, addrs).unwrap()
+        };
+        let endpoint = peer(16);
+        let method = "x".repeat(256);
+        assert_eq!(
+            templates
+                .get(&sender, &peer(17), &method, &client)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            templates
+                .get(&sender, &endpoint, &"x".repeat(257), &client)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(templates.slots.iter().all(|slot| !slot.initialized()));
+        assert!(controls(&mut reader).is_empty());
+        assert!(
+            templates
+                .get(&sender, &endpoint, &method, &client)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(matches!(
+            controls(&mut reader).as_slice(),
+            [Control::Define { .. }]
+        ));
+    }
+}
