@@ -169,6 +169,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let socket = Socket::TCP(TcpSocket::new(tx));
         let meta = MsgMeta {
+            parent_msgid: None,
             method: "TestSvc/x".into(),
             flags: MsgFlags::IsReq,
             msgid: 1,

@@ -26,6 +26,9 @@ bitflags! {
         /// it to the application's error type. Never set on requests or
         /// application-returned errors.
         const IsFrameworkError = 8;
+        /// RDMA session scheduling hint. Prefer the ingress path for replies and
+        /// reverse requests while it remains healthy. Does not bind a QP.
+        const PreferRdmaIngress = 32;
         // Reserved for the typed RDMA binding encoded by MsgMeta.
         const _ = MsgMeta::PATH_CONTROL.bits();
     }
@@ -58,6 +61,10 @@ pub struct MsgMeta {
     /// Message ID for correlating requests and responses.
     #[serde(default)]
     pub msgid: u64,
+    /// Request on the same session that caused this reverse RPC.
+    /// Zero is a valid parent. Absent on top-level calls and responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_msgid: Option<u64>,
     /// Regions of the sender's registered memory the receiver may *read*
     /// (RDMA READ or reverse-RPC copy). In order, they form one logical
     /// contiguous space. Attached by `Client::with_read_buffers`; also
@@ -160,7 +167,10 @@ mod tests {
 
     #[test]
     fn rdma_binding_preserves_other_flags_across_wire_round_trip() {
-        let flags = MsgFlags::IsRsp | MsgFlags::UseMessagePack | MsgFlags::IsFrameworkError;
+        let flags = MsgFlags::IsRsp
+            | MsgFlags::UseMessagePack
+            | MsgFlags::IsFrameworkError
+            | MsgFlags::PreferRdmaIngress;
         let mut meta = MsgMeta {
             flags,
             ..Default::default()

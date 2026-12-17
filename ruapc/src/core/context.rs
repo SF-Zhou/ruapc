@@ -37,7 +37,8 @@ pub(crate) enum ContextEndpoint {
     /// Application work belongs to the session. The ingress QP supplies the
     /// initial memory registration and a fast path for a single-member reply.
     #[cfg(feature = "rdma")]
-    RdmaSession(Arc<RdmaIngress>),
+    // Retain the original parent independently of the public, mutable MsgMeta.
+    RdmaSession(Arc<RdmaIngress>, u64),
     /// Physical control and reverse calls made on its behalf stay on this QP.
     #[cfg(feature = "rdma")]
     RdmaControl(Arc<RdmaSocket>),
@@ -50,7 +51,7 @@ impl ContextEndpoint {
         #[cfg(feature = "rdma")]
         if let Socket::RDMA(path) = socket {
             return match _meta.rdma_binding() {
-                RdmaBinding::Session => Self::RdmaSession(path.ingress.clone()),
+                RdmaBinding::Session => Self::RdmaSession(path.ingress.clone(), _meta.msgid),
                 RdmaBinding::Path => Self::RdmaControl(path.clone()),
             };
         }
@@ -174,7 +175,7 @@ impl Context {
         match &self.endpoint {
             ContextEndpoint::Connected(socket) => socket.conn_id(),
             #[cfg(feature = "rdma")]
-            ContextEndpoint::RdmaSession(ingress) => Some(ingress.session.conn_id),
+            ContextEndpoint::RdmaSession(ingress, _) => Some(ingress.session.conn_id),
             #[cfg(feature = "rdma")]
             ContextEndpoint::RdmaControl(path) => Some(path.conn_id),
             _ => None,
@@ -184,7 +185,7 @@ impl Context {
     #[cfg(all(test, feature = "rdma"))]
     pub(crate) fn rdma_ingress(&self) -> Option<Arc<RdmaSocket>> {
         match &self.endpoint {
-            ContextEndpoint::RdmaSession(ingress) => ingress.path.upgrade(),
+            ContextEndpoint::RdmaSession(ingress, _) => ingress.path.upgrade(),
             ContextEndpoint::RdmaControl(path) => Some(path.clone()),
             _ => None,
         }
@@ -193,7 +194,7 @@ impl Context {
     #[cfg(all(test, feature = "rdma"))]
     pub(crate) fn rdma_session(&self) -> Option<&Arc<RdmaSession>> {
         match &self.endpoint {
-            ContextEndpoint::RdmaSession(ingress) => Some(&ingress.session),
+            ContextEndpoint::RdmaSession(ingress, _) => Some(&ingress.session),
             _ => None,
         }
     }
@@ -211,7 +212,7 @@ impl Context {
         match &self.endpoint {
             ContextEndpoint::Connected(socket) => socket.into(),
             #[cfg(feature = "rdma")]
-            ContextEndpoint::RdmaSession(_) | ContextEndpoint::RdmaControl(_) => {
+            ContextEndpoint::RdmaSession(..) | ContextEndpoint::RdmaControl(_) => {
                 MetricTransport::Rdma
             }
             ContextEndpoint::Endpoint(endpoint) => endpoint.transport().into(),
@@ -297,6 +298,7 @@ impl Context {
             method: String::new(),
             flags: self.msg_meta.flags,
             msgid: self.msg_meta.msgid,
+            parent_msgid: None,
             read_regions: Default::default(),
             write_regions: Default::default(),
             timeout_ms: 0,
@@ -306,7 +308,7 @@ impl Context {
         meta.flags.insert(MsgFlags::IsRsp | flags);
         match &mut self.endpoint {
             #[cfg(feature = "rdma")]
-            ContextEndpoint::RdmaSession(ingress) => {
+            ContextEndpoint::RdmaSession(ingress, _) => {
                 ingress
                     .session
                     .respond(&ingress.path, &mut meta, &rsp, &self.state, self.deadline)

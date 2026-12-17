@@ -368,6 +368,7 @@ mod tests {
         // A message with flags = 0 is neither IsReq nor IsRsp → triggers the warn! branch.
         let msg = Message {
             meta: MsgMeta {
+                parent_msgid: None,
                 method: "any/method".into(),
                 flags: MsgFlags::empty(),
                 msgid: 0,
