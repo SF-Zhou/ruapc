@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ## [Unreleased]
 
 ### Changed
+- Prevent both RDMA peers from exhausting their standalone ACK credits
+  while waiting for data acknowledgements on small receive queues.
 - **Breaking** RDMA bootstrap protocol v5 introduces typed session and
   physical-path RPC bindings. A per-endpoint controller owns connection
   attempts and repairs independently of waiting callers. Migration verifies

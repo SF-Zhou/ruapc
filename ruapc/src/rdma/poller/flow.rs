@@ -34,10 +34,13 @@ pub(super) struct FlowControl {
     recv: RecvStats,
     send: SendStats,
     last_ack: Instant,
+    /// First blocked attempt or most recent starvation warning.
+    ack_blocked_since: Option<Instant>,
+    send_window: u32,
     /// Half the peer's send window keeps two ACK batches worth of headroom.
     /// The cadence must fit the two 16-bit counters in immediate data.
     ack_threshold: u64,
-    /// Outstanding standalone ACKs use the non-window half of the receive ring.
+    /// Bound standalone ACKs independently of the data window.
     ack_limit: u64,
 }
 
@@ -56,6 +59,8 @@ impl FlowControl {
             },
             send: SendStats::default(),
             last_ack: now,
+            ack_blocked_since: None,
+            send_window,
             ack_threshold: u64::from((send_window / 2).max(1)).min(ACK_COUNTER_MAX),
             ack_limit: u64::from(Self::ack_limit(send_window)),
         }
@@ -109,8 +114,26 @@ impl FlowControl {
         now.duration_since(self.last_ack) >= STALL_DELAY
     }
 
-    pub(super) fn ack_starved(&self, now: Instant) -> bool {
-        self.pending_data() >= self.ack_threshold && self.stalled(now)
+    /// Called only when a due ACK could neither piggyback nor post.
+    pub(super) fn should_warn_blocked_ack(&mut self, now: Instant) -> bool {
+        let data = self.pending_data();
+        if data < self.ack_threshold {
+            return false;
+        }
+        // With W=2 a single DATA SEND can be unsignaled. If only the
+        // reserve blocks us, allow the peer time to return its ACK credit
+        // on a keepalive. A full DATA window always has a signaled tail.
+        let delay = if self.send_window == 2 && data == 1 && self.has_ack_credit(0) {
+            ACK_KEEPALIVE + STALL_DELAY
+        } else {
+            STALL_DELAY
+        };
+        let since = self.ack_blocked_since.get_or_insert(now);
+        if now.duration_since(*since) < delay {
+            return false;
+        }
+        *since = now;
+        true
     }
 
     fn pending_data(&self) -> u64 {
@@ -126,11 +149,14 @@ impl FlowControl {
         let data = self.pending_data();
         let acks = self.recv.ack_received - self.recv.ack_acked;
         if data >= self.ack_threshold
-            // A threshold of one makes every standalone ACK generate another
-            // ACK indefinitely, even after a single activation and no data.
-            // Batch at least two; data credit and keepalive triggers still
-            // publish smaller pending ACK deltas when they need to send.
+            // Returning every lone ACK would start an endless exchange.
             || acks >= (self.ack_limit / 2).clamp(2, ACK_COUNTER_MAX)
+            // With two credits the peer may already be down to its reserve
+            // after just one ACK. Return it if our own DATA needs confirmation.
+            // A full window always includes a signaled tail. Once DATA is
+            // confirmed this trigger stops, even on a one-entry window.
+            || (self.ack_limit == 2 && acks != 0
+                && self.send.data_completed > self.send.data_confirmed)
             || (keepalive && now.duration_since(self.last_ack) >= ACK_KEEPALIVE)
         {
             Some(((acks.min(ACK_COUNTER_MAX) as u32) << 16) | data.min(ACK_COUNTER_MAX) as u32)
@@ -144,11 +170,20 @@ impl FlowControl {
         self.recv.data_acked += u64::from(imm & 0xFFFF);
         self.recv.ack_acked += u64::from(imm >> 16);
         self.last_ack = now;
+        self.ack_blocked_since = None;
     }
 
-    pub(super) fn can_submit_ack(&self) -> bool {
-        let done = self.send.ack_completed.min(self.send.ack_confirmed);
-        self.send.ack_submitted < done + self.ack_limit
+    pub(super) fn can_submit_ack(&self, imm: u32) -> bool {
+        // The last peer credit must return at least one standalone ACK
+        // credit in the opposite direction. Otherwise simultaneous DATA
+        // bursts can exhaust both ACK windows, with no way to reopen them.
+        self.has_ack_credit(u64::from(imm >> 16 == 0))
+    }
+
+    fn has_ack_credit(&self, reserve: u64) -> bool {
+        // A late local CQE still counts against the full CQ reservation.
+        self.send.ack_submitted < self.send.ack_completed + self.ack_limit
+            && self.send.ack_submitted < self.send.ack_confirmed + self.ack_limit - reserve
     }
 
     /// A rejected post produces neither CQE nor peer ACK. Settle both sides
@@ -228,29 +263,17 @@ mod tests {
     #[test]
     fn single_activation_does_not_start_standalone_ack_ping_pong() {
         let now = Instant::now();
-        let mut peers = [FlowControl::new(1, 2, now), FlowControl::new(1, 2, now)];
-        peers[0].ack_posted(true);
-        peers[0].ack_completed();
-        let mut messages = std::collections::VecDeque::from([(0, 0)]);
-        let mut delivered = 0;
-        while let Some((sender, imm)) = messages.pop_front() {
-            delivered += 1;
-            assert!(delivered <= 4, "pure ACK traffic did not converge");
-            let receiver = 1 - sender;
-            let flow = &mut peers[receiver];
-            flow.received_ack();
-            flow.peer_ack(imm);
-            if let Some(reply) = flow.due_ack(now, true)
-                && flow.can_submit_ack()
-            {
-                flow.ack_posted(true);
-                flow.ack_completed();
-                flow.mark_acked(reply, now);
-                messages.push_back((receiver, reply));
-            }
-        }
-        assert_eq!(delivered, 1);
-        assert!(peers.iter().all(FlowControl::can_submit_ack));
+        let mut sender = FlowControl::new(1, 2, now);
+        let mut receiver = FlowControl::new(1, 2, now);
+        sender.ack_posted(true);
+        sender.ack_completed();
+        receiver.received_ack();
+        receiver.peer_ack(0);
+
+        assert!(receiver.can_submit_ack(1 << 16));
+        assert_eq!(receiver.due_ack(now, true), None);
+        assert!(sender.can_submit_ack(1 << 16));
+        assert!(!sender.can_submit_ack(0));
     }
 
     #[test]
@@ -270,38 +293,212 @@ mod tests {
             .due_ack(now, true)
             .expect("the one-entry window is full");
         assert_eq!(ack, (1 << 16) | 1);
-        assert!(server.can_submit_ack());
+        assert!(server.can_submit_ack(ack));
         server.ack_posted(true);
         server.mark_acked(ack, now);
         client.data_completed();
         client.peer_ack(ack);
         assert_eq!(client.finished_data(), 1);
         assert_eq!(server.due_ack(now, true), None);
-        for _ in 0..2 {
-            assert!(
-                client.can_submit_ack(),
-                "activation credit was not restored"
-            );
-            client.ack_posted(true);
-        }
-        assert!(!client.can_submit_ack());
+        assert!(
+            client.can_submit_ack(0),
+            "activation credit was not restored"
+        );
+        client.ack_posted(true);
+        assert!(!client.can_submit_ack(0));
+        assert!(client.can_submit_ack(1 << 16));
     }
 
     #[test]
     fn standalone_acks_need_both_completion_and_confirmation_to_reuse_capacity() {
         for window in [1, 2, 4, 8, 32, 128] {
             let mut flow = FlowControl::new(window, 0, Instant::now());
-            for _ in 0..FlowControl::ack_limit(window) {
-                assert!(flow.can_submit_ack());
+            let grant = 1 << 16;
+            for _ in 1..FlowControl::ack_limit(window) {
+                assert!(flow.can_submit_ack(0));
                 flow.ack_posted(true);
             }
-            assert!(!flow.can_submit_ack());
-            flow.ack_completed();
-            assert!(!flow.can_submit_ack());
-            flow.peer_ack(1 << 16);
-            assert!(flow.can_submit_ack());
+            assert!(!flow.can_submit_ack(0));
+            assert!(!flow.can_submit_ack(1));
+            assert!(flow.can_submit_ack(grant));
             flow.ack_posted(true);
-            assert!(!flow.can_submit_ack());
+            assert!(!flow.can_submit_ack(grant));
+            flow.ack_completed();
+            assert!(!flow.can_submit_ack(grant));
+            flow.peer_ack(grant);
+            assert!(flow.can_submit_ack(grant));
+            flow.ack_posted(true);
+            flow.peer_ack(grant);
+            assert!(!flow.can_submit_ack(grant));
+            flow.ack_completed();
+            assert!(flow.can_submit_ack(grant));
+        }
+    }
+
+    fn post_due(flow: &mut FlowControl, now: Instant) -> Option<u32> {
+        let imm = flow.due_ack(now, true)?;
+        if !flow.can_submit_ack(imm) {
+            return None;
+        }
+        flow.ack_posted(true);
+        flow.mark_acked(imm, now);
+        flow.ack_completed();
+        Some(imm)
+    }
+
+    #[test]
+    fn keepalive_can_spend_the_reserve_only_when_confirming_a_peer_ack() {
+        let now = Instant::now();
+        let mut flow = FlowControl::new(2, 4, now);
+        assert_eq!(post_due(&mut flow, now + ACK_KEEPALIVE), Some(0));
+        let next = now + ACK_KEEPALIVE * 2;
+        assert_eq!(flow.due_ack(next, true), Some(0));
+        assert_eq!(post_due(&mut flow, next), None);
+        assert!(!flow.should_warn_blocked_ack(next));
+        assert!(!flow.should_warn_blocked_ack(next + STALL_DELAY));
+
+        // One crossed ACK alone is below the threshold. The timer can
+        // now send its confirmation using the last peer credit.
+        let crossed = next + STALL_DELAY;
+        flow.received_ack();
+        assert_eq!(flow.due_ack(crossed, false), None);
+        assert_eq!(post_due(&mut flow, crossed), Some(1 << 16));
+        assert_eq!(flow.due_ack(crossed, true), None);
+    }
+
+    #[test]
+    fn reserve_deferral_allows_time_for_the_peers_keepalive() {
+        let now = Instant::now();
+        let mut flow = FlowControl::new(2, 4, now);
+        flow.received_data();
+        assert_eq!(post_due(&mut flow, now), Some(1));
+        flow.received_data();
+        assert_eq!(post_due(&mut flow, now), None);
+        assert!(!flow.should_warn_blocked_ack(now));
+        assert!(!flow.should_warn_blocked_ack(now + STALL_DELAY));
+        assert!(!flow.should_warn_blocked_ack(now + ACK_KEEPALIVE));
+        assert!(flow.should_warn_blocked_ack(now + ACK_KEEPALIVE + STALL_DELAY));
+    }
+
+    #[test]
+    fn missing_local_completions_get_no_keepalive_grace() {
+        let now = Instant::now();
+        let mut flow = FlowControl::new(2, 4, now);
+        for _ in 0..2 {
+            flow.ack_posted(true);
+            flow.peer_ack(1 << 16);
+        }
+        flow.received_data();
+        assert_eq!(post_due(&mut flow, now), None);
+        assert!(!flow.should_warn_blocked_ack(now));
+        assert!(flow.should_warn_blocked_ack(now + STALL_DELAY));
+    }
+
+    #[test]
+    fn full_data_window_warns_only_after_continuous_blocking() {
+        let now = Instant::now();
+        for window in [1, 2] {
+            let mut flow = FlowControl::new(window, 4, now);
+            let idle = now + ACK_KEEPALIVE;
+            assert_eq!(post_due(&mut flow, idle), Some(0));
+            let blocked = idle + ACK_KEEPALIVE;
+            for _ in 0..window {
+                flow.received_data();
+            }
+            assert_eq!(post_due(&mut flow, blocked), None);
+            assert!(!flow.should_warn_blocked_ack(blocked));
+            let warning = blocked + STALL_DELAY;
+            assert!(flow.should_warn_blocked_ack(warning));
+            assert!(!flow.should_warn_blocked_ack(warning + Duration::from_millis(100)));
+
+            // A piggybacked ACK ends the stall. The next blocked ACK
+            // gets its own delay, even if the connection has been idle.
+            flow.mark_acked(window, warning);
+            for _ in 0..window {
+                flow.received_data();
+            }
+            assert!(!flow.should_warn_blocked_ack(warning + ACK_KEEPALIVE));
+        }
+    }
+
+    #[test]
+    fn crossed_data_bursts_cannot_exhaust_both_standalone_ack_windows() {
+        let now = Instant::now();
+        let mut peers = [FlowControl::new(2, 4, now), FlowControl::new(2, 4, now)];
+        // Both sides have already posted two DATA WRs. Process one receive
+        // at a time before the crossed standalone ACKs reach either poller.
+        for peer in &mut peers {
+            peer.data_completed_n(2);
+            peer.received_data();
+            assert_eq!(post_due(peer, now), Some(1));
+            peer.received_data();
+            assert_eq!(post_due(peer, now), None);
+        }
+        for peer in &mut peers {
+            peer.received_ack();
+            peer.peer_ack(1);
+            assert_eq!(post_due(peer, now), Some((1 << 16) | 1));
+        }
+        for peer in &mut peers {
+            peer.received_ack();
+            peer.peer_ack((1 << 16) | 1);
+            assert_eq!(peer.finished_data(), 2);
+            assert_eq!(post_due(peer, now), None);
+        }
+    }
+
+    #[test]
+    fn blocked_data_always_progresses_and_pure_ack_traffic_stops() {
+        let now = Instant::now();
+        for window in [1, 2, 3, 4, 5, 8, 16, 32] {
+            let limit = u64::from(FlowControl::ack_limit(window));
+            for a in 0..=limit {
+                for b in 0..=limit {
+                    // At rest the last standalone ACK that consumed a
+                    // reserve must have returned an opposite credit.
+                    if a == limit && b == limit {
+                        continue;
+                    }
+                    for duplex in [false, true] {
+                        let mut peers = [a, b].map(|outstanding| {
+                            let mut flow = FlowControl::new(window, 0, now);
+                            flow.send.ack_submitted = outstanding;
+                            flow.send.ack_completed = outstanding;
+                            flow
+                        });
+                        peers[0].recv.ack_received = b;
+                        peers[1].recv.ack_received = a;
+                        let data = [
+                            u64::from(window),
+                            if duplex { u64::from(window) } else { 0 },
+                        ];
+                        for (i, count) in data.into_iter().enumerate() {
+                            peers[i].send.data_completed = count;
+                            peers[1 - i].recv.data_received = count;
+                        }
+                        // Allow simultaneous posts. No piggyback, fresh
+                        // DATA or passage of time may rescue a stalled QP.
+                        for round in 0.. {
+                            assert!(round < 16, "ACK loop at W={window} a={a} b={b}");
+                            let replies = peers.each_mut().map(|p| post_due(p, now));
+                            if replies == [None, None] {
+                                break;
+                            }
+                            for (i, reply) in replies.into_iter().enumerate() {
+                                if let Some(imm) = reply {
+                                    peers[1 - i].received_ack();
+                                    peers[1 - i].peer_ack(imm);
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            peers.each_ref().map(FlowControl::finished_data),
+                            data,
+                            "stalled at W={window} a={a} b={b} duplex={duplex}"
+                        );
+                    }
+                }
+            }
         }
     }
 

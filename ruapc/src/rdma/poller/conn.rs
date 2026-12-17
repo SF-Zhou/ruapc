@@ -402,7 +402,7 @@ impl ConnState {
         }
         // Activation consumes the same bounded ACK capacity as keepalives.
         // Leave the request pending when the limit is full.
-        if self.flow.can_submit_ack()
+        if self.flow.can_submit_ack(0)
             && self.socket.take_activation_request()
             && let Err(err) = self.submit_ack(0)
         {
@@ -428,16 +428,6 @@ impl ConnState {
                 self.flow,
             );
         }
-        // An acknowledgment overdue for seconds means the standalone-ACK
-        // path is starved (the peer's send window may be stalling on it).
-        if self.flow.ack_starved(now) {
-            tracing::warn!(
-                "ack starvation: qp={} ok={} flow={:?}",
-                self.socket.queue_pair.qp_num(),
-                self.socket.state.is_ok(),
-                self.flow,
-            );
-        }
 
         // Decide whether an ACK is due *before* flushing pending sends so it
         // can piggyback on one of them (saving a standalone WR + CQE + a
@@ -454,11 +444,18 @@ impl ConnState {
         // Send the standalone ACK even when the flush failed (e.g. a
         // transient allocation error): the peer's send window depends on our
         // ACKs, so skipping them would deadlock both sides.
-        if let Some(imm) = ack
-            && self.flow.can_submit_ack()
-        {
-            self.submit_ack(imm)?;
-            self.flow.mark_acked(imm, Instant::now());
+        if let Some(imm) = ack {
+            if self.flow.can_submit_ack(imm) {
+                self.submit_ack(imm)?;
+                self.flow.mark_acked(imm, Instant::now());
+            } else if self.flow.should_warn_blocked_ack(now) {
+                tracing::warn!(
+                    "ack starvation: qp={} ok={} flow={:?}",
+                    self.socket.queue_pair.qp_num(),
+                    self.socket.state.is_ok(),
+                    self.flow,
+                );
+            }
         }
 
         flush_result

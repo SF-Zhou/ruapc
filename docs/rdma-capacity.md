@@ -43,10 +43,30 @@ credits, including error/flush CQEs from unsignaled SENDs:
 - Each CQ reserves up to `H` READ credits because all per-NIC READs may
   concentrate on any one shard. `sum(K)` caps the demand of its connections.
 
-A standalone ACK-of-ACK requires at least two received ACKs, including at
-window one. DATA acknowledgments and keepalives may carry a smaller ACK
-delta. This prevents an activation ACK from starting an endless pure-ACK
-exchange on the minimum receive ring.
+### Standalone ACK progress
+
+Both peers can fill their DATA windows before either processes the other's
+ACKs. The poller reserves the last of its `A` peer credits for a standalone
+ACK that confirms at least one standalone ACK from the opposite direction.
+Activation, empty keepalives and ACKs that confirm only DATA cannot spend
+that reserve. A keepalive carrying a standalone ACK confirmation can use
+it. Local completions still gate all `A` slots. Piggybacking either kind
+of confirmation on a DATA SEND consumes only a DATA slot.
+
+On a healthy connection, once all posted messages and completions have
+arrived, both peers cannot have `A` unconfirmed standalone ACKs. If they
+did, the last standalone ACK posted across both peers would have used the
+reserve. Its delivery returned at least one credit to the other peer,
+which posted no later standalone ACK to spend it.
+
+If one peer has `A - 1` unconfirmed ACKs and owes no ACK confirmations, it
+cannot spend the reserve to return DATA credits alone. For `A >= 3` the
+other peer has enough ACKs to trigger a batched confirmation. For `A = 2`
+it confirms even one ACK when it has locally completed DATA awaiting peer
+confirmation. The last grant of a full DATA window requires a signaled
+SEND, so a blocked sender observes that condition. After DATA confirmations
+catch up, a lone ACK cannot start an endless exchange. Progress does not
+depend on the keepalive timer.
 
 ## Pending business sends
 
