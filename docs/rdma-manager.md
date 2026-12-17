@@ -146,6 +146,9 @@ target/release/ruapcctl --sock /run/ruapc/admin.sock stats --json
 - `devices` and `connections` show device limits, usage and paths.
   `metrics` shows [counters and wait summaries](metrics.md#linux-rdma-manager).
   A build without the `metrics` feature still reports live resources.
+- In text output, `ACCOUNT` and `SESSION` labels such as `A1` and `S1`
+  group rows within one table. To correlate groups across snapshots of
+  the same daemon instance, use `account` and `session_id` from `--json`.
 - `stats --json` returns the complete snapshot. Text `stats`, `clients` and
   `devices` support `--sample-ms` for rates from two snapshots of the same
   daemon instance. Resource values may change during collection.
