@@ -16,7 +16,7 @@ use crate::{AlignedMemory, Buffer, slab::SLAB_CLASS_SIZES};
 
 const DAEMON: u64 = 1;
 const SEALED: u64 = 2;
-const STRIDE: usize = SLAB_CLASS_SIZES[0];
+pub(super) const STRIDE: usize = SLAB_CLASS_SIZES[0];
 
 /// Each possible allocation start has a slot outside the registered area.
 /// Only the first member's state word is used by the grant. Other words are
@@ -36,7 +36,7 @@ pub(super) const fn slots_bytes(size: usize) -> usize {
 }
 
 fn slot(memory: &AlignedMemory, offset: u64) -> &Slot {
-    assert!(memory.mapping.is_some());
+    assert!(memory.mapping.as_ref().is_some_and(|m| !m.is_window()));
     assert!(offset < memory.size() as u64 && offset.is_multiple_of(STRIDE as u64));
     // SAFETY: the aligned shared mapping includes a zero-initialized array
     // of Slots immediately following its data. These fields are accessed
@@ -48,6 +48,12 @@ fn slot(memory: &AlignedMemory, offset: u64) -> &Slot {
             .cast::<Slot>()
             .add(offset as usize / STRIDE)
     }
+}
+
+/// RX windows use the same sidecar layout, but publish only a single buffer.
+pub(super) fn rx_slot(memory: &AlignedMemory, offset: u32) -> (&AtomicU64, &AtomicU32) {
+    let slot = slot(memory, u64::from(offset));
+    (&slot.state, &slot.len)
 }
 
 /// Until the growth handshake completes no client allocation can have

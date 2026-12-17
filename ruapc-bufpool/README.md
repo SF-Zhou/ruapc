@@ -76,7 +76,7 @@ retirement. Run `ArenaServer::serve` on a separate blocking thread. The optional
 each client's own limit.
 
 `BufferPool::managed_with_staging(stream, max_memory, staging_memory)`
-returns an application pool and a staging pool for serialized requests and replies.
+returns an application pool and a staging pool for serialized requests.
 The two pools maintain independent allocation limits, roots, queues and
 caches. They share a lock for growth exchanges and one arena table on
 the server. Run `ArenaServer::serve_with_staging` with a dedicated shared
@@ -141,6 +141,43 @@ recovery. Dropping it while a claim remains leaks the allocations to
 prevent premature reuse. See [safety boundaries](../docs/safe-boundaries.md)
 for DMA completion and read-source validation.
 
+### Manager-owned replies
+
+For serialized responses, `managed::rx::Pool::offer` and
+`managed::rx::Reader::accept` establish a separate sparse memfd for each SDK.
+The SDK maps the data read-only and retains write access to the atomic
+metadata at the end. The handshake seals the file against resizing and
+future writes. Its distinct file size prevents accepting it as a client
+allocation arena. As with all managed mappings, both peers must cooperate.
+
+The daemon allocates and registers 1, 4, 16 or 64 MiB roots on demand in
+the configured device order. `Pool::try_allocate` uses existing roots.
+`Pool::allocate` may register a new root on the calling thread. Both return
+a normal `Buffer` with its length set to the requested size. The allocator
+is private to this SDK and its buffers cannot become client write grants.
+Registration capacity is bounded by the per-SDK limit, 64 MiB and a shared
+`ArenaBudget`. The file reserves 128 MiB of virtual data space to allow
+2 MiB alignment even with 1 MiB roots. Registration covers only installed
+roots. The metadata uses an additional 256 KiB.
+
+After a copy or a successful owned READ and transfer confirmation,
+`Pool::publish` consumes the buffer. The resulting `Publication` carries
+a generation, offset and length. Commit it when the delivery queue accepts
+the descriptor. Dropping it earlier revokes an unclaimed publication.
+The SDK calls `Reader::take` *before* looking up the waiting RPC and drops
+the result if the caller has gone away. Only the exact published descriptor
+can claim the range once. The last `Bytes` clone or slice releases it
+atomically, even after the link has closed.
+
+The daemon reclaims released buffers on allocation misses and during
+`Pool::release_idle`. Idle retirement requires all allocations back,
+including outstanding DMA and reader holds. It deregisters the roots
+and returns the registration budget. The size-sealed mapping survives
+retirement, and previously touched pages can remain resident until both
+peers release their mappings. Disconnection ends allocation from that
+pool. Any outstanding DMA buffer keeps its registrations alive, and an
+SDK view retains its own mapping until the last reader drops it.
+
 ### IPC rings
 
 `managed::ring::offer_lanes(socket, lanes)` and `accept_lanes(socket)`
@@ -169,7 +206,7 @@ the reader wakeup flag. Dropping a batch before publishing discards it.
 | [`pool.rs`](src/pool.rs), [`pool/builder.rs`](src/pool/builder.rs) | Public API, allocation transitions and configuration |
 | [`pool/allocator.rs`](src/pool/allocator.rs), [`waiters.rs`](src/pool/allocator/waiters.rs) | Budget, merging, direct handoff and starvation reservations |
 | [`registration.rs`](src/registration.rs) | Audited memory registrar and owned registration handles |
-| [`managed.rs`](src/managed.rs), [`ipc.rs`](src/managed/ipc.rs), [`grant.rs`](src/managed/grant.rs), [`ring.rs`](src/managed/ring.rs) | Linux shared blocks, descriptor exchange, destination ownership and shared byte rings |
+| [`managed.rs`](src/managed.rs), [`ipc.rs`](src/managed/ipc.rs), [`grant.rs`](src/managed/grant.rs), [`rx.rs`](src/managed/rx.rs), [`ring.rs`](src/managed/ring.rs) | Linux shared blocks, descriptor exchange, grants, manager-owned replies and shared byte rings |
 | [`completion.rs`](src/completion.rs) | Safe runtime-independent single-value notification shared with RDMA |
 | [`pool/small.rs`](src/pool/small.rs), [`slab.rs`](src/slab.rs), [`thread_cache.rs`](src/thread_cache.rs) | Slab classes, chunk ownership, thread caches and reclamation |
 | [`buddy.rs`](src/buddy.rs), [`aligned.rs`](src/aligned.rs) | Backing regions, allocation metadata and owned memory |

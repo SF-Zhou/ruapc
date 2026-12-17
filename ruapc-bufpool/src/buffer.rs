@@ -414,7 +414,9 @@ impl Buffer {
     pub fn managed_region(&self) -> Result<crate::managed::Region> {
         if self.level != Self::EMPTY_LEVEL && matches!(self.owner, Owner::Pool(_)) {
             let memory = self.managed_memory();
-            if let Some(mapping) = &memory.mapping {
+            if let Some(mapping) = &memory.mapping
+                && !mapping.is_window()
+            {
                 return Ok(crate::managed::Region {
                     arena: mapping.id,
                     offset: (self.ptr.as_ptr().addr() - memory.as_ptr().addr()) as u64,

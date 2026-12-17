@@ -10,6 +10,7 @@ use std::{
         unix::net::UnixStream,
     },
     ptr::{self, NonNull},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -125,18 +126,28 @@ pub fn recv_stream(control: &UnixStream) -> Result<UnixStream> {
     Ok(stream)
 }
 
-/// Owns the entire reservation, including alignment padding. Registration
-/// covers only the data prefix. The unregistered tail holds grant slots.
+enum Backing {
+    // Owns the entire reservation, including alignment padding. Registration
+    // covers only the data prefix. The unregistered tail holds grant slots.
+    Mapping(*mut c_void),
+    // An aligned RX buddy root retains its parent mapping and registration
+    // budget through the last Buffer, including a buffer owned by the SQ.
+    Window {
+        _mapping: Arc<AlignedMemory>,
+        _budget: super::Reservation,
+    },
+}
+
 pub(crate) struct Mapping {
     pub(crate) id: u64,
     pub(crate) size: usize,
-    reservation: *mut c_void,
+    backing: Backing,
     data: NonNull<u8>,
 }
 
 impl Mapping {
     fn map(id: u64, fd: &OwnedFd, size: usize) -> Result<AlignedMemory> {
-        assert!(LEVEL_SIZES.contains(&size));
+        assert!(LEVEL_SIZES.contains(&size) || size == super::rx::MAPPING_SIZE);
         // SAFETY: let Linux choose a fresh, inaccessible reservation.
         let reservation = unsafe {
             mm::mmap_anonymous(
@@ -149,7 +160,7 @@ impl Mapping {
         let mut mapping = Self {
             id,
             size,
-            reservation,
+            backing: Backing::Mapping(reservation),
             data: NonNull::dangling(),
         };
         let address = reservation.map_addr(|addr| addr.next_multiple_of(ALIGN));
@@ -174,6 +185,33 @@ impl Mapping {
         self.data
     }
 
+    pub(crate) fn is_window(&self) -> bool {
+        matches!(self.backing, Backing::Window { .. })
+    }
+
+    /// # Safety
+    ///
+    /// Only the exclusive RX grower may split the parent into windows.
+    /// No two live windows can overlap. No other access to the parent data
+    /// is permitted except via the RX publication protocol.
+    pub(super) unsafe fn window(
+        mapping: Arc<AlignedMemory>,
+        offset: usize,
+        budget: super::Reservation,
+    ) -> AlignedMemory {
+        assert!(offset.is_multiple_of(ALIGN) && offset <= mapping.size() - budget.size);
+        let data = NonNull::new(mapping.as_mut_ptr().wrapping_add(offset)).unwrap();
+        AlignedMemory::shared(Self {
+            id: 0,
+            size: budget.size,
+            data,
+            backing: Backing::Window {
+                _mapping: mapping,
+                _budget: budget,
+            },
+        })
+    }
+
     pub(super) fn create(id: u64, size: usize) -> Result<(OwnedFd, AlignedMemory)> {
         let fd = fs::memfd_create(
             c"ruapc-arena",
@@ -185,7 +223,7 @@ impl Mapping {
         Ok((fd, memory))
     }
 
-    fn receive(id: u64, fd: OwnedFd, sizes: &[usize]) -> Result<AlignedMemory> {
+    pub(super) fn receive(id: u64, fd: OwnedFd, sizes: &[usize]) -> Result<AlignedMemory> {
         if !fs::fcntl_get_seals(&fd)?.contains(SealFlags::SHRINK | SealFlags::GROW) {
             return Err(invalid("unsealed managed arena"));
         }
@@ -205,8 +243,10 @@ impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: we own this whole reservation, including the overlay.
         // No registrations, buffers or grant slot references survive its owner.
-        unsafe {
-            let _ = mm::munmap(self.reservation, map_len(self.size) + ALIGN);
+        if let Backing::Mapping(base) = self.backing {
+            unsafe {
+                let _ = mm::munmap(base, map_len(self.size) + ALIGN);
+            }
         }
     }
 }
