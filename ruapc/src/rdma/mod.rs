@@ -20,6 +20,8 @@ pub use path::{
 };
 
 mod rate_limiter;
+#[cfg(feature = "metrics")]
+mod read_metrics;
 pub(crate) use rate_limiter::{RdmaBandwidthLimiter, RecvReservations, SendReservations};
 
 mod rdma_device;

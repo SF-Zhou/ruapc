@@ -227,7 +227,7 @@ impl Admission {
         ))
     }
 
-    #[cfg(all(feature = "rdma", test))]
+    #[cfg(feature = "rdma")]
     pub(super) fn observe(&mut self) -> Arc<AtomicUsize> {
         self.observed.get_or_insert_with(Default::default).clone()
     }
