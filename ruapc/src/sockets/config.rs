@@ -45,6 +45,15 @@ pub struct SocketPoolConfig {
     /// Set 1–64 on the daemon to override the automatic count.
     #[cfg(target_os = "linux")]
     pub rdma_manager_workers: usize,
+    /// Maximum concurrent SDK States per daemon, including handshakes.
+    /// Each connected State needs its own arena thread and lane sockets.
+    /// Defaults to 256. The daemon also checks descriptor headroom.
+    #[cfg(target_os = "linux")]
+    pub rdma_manager_max_clients: usize,
+    /// Maximum SDK handshakes in progress on the daemon. Defaults to 32.
+    /// Both admission limits must be positive.
+    #[cfg(target_os = "linux")]
+    pub rdma_manager_max_handshakes: usize,
     /// Daemon-wide IPC worker progress timeout in milliseconds. The daemon
     /// supplies it to each SDK during connection setup. Missing heartbeats
     /// make live clients exit with status 70. Defaults to 30 s. Set zero
@@ -80,6 +89,10 @@ impl Default for SocketPoolConfig {
             rdma_manager_lanes: 0,
             #[cfg(target_os = "linux")]
             rdma_manager_workers: 0,
+            #[cfg(target_os = "linux")]
+            rdma_manager_max_clients: 256,
+            #[cfg(target_os = "linux")]
+            rdma_manager_max_handshakes: 32,
             #[cfg(target_os = "linux")]
             rdma_manager_watchdog_ms: 30_000,
             max_inflight_requests: 0,

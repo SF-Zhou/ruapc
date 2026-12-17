@@ -1,6 +1,7 @@
 //! A single RDMA client State shared by local processes, with independent
 //! per-connection arena namespaces, cancellation, and callback routing.
 pub mod admin;
+mod connections;
 mod reply;
 mod slots;
 mod submit;
@@ -15,7 +16,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use ruapc_bufpool::{
     RemoteBufferInfo,
-    managed::{ArenaBudget, ArenaServer, Region, ring, send_stream},
+    managed::{ArenaBudget, ArenaServer, Region, refuse_stream, ring, send_stream},
 };
 use ruapc_memory::SpaceLayout;
 use ruapc_rdma::ReadHandle;
@@ -115,6 +116,7 @@ pub async fn serve_with_admin(
         threads,
         rdma.peers.connections_per_peer,
     )?;
+    let mut incoming = connections::Connections::new(config)?;
     let base = Context::create(config)?;
     if base.state.rdma_devices.is_empty() {
         return Err(invalid("ruapcd found no usable RDMA devices"));
@@ -147,6 +149,8 @@ pub async fn serve_with_admin(
         ?path,
         lanes,
         workers = count,
+        max_clients = config.rdma_manager_max_clients,
+        max_handshakes = config.rdma_manager_max_handshakes,
         watchdog_ms,
         "ruapcd listening"
     );
@@ -155,14 +159,21 @@ pub async fn serve_with_admin(
     tokio::pin!(interrupt);
     let slots = Shared::new(base.state.rdma_devices.len());
     loop {
-        let (socket, _) = tokio::select! {
-            accepted = listener.accept() => accepted?,
+        let socket = tokio::select! {
+            accepted = incoming.accept(&listener) => accepted?,
             result = tasks.join_next() => {
                 result.expect("data workers live until shutdown").map_err(invalid)??;
                 continue;
             },
             _ = stop.recv() => break,
             _ = &mut interrupt => break,
+        };
+        let Some(opening) = incoming.try_open() else {
+            // A nonblocking refusal needs neither a task nor another FD.
+            if let Ok(socket) = socket.into_std() {
+                let _ = refuse_stream(&socket);
+            }
+            continue;
         };
         let base = base.clone();
         let arenas = ArenaServer::with_budget(
@@ -178,6 +189,7 @@ pub async fn serve_with_admin(
         let clients = clients.clone();
         let staging = staging.clone();
         let placement = Placement {
+            opening,
             rx_budget: rx_budget.clone(),
             workers: workers.assign(lanes),
             heartbeat: heartbeat.clone(),
@@ -209,6 +221,7 @@ struct Lane {
 }
 
 struct Placement {
+    opening: connections::Opening,
     rx_budget: Arc<ArenaBudget>,
     workers: Vec<Worker>,
     heartbeat: Option<watchdog::Heartbeats>,
@@ -226,11 +239,9 @@ fn handshake(
     mut socket: UnixStream,
     state: Arc<crate::State>,
     rx_budget: Arc<ArenaBudget>,
-    arenas: Arc<ArenaServer>,
-    staging: Arc<ArenaBudget>,
     lanes: usize,
     heartbeat: Option<watchdog::Heartbeats>,
-) -> Result<Handshake> {
+) -> Result<(Handshake, UnixStream)> {
     configure(&socket, Some(HANDSHAKE))?;
     let mut hello = [0; 8];
     socket.read_exact(&mut hello)?;
@@ -239,14 +250,8 @@ fn handshake(
     }
     let (client, growth) = UnixStream::pair()?;
     let shutdown = Growth(growth.try_clone()?);
-    std::thread::Builder::new()
-        .name("ruapcd-arenas".into())
-        .spawn(move || {
-            if let Err(error) = arenas.serve_with_staging(growth, staging) {
-                tracing::debug!(%error,"arena allocator stopped");
-            }
-        })?;
     send_stream(&socket, &client)?;
+    drop(client);
     let mut process = ProcessNonce::default();
     socket.read_exact(&mut process)?;
     let monitor = watchdog::offer(&socket, heartbeat)?;
@@ -263,13 +268,16 @@ fn handshake(
     let mut result = Vec::with_capacity(lanes);
     for rings in ring::offer_lanes(&socket, lanes)? {
         let start = state.waiter.reserve_ids()?;
-        socket.write_all(&start.to_le_bytes())?;
         // Separate wakeups prevent a reader on one lane from consuming
-        // the notification that another lane has armed.
+        // the notification that another lane has armed. On a single lane
+        // the ID completes the handshake, so acquire the socket first.
         let signal = if result.is_empty() {
-            socket.try_clone()?
+            let signal = socket.try_clone()?;
+            socket.write_all(&start.to_le_bytes())?;
+            signal
         } else {
             let (signal, remote) = UnixStream::pair()?;
+            socket.write_all(&start.to_le_bytes())?;
             send_stream(&socket, &remote)?;
             signal
         };
@@ -279,13 +287,16 @@ fn handshake(
             start,
         });
     }
-    Ok(Handshake {
-        _growth: shutdown,
-        connections: result,
-        monitor,
-        process,
-        replies,
-    })
+    Ok((
+        Handshake {
+            _growth: shutdown,
+            connections: result,
+            monitor,
+            process,
+            replies,
+        },
+        growth,
+    ))
 }
 
 struct Callback {
@@ -327,25 +338,47 @@ async fn serve_client(
     let socket = socket.into_std()?;
     let owner = arenas.clone();
     let state = base.state.clone();
+    // The handshake and arena service use the same dedicated thread.
+    // Slow SDKs cannot occupy the blocking pool needed for RX registration.
+    let opening = placement.opening;
+    let client = opening.client.clone();
+    let (ready, result) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("ruapcd-arenas".into())
+        .spawn(move || {
+            if !opening.has_headroom(lanes) {
+                let _ = refuse_stream(&socket);
+                let _ = ready.send(Err(ErrorKind::Overloaded.into()));
+                return;
+            }
+            let setup = handshake(
+                socket,
+                state,
+                placement.rx_budget,
+                lanes,
+                placement.heartbeat,
+            );
+            drop(opening.handshake);
+            match setup {
+                Ok((hello, growth)) => {
+                    if ready.send(Ok(hello)).is_ok()
+                        && let Err(error) = owner.serve_with_staging(growth, staging)
+                    {
+                        tracing::debug!(%error,"arena allocator stopped");
+                    }
+                }
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                }
+            }
+        })?;
     let Handshake {
         _growth,
         connections,
         monitor,
         process,
         replies,
-    } = tokio::task::spawn_blocking(move || {
-        handshake(
-            socket,
-            state,
-            placement.rx_budget,
-            owner,
-            staging,
-            lanes,
-            placement.heartbeat,
-        )
-    })
-    .await
-    .map_err(invalid)??;
+    } = result.await.map_err(invalid)??;
     let mut slots = slots.for_process(process);
     let _connected =
         clients.map(|clients| clients.register(pid, &mut slots, &arenas, &replies.pool));
@@ -379,7 +412,7 @@ async fn serve_client(
         if let Some(client) = &_connected {
             client.attach(&peer);
         }
-        peer.register(base.clone(), stream, start)?;
+        peer.register(base.clone(), stream, start, client.clone())?;
         peers.push(peer);
     }
     // One housekeeping timer per SDK. No timer needs to poll an idle ring.

@@ -25,6 +25,7 @@ use crate::{
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use ruapc_bufpool::managed::{WriteGrant, recv_stream, ring, rx};
+use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use serde::Serialize;
 use std::{
     io::{Read, Write},
@@ -189,10 +190,38 @@ fn nonce_for(seed: &[AtomicU64; 4], pid: u32, namespace: u64) -> std::io::Result
     Ok(nonce)
 }
 
+// A full Unix listen queue can block connect before the handshake timer
+// applies. Linux reports EAGAIN synchronously on a nonblocking local socket.
+fn connect_control(address: &SocketAddrUnix) -> Result<UnixStream> {
+    let socket = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(std::io::Error::from)?;
+    match net::connect(&socket, address) {
+        Ok(()) => Ok(socket.into()),
+        Err(rustix::io::Errno::AGAIN) => Err(ErrorKind::Overloaded.into()),
+        Err(error) => Err(std::io::Error::from(error).into()),
+    }
+}
+
 fn open_growth(mut socket: &UnixStream) -> Result<UnixStream> {
-    socket.write_all(HELLO)?;
+    // A full daemon can send a refusal and close before we write HELLO.
+    // Drain that queued reply even if the write raced the close.
+    if let Err(error) = socket.write_all(HELLO)
+        && !matches!(
+            error.kind(),
+            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+        )
+    {
+        return Err(error.into());
+    }
     recv_stream(socket).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+        if error.kind() == std::io::ErrorKind::ResourceBusy {
+            crate::Error::new(ErrorKind::Overloaded, "ruapcd refused SDK admission".into())
+        } else if error.kind() == std::io::ErrorKind::UnexpectedEof {
             // A daemon rejecting HELLO closes before passing any descriptors.
             // Early shutdown looks the same, so include the expected version
             // without claiming that a mismatch was the only possible cause.
@@ -207,7 +236,8 @@ fn open_growth(mut socket: &UnixStream) -> Result<UnixStream> {
 
 impl Manager {
     pub(crate) fn connect(path: &Path, max_memory: usize) -> Result<(Self, Arc<BufferPool>)> {
-        let mut socket = UnixStream::connect(path)?;
+        let address = SocketAddrUnix::new(path).map_err(std::io::Error::from)?;
+        let mut socket = connect_control(&address)?;
         configure(&socket, Some(HANDSHAKE))?;
         let growth = open_growth(&socket)?;
         socket.write_all(&process_nonce()?)?;
@@ -698,6 +728,30 @@ mod tests {
         assert_ne!(nonce_for(&seed, 21, 8).unwrap(), original);
         assert_ne!(nonce_for(&seed, 22, 7).unwrap(), original);
         assert_ne!(nonce_for(&seed, 21, 7).unwrap(), original);
+    }
+
+    #[test]
+    fn full_listen_queue_refuses_another_sdk_before_handshake() {
+        let listener = net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        net::bind(&listener, &SocketAddrUnix::new_unnamed()).unwrap();
+        net::listen(&listener, 0).unwrap();
+        let addr = net::getsockname(&listener).unwrap().try_into().unwrap();
+        let _pending = connect_control(&addr).unwrap();
+        assert_eq!(
+            connect_control(&addr).unwrap_err().kind,
+            ErrorKind::Overloaded
+        );
+    }
+
+    #[test]
+    fn refusal_before_hello_survives_the_daemon_closing_first() {
+        let (client, daemon) = UnixStream::pair().unwrap();
+        ruapc_bufpool::managed::refuse_stream(&daemon).unwrap();
+        drop(daemon);
+        assert_eq!(
+            open_growth(&client).unwrap_err().kind,
+            ErrorKind::Overloaded
+        );
     }
 
     #[test]

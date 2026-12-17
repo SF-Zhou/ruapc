@@ -86,6 +86,36 @@ build. Its `rdma` settings have no effect. `tcp+rdma`, `ws+rdma` and
 use their normal sockets. Leave the option unset on servers and on direct
 clients. Device reports and local RDMA resources live in the daemon.
 
+### SDK connection limits
+
+Two daemon settings bound setup work before any RPC can be submitted.
+
+| Setting | Default | Scope |
+|---|---:|---|
+| `rdma_manager_max_clients` | 256 | SDK states, including handshakes and connections still releasing their lanes and arena thread |
+| `rdma_manager_max_handshakes` | 32 | Concurrent handshakes across the daemon |
+
+Both limits must be positive. Each state counts separately even when
+several states share one process scheduling account. A handshake uses
+the same thread that will serve the state's arena requests. The daemon
+does not queue work waiting for a free connection slot.
+
+Allow one descriptor per lane, two for arena growth and one for an enabled
+watchdog per connected state, plus temporary descriptors during setup.
+When `/proc/self/fd` is accessible the daemon checks the current soft
+`RLIMIT_NOFILE` against open descriptors and pending handshake demand.
+It aims to leave at least 16 descriptors for accepting connections, admin
+queries, arena growth and path repair. This is a capacity estimate. Other
+threads may open descriptors concurrently and the limit may change.
+
+A full listen queue or an explicit admission refusal returns
+`ErrorKind::Overloaded` from `Context::create`. Retry creation with backoff.
+If the kernel cannot accept a socket at all, a new client may instead
+time out during setup. The daemon retries temporary resource failures
+after 100 ms while established connections continue running. Operations
+that need new resources may still fail. Never replay an accepted RPC on
+the basis of an overload error alone.
+
 ### Read-only diagnostics
 
 To enable diagnostics, add `--admin-sock /run/ruapc/admin.sock` to the

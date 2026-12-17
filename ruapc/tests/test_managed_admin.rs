@@ -194,6 +194,175 @@ async fn scheduling_accounts_follow_processes_across_states_and_exit() {
 }
 
 #[tokio::test]
+async fn a_stalled_handshake_and_full_client_budget_only_refuse_new_states() {
+    let mut config = config();
+    config.rdma_manager_max_clients = 3;
+    config.rdma_manager_max_handshakes = 1;
+    let daemon = Daemon::with_admin(env!("CARGO_BIN_EXE_ruapcd"), &config).await;
+    let admin = daemon.sock.with_file_name("admin.sock");
+    let config = daemon.client_config();
+    let reconnect = || async {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                match Context::create(&config) {
+                    Ok(ctx) => return ctx,
+                    Err(e) => assert_eq!(e.kind, ErrorKind::Overloaded),
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("connection permits were not returned")
+    };
+    // Registration follows handshake permit release. Wait for it so each
+    // refusal below can only be attributed to the limit being exercised.
+    let wait_clients = async |count| {
+        timeout(Duration::from_secs(3), async {
+            while inspect(&admin, "clients").await.as_array().unwrap().len() != count {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let first = Context::create(&config).unwrap();
+    wait_clients(1).await;
+    let stalled = tokio::net::UnixStream::connect(&daemon.sock).await.unwrap();
+    let refused = || {
+        assert_eq!(
+            Context::create(&config).err().unwrap().kind,
+            ErrorKind::Overloaded
+        )
+    };
+    refused();
+    assert_eq!(
+        inspect(&admin, "clients").await.as_array().unwrap().len(),
+        1
+    );
+    drop(stalled);
+    let second = reconnect().await;
+    let third = reconnect().await;
+    wait_clients(3).await;
+    refused();
+    drop(second);
+    let replacement = reconnect().await;
+    drop((first, third, replacement));
+}
+
+#[tokio::test]
+async fn established_calls_survive_listener_fd_exhaustion() {
+    use rustix::process::{Pid, Resource, Rlimit, getrlimit, prlimit};
+    use std::{io::Read, process::Stdio};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    const SOCKET: &str = "RUAPC_FD_TEST_SOCKET";
+    const ADDRESS: &str = "RUAPC_FD_TEST_ADDRESS";
+    let client = Client {
+        timeout: Duration::from_secs(5),
+        max_retries: 0,
+        ..Default::default()
+    };
+    let expected = "a".repeat(128 * 1024);
+    if let Some(socket) = std::env::var_os(SOCKET) {
+        let addr = std::env::var(ADDRESS).unwrap().parse().unwrap();
+        let ctx = Context::create(&SocketPoolConfig {
+            rdma_manager_sock: Some(socket.into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_endpoint(Endpoint::rdma(Transport::TCP, [addr]).unwrap());
+        // Warm the RDMA session and RX pool before the daemon runs out of FDs.
+        assert_eq!(client.block(&ctx, &()).await.unwrap(), expected);
+        println!("session ready");
+        std::io::stdin().read_exact(&mut [0]).unwrap();
+        assert_eq!(client.block(&ctx, &()).await.unwrap(), expected);
+        return;
+    }
+
+    let config = config();
+    let mut router = Router::default();
+    Arc::new(Service).ruapc_export(&mut router);
+    let server = Server::create(router, &config).unwrap();
+    let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let mut daemon = Daemon::with_admin(env!("CARGO_BIN_EXE_ruapcd"), &config).await;
+    // A regression would make the live SDK exit 70. Isolate it from the harness.
+    let mut sdk = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "established_calls_survive_listener_fd_exhaustion",
+            "--nocapture",
+        ])
+        .env(SOCKET, &daemon.sock)
+        .env(ADDRESS, address.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    timeout(Duration::from_secs(20), async {
+        let mut lines = BufReader::new(sdk.stdout.take().unwrap()).lines();
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("SDK exited before warmup");
+            if line.contains("session ready") {
+                break;
+            }
+        }
+
+        // With a few FDs left, refuse a new SDK but keep diagnostics working.
+        let pid = Some(Pid::from_child(&daemon.child));
+        let open = std::fs::read_dir(format!("/proc/{}/fd", daemon.child.id()))
+            .unwrap()
+            .count();
+        let limit = Rlimit {
+            current: Some(open as u64 + 8),
+            ..getrlimit(Resource::Nofile)
+        };
+        let saved = prlimit(pid, Resource::Nofile, limit).unwrap();
+        assert_eq!(
+            Context::create(&daemon.client_config()).err().unwrap().kind,
+            ErrorKind::Overloaded
+        );
+        let admin = daemon.sock.with_file_name("admin.sock");
+        assert_eq!(
+            inspect(&admin, "clients").await.as_array().unwrap().len(),
+            1
+        );
+
+        // Descriptors 0, 1 and 2 are occupied by stdio, forcing EMFILE on
+        // accept while leaving the two-entry RDMA poll(2) call valid.
+        prlimit(
+            pid,
+            Resource::Nofile,
+            Rlimit {
+                current: Some(3),
+                ..saved
+            },
+        )
+        .unwrap();
+        let pending = tokio::net::UnixStream::connect(&daemon.sock).await.unwrap();
+        sleep(Duration::from_millis(250)).await;
+        assert!(daemon.child.try_wait().unwrap().is_none());
+        sdk.stdin.take().unwrap().write_u8(1).await.unwrap();
+        assert!(sdk.wait().await.unwrap().success());
+        drop(pending);
+        prlimit(pid, Resource::Nofile, saved).unwrap();
+
+        let fresh = Context::create(&daemon.client_config())
+            .unwrap()
+            .with_endpoint(Endpoint::rdma(Transport::TCP, [address]).unwrap());
+        assert_eq!(client.block(&fresh, &()).await.unwrap(), expected);
+    })
+    .await
+    .expect("descriptor pressure stalled the manager");
+    server.stop();
+    server.join().await;
+}
+
+#[tokio::test]
 async fn disabled_watchdog_is_visible_and_does_not_block_queries() {
     let mut config = config();
     config.rdma_manager_watchdog_ms = 0;
