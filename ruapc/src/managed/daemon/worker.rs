@@ -230,6 +230,9 @@ impl Peer {
         #[cfg(feature = "metrics")]
         {
             self.metrics.forwarded();
+            if let Some(traffic) = self.traffic.get() {
+                traffic.accepted.increment(1);
+            }
         }
         let cancel = self.stop.child_token();
         match self.calls.entry(id) {

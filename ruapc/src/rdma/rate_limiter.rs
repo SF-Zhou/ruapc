@@ -30,6 +30,8 @@ pub(crate) struct GcraRateLimiter {
 /// Per-port bandwidth policy and independent SEND/RECV budgets.
 #[derive(Debug)]
 pub(crate) struct RdmaBandwidthLimiter {
+    #[cfg(feature = "metrics")]
+    pub(super) metrics: super::read_metrics::ReadMetrics,
     device: String,
     port_num: u8,
     bytes_per_sec: AtomicU64,
@@ -183,6 +185,8 @@ impl RdmaBandwidthLimiter {
         max_wait: Duration,
     ) -> Self {
         Self {
+            #[cfg(feature = "metrics")]
+            metrics: super::read_metrics::ReadMetrics::new(&device),
             device,
             port_num,
             bytes_per_sec: AtomicU64::new(bytes_per_sec),

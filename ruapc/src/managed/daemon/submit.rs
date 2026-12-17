@@ -358,6 +358,9 @@ impl Prepared {
         #[cfg(feature = "metrics")]
         if matches!(sent, Ok(true)) {
             peer.metrics.submitted(count);
+            if let Some(traffic) = peer.traffic.get() {
+                traffic.accepted.increment(count as u64);
+            }
         }
         Ok(true)
     }

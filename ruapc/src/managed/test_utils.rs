@@ -53,6 +53,14 @@ pub struct Daemon {
 
 impl Daemon {
     pub async fn start(binary: &str, config: &SocketPoolConfig) -> Self {
+        Self::spawn(binary, config, false).await
+    }
+
+    pub async fn with_admin(binary: &str, config: &SocketPoolConfig) -> Self {
+        Self::spawn(binary, config, true).await
+    }
+
+    async fn spawn(binary: &str, config: &SocketPoolConfig, admin: bool) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let directory = std::env::temp_dir().join(format!("ruapcd-{}-{id}", process::id()));
@@ -63,7 +71,12 @@ impl Daemon {
         let sock = directory.join("manager.sock");
         let path = directory.join("config.json");
         fs::write(&path, serde_json::to_vec(config).unwrap()).unwrap();
-        let child = Command::new(binary)
+        let admin_path = directory.join("admin.sock");
+        let mut cmd = Command::new(binary);
+        if admin {
+            cmd.arg("--admin-sock").arg(&admin_path);
+        }
+        let child = cmd
             .env("TOKIO_WORKER_THREADS", "2")
             .arg("--sock")
             .arg(&sock)
@@ -73,7 +86,7 @@ impl Daemon {
             .unwrap();
         let mut daemon = Self { child, sock };
         time::timeout(Duration::from_secs(15), async {
-            while !daemon.sock.exists() {
+            while !daemon.sock.exists() || (admin && !admin_path.exists()) {
                 if let Some(status) = daemon.child.try_wait().unwrap() {
                     panic!("ruapcd exited during startup with {status}");
                 }
@@ -99,6 +112,7 @@ impl Drop for Daemon {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = fs::remove_file(&self.sock);
+        let _ = fs::remove_file(self.sock.with_file_name("admin.sock"));
         let _ = fs::remove_file(self.sock.with_file_name("config.json"));
         let _ = fs::remove_dir(self.sock.parent().unwrap());
     }

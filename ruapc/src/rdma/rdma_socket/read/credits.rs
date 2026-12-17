@@ -24,6 +24,19 @@ pub(crate) struct ReadCredits {
     unpolled_on_drop: usize,
 }
 
+async fn wait_for<'a>(
+    semaphore: &'a Semaphore,
+    #[cfg(feature = "metrics")] histogram: Option<&metrics::Histogram>,
+) -> Result<SemaphorePermit<'a>> {
+    #[cfg(feature = "metrics")]
+    let _wait = if let Ok(permit) = semaphore.try_acquire() {
+        return Ok(permit);
+    } else {
+        histogram.map(super::Wait::start)
+    };
+    semaphore.acquire().await.map_err(|_| read_closed_error())
+}
+
 impl ReadCredits {
     pub(crate) fn new(device: Arc<Semaphore>, cap: u32) -> Self {
         let cap = cap.max(1) as usize;
@@ -49,7 +62,13 @@ impl ReadCredits {
         &self,
         deadline: Option<ReadDeadline>,
     ) -> Result<(SemaphorePermit<'_>, SemaphorePermit<'_>)> {
-        self.acquire_while(deadline, self.closed()).await
+        self.acquire_while(
+            deadline,
+            self.closed(),
+            #[cfg(feature = "metrics")]
+            None,
+        )
+        .await
     }
 
     /// Closure of a logical route also cancels admission for the first WR.
@@ -58,6 +77,7 @@ impl ReadCredits {
         &self,
         deadline: Option<ReadDeadline>,
         closed: impl Future<Output = ()>,
+        #[cfg(feature = "metrics")] metrics: Option<&crate::rdma::read_metrics::ReadMetrics>,
     ) -> Result<(SemaphorePermit<'_>, SemaphorePermit<'_>)> {
         if self.is_closed() {
             return Err(read_closed_error());
@@ -82,8 +102,14 @@ impl ReadCredits {
             } => Err(error),
             permits = async {
                 // A congested connection must not reserve the whole NIC's capacity.
-                let sq = self.sq.acquire().await.map_err(|_| read_closed_error())?;
-                let device = self.device.acquire().await.map_err(|_| read_closed_error())?;
+                let sq = wait_for(&self.sq,
+                    #[cfg(feature = "metrics")]
+                    metrics.map(|m| &m.sq),
+                ).await?;
+                let device = wait_for(&self.device,
+                    #[cfg(feature = "metrics")]
+                    metrics.map(|m| &m.nic),
+                ).await?;
                 Ok((sq, device))
             } => permits,
         }

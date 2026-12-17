@@ -28,6 +28,9 @@ mod daemon;
 pub use daemon::serve;
 #[cfg(feature = "rdma")]
 pub(crate) use daemon::{Attachments, Completion, Completions, Forward, Peer, Receipt, ReplyBatch};
+#[cfg(feature = "rdma")]
+#[doc(hidden)]
+pub use daemon::{admin, serve_with_admin};
 
 #[cfg(all(feature = "rdma", feature = "test-support"))]
 #[doc(hidden)]

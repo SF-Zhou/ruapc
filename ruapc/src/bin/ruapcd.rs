@@ -8,6 +8,9 @@ struct Args {
     /// Path to a new Unix socket inside a private directory.
     #[arg(long)]
     sock: std::path::PathBuf,
+    /// Optional separate, read-only Unix socket for ruapcctl.
+    #[arg(long)]
+    admin_sock: Option<std::path::PathBuf>,
     /// JSON SocketPoolConfig for the manager's RDMA devices and limits.
     #[arg(long)]
     config: Option<std::path::PathBuf>,
@@ -22,6 +25,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(path) => serde_json::from_reader(std::fs::File::open(path)?)?,
         None => ruapc::SocketPoolConfig::default(),
     };
+    let admin = args
+        .admin_sock
+        .map(ruapc::managed::admin::Config::install)
+        .transpose()?;
     // New runtime and allocator threads inherit the startup CPU mask.
     // An embedded manager leaves its caller's runtime and threads alone.
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
@@ -31,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         runtime.worker_threads(workers);
     }
     let runtime = runtime.enable_all().build()?;
-    let result = runtime.block_on(ruapc::managed::serve(&args.sock, &config));
+    let result = runtime.block_on(ruapc::managed::serve_with_admin(&args.sock, &config, admin));
     if result.is_err() {
         // A worker that triggered the watchdog may never return from its
         // current poll. Avoid joining it on the standalone fatal exit path.

@@ -1,5 +1,6 @@
 //! A single RDMA client State shared by local processes, with independent
 //! per-connection arena namespaces, cancellation, and callback routing.
+pub mod admin;
 mod reply;
 mod slots;
 mod submit;
@@ -88,6 +89,14 @@ fn lane_count(requested: usize, qps: u32, workers: usize) -> Result<usize> {
 /// shared only with trusted clients. The socket is created with mode 0600.
 /// Every application connects once per State and must exit before the daemon.
 pub async fn serve(path: &Path, config: &SocketPoolConfig) -> Result<()> {
+    serve_with_admin(path, config, None).await
+}
+
+pub async fn serve_with_admin(
+    path: &Path,
+    config: &SocketPoolConfig,
+    admin: Option<admin::Config>,
+) -> Result<()> {
     let Some(rdma) = &config.rdma else {
         return Err(invalid("ruapcd requires a local rdma configuration"));
     };
@@ -118,6 +127,22 @@ pub async fn serve(path: &Path, config: &SocketPoolConfig) -> Result<()> {
     let mut workers = Workers::start(count, &mut tasks);
     let watchdog_ms = config.rdma_manager_watchdog_ms;
     let heartbeat = workers.watchdog(watchdog_ms, &mut tasks);
+    let (clients, _admin_guard) = if let Some(admin) = admin {
+        let clients = admin::Clients::default();
+        let server = admin::Server {
+            clients: clients.clone(),
+            state: base.state.clone(),
+            budget: budget.clone(),
+            staging: staging.clone(),
+            rx_budget: rx_budget.clone(),
+            lanes,
+            workers: count,
+            heartbeat: heartbeat.clone(),
+        };
+        (Some(clients), Some(server.start(admin, &mut tasks)?))
+    } else {
+        (None, None)
+    };
     tracing::info!(
         ?path,
         lanes,
@@ -150,6 +175,7 @@ pub async fn serve(path: &Path, config: &SocketPoolConfig) -> Result<()> {
             budget.clone(),
         );
         let slots = slots.clone();
+        let clients = clients.clone();
         let staging = staging.clone();
         let placement = Placement {
             rx_budget: rx_budget.clone(),
@@ -157,7 +183,8 @@ pub async fn serve(path: &Path, config: &SocketPoolConfig) -> Result<()> {
             heartbeat: heartbeat.clone(),
         };
         tasks.spawn(async move {
-            if let Err(error) = serve_client(socket, base, arenas, slots, staging, placement).await
+            if let Err(error) =
+                serve_client(socket, base, arenas, slots, staging, placement, clients).await
             {
                 tracing::debug!(%error, "ruapcd client disconnected");
             }
@@ -268,6 +295,8 @@ struct Callback {
 
 pub(crate) struct Peer {
     #[cfg(feature = "metrics")]
+    traffic: std::sync::OnceLock<admin::Handles>,
+    #[cfg(feature = "metrics")]
     metrics: Arc<crate::metrics::ManagedMetrics>,
     tx: Sender,
     arenas: Arc<ArenaServer>,
@@ -288,7 +317,12 @@ async fn serve_client(
     slots: Arc<Shared>,
     staging: Arc<ArenaBudget>,
     placement: Placement,
+    clients: Option<admin::Clients>,
 ) -> Result<()> {
+    let pid = clients
+        .as_ref()
+        .and_then(|_| socket.peer_cred().ok()?.pid())
+        .filter(|pid| *pid > 0);
     let lanes = placement.workers.len();
     let socket = socket.into_std()?;
     let owner = arenas.clone();
@@ -312,7 +346,9 @@ async fn serve_client(
     })
     .await
     .map_err(invalid)??;
-    let slots = slots.for_process(process);
+    let mut slots = slots.for_process(process);
+    let _connected =
+        clients.map(|clients| clients.register(pid, &mut slots, &arenas, &replies.pool));
     let credits = Credits::default();
     let mut last_sweep = Instant::now();
     let stop = CancellationToken::new();
@@ -339,6 +375,10 @@ async fn serve_client(
             #[cfg(feature = "metrics")]
             base.state.metrics.managed(),
         );
+        #[cfg(feature = "metrics")]
+        if let Some(client) = &_connected {
+            client.attach(&peer);
+        }
         peer.register(base.clone(), stream, start)?;
         peers.push(peer);
     }
@@ -469,6 +509,8 @@ impl Peer {
         Arc::new(Self {
             worker,
             #[cfg(feature = "metrics")]
+            traffic: Default::default(),
+            #[cfg(feature = "metrics")]
             metrics,
             tx,
             arenas,
@@ -496,7 +538,12 @@ impl Peer {
             Ok(permit) => Some(permit),
             Err(error) => {
                 #[cfg(feature = "metrics")]
-                self.metrics.rejected();
+                {
+                    self.metrics.rejected();
+                    if let Some(traffic) = self.traffic.get() {
+                        traffic.rejected.increment(1);
+                    }
+                }
                 self.tx.notify(Control::Failed { id, error });
                 None
             }

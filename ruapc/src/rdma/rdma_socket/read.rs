@@ -11,6 +11,9 @@ use ruapc_memory::{BufferSet, CopyBatch, SpaceLayout};
 use ruapc_rdma::{ReadFailure, ReadPosting, ReadRequest, ReadSegment};
 use ruapc_wire::RdmaBinding;
 
+#[cfg(feature = "metrics")]
+use crate::rdma::read_metrics::Wait;
+
 mod credits;
 mod pending;
 pub(crate) use credits::ReadCredits;
@@ -255,9 +258,10 @@ impl RdmaSocket {
         local: Vec<Buffer>,
         admission: &mut ReadAdmission,
     ) -> std::result::Result<Vec<Buffer>, RemoteIoError> {
-        if let Err(error) = self.admit_reads(&reads, admission).await {
-            return Err(RemoteIoError::new(error, Some(local)));
-        }
+        let _bytes = match self.admit_reads(&reads, admission).await {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(RemoteIoError::new(error, Some(local))),
+        };
         let (mut posting, receiver) = self
             .queue_pair
             .prepare_reads(local, reads)
@@ -267,11 +271,27 @@ impl RdmaSocket {
             // otherwise it accounts the suffix and preserves posted DMA.
             return Err(RemoteIoError::new(error, posting.cancel()));
         }
-        let result = self.await_read_batch(receiver).await;
+        let result = self.finish_reads(receiver, _bytes).await;
         // Retain the posting owner's Arc until notification so the runtime
         // task, rather than the CQ poller, normally destroys the batch.
         drop(posting);
         result.map_err(Into::into)
+    }
+
+    /// Count bytes once when the owner observes a successful whole READ plan.
+    async fn finish_reads<T>(
+        &self,
+        receiver: impl Future<Output = std::result::Result<T, ReadFailure>>,
+        _bytes: u64,
+    ) -> Result<T> {
+        #[cfg(feature = "metrics")]
+        let _timer = Wait::start(&self.bandwidth_limiter.metrics.completion);
+        let result = self.await_read_batch(receiver).await;
+        #[cfg(feature = "metrics")]
+        if result.is_ok() {
+            self.bandwidth_limiter.metrics.bytes.increment(_bytes);
+        }
+        result
     }
 
     /// Reserves receive bandwidth for a plan before any buffer changes hands.
@@ -279,7 +299,7 @@ impl RdmaSocket {
         &self,
         reads: &[ReadRequest],
         admission: &mut ReadAdmission,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         self.check_route(admission.binding)?;
         let bytes = reads
             .iter()
@@ -289,15 +309,24 @@ impl RdmaSocket {
         let ready = admission
             .ports
             .reserve(&self.bandwidth_limiter, bytes, admission.expires())
-            .map_err(|error| admission.timeout(error))?;
+            .map_err(|error| {
+                #[cfg(feature = "metrics")]
+                if error.kind == ErrorKind::RdmaRateLimited {
+                    self.bandwidth_limiter.metrics.rate_limited.increment(1);
+                }
+                admission.timeout(error)
+            })?;
         if ready > Instant::now() {
+            #[cfg(feature = "metrics")]
+            let _timer = Wait::start(&self.bandwidth_limiter.metrics.bandwidth);
             tokio::select! {
                 biased;
                 () = self.send_closed(admission.binding) => return Err(read_closed_error()),
                 () = tokio::time::sleep_until(ready.into()) => {}
             }
         }
-        ReadDeadline::check(admission.deadline)
+        ReadDeadline::check(admission.deadline)?;
+        Ok(bytes)
     }
 
     async fn post_reads(&self, posting: &mut ReadPosting, admission: &ReadAdmission) -> Result<()> {
@@ -365,7 +394,12 @@ impl RdmaSocket {
     ) -> Result<()> {
         let first = self
             .read_credits
-            .acquire_while(deadline, self.send_closed(binding))
+            .acquire_while(
+                deadline,
+                self.send_closed(binding),
+                #[cfg(feature = "metrics")]
+                Some(&self.bandwidth_limiter.metrics),
+            )
             .await?;
         // Without waiting again, take whatever further credits are free so
         // the run posts as one WR chain (one provider lock and doorbell).
@@ -392,6 +426,11 @@ impl RdmaSocket {
             sq_permit.forget();
             device_permit.forget();
         }
+        #[cfg(feature = "metrics")]
+        self.bandwidth_limiter
+            .metrics
+            .posted
+            .increment(accepted as u64);
         result.map_err(plan_error)
     }
 
@@ -436,7 +475,7 @@ impl RdmaSocket {
         let reads = target.plan_read(|layout| {
             build_planned_reads(source, layout, ops, self.queue_pair.gather_limit())
         })?;
-        self.admit_reads(&reads, admission).await?;
+        let bytes = self.admit_reads(&reads, admission).await?;
         let (mut posting, status) = target.start_read(Arc::downgrade(self), |destinations| {
             self.queue_pair
                 .prepare_recoverable_reads(destinations, reads)
@@ -450,7 +489,7 @@ impl RdmaSocket {
                 TargetError::AfterPost(error)
             });
         }
-        let result = self.await_read_batch(status).await;
+        let result = self.finish_reads(status, bytes).await;
         drop(posting);
         result.map_err(TargetError::AfterPost)
     }
