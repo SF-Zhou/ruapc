@@ -93,7 +93,7 @@ unsafe impl Sync for FreeNodeData {}
 /// A free list node that can be inserted into an intrusive list.
 pub type FreeNode = IntrusiveNode<FreeNodeData>;
 
-/// A 64MiB buddy block that manages memory allocation at all levels.
+/// A buddy tree rooted at the level matching the backing allocation.
 ///
 /// Each block owns its aligned memory (via `Arc<AlignedMemory>`) and holds
 /// device registrations for that memory region.
@@ -141,8 +141,20 @@ impl BuddyBlock {
         for node in unsafe { &mut *block.state.nodes.get() } {
             node.data.block = block_ptr;
         }
-        block.state.set_state(3, 0, NodeState::Free);
+        // Managed arenas can start below level 3. Only this subtree is
+        // reachable. All outside siblings remain Allocated, so a complete
+        // quad can never merge beyond the end of the mapping.
         block
+            .state
+            .set_state(block.root_level(), 0, NodeState::Free);
+        block
+    }
+
+    pub(super) fn root_level(&self) -> usize {
+        LEVEL_SIZES
+            .iter()
+            .position(|&n| n == self.memory.size())
+            .expect("backing must be a whole buddy node")
     }
 
     /// Borrows only the allocation metadata, leaving registrations immutable.

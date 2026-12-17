@@ -88,7 +88,7 @@ pub(crate) struct SlabBacking {
 }
 
 // SAFETY: a SlabBacking is owned by its pool's slab layer and accessed under the
-// corresponding class mutex. Its block outlives the slab layer.
+// corresponding class mutex. Its block stays installed through release.
 unsafe impl Send for SlabBacking {}
 
 impl SlabBacking {

@@ -4,8 +4,9 @@
 //! 16 MiB, and 64 MiB buddy nodes. Small allocations use reclaimable thread
 //! caches by default. [`Buffer`] returns its allocation to the pool on drop.
 //!
-//! The process global allocator zero-initializes new blocks before device
-//! registration. Reused buffers retain their contents.
+//! Ordinary blocks come from the process global allocator. On Linux, managed
+//! pools can also obtain registered shared blocks over a Unix stream.
+//! Both paths zero-initialize new blocks. Reused buffers retain their contents.
 //! [`BufferPool::allocate`] fails when capacity is unavailable, while
 //! [`BufferPool::async_allocate`] can wait for a returned buffer. Growth and
 //! device registration run on the calling thread.
@@ -37,6 +38,8 @@ mod buffer;
 #[doc(hidden)]
 pub mod completion;
 mod intrusive_list;
+#[cfg(target_os = "linux")]
+pub mod managed;
 mod pool;
 mod slab;
 mod thread_cache;

@@ -10,6 +10,10 @@ keywords = ["buffer-pool", "memory", "allocation", "buddy-allocator"]
 categories = ["memory-management"]
 license.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+bytes.workspace = true
+rustix = { workspace = true, features = ["net", "fs", "mm"] }
+
 [dependencies]
 aliasable.workspace = true
 foldhash.workspace = true

@@ -25,8 +25,8 @@ use waiters::{Reservation, Waiter};
 
 /// Internal pool state protected by the mutex.
 pub(super) struct BuddyAllocator {
-    /// Total memory budgeted, in bytes: installed blocks plus any 64 MiB
-    /// reservations for blocks currently being created and registered
+    /// Total memory budgeted, in bytes: installed blocks plus any
+    /// reservations for blocks being created, registered or retired
     /// outside the lock.
     pub(super) allocated_memory: usize,
     /// Per-level merge watermarks for lazy buddy merging.
@@ -70,6 +70,33 @@ impl BuddyAllocator {
             min_waiting_level: None,
             reservation: None,
         }
+    }
+
+    /// Detach the complete idle staging allocator, keeping every intrusive
+    /// list with its original blocks. A free node covers a disjoint range,
+    /// including the children of a deferred merge. A slab backing, a buffer
+    /// in transit or any live grant necessarily removes bytes from this sum.
+    #[cfg(target_os = "linux")]
+    pub(super) fn take_idle_staging(&mut self) -> Option<Self> {
+        if self.allocated_memory == 0
+            || self.reservation.is_some()
+            || self.min_waiting_level.is_some()
+        {
+            return None;
+        }
+        let free = self
+            .free_lists
+            .iter()
+            .zip(crate::buddy::LEVEL_SIZES)
+            .map(|(list, size)| list.len() * size)
+            .sum::<usize>();
+        if free != self.allocated_memory {
+            return None;
+        }
+        // Keep charging the local budget until the exchange completes.
+        let mut replacement = Self::new(self.merge_watermarks);
+        replacement.allocated_memory = self.allocated_memory;
+        Some(std::mem::replace(self, replacement))
     }
 
     /// Registers demand while the allocation mutex is held, preventing a free
@@ -268,17 +295,16 @@ impl BuddyAllocator {
 
     /// Installs a freshly created block into the pool.
     ///
-    /// The memory budget was already reserved by
-    /// [`BuddyAllocator::try_reserve_block`] before the block was created; the
+    /// The memory budget was reserved before the block was created. The
     /// caller is expected to allocate its own buffer and then call
     /// [`BuddyAllocator::serve_waiters`] under the same lock acquisition.
     pub(super) fn install_block(&mut self, block: AliasableBox<BuddyBlock>) {
         let block_ptr = NonNull::new(std::ptr::from_ref::<BuddyBlock>(&block).cast_mut()).unwrap();
 
-        // Add root node to level 3 free list.
+        let root = block.root_level();
         unsafe {
-            let node = BuddyBlock::allocator_state(block_ptr).get_free_node_mut(3, 0);
-            self.push_free(3, node);
+            let node = BuddyBlock::allocator_state(block_ptr).get_free_node_mut(root, 0);
+            self.push_free(root, node);
         }
 
         self.blocks.push(block);
@@ -442,7 +468,7 @@ impl BuddyAllocator {
     ///
     /// This is the demand-driven counterpart of lazy merging in [`Self::try_merge`]:
     /// it is invoked when an allocation cannot be satisfied from the free
-    /// lists, before growing the pool with a new 64 MiB block.
+    /// lists, before growing the pool with a new block.
     ///
     /// Complexity is O(number of merges actually performed) — independent of
     /// the number of blocks — since complete quads are tracked incrementally

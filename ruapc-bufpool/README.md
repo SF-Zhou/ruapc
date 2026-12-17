@@ -5,7 +5,8 @@ device registration. Part of [RuaPC](../README.md), usable without RDMA.
 
 ## Allocation
 
-The pool grows in registered 64 MiB blocks. Requests are rounded up to these classes:
+The ordinary pool grows in 64 MiB blocks. [Managed pools](#managed-pools-on-linux)
+can use smaller blocks. Both round requests up to these classes.
 
 | Layer | Buffer capacities |
 | --- | --- |
@@ -29,8 +30,8 @@ smallest-request-first.
 
 Buffers initially have `len() == capacity()`. Use `set_len` to select the logical
 data length; `extend_from_slice` appends at that length. Dropping a buffer returns
-its allocation to the pool. Reused bytes retain their contents. The process
-global allocator zero-initializes new backing blocks, with 2 MiB alignment on
+its allocation to the pool. Reused bytes retain their contents. The default
+pool uses the process global allocator to zero-initialize new blocks, with 2 MiB alignment on
 64-bit targets and 4 KiB otherwise.
 
 ## Usage
@@ -65,6 +66,102 @@ Partial failure drops completed registrations and restores the growth budget.
 Registrations are destroyed before backing memory, and the pool retains its
 registrars until all blocks have been released.
 
+## Managed pools on Linux
+
+`BufferPool::managed(stream, max_memory)` suballocates shared blocks with the
+same local buddy allocator, slab classes and caches. Each client has one
+dedicated blocking Unix stream to an `ArenaServer` for growth and staging
+retirement. Run `ArenaServer::serve` on a separate blocking thread. The optional
+`ArenaBudget` caps aggregate registered data across clients in addition to
+each client's own limit.
+
+`BufferPool::managed_with_staging(stream, max_memory, staging_memory)`
+returns an application pool and a staging pool for serialized requests and replies.
+The two pools maintain independent allocation limits, roots, queues and
+caches. They share a lock for growth exchanges and one arena table on
+the server. Run `ArenaServer::serve_with_staging` with a dedicated shared
+`ArenaBudget` for staging. A refused staging growth request suppresses
+further requests of that size or larger for 50 ms on budget exhaustion.
+Smaller growth, local reuse and application allocations remain available.
+
+Growth starts at 4 MiB. Once the pool has 16 MiB of backing, the preferred
+growth size is 16 MiB. At 64 MiB it becomes 64 MiB. A larger request raises
+the minimum immediately. Either budget can reduce the chosen size to the
+largest fitting buddy root of 1, 4, 16 or 64 MiB. Each new root is charged
+once at its actual size, independent of the number of devices. Growth is
+serialized per client and rechecks local availability before registering
+another block. For speculative allocations, `try_allocate_managed_spare`
+checks the calling thread's cache and existing slabs or free buddy nodes.
+It never refills a slab or requests a new arena.
+
+While installed, roots cannot merge with each other. Leave space for the
+largest contiguous buffer needed later. For example, a 64 MiB budget with
+one 4 MiB root cannot fit a later 64 MiB request, even if all buffers have
+been returned. Both allocation APIs report an error if no root can ever
+satisfy the request within the budget.
+
+`BufferPool::release_idle_staging` is a blocking operation on the staging
+pool only. It drains the registered thread caches and empty slabs. With
+growth serialized, the pool can detach its whole allocator only when all
+bytes are on public buddy free lists and no waiter or reservation remains.
+This excludes live buffers and slab or handoff tokens in transit. A racing
+allocation either keeps its block or misses and waits for the exchange.
+
+The server checks the byte count and exclusive ownership of all staging
+arenas under the table write lock. Exporting a staging key through
+`ArenaServer::regions` disables retirement for that session because raw
+exports have no claim to track. The server drops the registrations and
+returns their budget before confirming success. An explicit refusal
+reinstalls the original allocator. An ambiguous reply discards it and
+closes the growth stream for both pools. Existing application mappings
+remain valid. A later successful allocation uses fresh arena identities.
+
+For each data block the server creates a size-sealed memfd, maps it,
+registers the data in device order and passes the descriptor via
+`SCM_RIGHTS`. The client maps the same file and seals it against future
+writable mappings (Linux 5.1 or newer). The two virtual addresses may
+differ. Client `Buffer::managed_region` values contain an arena identity,
+offset and logical length. Only the server translates them into addresses
+and keys. Both peers must be trusted and keep the control sockets private.
+The mappings remain writable on both sides.
+
+The grant area at the end of each file is outside the data budget and all
+registrations. It uses 2 KiB per MiB of data, one atomic record per possible
+16 KiB allocation start. `WriteGrant::new` moves an entire client vector
+out of circulation and publishes its membership and generation. The
+manager's `ArenaServer::claim` checks the exact ordered vector. Claiming
+and sealing race on one atomic word in the first member's record. While
+claimed, each manager-side buffer holds the vector's mappings and registrations.
+Keep the buffer until all operations using its key have settled. Copying a
+key or `RemoteBufferInfo` does not extend the claim.
+Dropping the last such buffer releases the claim, allowing a later claim
+until sealing. `WriteGrant::try_recover` seals and returns the original
+vector once no claim remains. On cancellation, retain the grant and retry
+recovery. Dropping it while a claim remains leaks the allocations to
+prevent premature reuse. See [safety boundaries](../docs/safe-boundaries.md)
+for DMA completion and read-source validation.
+
+### IPC rings
+
+`managed::ring::offer_lanes(socket, lanes)` and `accept_lanes(socket)`
+establish 1 to 16 bidirectional lanes in one blocking Unix socket handshake.
+All lanes share one size-sealed memfd, separate from the registered pools.
+The client derives the lane count from the exact file length and seals the
+file against future writable mappings. `offer` and `accept` support one lane.
+
+Each lane uses two byte rings and 512 bytes of cursor storage. To size one
+ring, round the lane count down to a power of two and divide 1 MiB by that
+number. For example, 12 lanes use 128 KiB per ring. The sealed file stays below 4 MiB
+at every supported count. Only touched pages consume memory. A local writer
+sends to the peer reader at the same index. Each ring tracks its own ordering,
+free space and wakeups. Keep related frames on the same lane when their order
+matters.
+
+`Writer::batch()` acquires a snapshot of available space. Append complete
+frames with `try_write` or stream a known FIFO prefix with `write`.
+`publish` makes the staged bytes visible in one cursor update and returns
+the reader wakeup flag. Dropping a batch before publishing discards it.
+
 ## Implementation
 
 | Module | Responsibility |
@@ -72,6 +169,7 @@ registrars until all blocks have been released.
 | [`pool.rs`](src/pool.rs), [`pool/builder.rs`](src/pool/builder.rs) | Public API, allocation transitions and configuration |
 | [`pool/allocator.rs`](src/pool/allocator.rs), [`waiters.rs`](src/pool/allocator/waiters.rs) | Budget, merging, direct handoff and starvation reservations |
 | [`registration.rs`](src/registration.rs) | Audited memory registrar and owned registration handles |
+| [`managed.rs`](src/managed.rs), [`ipc.rs`](src/managed/ipc.rs), [`grant.rs`](src/managed/grant.rs), [`ring.rs`](src/managed/ring.rs) | Linux shared blocks, descriptor exchange, destination ownership and shared byte rings |
 | [`completion.rs`](src/completion.rs) | Safe runtime-independent single-value notification shared with RDMA |
 | [`pool/small.rs`](src/pool/small.rs), [`slab.rs`](src/slab.rs), [`thread_cache.rs`](src/thread_cache.rs) | Slab classes, chunk ownership, thread caches and reclamation |
 | [`buddy.rs`](src/buddy.rs), [`aligned.rs`](src/aligned.rs) | Backing regions, allocation metadata and owned memory |
