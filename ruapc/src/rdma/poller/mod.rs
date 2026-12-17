@@ -236,11 +236,12 @@ impl DevicePoller {
     ///
     /// Must be called from within a tokio runtime: the thread captures the
     /// current runtime handle to spawn request handlers.
-    pub fn start(
+    fn start(
         ctx: &Arc<ruapc_rdma::Context>,
         device_name: &str,
         config: PollerConfig,
         dispatcher: Dispatcher,
+        #[cfg(target_os = "linux")] locality: Option<crate::rdma::numa::Locality>,
     ) -> Result<Self> {
         let comp_channel = CompChannel::create(ctx)
             .map_err(|e| Error::new(ErrorKind::RdmaSendFailed, e.to_string()))?;
@@ -295,6 +296,10 @@ impl DevicePoller {
             std::thread::Builder::new()
                 .name(format!("ruapc-rdma-poll-{device_name}"))
                 .spawn(move || {
+                    #[cfg(target_os = "linux")]
+                    if let Some(locality) = locality {
+                        locality.apply(1);
+                    }
                     let _rt = handle.enter();
                     PollLoop {
                         cq,
@@ -853,6 +858,8 @@ mod tests {
                 config.dispatch_workers,
                 Duration::from_micros(config.dispatch_spin_us),
             ),
+            #[cfg(target_os = "linux")]
+            None,
         )
         .expect("CQ creation must succeed with a clamped length");
         let max_cqe = device.context().query_device().unwrap().max_cqe;
@@ -892,6 +899,8 @@ mod tests {
                     &format!("admission-test-{index}"),
                     config,
                     dispatcher.clone(),
+                    #[cfg(target_os = "linux")]
+                    None,
                 )
                 .unwrap(),
             ));

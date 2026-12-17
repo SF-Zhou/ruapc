@@ -187,7 +187,7 @@ impl State {
     }
 
     /// Snapshot of every live RDMA connection with its path (local NIC,
-    /// remote NIC) and the per-device connection counts.
+    /// remote NIC), per-device connection counts and READ admission budgets.
     ///
     /// # Errors
     ///
@@ -221,11 +221,7 @@ fn rdma_device_allowed(
             || (path.allow_down_ports
                 && port.port_attr.state == ruapc_rdma::ibv_port_state::IBV_PORT_DOWN)
     });
-    has_allowed_port
-        && (!prefer_rxe || info.name.starts_with("rxe"))
-        && (path.device_filter.is_empty()
-            || path.device_filter.iter().any(|item| item == &info.name))
-        && !path.device_exclude.iter().any(|item| item == &info.name)
+    has_allowed_port && path.allows_device_name(&info.name, prefer_rxe)
 }
 
 impl std::fmt::Debug for State {

@@ -377,16 +377,7 @@ impl RdmaSocketPool {
         let send_window = (config.recv_queue_len / 2).max(1);
         let (tx, rx) = tokio::sync::mpsc::channel::<Buffer>(PENDING_SEND_CAPACITY);
         let read_timeout = self.config.remote_memory.read_timeout();
-        let read_permits = self
-            .read_permits
-            .get(device_index)
-            .cloned()
-            .unwrap_or_else(|| {
-                Arc::new(tokio::sync::Semaphore::new(
-                    self.config.remote_memory.max_inflight_read_wrs as usize,
-                ))
-            });
-        let bandwidth_limiter = self
+        let (read_permits, bandwidth_limiter) = self
             .devices
             .get(device_index)
             .ok_or_else(|| {
@@ -395,7 +386,7 @@ impl RdmaSocketPool {
                     format!("invalid local RDMA device index {device_index}"),
                 )
             })?
-            .bandwidth_limiter(path.local.port_num)?;
+            .admission(path.local.port_num)?;
         let (failure, failed) = tokio::sync::oneshot::channel();
         let socket = RdmaSocket::new(
             queue_pair,

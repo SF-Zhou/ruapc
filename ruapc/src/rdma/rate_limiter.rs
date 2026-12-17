@@ -9,6 +9,9 @@ use std::{
 use crate::{Error, ErrorKind, Result};
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
+// Link speed is reported in bits/s, so a byte rate can never reach this
+// sentinel. Zero means the operator explicitly disabled shaping.
+const RATE_UNAVAILABLE: u64 = u64::MAX;
 
 /// Tokio timers round sleeps up to whole milliseconds, so a shorter wait
 /// cannot be expressed: with a zero burst, two overlapping transfers would
@@ -29,7 +32,7 @@ pub(crate) struct GcraRateLimiter {
 pub(crate) struct RdmaBandwidthLimiter {
     device: String,
     port_num: u8,
-    bytes_per_sec: u64,
+    bytes_per_sec: AtomicU64,
     burst: Duration,
     max_wait: Duration,
     send: GcraRateLimiter,
@@ -150,12 +153,12 @@ impl GcraRateLimiter {
         max_wait_nanos: u64,
         now: u64,
     ) -> Option<u64> {
-        let cost = cost_nanos(bytes, rate);
+        let cost = cost_nanos(bytes, rate)?;
         let burst = burst_nanos.max(cost);
 
         loop {
             let tat = self.tat_nanos.load(Ordering::Relaxed);
-            let new_tat = tat.max(now).saturating_add(cost);
+            let new_tat = tat.max(now).checked_add(cost)?;
             if new_tat > now.saturating_add(burst).saturating_add(max_wait_nanos) {
                 return None;
             }
@@ -182,12 +185,23 @@ impl RdmaBandwidthLimiter {
         Self {
             device,
             port_num,
-            bytes_per_sec,
+            bytes_per_sec: AtomicU64::new(bytes_per_sec),
             burst: burst.max(MIN_BURST),
             max_wait,
             send: GcraRateLimiter::default(),
             recv: GcraRateLimiter::default(),
         }
+    }
+
+    /// Keep outstanding reservations intact across link speed changes.
+    pub(super) fn update_rate(&self, rate: Option<u64>) {
+        self.bytes_per_sec
+            .store(rate.unwrap_or(RATE_UNAVAILABLE), Ordering::Release);
+    }
+
+    pub(super) fn rate(&self) -> Option<u64> {
+        let rate = self.bytes_per_sec.load(Ordering::Acquire);
+        (rate != RATE_UNAVAILABLE).then_some(rate)
     }
 
     /// Approximate outstanding port reservations in microseconds of link
@@ -263,8 +277,19 @@ impl RdmaBandwidthLimiter {
         let wait_limit = request_remaining
             .map(|remaining| remaining.min(self.max_wait))
             .unwrap_or(self.max_wait);
-        let Some(wait) = limiter.reserve_within(bytes, self.bytes_per_sec, self.burst, wait_limit)
-        else {
+        if bytes == 0 {
+            return Ok(Duration::ZERO);
+        }
+        let Some(rate) = self.rate() else {
+            return Err(Error::new(
+                ErrorKind::RdmaRateLimited,
+                format!(
+                    "RDMA {direction} bandwidth unavailable on {} port {}",
+                    self.device, self.port_num
+                ),
+            ));
+        };
+        let Some(wait) = limiter.reserve_within(bytes, rate, self.burst, wait_limit) else {
             let deadline_limited =
                 request_remaining.is_some_and(|remaining| remaining <= self.max_wait);
             return Err(Error::new(
@@ -287,9 +312,10 @@ fn duration_nanos(duration: Duration) -> u64 {
     duration.as_nanos().min(u64::MAX as u128) as u64
 }
 
-fn cost_nanos(bytes: u64, rate: u64) -> u64 {
-    ((bytes as u128).saturating_mul(NANOS_PER_SEC as u128) / rate as u128).min(u64::MAX as u128)
-        as u64
+fn cost_nanos(bytes: u64, rate: u64) -> Option<u64> {
+    // Rounding down admits arbitrarily many short READs at modern link rates.
+    let nanos = (u128::from(bytes) * u128::from(NANOS_PER_SEC)).div_ceil(u128::from(rate));
+    u64::try_from(nanos).ok()
 }
 
 #[cfg(test)]
@@ -409,9 +435,37 @@ mod tests {
     }
 
     #[test]
-    fn cost_calculation_saturates() {
-        assert_eq!(cost_nanos(1_000, 1_000), NANOS_PER_SEC);
-        assert_eq!(cost_nanos(u64::MAX, 1), u64::MAX);
+    fn bandwidth_cost_never_rounds_down_or_overflows() {
+        let rate = 23_750_000_000;
+        assert_eq!(cost_nanos(1, rate), Some(1));
+        assert_eq!(cost_nanos(23, rate), Some(1));
+        assert_eq!(cost_nanos(24, rate), Some(2));
+        let limiter = GcraRateLimiter::default();
+        assert_eq!(limiter.reserve_within_at(u64::MAX, 1, 0, 0, 0), None);
+        assert_eq!(limiter.reserve_within_at(1, 1, 0, 0, u64::MAX), None);
+        assert_eq!(limiter.tat_nanos.load(Ordering::Relaxed), 0);
+        let burst = duration_nanos(MIN_BURST);
+        assert_eq!(
+            limiter.reserve_within_at(23_750_000, rate, burst, 0, 0),
+            Some(0)
+        );
+        assert_eq!(limiter.reserve_within_at(1, rate, burst, 0, 0), None);
+        assert_eq!(limiter.reserve_within_at(1, rate, burst, 1, 0), Some(1));
+    }
+
+    #[test]
+    fn rate_updates_preserve_reserved_link_time() {
+        let port = RdmaBandwidthLimiter::new("nic".into(), 1, 100, Duration::ZERO, Duration::ZERO);
+        let reserve = || port.reserve_delay(&port.recv, "RECV", 1000, None);
+        assert_eq!(reserve().unwrap(), Duration::ZERO);
+        let tat = port.recv.tat_nanos.load(Ordering::Relaxed);
+        for rate in [None, Some(50), Some(200)] {
+            port.update_rate(rate);
+            assert_eq!(reserve().unwrap_err().kind, ErrorKind::RdmaRateLimited);
+            assert_eq!(port.recv.tat_nanos.load(Ordering::Relaxed), tat);
+        }
+        port.reserve_delay(&port.send, "SEND", 1000, None).unwrap();
+        assert!(port.send.tat_nanos.load(Ordering::Relaxed) >= 5 * NANOS_PER_SEC);
     }
 
     #[test]
