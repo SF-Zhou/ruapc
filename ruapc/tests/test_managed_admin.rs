@@ -25,11 +25,11 @@ impl Download for Service {
     }
 }
 
-async fn inspect(path: &Path, view: &str) -> Value {
+async fn run_cli(path: &Path, args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_ruapcctl"))
         .arg("--sock")
         .arg(path)
-        .args([view, "--json"])
+        .args(args)
         .output()
         .await
         .unwrap();
@@ -38,7 +38,11 @@ async fn inspect(path: &Path, view: &str) -> Value {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&output.stdout).unwrap()
+    String::from_utf8(output.stdout).unwrap()
+}
+
+async fn inspect(path: &Path, view: &str) -> Value {
+    serde_json::from_str(&run_cli(path, &[view, "--json"]).await).unwrap()
 }
 
 #[tokio::test]
@@ -97,6 +101,8 @@ async fn operator_sees_live_clients_physical_reads_and_disconnects() {
             .as_bool()
             .unwrap()
     );
+    let paths = run_cli(&admin, &["connections"]).await;
+    assert!(paths.lines().nth(1).unwrap().starts_with("S1\t"));
     assert_eq!(inspect(&admin, "devices").await[0]["read_wr_limit"], 32);
     assert_eq!(inspect(&admin, "health").await["responsive"], true);
     #[cfg(feature = "metrics")]
@@ -154,16 +160,6 @@ async fn scheduling_accounts_follow_processes_across_states_and_exit() {
     let daemon = Daemon::with_admin(env!("CARGO_BIN_EXE_ruapcd"), &config()).await;
     let admin = daemon.sock.with_file_name("admin.sock");
     let _local = Context::create(&daemon.client_config()).unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "scheduling_accounts_follow_processes_across_states_and_exit",
-        ])
-        .env(SOCKET, &daemon.sock)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let child_pid = child.id().unwrap();
     let wait_for = async |count| {
         timeout(Duration::from_secs(10), async {
             loop {
@@ -177,6 +173,18 @@ async fn scheduling_accounts_follow_processes_across_states_and_exit() {
         .await
         .unwrap()
     };
+    // Establish the parent as the first group in the ID-ordered table.
+    wait_for(1).await;
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "scheduling_accounts_follow_processes_across_states_and_exit",
+        ])
+        .env(SOCKET, &daemon.sock)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let child_pid = child.id().unwrap();
     let rows = wait_for(3).await;
     let clients = rows.as_array().unwrap();
     let parent = clients
@@ -187,6 +195,13 @@ async fn scheduling_accounts_follow_processes_across_states_and_exit() {
     assert_eq!(children.len(), 2);
     assert_eq!(children[0]["account"], children[1]["account"]);
     assert_ne!(children[0]["account"], parent["account"]);
+    let table = run_cli(&admin, &["clients"]).await;
+    let labels: Vec<_> = table
+        .lines()
+        .skip(1)
+        .map(|row| row.split('\t').nth(1).unwrap())
+        .collect();
+    assert_eq!(labels, ["A1", "A2", "A2"]);
     child.kill().await.unwrap();
     let survivors = wait_for(1).await;
     assert_eq!(survivors[0]["id"], parent["id"]);
@@ -372,14 +387,7 @@ async fn disabled_watchdog_is_visible_and_does_not_block_queries() {
     let report = inspect(&admin, "health").await;
     assert_eq!(report["watchdog_ms"], 0);
     assert!(report["last_worker_probe_age_ms"].is_null());
-    let sampled = Command::new(env!("CARGO_BIN_EXE_ruapcctl"))
-        .arg("--sock")
-        .arg(&admin)
-        .args(["stats", "--sample-ms", "10"])
-        .output()
-        .await
-        .unwrap();
-    assert!(sampled.status.success());
-    assert!(String::from_utf8_lossy(&sampled.stdout).contains("clients=1"));
+    let sampled = run_cli(&admin, &["stats", "--sample-ms", "10"]).await;
+    assert!(sampled.contains("clients=1"));
     drop(ctx);
 }

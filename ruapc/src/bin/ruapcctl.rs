@@ -14,7 +14,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::{io, path::PathBuf, time::Duration};
+    use std::{collections::HashMap, io, path::PathBuf, time::Duration};
 
     use clap::{Parser, ValueEnum};
     use ruapc::managed::admin::{MAX_REPORT, Snapshot};
@@ -41,7 +41,7 @@ mod linux {
         sock: PathBuf,
         #[arg(value_enum, default_value_t = Command::Stats)]
         command: Command,
-        /// Print JSON. The stats view returns the complete single snapshot.
+        /// Print JSON with daemon-local IDs. The stats view returns the complete snapshot.
         #[arg(long)]
         json: bool,
         /// Sample twice to display rates in the text stats, clients and devices views.
@@ -145,6 +145,16 @@ mod linux {
         previous: Option<&'a Snapshot>,
     }
 
+    // Text tables only need to show which rows belong together. Give each
+    // group a label in first-seen order, scoped to this table.
+    fn group_numbers() -> impl FnMut(u64) -> usize {
+        let mut groups = HashMap::new();
+        move |key| {
+            let next = groups.len() + 1;
+            *groups.entry(key).or_insert(next)
+        }
+    }
+
     impl Report<'_> {
         fn rate(&self, before: Option<u64>, after: Option<u64>, scale: f64) -> String {
             let delta = before.zip(after).and_then(|(a, b)| b.checked_sub(a));
@@ -203,6 +213,7 @@ mod linux {
         }
 
         fn clients(&self) {
+            let mut account = group_numbers();
             println!(
                 "ID\tACCOUNT\tPID\tSLOTS\tAPP_BYTES\tSTAGING_BYTES\tRX_BYTES\tADMITTED\tADMITTED/s\tREJECTED"
             );
@@ -212,9 +223,9 @@ mod linux {
                     s.clients[index].admitted
                 });
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\tA{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     c.id,
-                    c.account,
+                    account(c.account),
                     show(c.pid),
                     c.slots,
                     c.application_bytes,
@@ -228,11 +239,12 @@ mod linux {
         }
 
         fn connections(view: &Snapshot) {
+            let mut session = group_numbers();
             println!("SESSION\tQPN\tLOCAL\tREMOTE\tPHASE\tHEALTHY\tSUSPECT\tPEER");
             for p in &view.rdma.paths {
                 println!(
-                    "{}\t{}\t{}/{}\t{}/{}\t{:?}\t{}\t{}\t{}",
-                    p.session_id,
+                    "S{}\t{}\t{}/{}\t{}/{}\t{:?}\t{}\t{}\t{}",
+                    session(p.session_id),
                     p.qp_num,
                     p.path.local.device,
                     p.path.local.port_num,
