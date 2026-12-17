@@ -11,7 +11,7 @@ use std::{
 
 use super::{AllocationStep, BufferPool, BufferPoolBuilder, Handoffs, invalid_size_error};
 use crate::{
-    Buffer,
+    AlignedMemory, Buffer,
     buddy::{BuddyBlock, LEVEL_SIZES, SIZE_4MIB, SIZE_16MIB, SIZE_64MIB, size_to_level},
     managed::Growth,
     slab::size_to_class,
@@ -209,6 +209,60 @@ impl BufferPool {
             Some(class) => self.install_backing_and_take(class, buffer),
             None => buffer,
         }
+    }
+
+    // The RX allocator is private to a single daemon-side rx::Pool. It has
+    // no waiters, thread caches or ordinary 64 MiB growth. A warm miss can
+    // still refill a slab from an installed buddy leaf.
+    pub(crate) fn rx_available(self: &Arc<Self>, size: usize) -> Option<Buffer> {
+        let class = size_to_class(size);
+        if let Some(class) = class
+            && let Some(buffer) = self.try_take_chunk(class)
+        {
+            return Some(buffer);
+        }
+        let level = size_to_level(size)?;
+        let buffer = self
+            .inner
+            .lock()
+            .unwrap()
+            .try_allocate_available(level, self)?;
+        Some(self.finish_managed(class, buffer))
+    }
+
+    /// The caller serializes RX growth against retirement. Install the new
+    /// root and allocate from it under one lock, after registration.
+    pub(crate) fn grow_rx(
+        self: &Arc<Self>,
+        size: usize,
+        create: impl FnOnce(&[usize]) -> Result<AlignedMemory>,
+    ) -> Result<Buffer> {
+        let level = size_to_level(size).ok_or_else(|| invalid_size_error(size))?;
+        let max = growth_level(level, self.allocated_memory(), self.max_memory)
+            .ok_or_else(|| Error::from(ErrorKind::OutOfMemory))?;
+        let memory = Arc::new(create(&LEVEL_SIZES[level..=max])?);
+        let mut registrations = Vec::with_capacity(self.registrars.len());
+        for registrar in &self.registrars {
+            registrations.push(registrar.register(&memory)?);
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.allocated_memory += memory.size();
+        inner.install_block(BuddyBlock::new(memory, registrations));
+        let buffer = inner
+            .try_allocate_available(level, self)
+            .expect("new RX root");
+        drop(inner);
+        Ok(self.finish_managed(size_to_class(size), buffer))
+    }
+
+    pub(crate) fn retire_rx(self: &Arc<Self>) -> bool {
+        self.reclaim_cached_capacity();
+        let Some(retired) = self.inner.lock().unwrap().take_idle_staging() else {
+            return false;
+        };
+        drop(retired);
+        self.inner.lock().unwrap().allocated_memory = 0;
+        true
     }
 }
 

@@ -31,6 +31,8 @@ use crate::{BufferPool, MemoryRegistrar, RemoteBufferInfo, buddy::BuddyBlock};
 mod ipc;
 #[doc(hidden)]
 pub mod ring;
+#[doc(hidden)]
+pub mod rx;
 pub(crate) use ipc::{Growth, Mapping};
 pub use ipc::{recv_stream, send_stream};
 
