@@ -43,8 +43,9 @@ mod payload;
 pub use payload::deserialize_payload;
 
 mod encode;
-pub use encode::SendMsg;
+pub use encode::{EncodePayload, EncodedPayload, SendMsg};
 
 pub mod frame;
+pub mod ipc;
 
 pub(crate) use ruapc_bufpool::Buffer;

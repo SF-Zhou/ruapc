@@ -165,6 +165,7 @@ impl HttpService {
             .waiter
             .alloc(Duration::from_millis(u64::from(timeout_ms)));
         let meta = MsgMeta {
+            parent_msgid: None,
             method,
             flags: MsgFlags::IsReq,
             msgid,

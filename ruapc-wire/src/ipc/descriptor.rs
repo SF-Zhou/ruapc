@@ -1,0 +1,539 @@
+//! The high bit of the first byte is unused by the bounded MessagePack
+//! envelope length. Set it for fixed operations on the same ordered stream.
+//! All integers are big endian. The common 16 bytes are opcode, options,
+//! template (u16), inline payload length (u32) and local request ID (u64).
+
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use ruapc_bufpool::managed::Region;
+use serde::de::DeserializeOwned;
+
+use super::{PREFIX, check, complete, decode, take_payload};
+use crate::{CodecErrorKind, CodecResult, MsgFlags};
+
+const SUBMIT: u8 = 0x80;
+const REPLY: u8 = 0x81;
+const SHARED_REPLY: u8 = 0x82;
+const CANCEL: u8 = 0x83;
+
+const PROBE: u8 = 0x84;
+const CONFIRM: u8 = 0x85;
+const CLOSE_READ: u8 = 0x86;
+const MEMORY: u8 = 4;
+const DEADLINE: u8 = 1;
+const SHARED: u8 = 2;
+const RX_REPLY: u8 = 0x87;
+const REGION_BYTES: usize = 32;
+
+/// Stack space for common submissions including one memory region.
+pub const INLINE_DESCRIPTOR: usize = 32 + 2 * REGION_BYTES;
+
+/// Maximum number of regions in each space of a memory submission.
+pub const IPC_REGIONS: usize = 64;
+
+/// The charge can differ from the total length for partial reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Memory {
+    pub read: Vec<Region>,
+    pub write: Vec<Region>,
+    pub charge: u64,
+}
+
+fn extension(read: usize, write: usize) -> CodecResult<usize> {
+    if read > IPC_REGIONS || write > IPC_REGIONS {
+        return Err(CodecErrorKind::InvalidFrame.into());
+    }
+    Ok(16 + (read + write) * REGION_BYTES)
+}
+
+/// The per-call part of both template and fully described calls. All
+/// timestamps refer to the same monotonic clock on the local host.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Submission {
+    pub id: u64,
+    pub connect_by: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_deadline: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<Region>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Box<Memory>>,
+}
+
+/// Per-call data on a manager ring. Descriptor fields never contain virtual
+/// addresses or NIC keys. The runtime validates templates and grant ownership.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Descriptor {
+    /// Invoke an installed template.
+    Submit { template: u16, request: Submission },
+    /// The response body follows the descriptor.
+    Reply { id: u64, flags: MsgFlags },
+    /// The response is in the caller's grant. No inline bytes follow.
+    SharedReply {
+        id: u64,
+        flags: MsgFlags,
+        grant: u64,
+        len: u32,
+    },
+    /// A daemon-owned RX allocation. The generation can be consumed once.
+    RxReply {
+        id: u64,
+        flags: MsgFlags,
+        generation: u64,
+        offset: u32,
+        len: u32,
+    },
+    /// Revoke a pending call.
+    Cancel { id: u64 },
+    /// Check liveness through the original borrowing future.
+    Probe { id: u64, token: u64, by: u64 },
+    /// Reply to one validation probe.
+    Confirm { token: u64, ok: bool },
+    /// Request teardown of a stalled READ.
+    CloseRead { id: u64 },
+}
+
+fn put_region(dst: &mut &mut [u8], region: Region) {
+    dst.put_u64(region.arena);
+    dst.put_u64(region.offset);
+    dst.put_u64(region.len);
+    dst.put_u64(region.grant);
+}
+
+fn get_region(src: &mut &[u8]) -> Region {
+    Region {
+        arena: src.get_u64(),
+        offset: src.get_u64(),
+        len: src.get_u64(),
+        grant: src.get_u64(),
+    }
+}
+
+impl Descriptor {
+    /// Number of bytes required for this header, excluding inline payload.
+    pub fn header_len(&self) -> CodecResult<usize> {
+        Ok(match self {
+            Self::Submit {
+                request: Submission { shared, memory, .. },
+                ..
+            } => {
+                let fixed = 32 + usize::from(shared.is_some()) * REGION_BYTES;
+                match memory {
+                    None => fixed,
+                    Some(m) => fixed + extension(m.read.len(), m.write.len())?,
+                }
+            }
+            Self::SharedReply { .. } | Self::RxReply { .. } | Self::Probe { .. } => 32,
+            _ => 16,
+        })
+    }
+
+    /// Writes only the header into caller-owned scratch storage. The caller
+    /// publishes it followed by exactly `payload` inline bytes.
+    #[inline]
+    pub fn encode<'a>(&self, payload: usize, scratch: &'a mut [u8]) -> CodecResult<&'a [u8]> {
+        let head = self.header_len()?;
+        check(head - PREFIX, payload)?;
+        let scratch = scratch
+            .get_mut(..head)
+            .ok_or(CodecErrorKind::InvalidArgument)?;
+        let mut dst = &mut scratch[PREFIX..];
+        let (op, options, template) = match *self {
+            Self::Submit {
+                template,
+                request:
+                    Submission {
+                        id,
+                        connect_by,
+                        parent_deadline: deadline,
+                        shared,
+                        ref memory,
+                    },
+            } => {
+                dst.put_u64(id);
+                dst.put_u64(connect_by);
+                dst.put_u64(deadline.unwrap_or_default());
+                let mut options = if deadline.is_some() { DEADLINE } else { 0 };
+                if let Some(m) = memory {
+                    options |= MEMORY;
+                    dst.put_u32(m.read.len() as u32);
+                    dst.put_u32(m.write.len() as u32);
+                    dst.put_u64(m.charge);
+                }
+                if let Some(region) = shared {
+                    options |= SHARED;
+                    put_region(&mut dst, region);
+                }
+                if let Some(m) = memory {
+                    for &region in m.read.iter().chain(&m.write) {
+                        put_region(&mut dst, region);
+                    }
+                }
+                (SUBMIT, options, template)
+            }
+            Self::Reply { id, flags } => {
+                dst.put_u64(id);
+                (REPLY, flags.bits(), 0)
+            }
+            Self::SharedReply {
+                id,
+                flags,
+                grant,
+                len,
+            } => {
+                dst.put_u64(id);
+                dst.put_u64(grant);
+                dst.put_u32(len);
+                dst.put_u32(0);
+                (SHARED_REPLY, flags.bits(), 0)
+            }
+            Self::RxReply {
+                id,
+                flags,
+                generation,
+                offset,
+                len,
+            } => {
+                dst.put_u64(id);
+                dst.put_u64(generation);
+                dst.put_u32(offset);
+                dst.put_u32(len);
+                (RX_REPLY, flags.bits(), 0)
+            }
+            Self::Probe { id, token, by } => {
+                dst.put_u64(id);
+                dst.put_u64(token);
+                dst.put_u64(by);
+                (PROBE, 0, 0)
+            }
+            Self::Confirm { token, ok } => {
+                dst.put_u64(token);
+                (CONFIRM, u8::from(ok), 0)
+            }
+            Self::CloseRead { id } => {
+                dst.put_u64(id);
+                (CLOSE_READ, 0, 0)
+            }
+            Self::Cancel { id } => {
+                dst.put_u64(id);
+                (CANCEL, 0, 0)
+            }
+        };
+        debug_assert!(dst.is_empty());
+        if payload != 0 && !matches!(op, SUBMIT | REPLY) {
+            return Err(CodecErrorKind::InvalidArgument.into());
+        }
+        let mut prefix = &mut scratch[..PREFIX];
+        prefix.put_u8(op);
+        prefix.put_u8(options);
+        prefix.put_u16(template);
+        prefix.put_u32(payload as u32);
+        Ok(&scratch[..head])
+    }
+}
+
+/// Decode one operation in FIFO order, accepting ordinary named controls and
+/// fixed descriptors. A partial frame consumes no bytes.
+#[inline]
+pub fn decode_frame<T>(input: &mut BytesMut) -> CodecResult<Option<(T, Bytes)>>
+where
+    T: DeserializeOwned + From<Descriptor>,
+{
+    if input.len() < PREFIX {
+        return Ok(None);
+    }
+    if input[0] < SUBMIT {
+        return decode(input);
+    }
+
+    let mut prefix = &input[..PREFIX];
+    let op = prefix.get_u8();
+    let options = prefix.get_u8();
+    let template = prefix.get_u16();
+    let payload = prefix.get_u32() as usize;
+    let mut counts = None;
+    let head = match op {
+        SUBMIT if options & !(DEADLINE | SHARED | MEMORY) == 0 => {
+            let regions = usize::from(options & SHARED != 0);
+            let mut size = 32 + regions * REGION_BYTES;
+            if options & MEMORY != 0 {
+                check(size - PREFIX, payload)?;
+                if input.len() < 40 {
+                    return Ok(None);
+                }
+                let mut src = &input[32..40];
+                let read = src.get_u32() as usize;
+                let write = src.get_u32() as usize;
+                size += extension(read, write)?;
+                counts = Some((read, write));
+            }
+            size
+        }
+        REPLY if template == 0 => 16,
+        SHARED_REPLY | RX_REPLY if template == 0 && payload == 0 => 32,
+        PROBE if template == 0 && options == 0 && payload == 0 => 32,
+        CONFIRM if template == 0 && options <= 1 && payload == 0 => 16,
+        CANCEL | CLOSE_READ if template == 0 && options == 0 && payload == 0 => 16,
+        _ => return Err(CodecErrorKind::InvalidFrame.into()),
+    };
+    check(head - PREFIX, payload)?;
+    if !complete(input, head + payload) {
+        return Ok(None);
+    }
+
+    let mut src = &input[PREFIX..head];
+    let id = src.get_u64();
+    let item = match op {
+        SUBMIT => {
+            let connect_by = src.get_u64();
+            let deadline = src.get_u64();
+            if options & DEADLINE == 0 && deadline != 0 {
+                return Err(CodecErrorKind::InvalidFrame.into());
+            }
+            let spaces = counts.map(|(r, w)| {
+                src.advance(8);
+                (r, w, src.get_u64())
+            });
+            Descriptor::Submit {
+                template,
+                request: Submission {
+                    id,
+                    connect_by,
+                    parent_deadline: (options & DEADLINE != 0).then_some(deadline),
+                    shared: (options & SHARED != 0).then(|| get_region(&mut src)),
+                    memory: spaces.map(|(r, w, charge)| {
+                        Box::new(Memory {
+                            read: (0..r).map(|_| get_region(&mut src)).collect(),
+                            write: (0..w).map(|_| get_region(&mut src)).collect(),
+                            charge,
+                        })
+                    }),
+                },
+            }
+        }
+        RX_REPLY => Descriptor::RxReply {
+            id,
+            flags: MsgFlags::from_bits_retain(options),
+            generation: src.get_u64(),
+            offset: src.get_u32(),
+            len: src.get_u32(),
+        },
+        REPLY => Descriptor::Reply {
+            id,
+            flags: MsgFlags::from_bits_retain(options),
+        },
+        SHARED_REPLY => {
+            let grant = src.get_u64();
+            let len = src.get_u32();
+            if src.get_u32() != 0 {
+                return Err(CodecErrorKind::InvalidFrame.into());
+            }
+            Descriptor::SharedReply {
+                id,
+                flags: MsgFlags::from_bits_retain(options),
+                grant,
+                len,
+            }
+        }
+        CANCEL => Descriptor::Cancel { id },
+        PROBE => Descriptor::Probe {
+            id,
+            token: src.get_u64(),
+            by: src.get_u64(),
+        },
+        CONFIRM => Descriptor::Confirm {
+            token: id,
+            ok: options == 1,
+        },
+        CLOSE_READ => Descriptor::CloseRead { id },
+        _ => unreachable!("validated descriptor opcode"),
+    };
+    debug_assert!(src.is_empty());
+    Ok(Some((item.into(), take_payload(input, head, payload))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::MAX_MSG_SIZE;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    enum Control {
+        Named {
+            id: u64,
+        },
+        #[serde(skip)]
+        Fixed(Descriptor),
+    }
+
+    impl From<Descriptor> for Control {
+        fn from(value: Descriptor) -> Self {
+            Self::Fixed(value)
+        }
+    }
+
+    fn submit(shared: Option<Region>) -> Descriptor {
+        Descriptor::Submit {
+            template: u16::MAX,
+            request: Submission {
+                id: u64::MAX,
+                connect_by: 0x1020_3040,
+                parent_deadline: Some(0),
+                shared,
+                memory: None,
+            },
+        }
+    }
+
+    fn roundtrip(item: Descriptor, head_len: usize, data: &[u8]) {
+        let mut scratch = vec![0xff; head_len];
+        let header = item.encode(data.len(), &mut scratch).unwrap();
+        assert_eq!(header.len(), head_len);
+        let frame = [header, data].concat();
+        let named = Control::Named { id: 3 };
+        let next = crate::ipc::header(&named, 0).unwrap();
+        for split in 0..frame.len() {
+            let mut buf = BytesMut::from(&frame[..split]);
+            assert!(decode_frame::<Control>(&mut buf).unwrap().is_none());
+            assert_eq!(buf, frame[..split]);
+            buf.extend_from_slice(&frame[split..]);
+            buf.extend_from_slice(&next);
+            let (decoded, body) = decode_frame::<Control>(&mut buf).unwrap().unwrap();
+            assert_eq!(decoded, Control::Fixed(item.clone()));
+            assert_eq!(body, data);
+            let (decoded, body) = decode_frame::<Control>(&mut buf).unwrap().unwrap();
+            assert_eq!(decoded, named);
+            assert!(body.is_empty() && buf.is_empty());
+        }
+    }
+
+    #[test]
+    fn fixed_and_named_frames_share_boundaries_at_every_fragment() {
+        let source = Region {
+            arena: 1,
+            offset: 2,
+            len: 3,
+            grant: 4,
+        };
+        let target = Region {
+            arena: 9,
+            offset: 10,
+            len: 11,
+            grant: 12,
+        };
+        roundtrip(
+            Descriptor::Probe {
+                id: 0,
+                token: 1,
+                by: u64::MAX,
+            },
+            32,
+            b"",
+        );
+        roundtrip(
+            Descriptor::Confirm {
+                token: 3,
+                ok: false,
+            },
+            16,
+            b"",
+        );
+        roundtrip(Descriptor::Confirm { token: 4, ok: true }, 16, b"");
+        roundtrip(Descriptor::CloseRead { id: 0 }, 16, b"");
+        let mut request = submit(Some(source));
+        let Descriptor::Submit {
+            request: Submission { memory, .. },
+            ..
+        } = &mut request
+        else {
+            unreachable!()
+        };
+        *memory = Some(Box::new(Memory {
+            read: vec![source, target],
+            write: vec![target],
+            charge: 7,
+        }));
+        roundtrip(request, 176, b"suffix");
+        roundtrip(submit(None), 32, b"tiny");
+        roundtrip(submit(Some(source)), 64, b"tail");
+
+        let flags = MsgFlags::IsRsp | MsgFlags::UseMessagePack;
+        roundtrip(Descriptor::Reply { id: 0, flags }, 16, b"reply");
+        roundtrip(
+            Descriptor::RxReply {
+                id: 8,
+                flags,
+                generation: 9,
+                offset: 4096,
+                len: 15,
+            },
+            32,
+            b"",
+        );
+        roundtrip(Descriptor::Cancel { id: 12 }, 16, b"");
+        roundtrip(
+            Descriptor::SharedReply {
+                id: 3,
+                flags,
+                grant: u64::MAX,
+                len: 17,
+            },
+            32,
+            b"",
+        );
+    }
+
+    #[test]
+    fn region_counts_are_checked_before_allocation_or_consumption() {
+        let mut request = submit(None);
+        let Descriptor::Submit {
+            request: Submission { memory, .. },
+            ..
+        } = &mut request
+        else {
+            unreachable!()
+        };
+        *memory = Some(Box::default());
+        let mut scratch = [0; INLINE_DESCRIPTOR];
+        assert!(request.encode(0, &mut scratch[..47]).is_err());
+        let head = request.encode(0, &mut scratch).unwrap();
+        for index in [32, 36] {
+            let mut input = BytesMut::from(head);
+            input[index..index + 4].copy_from_slice(&(IPC_REGIONS as u32 + 1).to_be_bytes());
+            let before = input.clone();
+            assert!(decode_frame::<Control>(&mut input).is_err());
+            assert_eq!(before, input);
+        }
+    }
+
+    #[test]
+    fn malformed_descriptors_do_not_consume_or_overread_the_stream() {
+        let mut scratch = [0; INLINE_DESCRIPTOR];
+        let cancel = Descriptor::Cancel { id: 7 };
+        let reply = Descriptor::SharedReply {
+            id: 1,
+            flags: MsgFlags::IsRsp,
+            grant: 8,
+            len: 20,
+        };
+        assert!(cancel.encode(1, &mut scratch).is_err());
+        assert!(reply.encode(1, &mut scratch).is_err());
+        assert!(submit(None).encode(MAX_MSG_SIZE + 1, &mut scratch).is_err());
+        for (desc, index, byte) in [
+            (cancel.clone(), 0, 0xff),
+            (cancel.clone(), 1, 1),
+            (cancel.clone(), 2, 1),
+            (cancel.clone(), 7, 1),
+            (reply.clone(), 7, 1),
+            (reply.clone(), 31, 1),
+            (submit(None), 1, 0x80),
+            (submit(None), 4, 0xff),
+        ] {
+            let mut bytes = BytesMut::from(desc.encode(0, &mut scratch).unwrap());
+            bytes[index] = byte;
+            let before = bytes.clone();
+            assert!(decode_frame::<Control>(&mut bytes).is_err());
+            assert_eq!(bytes, before);
+        }
+    }
+}

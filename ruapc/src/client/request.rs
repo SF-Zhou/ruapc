@@ -141,7 +141,7 @@ impl Client {
         );
         let endpoint = match &ctx.endpoint {
             #[cfg(feature = "rdma")]
-            ContextEndpoint::RdmaSession(ingress) => {
+            ContextEndpoint::RdmaSession(ingress, _) => {
                 AttemptEndpoint::Session(ingress.session.clone())
             }
             #[cfg(feature = "rdma")]
@@ -294,6 +294,11 @@ impl Client {
             method: method_name.into(),
             flags,
             msgid,
+            parent_msgid: match &ctx.endpoint {
+                #[cfg(feature = "rdma")]
+                ContextEndpoint::RdmaSession(_, id) => Some(*id),
+                _ => None,
+            },
             read_regions,
             write_regions,
             // Ship the *effective* budget so the whole downstream call

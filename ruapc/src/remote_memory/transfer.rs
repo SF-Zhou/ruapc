@@ -40,7 +40,7 @@ impl<'a> ReadRoute<'a> {
     pub(crate) fn from_context(ctx: &'a Context) -> Option<Self> {
         match &ctx.endpoint {
             ContextEndpoint::RdmaControl(path) => Some(Self::Control(path)),
-            ContextEndpoint::RdmaSession(ingress) => Some(Self::Session {
+            ContextEndpoint::RdmaSession(ingress, _) => Some(Self::Session {
                 session: &ingress.session,
                 ingress,
             }),

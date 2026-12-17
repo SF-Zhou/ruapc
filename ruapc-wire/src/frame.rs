@@ -45,6 +45,72 @@ pub fn encode<P: Serialize>(meta: &MsgMeta, payload: &P) -> CodecResult<Bytes> {
     Ok(frame.0.freeze())
 }
 
+/// Appends a complete message to a bounded aggregate. The prefix before
+/// this frame stays intact on failure, including when capacity runs out.
+pub fn append_message(
+    storage: &mut crate::Buffer,
+    meta: &MsgMeta,
+    payload: impl crate::EncodePayload,
+) -> CodecResult<()> {
+    let start = storage.len();
+    let append = || -> CodecResult<()> {
+        const PREFIX: usize = HEADER_LEN + 4;
+        storage
+            .extend_from_slice(&[0; PREFIX])
+            .map_err(|e| CodecError::new(CodecErrorKind::SerializeFailed, e.to_string()))?;
+        meta.encode_to(storage.writer())?;
+        let payload_offset = storage.len();
+        payload.encode_payload(meta.flags, storage.writer())?;
+        storage.finish(start + HEADER_LEN, payload_offset)?;
+        let header = encode_header(storage.len() - start - HEADER_LEN)?;
+        storage[start..start + HEADER_LEN].copy_from_slice(&header);
+        Ok(())
+    };
+    let result = append();
+    if result.is_err() {
+        storage.set_len(start);
+    }
+    result
+}
+
+/// Frames the already encoded payload in `storage[payload_offset..]`.
+/// On success, send `storage[start..]` using the returned start offset.
+/// Returns `Ok(None)` if the reserved space cannot hold the header and metadata.
+///
+/// The reserved space is scratch, even on failure. The payload never moves
+/// or changes, so another attempt can replace the metadata at the same
+/// payload offset even when the encoded request ID or deadline changes size.
+pub fn prepend_message(
+    meta: &MsgMeta,
+    storage: &mut [u8],
+    payload_offset: usize,
+) -> CodecResult<Option<usize>> {
+    const PREFIX: usize = HEADER_LEN + size_of::<u32>();
+    let len = storage.len();
+    let head = storage
+        .get_mut(..payload_offset)
+        .ok_or(CodecErrorKind::InvalidArgument)?;
+    let Some(mut remaining) = head.get_mut(PREFIX..) else {
+        return Ok(None);
+    };
+    // Writes to a slice advance it, leaving exactly the unused headroom.
+    if let Err(error) = meta.encode_to(&mut remaining) {
+        return if remaining.is_empty() {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    let start = remaining.len();
+    let meta_len = head.len() - PREFIX - start;
+    let header = encode_header(len - start - HEADER_LEN)?;
+    head.copy_within(PREFIX..PREFIX + meta_len, start + PREFIX);
+    head[start..start + HEADER_LEN].copy_from_slice(&header);
+    head[start + HEADER_LEN..start + PREFIX]
+        .copy_from_slice(&u32::try_from(meta_len)?.to_be_bytes());
+    Ok(Some(start))
+}
+
 struct StreamFrame(BytesMut);
 
 impl SendMsg for StreamFrame {
@@ -414,6 +480,91 @@ impl FrameDecoder {
 mod tests {
     use super::*;
     use crate::{MsgFlags, deserialize_payload, parse_body};
+
+    #[test]
+    fn append_keeps_ready_frames_when_the_next_payload_will_not_fit() {
+        let pool = ruapc_bufpool::BufferPoolBuilder::new(vec![]).build();
+        let mut buffer = pool.allocate(4096).unwrap();
+        buffer.set_len(0);
+        let mut expected = Vec::new();
+        for id in [1, u64::MAX, 3] {
+            let meta = MsgMeta {
+                msgid: id,
+                flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
+                method: "Test/call".into(),
+                ..Default::default()
+            };
+            append_message(&mut buffer, &meta, &"text").unwrap();
+            expected.extend_from_slice(&encode(&meta, &"text").unwrap());
+            assert_eq!(buffer.as_slice(), expected);
+            let oversized = vec![0; buffer.capacity()];
+            assert!(append_message(&mut buffer, &meta, crate::EncodedPayload(&oversized)).is_err());
+            assert_eq!(buffer.as_slice(), expected);
+        }
+    }
+
+    #[test]
+    fn prepend_matches_encode_across_retries_without_moving_payload() {
+        for flags in [MsgFlags::IsReq, MsgFlags::IsReq | MsgFlags::UseMessagePack] {
+            let mut meta = MsgMeta {
+                flags,
+                method: "Echo/echo".into(),
+                msgid: u64::MAX,
+                timeout_ms: u32::MAX,
+                ..Default::default()
+            };
+            let mut storage = encode(&meta, &"hello").unwrap().to_vec();
+            let (_, offset) = parse_body(&storage[HEADER_LEN..]).unwrap();
+            let offset = HEADER_LEN + offset;
+            storage[..offset].fill(0xff);
+            for (id, timeout) in [(u64::MAX, u32::MAX), (1, 0), (256, 128)] {
+                meta.msgid = id;
+                meta.timeout_ms = timeout;
+                let start = prepend_message(&meta, &mut storage, offset)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&storage[start..], encode(&meta, &"hello").unwrap().as_ref());
+            }
+        }
+    }
+
+    #[test]
+    fn prepend_rejects_short_headroom_and_invalid_offsets() {
+        let meta = MsgMeta::default();
+        let frame = encode(&meta, &"hello").unwrap();
+        let (_, offset) = parse_body(&frame[HEADER_LEN..]).unwrap();
+        let offset = HEADER_LEN + offset;
+        let payload = &frame[offset..];
+        for room in 0..offset {
+            let mut storage = vec![0; room];
+            storage.extend_from_slice(payload);
+            assert_eq!(prepend_message(&meta, &mut storage, room).unwrap(), None);
+            assert_eq!(&storage[room..], payload);
+        }
+        assert_eq!(
+            prepend_message(&meta, &mut [], usize::MAX)
+                .unwrap_err()
+                .kind,
+            CodecErrorKind::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn prepend_checks_the_frame_limit_excluding_unused_headroom() {
+        let meta = MsgMeta::default();
+        let mut storage = vec![0; MAX_MSG_SIZE];
+        let head_len = HEADER_LEN + 4 + rmp_serde::to_vec_named(&meta).unwrap().len();
+        assert_eq!(
+            prepend_message(&meta, &mut storage, head_len)
+                .unwrap_err()
+                .kind,
+            CodecErrorKind::InvalidFrame
+        );
+        assert_eq!(
+            prepend_message(&meta, &mut storage, head_len + 1).unwrap(),
+            Some(1)
+        );
+    }
 
     #[test]
     fn reused_stream_frame_replaces_header_body_and_old_tail() {

@@ -60,6 +60,7 @@ mod tests {
             flags |= MsgFlags::UseMessagePack;
         }
         MsgMeta {
+            parent_msgid: None,
             method: method.to_string(),
             flags,
             msgid: 42,
@@ -102,6 +103,7 @@ mod tests {
             len: 1 << 40,
         };
         let meta = MsgMeta {
+            parent_msgid: None,
             method: "MemoryService/read_into_target".into(),
             flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
             msgid: u64::MAX - 1,
@@ -146,6 +148,7 @@ mod tests {
     fn test_minimal_response_meta_roundtrip() {
         // Response metas use zero, so timeout_ms is omitted on the wire.
         let meta = MsgMeta {
+            parent_msgid: None,
             method: String::new(),
             flags: MsgFlags::IsRsp,
             msgid: 42,

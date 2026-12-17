@@ -50,6 +50,45 @@ pub trait SendMsg {
     fn writer(&mut self) -> impl std::io::Write;
 }
 
+/// A typed value or the encoded bytes of a value relayed by a transport.
+pub trait EncodePayload {
+    /// Writes just the payload, without metadata or lengths.
+    fn encode_payload(self, flags: MsgFlags, writer: impl Write) -> CodecResult<()>;
+}
+
+impl<P: Serialize> EncodePayload for &P {
+    fn encode_payload(self, flags: MsgFlags, mut writer: impl Write) -> CodecResult<()> {
+        if flags.contains(MsgFlags::UseMessagePack) {
+            rmp_serde::encode::write_named(&mut writer, self)?;
+        } else {
+            serde_json::to_writer(writer, self)?;
+        }
+        Ok(())
+    }
+}
+
+/// An RPC payload already serialized with the codec selected by its metadata.
+#[derive(Clone, Copy)]
+pub struct EncodedPayload<'a>(pub &'a [u8]);
+
+impl EncodePayload for EncodedPayload<'_> {
+    fn encode_payload(self, _: MsgFlags, mut writer: impl Write) -> CodecResult<()> {
+        writer
+            .write_all(self.0)
+            .map_err(|e| CodecError::new(CodecErrorKind::SerializeFailed, e.to_string()))
+    }
+}
+
+// A relayed payload can span disjoint shared and inline storage.
+impl<const N: usize> EncodePayload for [EncodedPayload<'_>; N] {
+    fn encode_payload(self, flags: MsgFlags, mut writer: impl Write) -> CodecResult<()> {
+        for segment in self {
+            segment.encode_payload(flags, &mut writer)?;
+        }
+        Ok(())
+    }
+}
+
 impl MsgMeta {
     /// Starts a new message with [`SendMsg::prepare`], writes named-field
     /// MessagePack metadata and a flag-selected payload, then backfills lengths.
@@ -59,9 +98,9 @@ impl MsgMeta {
     /// serialization. Failure can leave partially encoded content in `msg`.
     /// Success only completes serialization; it does not send the message or
     /// certify DMA completion.
-    pub fn serialize_to<M: SendMsg, P: Serialize>(
+    pub fn serialize_to<M: SendMsg>(
         &self,
-        payload: &P,
+        payload: impl EncodePayload,
         msg: &mut M,
     ) -> Result<(), M::Error> {
         msg.prepare()?;
@@ -74,11 +113,7 @@ impl MsgMeta {
         self.encode_to(msg.writer())?;
 
         let payload_offset = msg.size();
-        if self.flags.contains(MsgFlags::UseMessagePack) {
-            rmp_serde::encode::write_named(&mut msg.writer(), payload).map_err(CodecError::from)?;
-        } else {
-            serde_json::to_writer(msg.writer(), payload).map_err(CodecError::from)?;
-        }
+        payload.encode_payload(self.flags, msg.writer())?;
 
         msg.finish(meta_offset, payload_offset)?;
 
