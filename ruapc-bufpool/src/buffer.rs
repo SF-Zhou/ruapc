@@ -11,9 +11,10 @@ use crate::{BufferPool, MemoryKey, RemoteBufferInfo};
 
 /// A buffer allocated from the pool.
 ///
-/// When dropped, the buffer is automatically returned to the pool for reuse.
-/// The buffer holds an `Arc<BufferPool>` reference to ensure the pool remains
-/// valid for the lifetime of the buffer.
+/// Locally allocated buffers retain their pool and return to it on drop.
+/// Imported buffers, including serialized requests and write destinations,
+/// retain a shared claim on the client's entire vector. The last imported
+/// buffer to drop releases that claim.
 ///
 /// The buffer supports a logical length that can be less than or equal to its
 /// capacity. Use `set_len` and `extend_from_slice` to manage the logical length.
@@ -21,14 +22,14 @@ pub struct Buffer {
     /// Pointer to the allocated memory.
     ptr: NonNull<u8>,
 
-    /// Reference to the pool for returning the buffer.
-    pool: Arc<BufferPool>,
+    /// Holds the backing and its registrations alive.
+    owner: Owner,
 
     /// Pointer to the buddy block this buffer belongs to.
     block: NonNull<BuddyBlock>,
 
     /// Logical length of data in the buffer (may be less than capacity).
-    len: usize,
+    len: u32, // Allocations are bounded by 64 MiB.
 
     /// The allocation kind: buddy level (0-3) for buddy buffers, or
     /// `NUM_LEVELS + class` for slab chunks (16 KiB / 64 KiB / 256 KiB).
@@ -39,8 +40,28 @@ pub struct Buffer {
     index: u8,
 }
 
+// Keep one owning reference per buffer. The two ownership paths are exclusive.
+enum Owner {
+    Pool(Arc<BufferPool>),
+    #[cfg(target_os = "linux")]
+    Imported {
+        claim: Arc<crate::managed::Claim>,
+        capacity: u32,
+    },
+}
+
+impl Owner {
+    fn pool(&self) -> &Arc<BufferPool> {
+        match self {
+            Self::Pool(pool) => pool,
+            #[cfg(target_os = "linux")]
+            Self::Imported { claim, .. } => claim.empty_pool(),
+        }
+    }
+}
+
 // SAFETY: each buffer exclusively owns a disjoint region. Moving
-// the buffer transfers that ownership; its Arc keeps the backing pool alive.
+// the buffer transfers that ownership. Its pool or claim retains the backing.
 unsafe impl Send for Buffer {}
 
 // SAFETY: shared references expose immutable slices; mutable slices require
@@ -54,7 +75,8 @@ impl Buffer {
     ///
     /// The caller must ensure:
     /// - `ptr` exclusively owns the initialized region for `level`
-    /// - `block` belongs to `pool` and remains installed for the pool's lifetime
+    /// - `block` belongs to `pool` and remains installed until this allocation
+    ///   and all internal slab or handoff tokens derived from it are returned
     /// - `level` is in range 0-3
     /// - `index` is valid for the given level
     pub(crate) unsafe fn new(
@@ -73,9 +95,9 @@ impl Buffer {
         let capacity = LEVEL_SIZES[level];
         Self {
             ptr,
-            pool,
+            owner: Owner::Pool(pool),
             block,
-            len: capacity,
+            len: capacity as u32,
             #[allow(clippy::cast_possible_truncation)]
             level: level as u8,
             #[allow(clippy::cast_possible_truncation)]
@@ -104,9 +126,9 @@ impl Buffer {
         debug_assert!(index < SLAB_BACKING_SIZE / capacity);
         Self {
             ptr,
-            pool,
+            owner: Owner::Pool(pool),
             block,
-            len: capacity,
+            len: capacity as u32,
             #[allow(clippy::cast_possible_truncation)]
             level: (NUM_LEVELS + class) as u8,
             #[allow(clippy::cast_possible_truncation)]
@@ -129,7 +151,7 @@ impl Buffer {
     pub fn empty(pool: &Arc<BufferPool>) -> Self {
         Self {
             ptr: NonNull::dangling(),
-            pool: Arc::clone(pool),
+            owner: Owner::Pool(Arc::clone(pool)),
             block: NonNull::dangling(),
             len: 0,
             level: Self::EMPTY_LEVEL,
@@ -141,7 +163,7 @@ impl Buffer {
     /// same pool in its place.
     #[must_use]
     pub fn take(&mut self) -> Self {
-        let empty = Self::empty(&self.pool);
+        let empty = Self::empty(self.owner.pool());
         std::mem::replace(self, empty)
     }
 
@@ -151,15 +173,20 @@ impl Buffer {
     #[must_use]
     #[inline]
     pub const fn len(&self) -> usize {
-        self.len
+        self.len as usize
     }
 
     /// Returns the capacity of the buffer in bytes (determined by the
     /// allocation size class): 16 KiB, 64 KiB, 256 KiB, 1 MiB, 4 MiB, 16 MiB or
     /// 64 MiB. Returns 0 for empty buffers created by [`empty`](Self::empty).
+    /// An imported buffer is limited to its granted length minus any trimmed prefix.
     #[must_use]
     #[inline]
     pub const fn capacity(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        if let Owner::Imported { capacity, .. } = &self.owner {
+            return *capacity as usize;
+        }
         if self.level == Self::EMPTY_LEVEL {
             return 0;
         }
@@ -177,6 +204,17 @@ impl Buffer {
         self.len == 0
     }
 
+    /// Whether this buffer holds a manager's claim on a client allocation.
+    /// This is always false outside Linux.
+    #[must_use]
+    pub const fn is_imported(&self) -> bool {
+        match self.owner {
+            Owner::Pool(_) => false,
+            #[cfg(target_os = "linux")]
+            Owner::Imported { .. } => true,
+        }
+    }
+
     /// Sets the logical length of the buffer.
     /// Extending the length exposes the bytes already stored in that range.
     ///
@@ -192,7 +230,7 @@ impl Buffer {
             "len {len} > capacity {}",
             self.capacity()
         );
-        self.len = len;
+        self.len = len as u32;
     }
 
     /// Appends data to the buffer at the current logical length.
@@ -202,18 +240,18 @@ impl Buffer {
     /// Returns an error if the new length would exceed the capacity.
     #[inline]
     pub fn extend_from_slice(&mut self, data: &[u8]) -> Result<()> {
-        let new_len = self.len + data.len();
+        let new_len = self.len() + data.len();
         if new_len > self.capacity() {
             return Err(self.overflow_error(data.len()));
         }
         unsafe {
             std::ptr::copy_nonoverlapping(
                 data.as_ptr(),
-                self.ptr.as_ptr().add(self.len),
+                self.ptr.as_ptr().add(self.len()),
                 data.len(),
             );
         }
-        self.len = new_len;
+        self.len = new_len as u32;
         Ok(())
     }
 
@@ -248,13 +286,13 @@ impl Buffer {
     #[must_use]
     #[inline]
     pub const fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len()) }
     }
 
     /// Returns the buffer as a mutable byte slice (up to the logical length).
     #[must_use]
     pub const fn as_mut_slice(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len()) }
     }
 
     /// Returns the memory key for this buffer's underlying block.
@@ -304,8 +342,8 @@ impl Buffer {
         let this = std::mem::ManuallyDrop::new(self);
         // SAFETY: `this` is never accessed as a whole again; we move the Arc
         // out to release the pool reference without running Buffer::drop.
-        let pool = unsafe { std::ptr::read(&this.pool) };
-        drop(pool);
+        let owner = unsafe { std::ptr::read(&this.owner) };
+        drop(owner);
         (this.level as usize, this.index as usize, this.block)
     }
 
@@ -329,17 +367,114 @@ impl Buffer {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl Buffer {
+    /// Removes a prefix from an imported buffer's view without moving bytes.
+    /// Both length and capacity shrink by `prefix`. The registration and
+    /// the claim on the original [grant](crate::managed::WriteGrant) remain
+    /// live even if the resulting view is empty.
+    ///
+    /// # Errors
+    ///
+    /// Leaves the buffer unchanged if it belongs to a pool or if `prefix`
+    /// exceeds its current logical length.
+    pub fn trim_imported_prefix(&mut self, prefix: usize) -> Result<()> {
+        let Owner::Imported { capacity, .. } = &mut self.owner else {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "expected an imported buffer",
+            ));
+        };
+        if prefix > self.len as usize {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "prefix exceeds buffer length",
+            ));
+        }
+        // SAFETY: prefix <= len <= capacity within the claimed allocation.
+        // A one-past pointer is possible only for a zero-capacity view.
+        self.ptr = unsafe { self.ptr.add(prefix) };
+        self.len -= prefix as u32;
+        *capacity -= prefix as u32;
+        Ok(())
+    }
+
+    /// Whether this allocation belongs to this exact pool.
+    #[must_use]
+    pub fn belongs_to(&self, pool: &Arc<BufferPool>) -> bool {
+        Arc::ptr_eq(self.owner.pool(), pool)
+    }
+
+    pub(crate) fn same_pool(&self, other: &Self) -> bool {
+        self.belongs_to(other.owner.pool())
+    }
+
+    /// Describes a client allocation without exporting a pointer or key.
+    /// A descriptor alone does not authorize writing the allocation.
+    pub fn managed_region(&self) -> Result<crate::managed::Region> {
+        if self.level != Self::EMPTY_LEVEL && matches!(self.owner, Owner::Pool(_)) {
+            let memory = self.managed_memory();
+            if let Some(mapping) = &memory.mapping {
+                return Ok(crate::managed::Region {
+                    arena: mapping.id,
+                    offset: (self.ptr.as_ptr().addr() - memory.as_ptr().addr()) as u64,
+                    len: self.len as u64,
+                    grant: 0,
+                });
+            }
+        }
+        Err(Error::new(
+            ErrorKind::InvalidInput,
+            "expected a managed client allocation",
+        ))
+    }
+
+    /// Client backing of a previously checked grant member.
+    pub(crate) fn managed_memory(&self) -> &crate::AlignedMemory {
+        assert!(self.level != Self::EMPTY_LEVEL && matches!(self.owner, Owner::Pool(_)));
+        // SAFETY: a nonempty client allocation retains its block via the pool.
+        unsafe { &(*self.block.as_ptr()).memory }
+    }
+
+    /// # Safety
+    ///
+    /// The claim must retain the block and own this exact, initialized
+    /// region exclusively until the last imported buffer has dropped.
+    pub(crate) unsafe fn imported(
+        block: &BuddyBlock,
+        offset: usize,
+        len: usize,
+        claim: Arc<crate::managed::Claim>,
+    ) -> Self {
+        Self {
+            ptr: NonNull::new(block.memory.as_mut_ptr().wrapping_add(offset)).unwrap(),
+            block: NonNull::from(block),
+            len: len as u32,
+            level: Self::EMPTY_LEVEL - 1,
+            index: 0,
+            owner: Owner::Imported {
+                claim,
+                capacity: len as u32,
+            },
+        }
+    }
+}
+
 impl Drop for Buffer {
     fn drop(&mut self) {
+        let pool = match &self.owner {
+            Owner::Pool(pool) => pool,
+            #[cfg(target_os = "linux")]
+            Owner::Imported { .. } => return, // The last claim releases the entire vector.
+        };
         if self.level == Self::EMPTY_LEVEL {
             return;
         }
         let level = self.level as usize;
         if level < NUM_LEVELS {
-            self.pool
-                .return_buffer(level, self.index as usize, self.block);
+            pool.return_buffer(level, self.index as usize, self.block);
         } else {
-            self.pool.return_chunk(
+            pool.return_chunk(
                 level - NUM_LEVELS,
                 self.ptr,
                 self.index as usize,

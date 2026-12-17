@@ -21,6 +21,8 @@ use crate::thread_cache::CacheShard;
 
 mod allocator;
 mod builder;
+#[cfg(target_os = "linux")]
+mod managed;
 mod small;
 
 use allocator::{BuddyAllocator, Handoffs};
@@ -34,7 +36,7 @@ enum AllocationStep {
 
 /// Registered memory pool with slab and buddy size classes.
 ///
-/// Manages registered 64 MiB blocks. Small allocations use 16 KiB, 64 KiB,
+/// Manages registered blocks up to 64 MiB. Small allocations use 16 KiB, 64 KiB,
 /// and 256 KiB slabs; larger allocations use 1 MiB, 4 MiB, 16 MiB, and 64 MiB
 /// buddy nodes. Freed buffers are reused without clearing their contents.
 pub struct BufferPool {
@@ -65,6 +67,8 @@ pub struct BufferPool {
     inner: Mutex<BuddyAllocator>,
     /// Immutable registration order; dropped after all registered blocks.
     registrars: Vec<Arc<dyn MemoryRegistrar>>,
+    #[cfg(target_os = "linux")]
+    manager: Option<managed::Source>,
 }
 
 impl BufferPool {
@@ -138,7 +142,7 @@ impl BufferPool {
     /// before exposing a partially filled buffer; reused bytes are not cleared.
     /// [`Self::allocation_capacity`] reports that capacity before allocation.
     ///
-    /// If the pool needs to grow, the 64 MiB block creation and device
+    /// If the pool needs to grow, block creation and device
     /// registration run on the calling thread, outside the pool mutex.
     ///
     /// # Errors
@@ -148,6 +152,13 @@ impl BufferPool {
     /// - Memory limit has been reached
     /// - Backing allocation or device registration fails
     pub fn allocate(self: &Arc<Self>, size: usize) -> Result<Buffer> {
+        #[cfg(target_os = "linux")]
+        if let Some(manager) = &self.manager {
+            return match self.managed_allocation(manager, size, false)? {
+                AllocationStep::Ready(buffer) => Ok(buffer),
+                _ => unreachable!("synchronous managed allocations never queue"),
+            };
+        }
         if let Some(class) = size_to_class(size) {
             if let Some(buffer) = self.try_take_chunk_fast(class) {
                 return Ok(buffer);
@@ -193,7 +204,22 @@ impl BufferPool {
     /// Returns an error if:
     /// - `size` is 0 or exceeds 64 MiB
     /// - Backing allocation or device registration fails
+    /// - Managed arenas cannot fit a contiguous buffer of the requested size
     pub async fn async_allocate(self: &Arc<Self>, size: usize) -> Result<Buffer> {
+        #[cfg(target_os = "linux")]
+        if let Some(manager) = &self.manager {
+            loop {
+                match self.managed_allocation(manager, size, true)? {
+                    AllocationStep::Ready(buffer) => return Ok(buffer),
+                    AllocationStep::Wait(receiver) => {
+                        if let Ok(buffer) = receiver.await {
+                            return Ok(self.finish_managed(size_to_class(size), buffer));
+                        }
+                    }
+                    AllocationStep::Grow => unreachable!("managed growth is serialized"),
+                }
+            }
+        }
         if let Some(class) = size_to_class(size) {
             if let Some(buffer) = self.try_take_chunk_fast(class) {
                 return Ok(buffer);
@@ -306,8 +332,8 @@ impl BufferPool {
 
     /// Returns the current amount of budgeted memory in bytes.
     ///
-    /// This includes installed 64 MiB blocks plus any reservations for
-    /// blocks that are currently being created and registered.
+    /// This includes installed blocks, pending growth reservations and
+    /// staging blocks awaiting a retirement acknowledgement.
     pub fn allocated_memory(&self) -> usize {
         self.inner
             .lock()

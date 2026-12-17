@@ -55,6 +55,7 @@ ruapc-memory = { version = "=0.2.0-alpha.9", path = "ruapc-memory" }
 ruapc-rdma = { version = "=0.2.0-alpha.9", path = "ruapc-rdma" }
 ruapc-schema = { version = "=0.2.0-alpha.9", path = "ruapc-schema" }
 ruapc-wire = { version = "=0.2.0-alpha.9", path = "ruapc-wire" }
+rustix = "1.1"
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde-inline-default = "1.0"

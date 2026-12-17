@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use crate::BufferPool;
-use crate::buddy::{BuddyBlock, LEVEL_SIZES, NODES_PER_LEVEL, NUM_LEVELS, NodeState};
+use crate::buddy::{BuddyBlock, LEVEL_SIZES, NUM_LEVELS, NodeState};
 use crate::buffer::Buffer;
 use crate::completion as oneshot;
 
@@ -148,7 +148,7 @@ pub(super) struct ReservedSubtree {
 }
 
 // SAFETY: the NonNull<BuddyBlock> is only dereferenced while holding the
-// pool mutex, and the block is owned by (and outlives) the pool.
+// pool mutex, and the pool keeps every block while reserved.
 unsafe impl Send for ReservedSubtree {}
 
 impl BuddyAllocator {
@@ -340,7 +340,10 @@ impl BuddyAllocator {
                 NonNull::new(std::ptr::from_ref::<BuddyBlock>(block).cast_mut()).unwrap();
             let state = unsafe { BuddyBlock::allocator_state(block_ptr) };
 
-            for root_index in 0..NODES_PER_LEVEL[level] {
+            // Managed blocks can be smaller than the requested level.
+            // Only consider complete subtrees inside the actual mapping.
+            let roots = block.memory.size() / LEVEL_SIZES[level];
+            for root_index in 0..roots {
                 if state.get_state(level, root_index) != NodeState::Split {
                     continue;
                 }

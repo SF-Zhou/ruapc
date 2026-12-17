@@ -6,24 +6,28 @@ use std::ptr::NonNull;
 
 /// Alignment size: 2 MiB for huge page compatibility on 64-bit platforms.
 #[cfg(target_pointer_width = "64")]
-const ALIGN: usize = 2 * 1024 * 1024;
+pub(crate) const ALIGN: usize = 2 * 1024 * 1024;
 
 #[cfg(not(target_pointer_width = "64"))]
-const ALIGN: usize = 4096;
+pub(crate) const ALIGN: usize = 4096;
 
 /// An owned, zero-initialized, aligned memory block.
 ///
-/// Backing memory is allocated through the stable [`Allocator`] API with the
+/// [`Self::new`] allocates through the stable [`Allocator`] API with the
 /// platform alignment (2 MiB on 64-bit targets, 4 KiB otherwise), so allocation
 /// needs no raw allocator call. The process global allocator supplies the
 /// backing memory, so application allocator configuration and accounting apply
-/// to pool growth. Pool reuse preserves previously written bytes.
+/// to ordinary pool growth. Linux managed pools use shared memory with the
+/// same alignment. Pool reuse preserves previously written bytes.
 pub struct AlignedMemory {
     ptr: NonNull<u8>,
     size: usize,
+    #[cfg(target_os = "linux")]
+    pub(crate) mapping: Option<crate::managed::Mapping>,
 }
 
-// SAFETY: The memory is exclusively owned and not aliased.
+// SAFETY: the memory is owned by this block. Managed blocks transfer exclusive
+// access to individual allocations through the shared grant protocol.
 unsafe impl Send for AlignedMemory {}
 // SAFETY: shared access only provides immutable slices/raw pointers; writing
 // through a raw pointer requires the caller to enforce exclusive access.
@@ -53,7 +57,21 @@ impl AlignedMemory {
             .map_err(|_| Error::new(ErrorKind::OutOfMemory, "aligned allocation failed"))?
             .cast();
 
-        Ok(Self { ptr, size })
+        Ok(Self {
+            ptr,
+            size,
+            #[cfg(target_os = "linux")]
+            mapping: None,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn shared(mapping: crate::managed::Mapping) -> Self {
+        Self {
+            ptr: mapping.data(),
+            size: mapping.size,
+            mapping: Some(mapping),
+        }
     }
 
     /// Returns the size of the allocation in bytes.
@@ -92,6 +110,10 @@ impl AlignedMemory {
 
 impl Drop for AlignedMemory {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.mapping.is_some() {
+            return; // Mapping drops after deregistration, using munmap.
+        }
         // SAFETY: `new` rounded `size` to `ALIGN` and validated the layout
         // before allocating the block.
         let layout = unsafe { Layout::from_size_align_unchecked(self.size, ALIGN) };

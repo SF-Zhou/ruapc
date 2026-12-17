@@ -167,6 +167,8 @@ impl BufferPoolBuilder {
             thread_shards: Mutex::new(Vec::new()),
             inner: Mutex::new(inner),
             registrars: self.registrars,
+            #[cfg(target_os = "linux")]
+            manager: None,
         })
     }
 }
