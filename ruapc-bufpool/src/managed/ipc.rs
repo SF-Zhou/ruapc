@@ -78,6 +78,9 @@ pub(super) fn recv_fd(socket: &UnixStream, expected: u8) -> Result<OwnedFd> {
     if msg.flags.contains(ReturnFlags::CTRUNC) {
         return Err(invalid("truncated ancillary data"));
     }
+    if expected == STREAM && tag[0] == LIMIT {
+        return Err(ErrorKind::ResourceBusy.into());
+    }
     if expected == ARENA {
         match tag[0] {
             LIMIT => {
@@ -112,7 +115,13 @@ pub fn send_stream(control: &UnixStream, stream: &UnixStream) -> Result<()> {
     send_fd(control, STREAM, stream)
 }
 
+/// Refuses a growth stream before allocating or transferring any descriptors.
+pub fn refuse_stream(mut control: &UnixStream) -> Result<()> {
+    control.write_all(&[LIMIT])
+}
+
 /// Receives a dedicated growth stream before starting buffered control I/O.
+/// A peer refusing admission returns [`ErrorKind::ResourceBusy`].
 pub fn recv_stream(control: &UnixStream) -> Result<UnixStream> {
     let fd = recv_fd(control, STREAM)?;
     if sockopt::socket_type(&fd)? != SocketType::STREAM

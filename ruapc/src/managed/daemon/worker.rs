@@ -122,6 +122,8 @@ enum Work {
         base: Context,
         stream: Stream,
         start: u64,
+        // A closing State can still own lanes queued behind other work.
+        client: Arc<OwnedSemaphorePermit>,
     },
     Forward {
         call: Pending,
@@ -211,12 +213,14 @@ impl Peer {
         base: Context,
         stream: Stream,
         start: u64,
+        client: Arc<OwnedSemaphorePermit>,
     ) -> Result<()> {
         self.worker.enqueue(Work::Lane {
             peer: self.clone(),
             base,
             stream,
             start,
+            client,
         })
     }
 
@@ -268,6 +272,7 @@ impl Work {
                 base,
                 stream,
                 start,
+                client: _client,
             } => {
                 if let Err(error) = serve_lane(peer, base, stream, start).await {
                     tracing::debug!(%error, "ruapcd lane closed");
@@ -457,7 +462,9 @@ mod tests {
                     base.state.metrics.managed(),
                 );
                 let id = base.state.waiter.reserve_ids().unwrap();
-                peer.register(base.clone(), stream, id).unwrap();
+                let client = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+                peer.register(base.clone(), stream, id, Arc::new(client))
+                    .unwrap();
                 // An unknown transfer must finish with NotConnected. Use it
                 // as a marker behind registration in the worker inbox.
                 transfer(&peer, id);

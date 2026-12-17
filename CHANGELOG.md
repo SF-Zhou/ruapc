@@ -30,6 +30,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Bound managed callbacks by the original request deadline and release
   completion slots when an IPC lane aborts. Protect admission capacity for
   less busy clients and nested work under contention.
+- Limit [SDK connections and handshakes](docs/rdma-manager.md#sdk-connection-limits)
+  on `ruapcd`. Retry temporary socket resource failures without disconnecting
+  established clients.
 - Schedule competing processes with equal weights and charge queued bulk work
   by estimated bytes. Place Linux CQ pollers near their NICs by default
   when the allowed CPU set has room. The standalone manager reserves CPU

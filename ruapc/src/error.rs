@@ -70,8 +70,10 @@ pub enum ErrorKind {
     HttpUpgradeFailed,
     /// The connection was closed while requests were still in flight.
     ConnectionClosed,
-    /// The server rejected the request because its in-flight request cap
-    /// was reached (load shedding). Safe to retry after backoff.
+    /// A capacity limit was reached. A refused SDK connection can be
+    /// retried after backoff. An RPC may already have executed if the
+    /// manager could not enqueue its reply. This error alone does not
+    /// authorize replay.
     Overloaded,
     /// The service handler panicked while processing the request.
     HandlerPanic,

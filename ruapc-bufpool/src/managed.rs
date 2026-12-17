@@ -34,7 +34,7 @@ pub mod ring;
 #[doc(hidden)]
 pub mod rx;
 pub(crate) use ipc::{Growth, Mapping};
-pub use ipc::{recv_stream, send_stream};
+pub use ipc::{recv_stream, refuse_stream, send_stream};
 
 mod grant;
 pub(crate) use grant::Claim;
