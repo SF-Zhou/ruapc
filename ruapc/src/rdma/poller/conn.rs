@@ -402,7 +402,7 @@ impl ConnState {
         }
         // Activation consumes the same bounded ACK capacity as keepalives.
         // Leave the request pending when the limit is full.
-        if self.flow.can_submit_ack()
+        if self.flow.can_submit_ack(0)
             && self.socket.take_activation_request()
             && let Err(err) = self.submit_ack(0)
         {
@@ -455,7 +455,7 @@ impl ConnState {
         // transient allocation error): the peer's send window depends on our
         // ACKs, so skipping them would deadlock both sides.
         if let Some(imm) = ack
-            && self.flow.can_submit_ack()
+            && self.flow.can_submit_ack(imm)
         {
             self.submit_ack(imm)?;
             self.flow.mark_acked(imm, Instant::now());
