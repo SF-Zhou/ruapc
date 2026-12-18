@@ -323,22 +323,25 @@ impl RdmaSession {
 
     /// Only published or activated sockets may initiate traffic.
     pub(crate) fn select(&self) -> Option<Arc<RdmaSocket>> {
+        self.select_where(|_| true)
+    }
+
+    pub(super) fn select_where(
+        &self,
+        allowed: impl Fn(&RdmaSocket) -> bool,
+    ) -> Option<Arc<RdmaSocket>> {
+        let usable = |s: &Arc<RdmaSocket>| s.is_active() && s.state.is_ok() && allowed(s);
         let members = &self.members.load().all;
         let start = match members.len() {
             0 => return None,
-            1 => {
-                return members[0]
-                    .1
-                    .upgrade()
-                    .filter(|s| s.is_active() && s.state.is_ok());
-            }
+            1 => return members[0].1.upgrade().filter(usable),
             n => self.cursor.fetch_add(1, Ordering::Relaxed) % n,
         };
         let paths = members[start..]
             .iter()
             .chain(&members[..start])
             .filter_map(|(_, member)| member.upgrade())
-            .filter(|s| s.is_active() && s.state.is_ok());
+            .filter(usable);
         best_route(paths, |s| s.route_rank())
     }
 

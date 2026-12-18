@@ -347,10 +347,13 @@ write spaces. Each space has at most 64 regions. The decoder checks both
 counts before allocating or consuming a frame.
 Both forms carry the same submission fields. The daemon derives one
 request plan from them, including the logical size, traffic class, parent
-deadline and eligibility for synchronous submission. A full SEND queue
-can move work to a worker while preserving the original permit and running
-response deadline. Only a callback or an inherited deadline qualifies
-as progress for a parent. Network metadata remains named MessagePack.
+deadline and eligibility for synchronous submission. A full SEND queue or
+a [stalled QP](rdma-connection.md#fast-stall-detection) can move an
+unaccepted submission to a worker while preserving the original permit and
+running response deadline. Once the connection budget expires, the worker
+can still reuse an existing connection. Only a callback or an inherited
+deadline qualifies as progress for a parent. Network metadata remains
+named MessagePack.
 
 | Local operation | Header bytes | Contents |
 |---|---:|---|

@@ -494,6 +494,35 @@ mod tests {
         WriteGrant::new(vec![buffer]).unwrap()
     }
 
+    fn rerouted_member(
+        id: u64,
+        endpoint: crate::Endpoint,
+        connect_by: Instant,
+        end: Instant,
+        max_retries: u32,
+    ) -> PendingRequest {
+        let request = Submission {
+            id,
+            connect_by: Deadline::new(connect_by).0,
+            parent_deadline: None,
+            shared: None,
+            memory: None,
+        };
+        PendingRequest {
+            plan: RequestPlan::new(&request, 1, false).unwrap(),
+            call: Call {
+                request,
+                route: Route::Peer(endpoint),
+                method: "Group/check".into(),
+                timeout: Duration::from_secs(30),
+                max_retries,
+                use_msgpack: true,
+            },
+            payload: Bytes::from_static(&[0xc0]),
+            resume: Resume::Rerouted(end),
+        }
+    }
+
     #[tokio::test]
     async fn rerouted_group_member_with_zero_retries_stops_before_reacquisition() {
         // The group rolled back all of its tickets. An exhausted attempt
@@ -502,29 +531,10 @@ mod tests {
         let (tx, _stream, _socket, _reader) = test_sender();
         let peer = peer_with_arenas(tx, ArenaServer::new(vec![], 0));
         let end = Instant::now() + Duration::from_secs(5);
-        let request = Submission {
-            id: connection.context.state.waiter.reserve_ids().unwrap(),
-            connect_by: Deadline::new(end).0,
-            parent_deadline: None,
-            shared: None,
-            memory: None,
-        };
-        let pending = PendingRequest {
-            plan: RequestPlan::new(&request, 0, false).unwrap(),
-            call: Call {
-                request,
-                route: Route::Peer(
-                    crate::Endpoint::rdma(Transport::TCP, ["127.0.0.1:0".parse().unwrap()])
-                        .unwrap(),
-                ),
-                method: "Group/check".into(),
-                timeout: Duration::from_secs(5),
-                max_retries: 0,
-                use_msgpack: true,
-            },
-            payload: Bytes::new(),
-            resume: Resume::Rerouted(end),
-        };
+        let id = connection.context.state.waiter.reserve_ids().unwrap();
+        let endpoint =
+            crate::Endpoint::rdma(Transport::TCP, ["127.0.0.1:0".parse().unwrap()]).unwrap();
+        let pending = rerouted_member(id, endpoint, end, end, 0);
         let mut slot = Some(peer.reserve(1, false).unwrap());
         let Err(error) = peer.request(&connection.context, pending, &mut slot).await else {
             panic!("a rerouted group member consumed its only attempt");
@@ -533,6 +543,68 @@ mod tests {
         assert!(slot.is_some());
         assert_eq!(connection.context.state.waiter.pending_count(), 0);
         connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rerouted_group_member_reuses_a_connection_after_connect_by() {
+        let config = crate::rdma::test_utils::small_rdma_config();
+        let mut router = crate::Router::default();
+        let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
+        router.add_method::<(), ()>(
+            "Group/check",
+            Box::new(move |ctx, _| {
+                tx.send(ctx).unwrap();
+                Ok(())
+            }),
+        );
+        let server = crate::Server::create(router, &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let base = Context::create(&config).unwrap();
+        let endpoint = crate::Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        let Socket::RDMA(path) = base
+            .state
+            .socket_pool
+            .acquire(&endpoint, &base.state)
+            .await
+            .unwrap()
+        else {
+            panic!("expected RDMA");
+        };
+        let (tx, _stream, _socket, _reader) = test_sender();
+        let peer = peer_with_arenas(tx, ArenaServer::new(vec![], 0));
+        let waiter = &base.state.waiter;
+        let id = waiter.reserve_ids().unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let pending = rerouted_member(
+            id,
+            endpoint,
+            Instant::now() - Duration::from_millis(1),
+            end,
+            1,
+        );
+        let mut slot = Some(peer.reserve(1, false).unwrap());
+        let send = async {
+            let result = peer.request(&base, pending, &mut slot).await.unwrap();
+            assert!(matches!(result, Some(Completion::Inline(_))));
+        };
+        let reply = async {
+            let mut ctx = received.recv().await.unwrap();
+            let wire_id = ctx.msg_meta.msgid;
+            assert_ne!(wire_id, id);
+            assert_eq!(
+                waiter.deadline_on_connection(wire_id, path.session.conn_id),
+                Some(end)
+            );
+            ctx.send_rsp(Ok::<_, Error>(())).await;
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, reply) })
+            .await
+            .unwrap();
+        assert_eq!(waiter.pending_count(), 0);
+        drop(path);
+        base.state.socket_pool.stop();
+        server.stop();
+        tokio::join!(base.state.socket_pool.join(), server.join());
     }
 
     #[tokio::test]

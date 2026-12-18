@@ -748,6 +748,7 @@ impl Peer {
                 .clone(),
         };
         let first = matches!(resume, Resume::Fresh);
+        let resuming_send = matches!(resume, Resume::Deferred(_) | Resume::Rerouted(_));
         let failed = match resume {
             Resume::Fresh => None,
             Resume::Deferred(by) | Resume::Rerouted(by) => {
@@ -766,7 +767,9 @@ impl Peer {
             max_retries,
             use_msgpack,
         };
-        if client.connect_timeout.is_zero() || ctx.is_expired() {
+        // Deferred and rerouted submissions already acquired a connection.
+        // A zero connect budget still allows reuse under the response deadline.
+        if ctx.is_expired() || (client.connect_timeout.is_zero() && !resuming_send) {
             return Err(ErrorKind::Timeout.into());
         }
         let source_len = layout(&read)?.map_or(0, |layout| layout.total());

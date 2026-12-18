@@ -1737,6 +1737,39 @@ mod session_tests {
     }
 
     #[tokio::test]
+    async fn endpoint_can_use_an_activated_sibling_before_snapshot_publication() {
+        let fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
+        fixture.connect(&fixture.endpoint).await;
+        let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peer(&fixture.endpoint);
+        let connecting = peer.connect.lock().await;
+        // Recreate the interval after activate_published has woken waiters
+        // but before dropping the stripes guard updates the peer snapshot.
+        let sibling = peer.lock_stripes().active.pop().unwrap();
+        let first = peer.active_view()[0].socket.clone();
+        first.set_stalled(true);
+        let expected = sibling.socket.conn_id;
+        let excluded = [sibling.socket.path.remote.device.clone()].into();
+        {
+            let mut publishing = peer.lock_stripes();
+            publishing.active.push(sibling);
+            assert_eq!(peer.active_view().len(), 1);
+            assert!(first.should_reroute(RdmaBinding::Session));
+            let pick = || {
+                pool.try_acquire(&fixture.endpoint, &Default::default())
+                    .unwrap()
+                    .conn_id()
+            };
+            assert_eq!(pick(), Some(expected));
+            assert!(pool.try_acquire(&fixture.endpoint, &excluded).is_none());
+            first.mark_draining();
+            assert_eq!(pick(), Some(expected));
+        }
+        drop(connecting);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn stall_keeps_a_fallback_until_a_healthy_sibling_returns() {
         let mut fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
         let paths = fixture.connect(&fixture.endpoint).await;
