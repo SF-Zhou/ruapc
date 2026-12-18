@@ -1137,6 +1137,7 @@ mod lifecycle_tests {
                         Duration::ZERO,
                     )),
                     sq_read_cap: 2,
+                    progress: Default::default(),
                 },
             );
             socket.session.attach(&socket).unwrap();

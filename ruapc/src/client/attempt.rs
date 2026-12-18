@@ -2,9 +2,15 @@
 //! failure classification, retry accounting, and time-budget arithmetic.
 //! Only transient failures before transport acceptance may be retried.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use ruapc_bufpool::RemoteBufferInfo;
+#[cfg(feature = "rdma")]
+use ruapc_wire::RdmaBinding;
 use thin_vec::ThinVec;
 
 #[cfg(feature = "rdma")]
@@ -31,6 +37,7 @@ pub(super) enum AttemptEndpoint {
 pub(super) struct AttemptOptions<'a> {
     pub(super) endpoint: AttemptEndpoint,
     pub(super) connect_deadline: std::time::Instant,
+    pub(super) reroute_deadline: Option<Instant>,
     pub(super) remaining_acquire_attempts: u64,
     pub(super) avoided_remote_nics: Option<&'a HashSet<String>>,
     #[cfg(feature = "rdma")]
@@ -49,6 +56,9 @@ pub(super) struct AttemptBandwidth {
 pub(super) enum AttemptDisposition {
     /// Transient connection trouble before transport acceptance.
     Retryable,
+    /// A live QP yielded this submission to another member of its session.
+    #[cfg(feature = "rdma")]
+    Reroute(Instant),
     /// Retrying cannot help (e.g. the request deadline expired).
     Terminal,
 }
@@ -62,6 +72,25 @@ pub(super) struct AttemptFailure {
 }
 
 impl AttemptFailure {
+    pub(super) fn on_path(
+        error: Error,
+        socket: &Socket,
+        #[cfg(feature = "rdma")] binding: RdmaBinding,
+        #[cfg(feature = "rdma")] deadline: Instant,
+    ) -> Self {
+        #[cfg(feature = "rdma")]
+        if let Socket::RDMA(path) = socket
+            && path.yielded_submission(binding, &error)
+        {
+            return Self {
+                disposition: AttemptDisposition::Reroute(deadline),
+                error,
+                failed_remote_nic: None,
+            };
+        }
+        Self::send(error, socket.rdma_remote_device().map(str::to_owned))
+    }
+
     pub(super) fn deadline() -> Self {
         Self {
             disposition: AttemptDisposition::Terminal,
@@ -123,6 +152,7 @@ impl From<Error> for AttemptFailure {
 pub(super) struct AttemptCycle {
     /// Remote RDMA NICs to steer away from, learned from send failures.
     avoided_remote_nics: HashSet<String>,
+    pub(super) reroute_deadline: Option<Instant>,
     attempt: u64,
     max_attempts: u64,
 }
@@ -131,6 +161,7 @@ impl AttemptCycle {
     pub(super) fn new(max_attempts: u64) -> Self {
         Self {
             avoided_remote_nics: HashSet::new(),
+            reroute_deadline: None,
             attempt: 0,
             max_attempts,
         }
@@ -151,10 +182,16 @@ impl AttemptCycle {
 
     /// Records a failed attempt and advances only when a retry is allowed.
     pub(super) fn note_failure(&mut self, failure: &AttemptFailure) -> bool {
+        #[cfg(feature = "rdma")]
+        if let AttemptDisposition::Reroute(deadline) = failure.disposition {
+            // A prior failure may have excluded the only healthy sibling.
+            self.avoided_remote_nics.clear();
+            self.reroute_deadline = Some(deadline);
+        }
         if let Some(remote) = &failure.failed_remote_nic {
             self.avoided_remote_nics.insert(remote.clone());
         }
-        if failure.disposition != AttemptDisposition::Retryable
+        if failure.disposition == AttemptDisposition::Terminal
             || self.attempt + 1 >= self.max_attempts
         {
             return false;
@@ -389,5 +426,23 @@ mod tests {
         assert_eq!(avoided.len(), 2);
         assert!(avoided.contains("mlx5_1"));
         assert!(avoided.contains("mlx5_2"));
+    }
+
+    #[cfg(feature = "rdma")]
+    #[test]
+    fn a_stall_reopens_sibling_routes_without_extending_the_retry_budget() {
+        let mut cycle = AttemptCycle::new(3);
+        let failure = AttemptFailure::send(ErrorKind::RdmaSendFailed.into(), Some("mlx5_0".into()));
+        assert!(cycle.note_failure(&failure));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let stall = AttemptFailure {
+            disposition: AttemptDisposition::Reroute(deadline),
+            error: ErrorKind::ConnectionClosed.into(),
+            failed_remote_nic: None,
+        };
+        assert!(cycle.note_failure(&stall));
+        assert_eq!(cycle.reroute_deadline, Some(deadline));
+        assert!(cycle.avoided_remote_nics().is_none());
+        assert!(!cycle.note_failure(&stall));
     }
 }

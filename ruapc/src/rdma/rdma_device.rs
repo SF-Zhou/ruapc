@@ -51,6 +51,9 @@ pub struct RdmaDevice {
     // Only setup, reporting and link refresh lock this. QPs retain the
     // original semaphore and port limiter throughout their lifetime.
     admission: Mutex<Option<Admission>>,
+    // A shared outage may stall many peers at once. Bound the extra health
+    // checks across all ports and both connection directions on this device.
+    pub(super) recovery_probes: Arc<Semaphore>,
 }
 
 impl RdmaDevice {
@@ -62,6 +65,7 @@ impl RdmaDevice {
             inner: Arc::new(inner),
             info: ArcSwap::from(info),
             admission: Mutex::new(None),
+            recovery_probes: Arc::new(Semaphore::new(4)),
         }
     }
 

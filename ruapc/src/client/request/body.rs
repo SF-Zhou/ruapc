@@ -141,7 +141,7 @@ impl RequestBody for managed::Forward {
     // A failed synchronous SEND already consumed a pre-acceptance attempt.
     fn previous_failure(&self) -> Option<AttemptFailure> {
         let (error, nic) = self.failed.as_ref()?;
-        Some(AttemptFailure::send(error.clone(), Some(nic.clone())))
+        Some(AttemptFailure::send(error.clone(), nic.clone()))
     }
 
     fn preferred_path(&self, path: &RdmaSocket) -> Option<Arc<RdmaSocket>> {
@@ -158,9 +158,7 @@ impl RequestBody for managed::Forward {
         let dispatch = self
             .schedule(rdma, path.binding, deadline)
             .await
-            .map_err(|err| {
-                AttemptFailure::send(err, path.socket.rdma_remote_device().map(str::to_owned))
-            })?;
+            .map_err(|err| AttemptFailure::on_path(err, path.socket, path.binding, deadline))?;
         Ok(Prepared {
             read_regions: self
                 .attachments

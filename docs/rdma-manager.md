@@ -144,6 +144,7 @@ target/release/ruapcctl --sock /run/ruapc/admin.sock stats --json
   `RX_BYTES` shows the registered capacity of the daemon's reply pool. Requests count admissions and
   refusals, including transfers. Measure completed RPCs at the SDK.
 - `devices` and `connections` show device limits, usage and paths.
+  `STALLED` and `STALLS` show [current and cumulative QP stalls](rdma-connection.md#fast-stall-detection).
   `metrics` shows [counters and wait summaries](metrics.md#linux-rdma-manager).
   A build without the `metrics` feature still reports live resources.
 - In text output, `ACCOUNT` and `SESSION` labels such as `A1` and `S1`

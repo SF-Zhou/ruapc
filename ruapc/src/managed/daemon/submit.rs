@@ -116,6 +116,8 @@ pub(super) enum Resume {
     Fresh,
     // The queue did not accept this attempt. Its timeout is already running.
     Deferred(Instant),
+    // An interrupted submission consumes one retry but excludes no NIC.
+    Rerouted(Instant),
     Failed(Error, String),
 }
 
@@ -333,6 +335,9 @@ impl Prepared {
             Some(buffer) => path.try_submit_frames(&self.meta, buffer, end),
             None => gather.submit(path, &self.meta, end),
         };
+        let rerouted = sent
+            .as_ref()
+            .is_err_and(|e| path.yielded_submission(RdmaBinding::Session, e));
         for (ticket, permit, plan) in ready.into_iter().take(count).flatten() {
             let frame = pending.next().unwrap();
             if matches!(sent, Ok(true)) {
@@ -350,6 +355,7 @@ impl Prepared {
             }
             let resume = match &sent {
                 Ok(false) => Resume::Deferred(end),
+                Err(_) if rerouted => Resume::Rerouted(end),
                 Err(err) => Resume::Failed(err.clone(), path.path.remote.device.clone()),
                 Ok(true) => unreachable!(),
             };
@@ -486,6 +492,47 @@ mod tests {
         buffer.set_len(HEADROOM + SHARE_AT);
         buffer.fill(tag);
         WriteGrant::new(vec![buffer]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rerouted_group_member_with_zero_retries_stops_before_reacquisition() {
+        // The group rolled back all of its tickets. An exhausted attempt
+        // budget must reach the caller before any new connection is opened.
+        let connection = crate::rdma::test_utils::RdmaConnection::establish().await;
+        let (tx, _stream, _socket, _reader) = test_sender();
+        let peer = peer_with_arenas(tx, ArenaServer::new(vec![], 0));
+        let end = Instant::now() + Duration::from_secs(5);
+        let request = Submission {
+            id: connection.context.state.waiter.reserve_ids().unwrap(),
+            connect_by: Deadline::new(end).0,
+            parent_deadline: None,
+            shared: None,
+            memory: None,
+        };
+        let pending = PendingRequest {
+            plan: RequestPlan::new(&request, 0, false).unwrap(),
+            call: Call {
+                request,
+                route: Route::Peer(
+                    crate::Endpoint::rdma(Transport::TCP, ["127.0.0.1:0".parse().unwrap()])
+                        .unwrap(),
+                ),
+                method: "Group/check".into(),
+                timeout: Duration::from_secs(5),
+                max_retries: 0,
+                use_msgpack: true,
+            },
+            payload: Bytes::new(),
+            resume: Resume::Rerouted(end),
+        };
+        let mut slot = Some(peer.reserve(1, false).unwrap());
+        let Err(error) = peer.request(&connection.context, pending, &mut slot).await else {
+            panic!("a rerouted group member consumed its only attempt");
+        };
+        assert_eq!(error.kind, ErrorKind::ConnectionClosed);
+        assert!(slot.is_some());
+        assert_eq!(connection.context.state.waiter.pending_count(), 0);
+        connection.shutdown().await;
     }
 
     #[tokio::test]

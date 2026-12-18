@@ -217,6 +217,7 @@ impl Client {
                     AttemptOptions {
                         endpoint: endpoint.clone(),
                         connect_deadline,
+                        reroute_deadline: cycle.reroute_deadline,
                         remaining_acquire_attempts: cycle.remaining_attempts(),
                         avoided_remote_nics: cycle.avoided_remote_nics(),
                         #[cfg(feature = "rdma")]
@@ -259,6 +260,7 @@ impl Client {
         let AttemptOptions {
             endpoint,
             connect_deadline,
+            reroute_deadline,
             remaining_acquire_attempts,
             avoided_remote_nics,
             #[cfg(feature = "rdma")]
@@ -275,7 +277,7 @@ impl Client {
         let socket = acquire_for_attempt(
             &ctx.state,
             endpoint,
-            connect_deadline,
+            reroute_deadline.map_or(connect_deadline, |d| d.min(connect_deadline)),
             remaining_acquire_attempts,
             avoided_remote_nics,
         )
@@ -304,10 +306,21 @@ impl Client {
         // The response budget starts once a connection is available, still
         // capped by the parent context's remaining deadline (nested RPCs).
         let now = std::time::Instant::now();
-        let response_deadline = capped_deadline(now, self.timeout, ctx.deadline);
+        let response_deadline =
+            reroute_deadline.unwrap_or_else(|| capped_deadline(now, self.timeout, ctx.deadline));
         if response_deadline <= now {
             return Err(AttemptFailure::deadline());
         }
+        let failed = |err| {
+            AttemptFailure::on_path(
+                err,
+                &socket,
+                #[cfg(feature = "rdma")]
+                binding,
+                #[cfg(feature = "rdma")]
+                response_deadline,
+            )
+        };
 
         let path = SendPath {
             socket: &socket,
@@ -324,7 +337,7 @@ impl Client {
             #[cfg(all(feature = "rdma", target_os = "linux"))]
             dispatch,
         } = body.prepare(&path, write_target, response_deadline).await?;
-        if let Err(err) = socket
+        socket
             .reserve_rdma_send_bandwidth(
                 read_bytes,
                 Some(response_deadline),
@@ -334,12 +347,7 @@ impl Client {
                 &mut bandwidth.attachment,
             )
             .await
-        {
-            return Err(AttemptFailure::send(
-                err,
-                socket.rdma_remote_device().map(str::to_owned),
-            ));
-        }
+            .map_err(failed)?;
         let timeout = response_deadline.saturating_duration_since(std::time::Instant::now());
         if timeout.is_zero() {
             return Err(AttemptFailure::deadline());
@@ -394,10 +402,7 @@ impl Client {
             if std::time::Instant::now() >= response_deadline {
                 return Err(AttemptFailure::deadline());
             }
-            return Err(AttemptFailure::send(
-                err,
-                socket.rdma_remote_device().map(str::to_owned),
-            ));
+            return Err(failed(err));
         }
         Ok(SentRequest {
             receiver,

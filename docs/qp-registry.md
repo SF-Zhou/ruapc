@@ -51,6 +51,15 @@ found after notification arming, so credit publication and pending sends do
 not wait for a periodic scan. List membership belongs to the poll thread and
 needs no shared atomic per CQE.
 
+A separate list tracks [transport progress](rdma-connection.md#fast-stall-detection).
+The first post requiring observation wakes the poller. Both registration and
+wake handling check for an armed watch, covering either order of arrival.
+The poller samples the list after drains about once per millisecond and
+caps idle sleep at 1 ms while the list is nonempty. Each entry carries the
+QP number and connection ID so a replacement cannot inherit an old watch.
+The poller disarms idle watches and rechecks for racing posts. These
+observations cannot settle a WR or release a credit.
+
 Every 100 ms a full pass checks keepalives, READ deadlines and teardown that
 became ready without a CQE. Pending-send, activation and error wakeups queue
 their QPN once (a per-socket flag deduplicates them) and only those

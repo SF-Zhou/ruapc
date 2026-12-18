@@ -54,6 +54,8 @@ active QPs. Both directions prefer verified paths, followed by unverified
 and then suspect paths. They compare queued messages, local port bandwidth
 already reserved for sends, and the fraction of the SEND window in use.
 Ties rotate. A new QP can return a response for an older request in its session.
+[Progress monitoring](#fast-stall-detection) can move new work away from a
+stalled member before a transport failure or a periodic probe timeout.
 
 The Linux [RDMA manager](rdma-manager.md) first groups session members by
 NIC pair and remote registration domain. It partitions each group in
@@ -112,7 +114,8 @@ Paths are relative to the repository root.
 | `ruapc/src/rdma/rdma_socket_pool/setup.rs` | Shared negotiation, poller/QP creation, endpoint generation, connection and registration. |
 | `ruapc/src/rdma/rdma_socket_pool/accept.rs` | Acceptor prepare/cancel, activation leases, expiry. |
 | `ruapc/src/rdma/probe.rs` | Client health-check round trip, RPC and READ nonce verification, per-probe deadline. |
-| `ruapc/src/rdma/rdma_socket_pool/probe.rs` | Periodic checks of individual connections, timeout counts, reconnect scheduling. |
+| `ruapc/src/rdma/poller/progress.rs` | Sample posted work, detect stalls and restore path preference. |
+| `ruapc/src/rdma/rdma_socket_pool/probe.rs` | Periodic checks, recovery challenges, timeout counts and reconnect scheduling. |
 | `ruapc/src/rdma/rdma_socket_pool/reconcile.rs` | Coverage, target counts and retry backoff. |
 | `ruapc/src/rdma/rdma_socket_pool/controller.rs` | Per-address-group ownership of connection acquisition, replenishment and migration. |
 | `ruapc/src/rdma/rdma_socket_pool/peer.rs` | Group state, connection identity checks and recovery intent synchronized with publication. |
@@ -312,6 +315,9 @@ can release DMA ownership.
 `State::rdma_path_report()` reports each NIC pair, direction, QP, health
 and device connection counts. Each entry shows its phase (`Prepared`,
 `Active` or `Draining`), local `session_id` and `suspect` status.
+A healthy QP can be suspect due to a periodic timeout, a progress stall or
+both. `stalled` includes recovery verification. `stall_count` counts separate
+stall episodes over this QP's lifetime, including the current episode.
 `pending_fill_peers` lists peers whose last reconciliation pass ended
 below the stripe-count or per-remote-NIC coverage target, and
 `recovering_peers` lists peers that lost a verified path until their replacements
@@ -320,6 +326,51 @@ are verified and meet the targets. Servers access the report through
 [capacity introspection](rdma-capacity.md#introspection-and-implementation).
 Implementations are `rdma_socket_pool/placement.rs`, `reconcile.rs`,
 `maintenance.rs`, and `report.rs`.
+
+## Fast stall detection
+
+Each end watches its own transport progress. For a QP with accepted work,
+the [poller](qp-registry.md#bounded-drains-and-maintenance) samples three
+independent signals at roughly 1 ms intervals.
+
+- An outstanding signaled DATA SEND needs a local completion. The first
+  direct SEND after the watch goes idle requests one. Selective signaling
+  still applies within a burst. An unsignaled tail alone has no timer.
+- Posted READs need READ completions. When the local link speed is known,
+  the shared send queue gets extra time for the largest READ WR in the
+  outstanding plans to cross that link. The bandwidth policy applies
+  before posting and does not extend this allowance.
+- A full window of locally completed DATA needs peer DATA acknowledgements.
+  Smaller tails can legitimately wait for batching.
+
+The first sample starts each clock. Progress resets only its own clock.
+New posts, slow handlers, queue waits, bandwidth reservations and waiting for
+the first READ credit do not by themselves establish a stall. Scheduling
+delays can lengthen detection time. Congestion and a link interruption
+can produce the same observation.
+
+After `stall_timeout_ms` without progress, the QP loses preference locally.
+The session wakes senders still waiting for admission when a healthy sibling
+exists, including on the same NIC. New requests prefer that sibling even
+with `Client::max_retries = 0`. An interrupted request needs one remaining
+retry to change QPs and keeps its original response deadline. This also
+applies to a group that the manager tried to submit in one SEND. Replies
+and READs waiting for their first post can move within their deadlines.
+If all paths are suspect the session can still use them. Physical control
+traffic stays pinned. An accepted SEND, including queued work, stays on its
+QP. After the first accepted READ, the entire plan stays there. A stall
+leaves session waiters, DMA ownership and credit accounting intact.
+
+At the first stall the poller can send one signaled keepalive using a spare
+standalone ACK credit. Restoration requires a full stable interval and,
+when RPC probes are enabled, two consecutive successful
+[physical challenges](#periodic-connection-probes) for this stall. Recovery
+checks start after a jittered 5–15 ms delay, use at most 50 ms per attempt
+and back off on failure. Up to four can run per device. They share a
+per-QP lock with periodic probes and never count as periodic strikes.
+A response from an earlier stall cannot verify a newer one. The independent
+READ watchdog, transport errors and periodic timeout threshold continue
+to govern hard failure and replacement.
 
 ## Periodic connection probes
 
@@ -338,7 +389,8 @@ the peers may configure different schedules and thresholds.
 
 | Setting | Default | Purpose |
 |---|---:|---|
-| `interval_ms` | 60000 | Base delay before the first round and after each completed round, with 0.5–1.5× jitter; zero disables this side's probes. |
+| `stall_timeout_ms` | 3 | Base interval without progress for [fast detection](#fast-stall-detection). Zero disables fast detection and recovery checks. |
+| `interval_ms` | 60000 | Base delay before the first round and after each completed round, with 0.5–1.5× jitter. Zero disables periodic and recovery RPC probes. Passive monitoring can still run. |
 | `timeout_ms` | 1000 | Total budget for one probe's RPC and remote READ checks; must be nonzero when enabled. |
 | `max_consecutive_timeouts` | 3 | Consecutive timed-out probes before closing the connection; must be nonzero when enabled. |
 
@@ -349,7 +401,8 @@ so one unresponsive connection does not serialize checks of the others. A
 connection has at most one probe in flight. Timeout counts belong to its process-unique `conn_id` and
 never carry over to a replacement. `Timeout` and `RdmaReadTimeout` count toward
 the threshold. A timeout immediately demotes the path to suspect. A successful
-probe restores normal preference and clears the count. A non-timeout error
+periodic probe clears that suspicion and the count. An independent progress
+stall can still keep the path suspect. A non-timeout error
 interrupts the consecutive-timeout sequence and preserves any suspect status. In particular, `Overloaded` and local allocation failures do not count
 as connection timeouts. Internal RPCs use ordinary handler admission, so load
 can reject a probe or its reverse source-validation RPC.
@@ -495,6 +548,8 @@ and `local_qp`. Connection IDs differ between peers; prepare's
 | `RDMA replacement discarded; previous stripe is no longer active` | Peer and old/new connection IDs; a concurrent failure removed the victim, so the unpublished replacement rolls back. |
 | `RDMA accept lease expired before activation` | Attempt, connection, QP, path; the initiator never published or its activation never arrived. |
 | `RDMA work completion failed; closing connection` | Connection, QP, path, WR ID, status, `vendor_err`; activation may expose reachability failure. |
+| `RDMA progress stalled, avoiding path` | Local QP, connection and stalled signal (Send, Read or Ack). |
+| `RDMA progress restored` | Local QP and connection that completed recovery. |
 | `RDMA connection probe failed` | Connection, NIC pair, error and consecutive-timeout count. Non-timeout errors interrupt the count. |
 | `RDMA connection probe timeout threshold reached; closing connection` | Connection, NIC pair and timeout count that triggered closure. |
 | `rdma_bootstrap_cancel` | Unpublished-connection rollback; failed peer cleanup falls back to lease expiry. |

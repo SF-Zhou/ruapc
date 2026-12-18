@@ -110,6 +110,16 @@ impl FlowControl {
         self.send.data_completed.min(self.send.data_confirmed)
     }
 
+    /// A full window of locally completed DATA cannot wait for a batching
+    /// threshold. Smaller tails may legitimately wait for a keepalive.
+    pub(super) fn ack_progress(&self) -> (bool, u64) {
+        let confirmed = self.send.data_confirmed;
+        (
+            self.send.data_completed.saturating_sub(confirmed) >= u64::from(self.send_window),
+            confirmed,
+        )
+    }
+
     pub(super) fn stalled(&self, now: Instant) -> bool {
         now.duration_since(self.last_ack) >= STALL_DELAY
     }
@@ -207,6 +217,19 @@ impl FlowControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_locally_completed_full_window_requires_prompt_ack_progress() {
+        let mut flow = FlowControl::new(4, 0, Instant::now());
+        flow.data_completed_n(3);
+        assert_eq!(flow.ack_progress(), (false, 0));
+        flow.data_completed();
+        assert_eq!(flow.ack_progress(), (true, 0));
+        flow.peer_ack(1 << 16);
+        assert_eq!(flow.ack_progress(), (true, 0));
+        flow.peer_ack(1);
+        assert_eq!(flow.ack_progress(), (false, 1));
+    }
 
     #[test]
     fn credits_wait_for_both_local_completion_and_peer_ack() {

@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ## [Unreleased]
 
 ### Changed
+- RDMA sessions [avoid stalled QPs](docs/rdma-connection.md#fast-stall-detection)
+  while retaining accepted work on the original path. Tune the default 3 ms
+  threshold with `rdma.probe.stall_timeout_ms`. Path reports and
+  `ruapcctl connections` include the current stall and total stall count.
 - Share [READ credits](docs/rdma-capacity.md#nic-limits) on each registered
   RDMA device. Report credit use and payload rate limits, update existing
   QPs on link speed changes and charge sub-nanosecond transfers. Defaults

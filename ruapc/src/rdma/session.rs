@@ -310,6 +310,17 @@ impl RdmaSession {
         })
     }
 
+    /// A stall can interrupt admission only while a better route exists.
+    /// This check leaves the round-robin cursor for the actual selection.
+    pub(super) fn has_healthy_sibling(&self, path_id: u64) -> bool {
+        self.members.load().all.iter().any(|(id, weak)| {
+            *id != path_id
+                && weak.upgrade().is_some_and(|path| {
+                    path.is_active() && path.state.is_ok() && !path.state.is_suspect()
+                })
+        })
+    }
+
     /// Only published or activated sockets may initiate traffic.
     pub(crate) fn select(&self) -> Option<Arc<RdmaSocket>> {
         let members = &self.members.load().all;
@@ -333,6 +344,17 @@ impl RdmaSession {
 
     pub(crate) fn activated(&self) {
         self.changed.notify_waiters();
+        // A stalled QP may have been the only usable member when it
+        // initially woke its senders. Recheck them on activation or recovery.
+        if self.multiple.load(Ordering::Relaxed) {
+            for (_, member) in &self.members.load().all {
+                if let Some(path) = member.upgrade()
+                    && path.state.is_stalled()
+                {
+                    path.wake_session_waiters();
+                }
+            }
+        }
     }
 
     /// An accepted sibling may still be awaiting its first receive. Give it
@@ -419,15 +441,9 @@ impl RdmaSession {
                 )
                 .await
             {
-                Err(e)
-                    if (!path.state.is_ok() || !path.is_active())
-                        && matches!(
-                            e.kind,
-                            ErrorKind::ConnectionClosed | ErrorKind::RdmaSendFailed
-                        ) =>
-                {
-                    // Closure is irreversible. Each retry uses a new QP,
-                    // including one attached while the previous send waited.
+                Err(e) if path.can_move_submission(RdmaBinding::Session, &e) => {
+                    // A recovering path may rejoin selection. Preserve the
+                    // original response budget across every route change.
                     if deadline.is_some_and(|d| d <= Instant::now()) {
                         return Err(ErrorKind::Timeout.into());
                     }

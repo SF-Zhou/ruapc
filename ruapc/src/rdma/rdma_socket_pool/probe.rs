@@ -1,8 +1,8 @@
-//! Periodic health checks on each published connection, in both directions.
+//! Periodic health checks and on-demand verification of stalled connections.
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Weak, atomic::Ordering},
     time::Duration,
 };
 
@@ -15,6 +15,79 @@ use crate::{Error, ErrorKind, Result, State, rdma::probe_connection};
 /// overflowing millisecond arithmetic for large configured intervals.
 fn probe_delay(interval: Duration, sample: u64) -> Duration {
     interval / 2 + interval / 1_000 * (sample % 1_000) as u32
+}
+
+/// Runs inside the failure watcher. A healthy QP needs no timer or strong
+/// reference. A drain, failure, shutdown or change of epoch cancels the
+/// current attempt, including any wait for device capacity.
+pub(super) async fn watch_stalls(
+    socket: &Weak<RdmaSocket>,
+    state: &Weak<State>,
+    timeout: Duration,
+) {
+    while let Some(path) = socket.upgrade() {
+        let signal = path.state.stall_changed().clone();
+        // Subscribe before sampling so even a complete recovery and a second
+        // stall during one wakeup cannot leave us waiting on the old epoch.
+        let changed = signal.notified();
+        tokio::pin!(changed);
+        let epoch = path.state.stall_epoch();
+        if epoch & 1 != 0 && path.is_active() {
+            tokio::select! {
+                biased;
+                () = &mut changed => continue,
+                () = path.wait_for_drain() => return,
+                () = Box::pin(check_recovery(&path, state, timeout, epoch)) => {}
+            }
+        }
+        drop(path);
+        changed.await;
+    }
+}
+
+/// Only two consecutive successful challenges on this physical QP can
+/// confirm this epoch. A miss affects neither periodic strikes nor QP state.
+async fn check_recovery(
+    path: &Arc<RdmaSocket>,
+    state: &Weak<State>,
+    timeout: Duration,
+    epoch: u64,
+) {
+    const INITIAL: Duration = Duration::from_millis(10);
+    let timeout = timeout.min(Duration::from_millis(50));
+    let Some(slots) = state.upgrade().map(|s| {
+        s.rdma_devices[path.queue_pair.device_index]
+            .recovery_probes
+            .clone()
+    }) else {
+        return;
+    };
+    let mut delay = INITIAL;
+    let mut succeeded = false;
+    loop {
+        tokio::time::sleep(probe_delay(delay, pseudo_random(path.conn_id as usize))).await;
+        let _permit = slots.acquire().await.expect("never closed");
+        // Give periodic checks priority. Their independent timeout starts
+        // only once the previous challenge on this QP has finished.
+        let Ok(_probe) = path.state.probe.try_lock() else {
+            continue;
+        };
+        if !path.is_active() || path.state.stall_epoch() != epoch {
+            return;
+        }
+        let Some(state) = state.upgrade() else { return };
+        if probe_connection(path, &state, timeout).await.is_ok() {
+            if succeeded {
+                path.state.confirm_recovery(epoch);
+                return;
+            }
+            succeeded = true;
+            delay = INITIAL;
+        } else {
+            succeeded = false;
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
+    }
 }
 
 /// Only consecutive timeouts count toward the configured threshold.
@@ -87,12 +160,19 @@ impl RdmaSocketPool {
         let mut probes = FuturesUnordered::new();
         for (socket, peer) in targets {
             probes.push(async move {
-                let result = probe_connection(
-                    &socket,
-                    state,
-                    Duration::from_millis(self.config.probe.timeout_ms),
-                )
-                .await;
+                let result = {
+                    let _probe = socket.state.probe.lock().await;
+                    if socket.is_active() {
+                        probe_connection(
+                            &socket,
+                            state,
+                            Duration::from_millis(self.config.probe.timeout_ms),
+                        )
+                        .await
+                    } else {
+                        Err(ErrorKind::ConnectionClosed.into())
+                    }
+                };
                 (socket, peer, result)
             });
         }
@@ -119,7 +199,11 @@ impl RdmaSocketPool {
             // Demote a timed-out path while alternatives exist. Keep it usable
             // on its own and require a successful probe for full preference.
             if count != 0 || result.is_ok() {
+                let was_suspect = socket.state.is_suspect();
                 socket.state.set_suspect(count != 0);
+                if was_suspect && !socket.state.is_suspect() {
+                    socket.session.activated();
+                }
             }
             if count == 0 {
                 failures.remove(&socket.conn_id);
@@ -400,6 +484,9 @@ mod tests {
         // Replacement must work even when remote-NIC preconnect and periodic
         // maintenance are disabled; the peer target is still two stripes.
         rdma.peers.preconnect_max_per_peer = 2;
+        // Inject stalls explicitly below. A delayed CQ poll during a test
+        // must not add recovery probes to the periodic fault counters.
+        rdma.probe.stall_timeout_ms = 30_000;
         rdma.probe.interval_ms = interval_ms;
         rdma.probe.timeout_ms = timeout_ms;
         rdma.probe.max_consecutive_timeouts = 3;
@@ -606,6 +693,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_verifies_only_the_stalled_qp_without_driving_periodic_strikes() {
+        // No periodic round can run during this test. Keep one existing
+        // periodic strike visible throughout the independent recovery checks.
+        let fixture = Fixture::new(60_000, 0, 500).await;
+        let qp = *fixture.outbound.first().unwrap();
+        let path = socket(&fixture.connected_client(qp)).clone();
+        let target = fixture
+            .server
+            .state()
+            .socket_pool
+            .rdma_pool()
+            .unwrap()
+            .inbound
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|s| s.accepted_id == path.accepted_id)
+            .unwrap()
+            .queue_pair
+            .qp_num();
+        fixture.server_observer.arm(target, Fault::DropProbe);
+        path.state.set_suspect(true);
+        let periodic = path.state.probe.lock().await;
+        path.set_stalled(true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(fixture.server_observer.dropped(), 0);
+        drop(periodic);
+        wait_until(|| fixture.server_observer.dropped() >= 3).await;
+        assert!(!path.state.recovery_confirmed());
+        fixture.assert_unchanged().await;
+
+        fixture.server_observer.arm(target, Fault::None);
+        wait_until(|| path.state.recovery_confirmed()).await;
+        {
+            let client = fixture.client_observer.0.lock().unwrap();
+            assert_eq!(client.reads.len(), 1);
+            assert!(client.reads[&qp] >= 2);
+        }
+        // The poller still owns the stall. Confirmation must not clear the
+        // independent periodic suspicion or continue generating traffic.
+        assert!(path.state.is_stalled());
+        let attempts = fixture.server_observer.0.lock().unwrap().probes.clone();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(fixture.server_observer.0.lock().unwrap().probes, attempts);
+        path.set_stalled(false);
+        assert!(path.state.is_suspect());
+        drop(path);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn recovery_waiting_for_device_capacity_is_cancelled_on_recovery_or_drain() {
+        let fixture = Fixture::new(60_000, 0, 500).await;
+        let qp = *fixture.outbound.first().unwrap();
+        let path = socket(&fixture.connected_client(qp)).clone();
+        let device = &fixture.context.state.rdma_devices[path.queue_pair.device_index];
+        for drain in [false, true] {
+            let held = device.recovery_probes.try_acquire_many(4).unwrap();
+            path.set_stalled(true);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(fixture.server_observer.0.lock().unwrap().probes.is_empty());
+            if drain {
+                path.mark_draining();
+            } else {
+                path.set_stalled(false);
+            }
+            drop(held);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(fixture.server_observer.0.lock().unwrap().probes.is_empty());
+        }
+        drop(path);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn missed_probe_demotes_a_live_stripe_until_a_successful_probe() {
         let fixture = Fixture::new(0, 0, 500).await;
         let state = &fixture.context.state;
@@ -634,7 +797,21 @@ mod tests {
                 .is_some()
         );
         fixture.server_observer.arm(target, Fault::None);
-        pool.probe_round(state, &mut failures).await;
+        {
+            // A blocked sender on the other, stalled member has no better
+            // path until this successful periodic probe restores its sibling.
+            let other = &stripes
+                .iter()
+                .find(|s| s.socket.conn_id != missed)
+                .unwrap()
+                .socket;
+            other.set_stalled(true);
+            let mut moved = std::pin::pin!(other.send_closed(ruapc_wire::RdmaBinding::Session));
+            assert!(futures_util::poll!(&mut moved).is_pending());
+            pool.probe_round(state, &mut failures).await;
+            assert!(futures_util::poll!(&mut moved).is_ready());
+            other.set_stalled(false);
+        }
         assert!(failures.is_empty());
         assert!(!stripe.socket.state.is_suspect());
         fixture.assert_unchanged().await;
@@ -754,12 +931,16 @@ mod tests {
                     .load(std::sync::atomic::Ordering::Acquire)
             );
         }
+        let context = fixture.connected_client(*fixture.outbound.first().unwrap());
+        socket(&context).set_stalled(true);
         tokio::time::sleep(Duration::from_millis(120)).await;
         for observer in [&fixture.client_observer, &fixture.server_observer] {
             let observations = observer.0.lock().unwrap();
             assert!(observations.probes.is_empty());
             assert!(observations.reads.is_empty());
         }
+        socket(&context).set_stalled(false);
+        drop(context);
         fixture.assert_unchanged().await;
         fixture.shutdown().await;
     }

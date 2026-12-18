@@ -61,6 +61,7 @@ pub(super) struct ConnState {
     /// Listed once in the poller's active maintenance queue. Never shared
     /// with posting tasks and never used to authorize completion ownership.
     pub(super) dirty: bool,
+    pub(super) progress: super::progress::Monitor,
     /// Only the poll thread requests provider ERR, after any receive repost
     /// already in progress. Software closure alone does not start that flush.
     /// Records the transition attempt, never evidence of DMA completion.
@@ -113,6 +114,7 @@ impl ConnState {
             .swap(false, std::sync::atomic::Ordering::AcqRel);
         Self {
             dirty: false,
+            progress: Default::default(),
             qp_error_requested: false,
             identity: reg.socket.queue_pair.identity(),
             flow: FlowControl::new(reg.send_window, reg.recv_submitted, Instant::now()),
@@ -349,6 +351,7 @@ impl ConnState {
                 // post time return at the next maintenance of this drain.
                 self.read_credits_due += 1;
                 if wc.succ() {
+                    self.progress.read();
                     return Ok(());
                 }
                 // Fall through to the error return below (which moves the
@@ -358,7 +361,10 @@ impl ConnState {
             // buffer is a data send with a piggybacked ACK, which lives in
             // the data ledger.
             WRType::SendImm if buffer.is_none() => self.flow.ack_completed(),
-            _ => self.flow.data_completed(),
+            _ => {
+                self.progress.sent(wc.wr_id.sequence());
+                self.flow.data_completed();
+            }
         }
 
         if wc.succ() {
@@ -604,22 +610,23 @@ impl ConnState {
                 if posted.is_ok() {
                     self.flow.mark_acked(imm, Instant::now());
                 }
-                posted.map(|_| ())
+                posted
             }
             None => self
                 .socket
                 .queue_pair
-                .send_signaled(buf, ibv_send_flags::IBV_SEND_SIGNALED)
-                .map(|_| ()),
+                .send_signaled(buf, ibv_send_flags::IBV_SEND_SIGNALED),
         };
-        result.map_err(|e| {
-            tracing::error!("failed to send pending buffer: {e}");
-            self.socket.set_error();
-            Error::new(
-                ErrorKind::RdmaSendFailed,
-                format!("failed to send pending buffer: {e}"),
-            )
-        })
+        result
+            .map(|sequence| self.socket.progress.sent(&self.socket, sequence))
+            .map_err(|e| {
+                tracing::error!("failed to send pending buffer: {e}");
+                self.socket.set_error();
+                Error::new(
+                    ErrorKind::RdmaSendFailed,
+                    format!("failed to send pending buffer: {e}"),
+                )
+            })
     }
 
     /// Posts an aggregated pending send as one gather-list WR (one WR =
@@ -630,7 +637,8 @@ impl ConnState {
     fn post_gather(&mut self, frames: Box<[Buffer]>, ack: &mut Option<u32>) -> Result<()> {
         let imm = ack.take();
         match self.socket.queue_pair.send_gather(frames, imm) {
-            Ok(_) => {
+            Ok(sequence) => {
+                self.socket.progress.sent(&self.socket, sequence);
                 if let Some(imm) = imm {
                     self.flow.mark_acked(imm, Instant::now());
                 }
@@ -647,13 +655,31 @@ impl ConnState {
         }
     }
 
-    fn submit_ack(&mut self, imm_data: u32) -> Result<()> {
+    /// One signaled keepalive on a newly suspect QP. Preserve the last
+    /// standalone credit for returning ACKs. Its completion alone cannot
+    /// establish READ progress or restore session preference.
+    pub(super) fn probe_send(&mut self, now: Instant) {
+        if self.socket.sends_released()
+            && self.flow.can_submit_ack(0)
+            && self.try_post_ack(0).is_ok()
+        {
+            self.flow.mark_acked(0, now);
+        }
+    }
+
+    // A rejected optional keepalive produces no CQE. It can encounter a
+    // full SQ during a stall and must not turn the hint into a hard close.
+    fn try_post_ack(&mut self, imm_data: u32) -> ruapc_rdma::Result<()> {
         let ret = self
             .socket
             .queue_pair
             .send_imm_only(imm_data, ibv_send_flags::IBV_SEND_SIGNALED);
         self.flow.ack_posted(ret.is_ok());
-        match ret {
+        ret
+    }
+
+    fn submit_ack(&mut self, imm_data: u32) -> Result<()> {
+        match self.try_post_ack(imm_data) {
             Ok(()) => Ok(()),
             Err(err) => {
                 tracing::error!("submit ack error: {err}");

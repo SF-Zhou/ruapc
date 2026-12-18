@@ -37,6 +37,8 @@ mod budget;
 mod conn;
 mod dispatch;
 mod flow;
+mod progress;
+pub(crate) use progress::Activity;
 mod shards;
 mod wake;
 
@@ -313,6 +315,7 @@ impl DevicePoller {
                         spin: Duration::from_micros(config.spin_us),
                         conns: HashMap::default(),
                         dirty_qps: Vec::new(),
+                        watched: Vec::new(),
                         drain: CqDrain::default(),
                         wake,
                         woken_qps: Vec::new(),
@@ -442,6 +445,8 @@ struct PollLoop {
     conns: HashMap<u32, ConnState, RandomState>,
     /// QPs needing flow maintenance, deduplicated by `ConnState::dirty`.
     dirty_qps: Vec<u32>,
+    /// Reuse of a QPN cannot inherit the old watch.
+    watched: Vec<(u32, u64)>,
     /// Undrained retirement snapshots survive scheduling yields.
     drain: CqDrain,
     /// Pending/error/activation changes produce no CQE identifying their
@@ -485,6 +490,7 @@ impl PollLoop {
         let mut batch: DispatchBatch = Vec::new();
         let mut spin_until = Instant::now();
         let mut next_housekeeping = Instant::now();
+        let mut next_tick = Instant::now();
         let mut next_receive_retry = Instant::now();
         let mut last_dump = Instant::now();
         // Notifications are armed once per idle transition. The drain after
@@ -519,6 +525,10 @@ impl PollLoop {
                 self.maintain_connections(now, true, retry_receives);
             } else if progressed || registered || woken || retry_receives {
                 self.maintain_dirty_connections(now, retry_receives);
+            }
+            if !self.watched.is_empty() && now >= next_tick {
+                self.check_progress(now);
+                next_tick = now + progress::TICK;
             }
             if tracing::enabled!(tracing::Level::DEBUG)
                 && now.duration_since(last_dump) >= Self::DUMP_INTERVAL
@@ -617,6 +627,7 @@ impl PollLoop {
             if let Some(conn) = self.conns.get_mut(&qp_num) {
                 conn.socket.maintenance_queued.swap(false, Ordering::AcqRel);
                 Self::mark_dirty(conn, &mut self.dirty_qps);
+                Self::watch_if_armed(conn, &mut self.watched);
             }
         }
         self.woken_qps.clear();
@@ -695,11 +706,10 @@ impl PollLoop {
         let polled = poll_readable2(
             self.comp_channel.fd().as_raw_fd(),
             self.wake_rx.as_raw_fd(),
-            if self.dirty_qps.is_empty() {
+            if self.dirty_qps.is_empty() && self.watched.is_empty() {
                 Self::IDLE_TIMEOUT_MS
             } else {
-                // Only receive deficits survive maintenance. Recover promptly
-                // without busy-spinning when the buffer pool remains full.
+                // Bound both receive retries and active progress checks.
                 1
             },
         );
@@ -739,6 +749,8 @@ impl PollLoop {
                 Entry::Vacant(entry) => {
                     let mut conn = ConnState::new(incoming);
                     Self::mark_dirty(&mut conn, &mut self.dirty_qps);
+                    // A wake can be drained before its registration.
+                    Self::watch_if_armed(&mut conn, &mut self.watched);
                     entry.insert(conn);
                 }
                 Entry::Occupied(_) => panic!("poller QP {qp_num} already registered"),
@@ -1032,6 +1044,7 @@ mod tests {
             spin: Duration::ZERO,
             conns: HashMap::default(),
             dirty_qps: Vec::new(),
+            watched: Vec::new(),
             drain: CqDrain::default(),
             wake,
             woken_qps: Vec::new(),
@@ -1079,6 +1092,7 @@ mod tests {
         capacity: usize,
         window: u32,
         aggregate: bool,
+        progress: Activity,
         read_timeout: Option<Duration>,
     }
 
@@ -1089,6 +1103,7 @@ mod tests {
                 capacity: 4,
                 window: 1,
                 aggregate: false,
+                progress: Default::default(),
                 read_timeout: None,
             }
         }
@@ -1164,6 +1179,7 @@ mod tests {
                     Duration::ZERO,
                 )),
                 sq_read_cap: 2,
+                progress: pending.progress,
             },
         );
         poller
@@ -1816,6 +1832,85 @@ mod tests {
         assert_eq!(permits.available_permits(), 1);
         drop(peer);
         drop(source);
+    }
+
+    #[tokio::test]
+    async fn stalled_read_keeps_its_dma_hold_even_if_woken_before_registration() {
+        use crate::remote_memory::{CopyOp, WriteTarget};
+        use ruapc_memory::RemoteSpace;
+
+        let devices = make_rdma_devices();
+        let device = &devices[0];
+        let pool = BufferPool::new(devices.iter().map(|device| device.registrar()).collect());
+        let (poller, mut poll_loop) = manual_poller(device.context());
+        let (state, _stop) = State::create(
+            Router::default(),
+            &SocketPoolConfig {
+                rdma: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let probe = crate::rdma::RdmaProbeConfig {
+            interval_ms: 0,
+            ..Default::default()
+        };
+        let timeout = Duration::from_millis(probe.stall_timeout_ms.into());
+        let socket = register_socket_with_config(
+            &poller,
+            device,
+            &pool,
+            &state,
+            permits.clone(),
+            SocketTestConfig {
+                progress: Activity::new(&probe, None),
+                ..Default::default()
+            },
+        );
+        let peer = register_idle_socket(&poller, device, &pool, &state);
+        connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
+        socket.mark_active();
+        let mut source = pool.allocate(64).unwrap();
+        source.set_len(64);
+        source.fill(0x5a);
+        let regions = [source.remote_buffer_info(device.index()).unwrap()];
+        let remote = RemoteSpace::new(&regions).unwrap();
+        let mut destination = pool.allocate(64).unwrap();
+        destination.set_len(64);
+        let target = WriteTarget::new(BufferSet::new(vec![destination]));
+        let ops = [CopyOp::new(0, 0, 64)];
+        let validated = CopyBatch::new(&ops).unwrap();
+        let mut read = Box::pin(socket.read_into_target(&remote, &validated, target.clone(), None));
+        assert!(futures_util::poll!(&mut read).is_pending());
+
+        // Delay delivery of the authentic CQE. Consume the notification
+        // while the connecting socket is still in the registration inbox.
+        poll_loop.drain_woken_connections();
+        assert!(poll_loop.watched.is_empty());
+        assert!(poll_loop.drain_incoming(false));
+        assert_eq!(poll_loop.watched.len(), 1);
+        let now = Instant::now();
+        poll_loop.check_progress(now);
+        assert!(!socket.state.is_suspect());
+        poll_loop.check_progress(now + timeout);
+        assert!(socket.state.is_stalled());
+        assert!(socket.state.is_ok());
+        assert_eq!(permits.available_permits(), 0);
+        assert_eq!(socket.queue_pair.pending_read_count(), 1);
+        assert!(futures_util::poll!(&mut read).is_pending());
+
+        complete_one_read(&poller, &mut poll_loop).await;
+        read.await.unwrap();
+        assert_eq!(permits.available_permits(), 1);
+        assert_eq!(&target.seal(None).await.unwrap()[0][..], &source[..]);
+        poll_loop.check_progress(now + 2 * timeout);
+        assert!(socket.state.is_stalled());
+        poll_loop.check_progress(now + 3 * timeout);
+        assert!(!socket.state.is_suspect());
+        poll_loop.check_progress(now + 4 * timeout);
+        assert!(poll_loop.watched.is_empty());
+        poll_loop.shutdown_cleanup();
     }
 
     #[tokio::test]
@@ -2820,6 +2915,7 @@ mod tests {
                     Duration::ZERO,
                 )),
                 sq_read_cap: 1,
+                progress: Default::default(),
             },
         );
         let (state, _stop) = State::create(

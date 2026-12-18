@@ -750,11 +750,12 @@ impl Peer {
         let first = matches!(resume, Resume::Fresh);
         let failed = match resume {
             Resume::Fresh => None,
-            Resume::Deferred(by) => {
+            Resume::Deferred(by) | Resume::Rerouted(by) => {
                 ctx.deadline = Some(ctx.deadline.map_or(by, |d| d.min(by)));
-                None
+                matches!(resume, Resume::Rerouted(_))
+                    .then(|| (ErrorKind::ConnectionClosed.into(), None))
             }
-            Resume::Failed(error, nic) => Some((error, nic)),
+            Resume::Failed(error, nic) => Some((error, Some(nic))),
         };
         if let Some(by) = plan.parent {
             ctx.deadline = Some(ctx.deadline.map_or(by, |d| d.min(by)));
@@ -808,7 +809,7 @@ fn layout(regions: &[Region]) -> Result<Option<SpaceLayout>> {
 pub(crate) struct Forward {
     pub(crate) traffic: ManagedTraffic,
     demand: Option<(u64, u64)>,
-    pub(crate) failed: Option<(Error, String)>,
+    pub(crate) failed: Option<(Error, Option<String>)>,
     pub(crate) attachments: Arc<Attachments>,
     pub(crate) payload: Bytes,
     pub(crate) charge: u64,

@@ -92,11 +92,21 @@ pub struct RdmaPathEntry {
     pub qp_num: u32,
     /// Whether the connection is usable (not in the error state).
     pub healthy: bool,
-    /// A probe timed out and no subsequent probe has succeeded.
+    /// Lower routing preference due to stalled progress or a periodic probe timeout.
     pub suspect: bool,
+    /// Progress stalled or this QP is still verifying recovery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stalled: bool,
+    /// Number of distinct progress stalls in this QP's lifetime.
+    #[serde(default, skip_serializing_if = "no_stalls")]
+    pub stall_count: u64,
     /// Whether this QP is awaiting activation, routing session traffic, or draining.
     #[serde(default)]
     pub phase: StripePhase,
+}
+
+fn no_stalls(count: &u64) -> bool {
+    *count == 0
 }
 
 /// Connections and READ admission on one local RDMA device.

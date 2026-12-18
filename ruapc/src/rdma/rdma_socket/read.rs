@@ -150,6 +150,7 @@ struct ReadAdmission {
     deadline: Option<ReadDeadline>,
     binding: RdmaBinding,
     ports: RecvReservations,
+    largest_wr: u64,
 }
 
 impl ReadAdmission {
@@ -161,6 +162,7 @@ impl ReadAdmission {
             deadline: ReadDeadline::earliest(watchdog, request),
             binding,
             ports: RecvReservations::default(),
+            largest_wr: 0,
         }
     }
 
@@ -179,12 +181,7 @@ impl ReadAdmission {
     }
 
     fn can_move(&self, path: &RdmaSocket, error: &Error) -> bool {
-        self.binding == RdmaBinding::Session
-            && (!path.state.is_ok() || !path.is_active())
-            && matches!(
-                error.kind,
-                ErrorKind::ConnectionClosed | ErrorKind::RdmaSendFailed
-            )
+        path.can_move_submission(self.binding, error)
     }
 }
 
@@ -301,11 +298,17 @@ impl RdmaSocket {
         admission: &mut ReadAdmission,
     ) -> Result<u64> {
         self.check_route(admission.binding)?;
-        let bytes = reads
-            .iter()
-            .flat_map(|read| &read.segments)
-            .map(|segment| segment.len as u64)
-            .sum();
+        let mut bytes = 0;
+        admission.largest_wr = 0;
+        for read in reads {
+            let len = read
+                .segments
+                .iter()
+                .map(|segment| segment.len as u64)
+                .sum::<u64>();
+            admission.largest_wr = admission.largest_wr.max(len);
+            bytes += len;
+        }
         let ready = admission
             .ports
             .reserve(&self.bandwidth_limiter, bytes, admission.expires())
@@ -314,14 +317,20 @@ impl RdmaSocket {
                 if error.kind == ErrorKind::RdmaRateLimited {
                     self.bandwidth_limiter.metrics.rate_limited.increment(1);
                 }
-                admission.timeout(error)
+                admission.timeout(self.admission_error(
+                    admission.binding,
+                    admission.expires(),
+                    error,
+                ))
             })?;
         if ready > Instant::now() {
             #[cfg(feature = "metrics")]
             let _timer = Wait::start(&self.bandwidth_limiter.metrics.bandwidth);
             tokio::select! {
                 biased;
-                () = self.send_closed(admission.binding) => return Err(read_closed_error()),
+                () = self.send_closed(admission.binding) => {
+                    return Err(read_closed_error());
+                }
                 () = tokio::time::sleep_until(ready.into()) => {}
             }
         }
@@ -336,7 +345,7 @@ impl RdmaSocket {
             let result = self
                 .post_read(
                     posting,
-                    admission.deadline,
+                    admission,
                     if registered {
                         RdmaBinding::Path
                     } else {
@@ -389,9 +398,10 @@ impl RdmaSocket {
     async fn post_read(
         &self,
         posting: &mut ReadPosting,
-        deadline: Option<ReadDeadline>,
+        admission: &ReadAdmission,
         binding: RdmaBinding,
     ) -> Result<()> {
+        let deadline = admission.deadline;
         let first = self
             .read_credits
             .acquire_while(
@@ -425,6 +435,9 @@ impl RdmaSocket {
         for (sq_permit, device_permit) in permits.drain(..accepted) {
             sq_permit.forget();
             device_permit.forget();
+        }
+        if accepted != 0 {
+            self.progress.read(self, accepted, admission.largest_wr);
         }
         #[cfg(feature = "metrics")]
         self.bandwidth_limiter
@@ -495,11 +508,12 @@ impl RdmaSocket {
     }
 
     /// Fetch fresh keys and charge SEND bandwidth on this replacement path.
+    /// None indicates local withdrawal, separate from a remote error.
     async fn refresh_read_regions(
         self: &Arc<Self>,
         ctx: &Context,
         deadline: Option<ReadDeadline>,
-    ) -> Result<Vec<RemoteBufferInfo>> {
+    ) -> Result<Option<Vec<RemoteBufferInfo>>> {
         let expires = deadline.map(|d| d.at);
         let path_ctx = self.control_context(ctx.state.clone(), expires);
         let mut client = Client {
@@ -518,13 +532,13 @@ impl RdmaSocket {
         // The control waiter's sweep may run after the absolute READ deadline.
         tokio::select! {
             biased;
-            () = self.send_closed(RdmaBinding::Session) => Err(read_closed_error()),
+            () = self.send_closed(RdmaBinding::Session) => Ok(None),
             result = async {
                 match deadline {
                     Some(d) => d.wait_for_regions(refresh).await,
                     None => refresh.await,
                 }
-            } => result,
+            } => result.map(Some),
         }
     }
 }
@@ -580,8 +594,10 @@ impl ReadRoute<'_> {
             // Allocate its future when a different domain or port needs it.
             let result = Box::pin(path.refresh_read_regions(ctx, admission.deadline)).await;
             let regions = match result {
-                Err(error) if admission.can_move(&path, &error) => continue,
-                result => result?,
+                Ok(None) => continue,
+                Err(error) if path.failed_path(&error) => continue,
+                Ok(Some(regions)) => regions,
+                Err(error) => return Err(error),
             };
             if !regions
                 .iter()
