@@ -213,6 +213,11 @@ impl RdmaSession {
         Self::with_state([0, 1], Weak::new())
     }
 
+    #[cfg(test)]
+    pub(super) fn available_recovery_permits(&self) -> Option<usize> {
+        self.recovery.get().map(|slots| slots.available_permits())
+    }
+
     pub(crate) fn attach(&self, socket: &Arc<RdmaSocket>) -> Result<()> {
         let closed = self.closed.lock().unwrap();
         if *closed || !socket.state.is_ok() {

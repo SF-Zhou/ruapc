@@ -1086,6 +1086,105 @@ mod session_tests {
     }
 
     #[tokio::test]
+    async fn hard_failures_share_and_release_the_session_recovery_limit() {
+        let mut fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
+        let original = fixture.connect(&fixture.endpoint).await;
+        let (running, gate) = fixture.start(11).await;
+        let session = &original[0].0.session;
+        let wait_for_capacity = |expected| async move {
+            timeout(WAIT, async {
+                while session.available_recovery_permits() != Some(expected) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the session must account for outstanding ingress reservations");
+        };
+
+        // Leave every ingress permit outstanding at closure. Each recovery
+        // task must wait for its last producer, even across QP replacement.
+        let mut held = Vec::new();
+        let per_qp = original[0].0.pending_sender.max_capacity();
+        assert_eq!(2 * per_qp, 2048);
+        for (out, incoming) in &original {
+            held.push(out.pending_sender.try_reserve_many(per_qp).unwrap());
+            out.retire_from_peer();
+            incoming.retire_from_peer();
+            wait_for_capacity((2 - held.len()) * per_qp).await;
+            let repaired = fixture.connect(&fixture.endpoint).await;
+            assert!(Arc::ptr_eq(session, &repaired[0].0.session));
+        }
+
+        let state = &fixture.context.state;
+        let peer = state
+            .socket_pool
+            .rdma_pool()
+            .unwrap()
+            .peer(&fixture.endpoint);
+        let client = Client {
+            timeout: WAIT * 6,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let paths = fixture.connect(&fixture.endpoint).await;
+        let connecting = peer.connect.lock().await;
+        let (out, incoming) = &paths[0];
+        fill_send_window(out);
+        paths[1].0.state.set_suspect(true);
+        let mut first = Box::pin(client.gated_reply(&fixture.context, &3));
+        let mut second = Box::pin(client.gated_reply(&fixture.context, &5));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        paths[1].0.state.set_suspect(false);
+        out.retire_from_peer();
+        incoming.retire_from_peer();
+        for call in [first, second] {
+            let error = timeout(WAIT, call).await.unwrap().unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Overloaded);
+        }
+        assert_eq!(session.available_recovery_permits(), Some(0));
+        assert!(
+            state
+                .waiter
+                .pending_on_connection(gate.request.msgid, session.conn_id)
+        );
+        gate.resume.send(()).unwrap();
+        assert_eq!(
+            timeout(WAIT, running).await.unwrap().unwrap().unwrap(),
+            "x".repeat(11)
+        );
+        assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 1);
+        drop(connecting);
+
+        // The very same session can hand off again once both batches drain.
+        drop(held.pop().unwrap());
+        wait_for_capacity(per_qp).await;
+        drop(held);
+        wait_for_capacity(2048).await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+        assert!(Arc::ptr_eq(session, &paths[0].0.session));
+        let connecting = peer.connect.lock().await;
+        fill_send_window(&paths[0].0);
+        paths[1].0.state.set_suspect(true);
+        let mut call = Box::pin(client.gated_reply(&fixture.context, &7));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        paths[1].0.state.set_suspect(false);
+        paths[0].0.retire_from_peer();
+        paths[0].1.retire_from_peer();
+        let gate = timeout(WAIT, fixture.started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(gate.inbound, paths[1].1.conn_id);
+        gate.resume.send(()).unwrap();
+        assert_eq!(timeout(WAIT, call).await.unwrap().unwrap(), "xxxxxxx");
+        wait_for_capacity(2048).await;
+        assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 2);
+        drop(connecting);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn large_response_uses_the_remaining_qp_for_offer_read_and_finish() {
         // The fixture negotiates a 16 KiB inline limit.
         reply_after_path_loss(64 * 1024).await;

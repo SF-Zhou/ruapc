@@ -1098,6 +1098,7 @@ mod tests {
     }
 
     struct SocketTestConfig {
+        session: Arc<crate::rdma::RdmaSession>,
         send_sge: u32,
         capacity: usize,
         window: u32,
@@ -1109,6 +1110,7 @@ mod tests {
     impl Default for SocketTestConfig {
         fn default() -> Self {
             Self {
+                session: crate::rdma::RdmaSession::isolated(),
                 send_sge: 1,
                 capacity: 4,
                 window: 1,
@@ -1169,7 +1171,7 @@ mod tests {
                 remote_domain: 1,
                 accepted_id: None,
                 failure: None,
-                session: crate::rdma::RdmaSession::isolated(),
+                session: pending.session,
                 max_msg_size: 1024,
                 max_large_msg_size: 0,
                 max_inflight_large_bytes: 128 << 20,
@@ -2127,6 +2129,138 @@ mod tests {
             // The remote source outlives both provider QPs, including unpolled READs.
             drop(source);
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_moves_registered_and_inbox_requests_only_to_a_surviving_cq() {
+        use std::task::{Context, Wake, Waker};
+
+        // Observe ingress closure synchronously. Waiting for the spawned
+        // recovery tasks alone would hide a handoff before the last detach.
+        struct HandoffProbe {
+            stopped: [Arc<RdmaSocket>; 3],
+            safe: AtomicUsize,
+        }
+        impl Wake for HandoffProbe {
+            fn wake(self: Arc<Self>) {
+                if self.stopped.iter().all(|path| !path.state.is_ok()) {
+                    self.safe.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let devices = make_rdma_devices();
+        let device = &devices[0];
+        let pool = BufferPool::new(devices.iter().map(|device| device.registrar()).collect());
+        let (state, _stop) = State::create(
+            Router::default(),
+            &SocketPoolConfig {
+                rdma: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let session = crate::rdma::RdmaSession::new([1, 2], &state);
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let register = |poller: &DevicePoller| {
+            let socket = register_socket_with_config(
+                poller,
+                device,
+                &pool,
+                &state,
+                permits.clone(),
+                SocketTestConfig {
+                    session: session.clone(),
+                    ..Default::default()
+                },
+            );
+            session.attach(&socket).unwrap();
+            socket.mark_active();
+            // Block all posts, including on the survivor, so the actual
+            // destination queue can be inspected without manufacturing CQEs.
+            assert!(matches!(
+                socket.state.try_acquire(),
+                SendPermit::Granted { .. }
+            ));
+            socket
+        };
+        let (old, mut stopped) = manual_poller(device.context());
+        let (other, mut running) = manual_poller(device.context());
+        let survivor = register(&other);
+        assert!(running.drain_incoming(false));
+        let staged = register(&old);
+        let staged_qpn = staged.queue_pair.qp_num();
+        let queued = register(&old);
+        assert!(stopped.drain_incoming(false));
+        let inbox = register(&old);
+        let probe = Arc::new(HandoffProbe {
+            stopped: [staged, queued, inbox],
+            safe: AtomicUsize::new(0),
+        });
+        let mut pending = HashMap::new();
+        for socket in &probe.stopped {
+            let (msgid, waiter) = state.waiter.alloc(Duration::from_secs(30));
+            let mut meta = MsgMeta {
+                msgid,
+                method: "Echo/run".into(),
+                flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
+                ..Default::default()
+            };
+            socket
+                .send_on_path(
+                    ruapc_wire::RdmaBinding::Session,
+                    &mut meta,
+                    &msgid,
+                    &state,
+                    None,
+                    &mut Default::default(),
+                )
+                .await
+                .unwrap();
+            pending.insert(msgid, waiter);
+        }
+        let staged = stopped.conns.get_mut(&staged_qpn).unwrap();
+        staged.drain_pending();
+        assert_eq!(staged.pending_sends.len(), 1);
+        let waker = Waker::from(probe.clone());
+        let mut context = Context::from_waker(&waker);
+        let mut closed = probe
+            .stopped
+            .each_ref()
+            .map(|s| Box::pin(s.pending_sender.closed()));
+        for signal in &mut closed {
+            assert!(signal.as_mut().poll(&mut context).is_pending());
+        }
+        stopped.shutdown_cleanup();
+        assert_eq!(probe.safe.load(Ordering::Relaxed), probe.stopped.len());
+
+        let live = running
+            .conns
+            .get_mut(&survivor.queue_pair.qp_num())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while live.pending_sends.len() < pending.len() {
+                tokio::task::yield_now().await;
+                live.drain_pending();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.waiter.pending_count(), pending.len());
+        for frame in live.pending_sends.drain(..) {
+            ruapc_wire::frame::decode_frames::<Error>(&bytes::Bytes::from_owner(frame), |bytes| {
+                let message = crate::Message::parse(bytes)?;
+                assert_eq!(
+                    message.payload.deserialize::<u64>(&message.meta)?,
+                    message.meta.msgid
+                );
+                assert!(pending.remove(&message.meta.msgid).is_some());
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert!(pending.is_empty());
+        running.shutdown_cleanup();
     }
 
     #[tokio::test]
