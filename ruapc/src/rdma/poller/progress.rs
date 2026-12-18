@@ -20,15 +20,13 @@ pub(crate) struct Activity {
     read_posts: AtomicU64,
     timeout: Duration,
     verify: bool,
-    link_bps: Option<u64>,
 }
 
 impl Activity {
-    pub(crate) fn new(config: &RdmaProbeConfig, link_bps: Option<u64>) -> Self {
+    pub(crate) fn new(config: &RdmaProbeConfig) -> Self {
         Self {
             timeout: Duration::from_millis(config.stall_timeout_ms.into()),
             verify: config.interval_ms != 0,
-            link_bps,
             ..Self::default()
         }
     }
@@ -64,15 +62,6 @@ impl Activity {
         self.read_posts.fetch_add(count as u64, Ordering::Release);
         if socket.is_active() {
             self.arm(socket, 1);
-        }
-    }
-
-    fn read_time(&self, largest: u64) -> Duration {
-        match self.link_bps {
-            Some(rate) if rate != 0 => {
-                Duration::from_micros(largest.saturating_mul(8_000_000).div_ceil(rate))
-            }
-            _ => Duration::ZERO,
         }
     }
 
@@ -243,10 +232,12 @@ impl Monitor {
             confirmed: ack.1,
         };
         let verified = !activity.verify || socket.state.recovery_confirmed();
-        // Consult the existing weak READ registry only on the slow path.
+        // Consult the current port speed and READ registry only on the slow path.
         // A smaller plan overlapping a large one retains its own allowance.
         let action = self.observe(now, sample, activity.timeout, verified, || {
-            activity.read_time(socket.largest_in_flight_read())
+            socket
+                .bandwidth_limiter
+                .link_time(socket.largest_in_flight_read())
         });
         if action == Action::Idle && !activity.retire(self.completed.max(1), self.reads) {
             return Action::Watch;
@@ -346,10 +337,7 @@ mod tests {
             reading: true,
             ..Default::default()
         };
-        let a = Activity {
-            link_bps: Some(200_000_000_000),
-            ..Default::default()
-        };
+        let link_time = Duration::from_micros(2_685); // 64 MiB at 200 Gb/s.
         // Four 64 MiB READs, then a signaled DATA SEND.
         for ms in 0..=11 {
             if [3, 6, 9, 11].contains(&ms) {
@@ -361,7 +349,7 @@ mod tests {
                     sample,
                     TIMEOUT,
                     false,
-                    || a.read_time(64 << 20)
+                    || link_time
                 ),
                 Action::Watch
             );

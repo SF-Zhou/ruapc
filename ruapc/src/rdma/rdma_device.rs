@@ -147,13 +147,15 @@ impl RdmaDevice {
             )
         })?;
         let limiter = admission.ports.entry(port_num).or_insert_with(|| {
-            Arc::new(RdmaBandwidthLimiter::new(
+            let limiter = RdmaBandwidthLimiter::new(
                 info.name.clone(),
                 port_num,
                 rate,
                 policy.burst,
                 policy.max_wait,
-            ))
+            );
+            limiter.set_link_bps(port.bandwidth_bps());
+            Arc::new(limiter)
         });
         Ok((admission.read_permits.clone(), limiter.clone()))
     }
@@ -181,12 +183,12 @@ impl RdmaDevice {
         let guard = self.admission.lock().unwrap();
         if let Some(admission) = guard.as_ref() {
             for (&number, limiter) in &admission.ports {
-                let rate = info
+                let port = info
                     .ports
                     .iter()
-                    .find(|p| p.port_num == number)
-                    .and_then(|p| admission.policy.rate(p));
-                limiter.update_rate(rate);
+                    .find(|p| p.port_num == number && p.is_usable());
+                limiter.set_link_bps(port.and_then(Port::bandwidth_bps));
+                limiter.update_rate(port.and_then(|p| admission.policy.rate(p)));
             }
         }
         self.info.store(Arc::new(info));
@@ -248,6 +250,41 @@ mod tests {
     }
 
     #[test]
+    fn read_stall_allowance_tracks_the_physical_port_across_refreshes() {
+        const WR: u64 = 64 << 20;
+        let rdma = RdmaDevice::new(0, open_rdma_device());
+        rdma.configure_admission(&RdmaRemoteMemoryConfig {
+            // Make an accidental use of the shaped rate easy to detect.
+            bandwidth_limit_ratio: 0.5,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut info = DeviceInfo {
+            ports: vec![port(1, 2, 64), port(2, 2, 32)], // 200 and 100 Gb/s
+            ..Default::default()
+        };
+        rdma.install_info(info.clone());
+        let (_, existing) = rdma.admission(1).unwrap();
+        let (_, other) = rdma.admission(2).unwrap();
+        let fast = Duration::from_micros(2_685);
+        let slow = Duration::from_micros(21_475);
+        assert_eq!(existing.link_time(WR), fast);
+
+        // A 64 MiB READ still in flight at 6 ms on a 25 Gb/s link must
+        // keep its allowance even before another QP asks for admission.
+        info.ports[0] = port(1, 1, 32);
+        info.ports.reverse();
+        rdma.install_info(info.clone());
+        assert_eq!(existing.link_time(WR), slow);
+        assert_eq!(other.link_time(WR), Duration::from_micros(5_369));
+        let (_, later) = rdma.admission(1).unwrap();
+        assert!(Arc::ptr_eq(&existing, &later));
+        info.ports[1] = port(1, 2, 64);
+        rdma.install_info(info);
+        assert_eq!(existing.link_time(WR), fast);
+    }
+
+    #[test]
     fn link_changes_reprice_existing_qps_without_creating_new_credits() {
         let rdma = RdmaDevice::new(0, open_rdma_device());
         rdma.configure_admission(&RdmaRemoteMemoryConfig::default())
@@ -269,6 +306,7 @@ mod tests {
         rdma.install_info(info.clone());
         assert!(rdma.admission(1).is_err());
         assert_eq!(a.rate(), None);
+        assert_eq!(a.link_time(64 << 20), Duration::ZERO);
         assert_eq!(rdma.load(0).read_bytes_per_sec_limit, b.rate());
 
         info.ports = vec![port(1, 1, 0)];
@@ -276,6 +314,7 @@ mod tests {
         assert!(rdma.admission(1).is_err());
         assert_eq!(a.rate(), None);
         assert_eq!(b.rate(), None);
+        assert_eq!(b.link_time(64 << 20), Duration::ZERO);
         assert_eq!(rdma.load(0).read_bytes_per_sec_limit, Some(0));
 
         info.ports[0] = port(1, 2, 32); // 100 Gb/s
@@ -303,6 +342,15 @@ mod tests {
         let (credits, limiter) = rdma.admission(1).unwrap();
         assert_eq!(credits.available_permits(), 7);
         assert_eq!(limiter.rate(), Some(0));
+        assert_eq!(limiter.link_time(64 << 20), Duration::ZERO);
+        for (speed, micros) in [(32, 21_475), (0, 0)] {
+            rdma.install_info(DeviceInfo {
+                ports: vec![port(1, 1, speed)],
+                ..Default::default()
+            });
+            assert_eq!(limiter.rate(), Some(0));
+            assert_eq!(limiter.link_time(64 << 20), Duration::from_micros(micros));
+        }
         assert_eq!(rdma.load(0).read_bytes_per_sec_limit, None);
     }
 

@@ -376,10 +376,12 @@ independent clocks at roughly 1 ms intervals.
 
 The first sample starts each clock. When the SQ clock reaches the base
 timeout with READs outstanding, the poller checks the existing weak plan
-registry. If it knows the local link speed, it allows the largest WR among
-plans with accepted, unsettled READs time to cross that link. Each overlapping
-plan keeps its own size information. The bandwidth policy applies before
-posting and does not extend this allowance.
+registry. It allows the largest WR among plans with accepted, unsettled
+READs time to cross the local link at its latest known physical speed.
+Each [port refresh](rdma-capacity.md#nic-limits) updates this allowance
+for existing QPs, including outstanding READs. An unavailable speed gives
+no extra time. Each overlapping plan keeps its own size information.
+Bandwidth shaping applies before posting and does not affect this allowance.
 
 New posts, inbound RPCs, slow handlers, queue waits and bandwidth reservations
 do not indicate SQ progress. Scheduling delays can lengthen detection time.

@@ -1874,12 +1874,13 @@ mod tests {
             &state,
             permits.clone(),
             SocketTestConfig {
-                // Scale link speed to get multi-ms serialization with tiny
-                // buffers. The CQEs and permit returns use real verbs.
-                progress: Activity::new(&probe, Some(100_000)),
+                progress: Activity::new(&probe),
                 ..Default::default()
             },
         );
+        // Scale link speed to get multi-ms serialization with tiny
+        // buffers. The CQEs and permit returns use real verbs.
+        socket.bandwidth_limiter.set_link_bps(Some(1_000_000));
         let peer = register_idle_socket(&poller, device, &pool, &state);
         connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
         socket.mark_active();
@@ -1921,9 +1922,13 @@ mod tests {
         read.await.unwrap();
         assert_eq!(&first.seal(None).await.unwrap()[0][..], &source[..]);
 
-        // The newer plan still needs its own 3.84 ms on this link.
+        // Change the link speed while the second plan is outstanding.
+        // Six ms without progress exceeds the original 3 + 0.384 ms
+        // budget but still fits the updated 3 + 3.84 ms budget.
         assert_eq!(socket.largest_in_flight_read(), 48);
-        for n in 2..=4 {
+        poll_loop.check_progress(now + 2 * timeout);
+        socket.bandwidth_limiter.set_link_bps(Some(100_000));
+        for n in 3..=4 {
             poll_loop.check_progress(now + n * timeout);
             assert!(!socket.state.is_suspect());
         }

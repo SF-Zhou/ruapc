@@ -39,6 +39,9 @@ pub(crate) struct RdmaBandwidthLimiter {
     max_wait: Duration,
     send: GcraRateLimiter,
     recv: GcraRateLimiter,
+    // Raw port speed, independent of the shaping ratio (even when disabled).
+    // Zero means unavailable. Only the READ stall check needs this value.
+    link_bps: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -194,6 +197,19 @@ impl RdmaBandwidthLimiter {
             max_wait,
             send: GcraRateLimiter::default(),
             recv: GcraRateLimiter::default(),
+            link_bps: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn set_link_bps(&self, bps: Option<u64>) {
+        self.link_bps.store(bps.unwrap_or(0), Ordering::Release);
+    }
+
+    /// Serialization time of one WR at the latest physical link speed.
+    pub(super) fn link_time(&self, bytes: u64) -> Duration {
+        match self.link_bps.load(Ordering::Acquire) {
+            0 => Duration::ZERO,
+            bps => Duration::from_micros(bytes.saturating_mul(8_000_000).div_ceil(bps)),
         }
     }
 

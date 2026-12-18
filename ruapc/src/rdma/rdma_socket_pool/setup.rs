@@ -384,12 +384,6 @@ impl RdmaSocketPool {
             )
         })?;
         let (read_permits, bandwidth_limiter) = device.admission(path.local.port_num)?;
-        let link_bps = device
-            .info()
-            .ports
-            .iter()
-            .find(|port| port.port_num == path.local.port_num)
-            .and_then(|port| port.bandwidth_bps());
         let (failure, failed) = tokio::sync::oneshot::channel();
         let socket = RdmaSocket::new(
             queue_pair,
@@ -410,7 +404,7 @@ impl RdmaSocketPool {
                 read_permits,
                 bandwidth_limiter,
                 sq_read_cap: (config.qp.max_send_wr / 2).max(1),
-                progress: crate::rdma::poller::Activity::new(&self.config.probe, link_bps),
+                progress: crate::rdma::poller::Activity::new(&self.config.probe),
             },
         );
 
