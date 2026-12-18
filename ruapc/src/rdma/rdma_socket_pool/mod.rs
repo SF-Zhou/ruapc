@@ -654,8 +654,8 @@ mod session_tests {
             mut router: Router,
         ) -> Self {
             let peers = &mut config.rdma.as_mut().unwrap().peers;
-            peers.connections_per_peer = 2;
-            peers.preconnect_max_per_peer = 2;
+            peers.connections_per_peer = peers.connections_per_peer.max(2);
+            peers.preconnect_max_per_peer = peers.connections_per_peer;
             let (tx, started) = mpsc::unbounded_channel();
             let handler = Arc::new(Handler {
                 started: tx,
@@ -683,7 +683,9 @@ mod session_tests {
             else {
                 panic!("expected an RDMA connection");
             };
-            let peer = state.socket_pool.rdma_pool().unwrap().peer(endpoint);
+            let pool = state.socket_pool.rdma_pool().unwrap();
+            let count = pool.config.peers.connections_per_peer as usize;
+            let peer = pool.peer(endpoint);
             let server = self.server.state().socket_pool.rdma_pool().unwrap();
             let ready = |socket: &Arc<RdmaSocket>| {
                 socket.state.is_ok() && socket.is_active() && socket.is_path_verified()
@@ -700,11 +702,13 @@ mod session_tests {
                         .filter(|socket| socket.session.token == first.session.token)
                         .filter(ready)
                         .collect();
-                    if client.len() == 2 && inbound.len() == 2 {
+                    if client.len() == count && inbound.len() == count {
                         for sockets in [&client, &inbound] {
-                            assert!(Arc::ptr_eq(&sockets[0].session, &sockets[1].session));
-                            assert_ne!(sockets[0].conn_id, sockets[1].conn_id);
                             assert_eq!(sockets[0].session.token, first.session.token);
+                            for (i, socket) in sockets.iter().enumerate() {
+                                assert!(Arc::ptr_eq(&sockets[0].session, &socket.session));
+                                assert!(sockets[..i].iter().all(|s| s.conn_id != socket.conn_id));
+                            }
                         }
                         return client
                             .into_iter()
@@ -721,7 +725,7 @@ mod session_tests {
                 }
             })
             .await
-            .expect("both QPs must join and activate on both sides")
+            .expect("all QPs must join and activate on both sides")
         }
 
         /// Issue one READ on the chosen QP without session rerouting.
@@ -2070,6 +2074,72 @@ mod session_tests {
     #[tokio::test]
     async fn stall_respects_zero_retries_while_waiting_for_admission() {
         move_unaccepted_sends(true, 0).await;
+    }
+
+    #[tokio::test]
+    async fn last_retry_uses_a_healthy_sibling_when_the_other_nic_is_stalled() {
+        let mut config = attachment_config();
+        let rdma = config.rdma.as_mut().unwrap();
+        if rdma.path.device_filter.len() != 2 {
+            return;
+        }
+        rdma.peers.connections_per_peer = 3;
+        rdma.probe.stall_timeout_ms = 0;
+        let mut fixture = Fixture::with_config(config, Router::default()).await;
+        let mut paths = fixture.connect(&fixture.endpoint).await;
+        // Either NIC can get the third QP. Put the pair on the same NIC first.
+        paths.sort_by(|(a, _), (b, _)| a.path.remote.device.cmp(&b.path.remote.device));
+        if paths[0].0.path.remote.device != paths[1].0.path.remote.device {
+            paths.reverse();
+        }
+        let (first, incoming) = &paths[0];
+        let (sibling, expected) = &paths[1];
+        let stalled = &paths[2].0;
+        assert_eq!(first.path.remote.device, sibling.path.remote.device);
+        assert_ne!(first.path.remote.device, stalled.path.remote.device);
+
+        // Block replacement and suspend the initial attempt before acceptance.
+        let state = &fixture.context.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peer(&fixture.endpoint);
+        let connecting = peer.connect.lock().await;
+        sibling.state.set_suspect(true);
+        stalled.set_stalled(true);
+        fill_send_window(first);
+        let held = first
+            .pending_sender
+            .try_reserve_many(first.pending_sender.max_capacity())
+            .unwrap();
+        let client = Client {
+            timeout: WAIT,
+            max_retries: 1,
+            ..Default::default()
+        };
+        let mut call = Box::pin(client.gated_reply(&fixture.context, &7));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        assert_eq!(state.waiter.pending_count(), 1);
+
+        // The hard failure makes the client prefer a different remote NIC.
+        // The stalled QP there would immediately yield the only retry.
+        sibling.state.set_suspect(false);
+        first.retire_from_peer();
+        incoming.retire_from_peer();
+        let resume = async {
+            let gate = fixture.started.recv().await.unwrap();
+            assert_eq!(gate.inbound, expected.conn_id);
+            gate.resume.send(()).unwrap();
+            Ok(())
+        };
+        let (reply, ()) = timeout(WAIT, async { tokio::try_join!(&mut call, resume) })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, "xxxxxxx");
+        assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 1);
+        drop(call);
+        drop(held);
+        drop(connecting);
+        fixture.shutdown().await;
     }
 
     #[tokio::test]

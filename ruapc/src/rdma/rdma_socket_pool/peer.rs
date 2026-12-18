@@ -250,14 +250,23 @@ impl PeerState {
         // Activation makes a new member usable and wakes stalled senders
         // before the writer publishes active_view. Recheck the same session
         // if this snapshot would send them back to a stalled or retired QP.
-        match selected {
-            Some(socket) if !socket.state.is_stalled() => Some(socket.into()),
-            _ => stripes[0]
-                .socket
-                .session
-                .select_where(allowed)
-                .map(Socket::from),
+        if let Some(socket) = selected
+            && !socket.state.is_stalled()
+        {
+            return Some(socket.into());
         }
+        let session = &stripes[0].socket.session;
+        let path = session.select_where(allowed)?;
+        // A failed SEND demotes a NIC for this retry. If that leaves only
+        // a stalled QP, admission would reject it while a healthy sibling
+        // exists. Use that sibling before spending another attempt.
+        if !avoided_remote_nics.is_empty()
+            && path.state.is_stalled()
+            && let Some(healthy) = session.select_where(|s| !s.state.is_suspect())
+        {
+            return Some(healthy.into());
+        }
+        Some(path.into())
     }
 
     pub(super) fn touch(&self, now: Instant) {

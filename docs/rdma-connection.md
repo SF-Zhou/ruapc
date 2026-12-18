@@ -391,10 +391,15 @@ When either clock reaches its threshold, the QP loses preference locally.
 The session wakes senders still waiting for admission when a healthy sibling
 exists, including on the same NIC. New requests prefer that sibling even
 with `Client::max_retries = 0`. An interrupted request needs one remaining
-retry to change QPs and keeps its original response deadline. If the pool
-snapshot still points to a stalled or retired member, selection checks the
-same session for newly activated siblings and respects excluded remote NICs.
-This also applies to a group that the manager tried to submit in one SEND.
+retry to change QPs and keeps its original response deadline. This also
+applies to a group that the manager tried to submit in one SEND.
+
+If the pool snapshot points to a stalled or retired member, selection
+checks the same session for newly activated siblings. After a SEND failure,
+retries prefer a different remote NIC. If that preference would select a
+stalled QP while a healthy sibling exists on the original NIC, the retry
+uses that sibling without spending another attempt.
+
 Replies and READs waiting for their first post can move within their deadlines.
 If all paths are suspect the session can still use them. Physical control
 traffic stays pinned. A stall alone leaves accepted sends on their QP.
