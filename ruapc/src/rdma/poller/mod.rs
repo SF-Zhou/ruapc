@@ -1851,7 +1851,7 @@ mod tests {
             },
         )
         .unwrap();
-        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let permits = Arc::new(tokio::sync::Semaphore::new(2));
         let probe = crate::rdma::RdmaProbeConfig {
             interval_ms: 0,
             ..Default::default()
@@ -1864,7 +1864,9 @@ mod tests {
             &state,
             permits.clone(),
             SocketTestConfig {
-                progress: Activity::new(&probe, None),
+                // Scale link speed to get multi-ms serialization with tiny
+                // buffers. The CQEs and permit returns use real verbs.
+                progress: Activity::new(&probe, Some(100_000)),
                 ..Default::default()
             },
         );
@@ -1876,12 +1878,16 @@ mod tests {
         source.fill(0x5a);
         let regions = [source.remote_buffer_info(device.index()).unwrap()];
         let remote = RemoteSpace::new(&regions).unwrap();
-        let mut destination = pool.allocate(64).unwrap();
-        destination.set_len(64);
-        let target = WriteTarget::new(BufferSet::new(vec![destination]));
+        let target = |len| {
+            let mut destination = pool.allocate(len).unwrap();
+            destination.set_len(len);
+            WriteTarget::new(BufferSet::new(vec![destination]))
+        };
+        let first = target(64);
+        let second = target(48);
         let ops = [CopyOp::new(0, 0, 64)];
         let validated = CopyBatch::new(&ops).unwrap();
-        let mut read = Box::pin(socket.read_into_target(&remote, &validated, target.clone(), None));
+        let mut read = Box::pin(socket.read_into_target(&remote, &validated, first.clone(), None));
         assert!(futures_util::poll!(&mut read).is_pending());
 
         // Delay delivery of the authentic CQE. Consume the notification
@@ -1893,22 +1899,42 @@ mod tests {
         let now = Instant::now();
         poll_loop.check_progress(now);
         assert!(!socket.state.is_suspect());
+        let ops = [CopyOp::new(0, 0, 48)];
+        let validated = CopyBatch::new(&ops).unwrap();
+        let mut smaller =
+            Box::pin(socket.read_into_target(&remote, &validated, second.clone(), None));
+        assert!(futures_util::poll!(&mut smaller).is_pending());
         poll_loop.check_progress(now + timeout);
-        assert!(socket.state.is_stalled());
-        assert!(socket.state.is_ok());
-        assert_eq!(permits.available_permits(), 0);
-        assert_eq!(socket.queue_pair.pending_read_count(), 1);
-        assert!(futures_util::poll!(&mut read).is_pending());
-
+        assert!(!socket.state.is_suspect());
+        assert_eq!(socket.largest_in_flight_read(), 64);
         complete_one_read(&poller, &mut poll_loop).await;
         read.await.unwrap();
-        assert_eq!(permits.available_permits(), 1);
-        assert_eq!(&target.seal(None).await.unwrap()[0][..], &source[..]);
-        poll_loop.check_progress(now + 2 * timeout);
+        assert_eq!(&first.seal(None).await.unwrap()[0][..], &source[..]);
+
+        // The newer plan still needs its own 3.84 ms on this link.
+        assert_eq!(socket.largest_in_flight_read(), 48);
+        for n in 2..=4 {
+            poll_loop.check_progress(now + n * timeout);
+            assert!(!socket.state.is_suspect());
+        }
+        poll_loop.check_progress(now + 5 * timeout);
         assert!(socket.state.is_stalled());
-        poll_loop.check_progress(now + 3 * timeout);
+        assert!(socket.state.is_ok());
+        assert_eq!(permits.available_permits(), 1);
+        assert_eq!(socket.queue_pair.pending_read_count(), 1);
+        assert_eq!(socket.state.verification_epoch(), None);
+        assert!(futures_util::poll!(&mut smaller).is_pending());
+
+        complete_one_read(&poller, &mut poll_loop).await;
+        smaller.await.unwrap();
+        assert_eq!(permits.available_permits(), 2);
+        assert_eq!(socket.largest_in_flight_read(), 0);
+        assert_eq!(&second.seal(None).await.unwrap()[0][..], &source[..48]);
+        poll_loop.check_progress(now + 6 * timeout);
+        assert!(socket.state.is_stalled());
+        poll_loop.check_progress(now + 7 * timeout);
         assert!(!socket.state.is_suspect());
-        poll_loop.check_progress(now + 4 * timeout);
+        poll_loop.check_progress(now + 8 * timeout);
         assert!(poll_loop.watched.is_empty());
         poll_loop.shutdown_cleanup();
     }
@@ -2223,7 +2249,7 @@ mod tests {
             Ok(()) => {
                 device_permit.forget();
                 assert_eq!(socket.queue_pair.pending_read_count(), 1);
-                socket.register_read_batch(&posting, None, None);
+                socket.register_read_batch(&posting, 64, None, None);
                 let error =
                     tokio::time::timeout(Duration::from_secs(1), socket.await_read_batch(receiver))
                         .await

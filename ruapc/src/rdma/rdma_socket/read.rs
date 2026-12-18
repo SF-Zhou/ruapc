@@ -236,14 +236,23 @@ impl RdmaSocket {
         self.pending_reads.expire(now)
     }
 
+    pub(in crate::rdma) fn largest_in_flight_read(&self) -> u64 {
+        self.pending_reads.largest_in_flight()
+    }
+
     pub(crate) fn register_read_batch(
         &self,
         posting: &ReadPosting,
+        largest_wr: u64,
         read_deadline: Option<Instant>,
         request_deadline: Option<Instant>,
     ) {
-        self.pending_reads
-            .register(posting.handle(), read_deadline, request_deadline);
+        self.pending_reads.register(
+            posting.handle(),
+            largest_wr,
+            read_deadline,
+            request_deadline,
+        );
     }
 
     /// Preparation takes real buffer ownership; local addresses and keys never
@@ -345,7 +354,7 @@ impl RdmaSocket {
             let result = self
                 .post_read(
                     posting,
-                    admission,
+                    admission.deadline,
                     if registered {
                         RdmaBinding::Path
                     } else {
@@ -353,13 +362,23 @@ impl RdmaSocket {
                     },
                 )
                 .await;
-            if !registered && posting.remaining() < before {
+            let accepted = before - posting.remaining();
+            if !registered && accepted != 0 {
                 // Publish after the first provider-accepted WR and before the
                 // next await, including admission for a later WR, and also
                 // when a chain was only partly accepted. Cancellation cannot
                 // skip registration while leaving posted DMA behind.
-                self.register_read_batch(posting, admission.watchdog, admission.request);
+                self.register_read_batch(
+                    posting,
+                    admission.largest_wr,
+                    admission.watchdog,
+                    admission.request,
+                );
                 registered = true;
+            }
+            // Make the plan's size observable before arming the stall clock.
+            if accepted != 0 {
+                self.progress.read(self, accepted);
             }
             if let Err(error) = result {
                 // Waiting for admission does not prove a QP failure. The
@@ -398,10 +417,9 @@ impl RdmaSocket {
     async fn post_read(
         &self,
         posting: &mut ReadPosting,
-        admission: &ReadAdmission,
+        deadline: Option<ReadDeadline>,
         binding: RdmaBinding,
     ) -> Result<()> {
-        let deadline = admission.deadline;
         let first = self
             .read_credits
             .acquire_while(
@@ -435,9 +453,6 @@ impl RdmaSocket {
         for (sq_permit, device_permit) in permits.drain(..accepted) {
             sq_permit.forget();
             device_permit.forget();
-        }
-        if accepted != 0 {
-            self.progress.read(self, accepted, admission.largest_wr);
         }
         #[cfg(feature = "metrics")]
         self.bandwidth_limiter

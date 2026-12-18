@@ -292,13 +292,32 @@ impl QueuePair {
     /// requested its own completion. This is a progress hint only. The CQ
     /// still supplies the sole evidence for settling the WR.
     pub fn send_with_status(&self, buffer: Buffer, flags: ibv_send_flags) -> Result<(u64, bool)> {
-        self.send_buffer(buffer, None, flags, SendSignaling::Selective)
+        self.send_with_signal_if(buffer, flags, || false)
+    }
+
+    /// Applies selective signaling unless `force` requests a completion.
+    /// The predicate runs in SQ posting order, before installing the buffer.
+    /// It must be nonblocking and must not reenter the QP. This lets a
+    /// concurrent sender recheck window exhaustion after reserving a credit.
+    pub fn send_with_signal_if(
+        &self,
+        buffer: Buffer,
+        flags: ibv_send_flags,
+        force: impl FnOnce() -> bool,
+    ) -> Result<(u64, bool)> {
+        self.send_buffer(buffer, None, flags, || {
+            if force() {
+                SendSignaling::Always
+            } else {
+                SendSignaling::Selective
+            }
+        })
     }
 
     /// Posts a data send with `IBV_SEND_SIGNALED` enforced, bypassing the
     /// selective signaling policy.
     pub fn send_signaled(&self, buffer: Buffer, flags: ibv_send_flags) -> Result<u64> {
-        self.send_buffer(buffer, None, flags, SendSignaling::Always)
+        self.send_buffer(buffer, None, flags, || SendSignaling::Always)
             .map(|(id, _)| id)
     }
 
@@ -309,7 +328,7 @@ impl QueuePair {
         buffer: Buffer,
         imm: Option<u32>,
         flags: ibv_send_flags,
-        signaling: SendSignaling,
+        signaling: impl FnOnce() -> SendSignaling,
     ) -> Result<(u64, bool)> {
         let mut sge = [ibv_sge {
             addr: buffer.as_ptr() as u64,
@@ -363,19 +382,19 @@ impl QueuePair {
             &mut sges[..count],
             imm,
             ibv_send_flags::IBV_SEND_SIGNALED,
-            SendSignaling::Always,
+            || SendSignaling::Always,
         )
         .map(|(id, _)| id)
     }
 
     /// Posts a send with immediate data and returns its send-queue id.
     pub fn send_imm(&self, buffer: Buffer, imm: u32, flags: ibv_send_flags) -> Result<u64> {
-        self.send_buffer(buffer, Some(imm), flags, SendSignaling::Explicit)
+        self.send_buffer(buffer, Some(imm), flags, || SendSignaling::Explicit)
             .map(|(id, _)| id)
     }
 
     pub fn send_imm_only(&self, imm: u32, flags: ibv_send_flags) -> Result<()> {
-        self.post_send_buffers(None, &mut [], Some(imm), flags, SendSignaling::Explicit)
+        self.post_send_buffers(None, &mut [], Some(imm), flags, || SendSignaling::Explicit)
             .map(|_| ())
     }
 
@@ -391,12 +410,13 @@ impl QueuePair {
         sges: &mut [ibv_sge],
         imm: Option<u32>,
         flags: ibv_send_flags,
-        signaling: SendSignaling,
+        signaling: impl FnOnce() -> SendSignaling,
     ) -> Result<(u64, bool)> {
         // The sequence guard serializes allocation, ownership registration
         // and provider posting. SQ IDs must follow hardware post order for
         // the selective completion sweep to be safe.
         let posting = self.identity.lock_send()?;
+        let signaling = signaling();
         let id = posting.sequence();
         let route = self.identity();
         let (wr_id, opcode, imm_data) = match imm {
@@ -1386,7 +1406,8 @@ mod completion_tests {
             .unwrap()
         };
         let receiver = create();
-        let sender = create();
+        let mut sender = create();
+        sender.set_send_signal_interval(4, 8);
         let port = device.info().ports.iter().find(|p| p.is_usable()).unwrap();
         let gid = port
             .gids
@@ -1433,7 +1454,12 @@ mod completion_tests {
             let mut buffer = pool.allocate(64).unwrap();
             buffer.set_len(64);
             buffer.as_mut_slice().fill(fill);
-            sender.send(buffer, ibv_send_flags(0)).unwrap();
+            // The second WR would normally be unsignaled. A window
+            // recheck in posting order must force a real CQE for it.
+            let (_, tracked) = sender
+                .send_with_signal_if(buffer, ibv_send_flags(0), || fill == 0x22)
+                .unwrap();
+            assert!(tracked);
         }
 
         let mut recv_cursor = CompletionCursor::default();

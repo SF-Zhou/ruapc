@@ -9,7 +9,10 @@ use std::{
 use futures_util::{StreamExt, stream::FuturesUnordered};
 
 use super::{PeerState, RdmaSocket, RdmaSocketPool, pseudo_random};
-use crate::{Error, ErrorKind, Result, State, rdma::probe_connection};
+use crate::{
+    Error, ErrorKind, Result, State,
+    rdma::{probe_connection, rdma_service::PROBE_BYTES},
+};
 
 /// Sample a 0.5x..1.5x delay without truncating a 1ms interval to zero or
 /// overflowing millisecond arithmetic for large configured intervals.
@@ -31,8 +34,9 @@ pub(super) async fn watch_stalls(
         // stall during one wakeup cannot leave us waiting on the old epoch.
         let changed = signal.notified();
         tokio::pin!(changed);
-        let epoch = path.state.stall_epoch();
-        if epoch & 1 != 0 && path.is_active() {
+        if let Some(epoch) = path.state.verification_epoch()
+            && path.is_active()
+        {
             tokio::select! {
                 biased;
                 () = &mut changed => continue,
@@ -45,8 +49,34 @@ pub(super) async fn watch_stalls(
     }
 }
 
-/// Only two consecutive successful challenges on this physical QP can
-/// confirm this epoch. A miss affects neither periodic strikes nor QP state.
+/// A timeout cannot retract an accepted frame from the poller's pending
+/// FIFO. Avoid adding challenges to a blocked window. A concurrent sender
+/// can still win the last slot, but no further checks pile up behind it.
+fn recovery_ready(path: &RdmaSocket, timeout: Duration) -> bool {
+    !path.state.window_full()
+        && path.pending_sender.capacity() == path.pending_sender.max_capacity()
+        && path
+            .bandwidth_limiter
+            .can_send_within(PROBE_BYTES as u64, timeout)
+}
+
+/// Require two successes without an intervening failed challenge. Local
+/// or remote admission pressure supplies no evidence in either direction.
+fn record_recovery(verified_once: &mut bool, result: &Result<()>) -> bool {
+    match result {
+        Ok(()) => std::mem::replace(verified_once, true),
+        Err(Error {
+            kind: ErrorKind::RdmaRateLimited | ErrorKind::Overloaded,
+            ..
+        }) => false,
+        Err(_) => {
+            *verified_once = false;
+            false
+        }
+    }
+}
+
+/// A miss affects neither periodic strikes nor QP state.
 async fn check_recovery(
     path: &Arc<RdmaSocket>,
     state: &Weak<State>,
@@ -63,7 +93,7 @@ async fn check_recovery(
         return;
     };
     let mut delay = INITIAL;
-    let mut succeeded = false;
+    let mut verified_once = false;
     loop {
         tokio::time::sleep(probe_delay(delay, pseudo_random(path.conn_id as usize))).await;
         let _permit = slots.acquire().await.expect("never closed");
@@ -72,21 +102,22 @@ async fn check_recovery(
         let Ok(_probe) = path.state.probe.try_lock() else {
             continue;
         };
-        if !path.is_active() || path.state.stall_epoch() != epoch {
+        if !path.is_active() || path.state.verification_epoch() != Some(epoch) {
             return;
         }
         let Some(state) = state.upgrade() else { return };
-        if probe_connection(path, &state, timeout).await.is_ok() {
-            if succeeded {
+        if recovery_ready(path, timeout) {
+            let result = probe_connection(path, &state, timeout).await;
+            if record_recovery(&mut verified_once, &result) {
                 path.state.confirm_recovery(epoch);
                 return;
             }
-            succeeded = true;
-            delay = INITIAL;
-        } else {
-            succeeded = false;
-            delay = (delay * 2).min(Duration::from_secs(1));
+            if result.is_ok() {
+                delay = INITIAL;
+                continue;
+            }
         }
+        delay = (delay * 2).min(Duration::from_secs(1));
     }
 }
 
@@ -257,7 +288,7 @@ mod tests {
         Client, Context, Endpoint, Error, ErrorKind, Result, Router, Server, SocketPoolConfig,
         State, Transport,
         rdma::{
-            RdmaConnDirection, RdmaService, RdmaSocket, StripePhase, probe_connection,
+            RdmaConnDirection, RdmaService, RdmaSocket, SendPermit, StripePhase, probe_connection,
             test_utils::small_rdma_config,
         },
         remote_memory::ReadSourceSender,
@@ -265,7 +296,32 @@ mod tests {
         service,
     };
 
-    use super::{probe_delay, record_result};
+    use super::{probe_delay, record_recovery, record_result};
+
+    #[test]
+    fn recovery_skips_admission_pressure_but_restarts_after_a_failed_challenge() {
+        let mut verified = false;
+        for kind in [ErrorKind::RdmaRateLimited, ErrorKind::Overloaded] {
+            assert!(!record_recovery(&mut verified, &Err(kind.into())));
+        }
+        assert!(!record_recovery(&mut verified, &Ok(())));
+        for kind in [ErrorKind::RdmaRateLimited, ErrorKind::Overloaded] {
+            assert!(!record_recovery(&mut verified, &Err(kind.into())));
+        }
+        assert!(record_recovery(&mut verified, &Ok(())));
+
+        for kind in [
+            ErrorKind::Timeout,
+            ErrorKind::RdmaReadTimeout,
+            ErrorKind::InvalidArgument,
+        ] {
+            let mut verified = false;
+            assert!(!record_recovery(&mut verified, &Ok(())));
+            assert!(!record_recovery(&mut verified, &Err(kind.into())));
+            assert!(!record_recovery(&mut verified, &Ok(())));
+            assert!(record_recovery(&mut verified, &Ok(())));
+        }
+    }
 
     #[test]
     fn probe_jitter_stays_positive_and_bounded_for_all_configured_intervals() {
@@ -716,8 +772,12 @@ mod tests {
             .qp_num();
         fixture.server_observer.arm(target, Fault::DropProbe);
         path.state.set_suspect(true);
-        let periodic = path.state.probe.lock().await;
         path.set_stalled(true);
+        // No CQ progress yet. The stalled SQ may have no room for a probe.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(fixture.server_observer.dropped(), 0);
+        let periodic = path.state.probe.lock().await;
+        path.state.begin_verification();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(fixture.server_observer.dropped(), 0);
         drop(periodic);
@@ -745,6 +805,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_skips_a_full_window_and_waits_for_port_capacity_between_challenges() {
+        let fixture = Fixture::new(60_000, 0, 500).await;
+        let mut qps = fixture.outbound.iter();
+        let blocked = socket(&fixture.connected_client(*qps.next().unwrap())).clone();
+        let other = socket(&fixture.connected_client(*qps.next().unwrap())).clone();
+        // Simulate senders holding every credit on the first QP. Keep the
+        // second QP's ingress busy without enqueuing an actual frame.
+        wait_until(|| blocked.state.window_pressure() == 0).await;
+        while let SendPermit::Granted { .. } = blocked.state.try_acquire() {}
+        assert!(blocked.state.window_full());
+        let held = other.pending_sender.try_reserve().unwrap();
+        // One 8-byte challenge consumes 200 ms. Submitting another after the
+        // initial 5–15 ms delay would fail its 50 ms deadline locally.
+        blocked.bandwidth_limiter.update_rate(Some(40));
+        other.bandwidth_limiter.update_rate(Some(40));
+        blocked.set_stalled(true);
+        other.set_stalled(true);
+        blocked.state.begin_verification();
+        other.state.begin_verification();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(blocked.bandwidth_limiter.send_debt_us(), 0);
+        assert!(fixture.server_observer.0.lock().unwrap().probes.is_empty());
+        assert!(!blocked.state.recovery_confirmed());
+        assert!(!other.state.recovery_confirmed());
+        drop(held);
+        wait_until(|| other.state.recovery_confirmed()).await;
+        assert!(!blocked.state.recovery_confirmed());
+        assert!(fixture.client_observer.0.lock().unwrap().reads[&other.queue_pair.qp_num()] >= 2);
+        drop((blocked, other));
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn recovery_waiting_for_device_capacity_is_cancelled_on_recovery_or_drain() {
         let fixture = Fixture::new(60_000, 0, 500).await;
         let qp = *fixture.outbound.first().unwrap();
@@ -753,6 +846,7 @@ mod tests {
         for drain in [false, true] {
             let held = device.recovery_probes.try_acquire_many(4).unwrap();
             path.set_stalled(true);
+            path.state.begin_verification();
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert!(fixture.server_observer.0.lock().unwrap().probes.is_empty());
             if drain {
@@ -933,6 +1027,7 @@ mod tests {
         }
         let context = fixture.connected_client(*fixture.outbound.first().unwrap());
         socket(&context).set_stalled(true);
+        socket(&context).state.begin_verification();
         tokio::time::sleep(Duration::from_millis(120)).await;
         for observer in [&fixture.client_observer, &fixture.server_observer] {
             let observations = observer.0.lock().unwrap();

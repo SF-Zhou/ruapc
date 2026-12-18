@@ -340,6 +340,10 @@ impl ConnState {
     }
 
     fn handle_send_completion(&mut self, wc: &ibv_wc, buffer: Option<WrBuffers>) -> Result<()> {
+        if wc.succ() {
+            self.progress
+                .completed(wc.wr_id.sequence(), wc.wr_id.get_type() == WRType::Read);
+        }
         match wc.wr_id.get_type() {
             // RDMA one-sided operation: account the completion on its
             // batch (the batch owns the memory, not the WR slot table).
@@ -351,7 +355,6 @@ impl ConnState {
                 // post time return at the next maintenance of this drain.
                 self.read_credits_due += 1;
                 if wc.succ() {
-                    self.progress.read();
                     return Ok(());
                 }
                 // Fall through to the error return below (which moves the
@@ -361,10 +364,7 @@ impl ConnState {
             // buffer is a data send with a piggybacked ACK, which lives in
             // the data ledger.
             WRType::SendImm if buffer.is_none() => self.flow.ack_completed(),
-            _ => {
-                self.progress.sent(wc.wr_id.sequence());
-                self.flow.data_completed();
-            }
+            _ => self.flow.data_completed(),
         }
 
         if wc.succ() {
@@ -655,31 +655,13 @@ impl ConnState {
         }
     }
 
-    /// One signaled keepalive on a newly suspect QP. Preserve the last
-    /// standalone credit for returning ACKs. Its completion alone cannot
-    /// establish READ progress or restore session preference.
-    pub(super) fn probe_send(&mut self, now: Instant) {
-        if self.socket.sends_released()
-            && self.flow.can_submit_ack(0)
-            && self.try_post_ack(0).is_ok()
-        {
-            self.flow.mark_acked(0, now);
-        }
-    }
-
-    // A rejected optional keepalive produces no CQE. It can encounter a
-    // full SQ during a stall and must not turn the hint into a hard close.
-    fn try_post_ack(&mut self, imm_data: u32) -> ruapc_rdma::Result<()> {
+    fn submit_ack(&mut self, imm_data: u32) -> Result<()> {
         let ret = self
             .socket
             .queue_pair
             .send_imm_only(imm_data, ibv_send_flags::IBV_SEND_SIGNALED);
         self.flow.ack_posted(ret.is_ok());
-        ret
-    }
-
-    fn submit_ack(&mut self, imm_data: u32) -> Result<()> {
-        match self.try_post_ack(imm_data) {
+        match ret {
             Ok(()) => Ok(()),
             Err(err) => {
                 tracing::error!("submit ack error: {err}");

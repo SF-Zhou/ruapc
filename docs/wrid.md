@@ -104,8 +104,10 @@ Selective SEND signaling relies on RC SQ ordering. The SQ posting mutex
 keeps allocation and provider posting in the same order, so a later completion
 cannot sweep a still-unposted earlier SEND. Reclamation starts at this QP's
 immutable floor. Signaling cadence uses the SQ offset from that floor;
-READs, ACKs and failed posts also advance the shared SQ counter. A send that
-exhausts the data window is forced signaled to avoid stranded credits.
+READs, ACKs and failed posts also advance the shared SQ counter. The runtime forces
+a completion for the last data credit and rechecks window exhaustion under
+the SQ posting lock. Concurrent senders can reserve and post in different
+orders, so the actual last post must also request a completion.
 READ destinations have separate batch ownership and are not reclaimed by the
 SEND-buffer sweep.
 

@@ -18,7 +18,6 @@ pub(super) const TICK: Duration = Duration::from_millis(1);
 pub(crate) struct Activity {
     expected: AtomicU64,
     read_posts: AtomicU64,
-    read_bytes: AtomicU64,
     timeout: Duration,
     verify: bool,
     link_bps: Option<u64>,
@@ -56,16 +55,24 @@ impl Activity {
         }
     }
 
-    pub(crate) fn read(&self, socket: &RdmaSocket, count: usize, bytes: u64) {
+    pub(crate) fn read(&self, socket: &RdmaSocket, count: usize) {
         if self.timeout.is_zero() {
             return;
         }
         // Include staged verification in the lifetime totals. Compare only
         // provider-accepted READs, never tentative ownership ledger entries.
         self.read_posts.fetch_add(count as u64, Ordering::Release);
-        self.read_bytes.fetch_max(bytes, Ordering::Relaxed);
         if socket.is_active() {
             self.arm(socket, 1);
+        }
+    }
+
+    fn read_time(&self, largest: u64) -> Duration {
+        match self.link_bps {
+            Some(rate) if rate != 0 => {
+                Duration::from_micros(largest.saturating_mul(8_000_000).div_ceil(rate))
+            }
+            _ => Duration::ZERO,
         }
     }
 
@@ -85,19 +92,35 @@ impl Activity {
 struct Clock {
     since: Option<Instant>,
     previous: u64,
+    blocked: bool,
 }
 
 impl Clock {
-    fn elapsed(&mut self, now: Instant, pending: bool, progress: u64) -> Duration {
-        if !pending || progress != self.previous {
+    fn stalled(
+        &mut self,
+        now: Instant,
+        pending: bool,
+        progress: u64,
+        timeout: Duration,
+        allowance: impl FnOnce() -> Duration,
+    ) -> bool {
+        if progress != self.previous {
+            self.previous = progress;
             self.since = None;
+            self.blocked = false;
         }
-        self.previous = progress;
-        if pending {
-            now.saturating_duration_since(*self.since.get_or_insert(now))
-        } else {
-            Duration::ZERO
+        // Only a CQE or DATA acknowledgement can clear its own stall.
+        // Additional posts can change the allowance, never prove recovery.
+        if self.blocked {
+            return true;
         }
+        if !pending {
+            self.since = None;
+            return false;
+        }
+        let elapsed = now.saturating_duration_since(*self.since.get_or_insert(now));
+        self.blocked = elapsed >= timeout && elapsed - timeout >= allowance();
+        self.blocked
     }
 }
 
@@ -108,11 +131,8 @@ pub(super) struct Monitor {
     // mark across idle periods, but never reuse it for a replacement QP.
     completed: u64,
     reads: u64,
-    send: Clock,
-    read: Clock,
+    sq: Clock,
     ack: Clock,
-    max_read: u64,
-    read_through: u64,
     avoiding: bool,
     recovering: Option<Instant>,
 }
@@ -123,7 +143,6 @@ struct Sample {
     reading: bool,
     ack_blocked: bool,
     confirmed: u64,
-    read_time: Duration,
 }
 
 #[derive(Debug, PartialEq)]
@@ -131,6 +150,7 @@ pub(super) enum Action {
     Idle,
     Watch,
     Avoid(Stall),
+    Verify,
     Restore,
 }
 
@@ -142,12 +162,12 @@ pub(super) enum Stall {
 }
 
 impl Monitor {
-    pub(super) fn sent(&mut self, sequence: u64) {
+    /// All successful CQEs from this RC send queue advance the same
+    /// ordered frontier. An earlier READ can precede a signaled SEND by
+    /// several link serialization times. RQ traffic never advances it.
+    pub(super) fn completed(&mut self, sequence: u64, read: bool) {
         self.completed = sequence + 2;
-    }
-
-    pub(super) fn read(&mut self) {
-        self.reads += 1;
+        self.reads += u64::from(read);
     }
 
     fn observe(
@@ -156,30 +176,50 @@ impl Monitor {
         sample: Sample,
         timeout: Duration,
         verified: bool,
+        read_time: impl FnOnce() -> Duration,
     ) -> Action {
         let sending = sample.expected > self.completed.max(1);
-        let send = self.send.elapsed(now, sending, self.completed);
-        let read = self.read.elapsed(now, sample.reading, self.reads);
-        let ack = self.ack.elapsed(now, sample.ack_blocked, sample.confirmed);
-        // SENDs behind a large READ share its SQ. ACK starvation is
-        // measured only for DATA that already completed locally.
-        let sq_timeout = timeout.saturating_add(sample.read_time);
-        if send >= sq_timeout || read >= sq_timeout || ack >= timeout {
-            self.recovering = None;
-            if !self.avoiding {
-                self.avoiding = true;
-                return Action::Avoid(if read >= sq_timeout {
-                    Stall::Read
-                } else if send >= sq_timeout {
-                    Stall::Send
+        let sq = self.sq.stalled(
+            now,
+            sending || sample.reading,
+            self.completed,
+            timeout,
+            || {
+                if sample.reading {
+                    read_time()
                 } else {
+                    Duration::ZERO
+                }
+            },
+        );
+        let ack = self
+            .ack
+            .stalled(now, sample.ack_blocked, sample.confirmed, timeout, || {
+                Duration::ZERO
+            });
+        if sq || ack {
+            let relapse = self.recovering.take().is_some();
+            if !self.avoiding || relapse {
+                self.avoiding = true;
+                return Action::Avoid(if !sq {
                     Stall::Ack
+                } else if sample.reading {
+                    Stall::Read
+                } else {
+                    Stall::Send
                 });
             }
         } else if self.avoiding {
             // A single CQE isn't enough. Require a stable interval and,
             // when enabled, two successful challenges on this physical QP.
-            let since = *self.recovering.get_or_insert(now);
+            let Some(since) = self.recovering else {
+                self.recovering = Some(now);
+                return if verified {
+                    Action::Watch
+                } else {
+                    Action::Verify
+                };
+            };
             if verified && now.saturating_duration_since(since) >= timeout {
                 self.avoiding = false;
                 self.recovering = None;
@@ -195,32 +235,19 @@ impl Monitor {
     pub(super) fn tick(&mut self, now: Instant, socket: &RdmaSocket, ack: (bool, u64)) -> Action {
         let activity = &socket.progress;
         let expected = activity.expected.load(Ordering::Acquire);
-        let bytes = activity.read_bytes.swap(0, Ordering::Relaxed);
-        let posted = activity.read_posts.load(Ordering::Acquire);
-        let reading = posted > self.reads;
-        // Drop an old burst's size allowance once its READs complete,
-        // even on a QP with continuous smaller operations.
-        if self.reads >= self.read_through || bytes >= self.max_read {
-            self.max_read = bytes;
-            self.read_through = posted;
-        }
-        // An accepted WR incurs no further admission wait. Use physical
-        // serialization time, independent of the traffic shaping policy.
-        let read_time = match activity.link_bps {
-            Some(rate) if reading && rate != 0 && self.max_read != 0 => {
-                Duration::from_micros(self.max_read.saturating_mul(8_000_000).div_ceil(rate))
-            }
-            _ => Duration::ZERO,
-        };
+        let reading = activity.read_posts.load(Ordering::Acquire) > self.reads;
         let sample = Sample {
             expected,
             reading,
             ack_blocked: ack.0,
             confirmed: ack.1,
-            read_time,
         };
         let verified = !activity.verify || socket.state.recovery_confirmed();
-        let action = self.observe(now, sample, activity.timeout, verified);
+        // Consult the existing weak READ registry only on the slow path.
+        // A smaller plan overlapping a large one retains its own allowance.
+        let action = self.observe(now, sample, activity.timeout, verified, || {
+            activity.read_time(socket.largest_in_flight_read())
+        });
         if action == Action::Idle && !activity.retire(self.completed.max(1), self.reads) {
             return Action::Watch;
         }
@@ -263,8 +290,8 @@ impl super::PollLoop {
                         "RDMA progress stalled, avoiding path"
                     );
                     socket.set_stalled(true);
-                    conn.probe_send(now);
                 }
+                Action::Verify => socket.state.begin_verification(),
                 Action::Restore => {
                     tracing::debug!(conn_id = id, local_qp = qpn, "RDMA progress restored");
                     socket.set_stalled(false);
@@ -283,48 +310,119 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_millis(3);
 
     #[test]
-    fn independent_clocks_ignore_new_posts_and_unrelated_completions() {
+    fn sq_and_peer_acks_require_independent_progress() {
         let now = Instant::now();
-        for reason in [Stall::Send, Stall::Read, Stall::Ack] {
+        for reason in [Stall::Send, Stall::Ack] {
             let mut monitor = Monitor::default();
             let mut sample = Sample {
                 expected: 12,
-                reading: true,
                 ack_blocked: true,
                 ..Default::default()
             };
-            assert_eq!(monitor.observe(now, sample, TIMEOUT, false), Action::Watch);
+            monitor.observe(now, sample, TIMEOUT, false, || Duration::ZERO);
             sample.expected += 1;
-            if reason != Stall::Send {
-                monitor.sent(10);
-            }
-            if reason != Stall::Read {
-                monitor.read();
-            }
-            if reason != Stall::Ack {
+            if reason == Stall::Ack {
+                monitor.completed(2, true);
+            } else {
                 sample.confirmed += 1;
             }
             assert_eq!(
-                monitor.observe(now + TIMEOUT, sample, TIMEOUT, false),
+                monitor.observe(now + TIMEOUT, sample, TIMEOUT, false, || Duration::ZERO),
                 Action::Avoid(reason)
             );
             assert_eq!(
-                monitor.observe(now + TIMEOUT * 2, sample, TIMEOUT, true),
+                monitor.observe(now + TIMEOUT * 2, sample, TIMEOUT, true, || Duration::ZERO),
                 Action::Watch
             );
         }
     }
 
     #[test]
+    fn queued_send_tracks_each_preceding_read_completion() {
+        let now = Instant::now();
+        let mut m = Monitor::default();
+        let sample = Sample {
+            expected: 6,
+            reading: true,
+            ..Default::default()
+        };
+        let a = Activity {
+            link_bps: Some(200_000_000_000),
+            ..Default::default()
+        };
+        // Four 64 MiB READs, then a signaled DATA SEND.
+        for ms in 0..=11 {
+            if [3, 6, 9, 11].contains(&ms) {
+                m.completed(m.reads, true);
+            }
+            assert_eq!(
+                m.observe(
+                    now + Duration::from_millis(ms),
+                    sample,
+                    TIMEOUT,
+                    false,
+                    || a.read_time(64 << 20)
+                ),
+                Action::Watch
+            );
+        }
+        m.completed(4, false);
+        assert_eq!(
+            m.observe(
+                now + Duration::from_millis(12),
+                Sample {
+                    reading: false,
+                    ..sample
+                },
+                TIMEOUT,
+                false,
+                || unreachable!()
+            ),
+            Action::Idle
+        );
+    }
+
+    #[test]
+    fn a_new_post_cannot_restore_a_stalled_queue() {
+        let now = Instant::now();
+        let mut m = Monitor::default();
+        let mut sample = Sample {
+            expected: 2,
+            ..Default::default()
+        };
+        m.observe(now, sample, TIMEOUT, true, || unreachable!());
+        assert_eq!(
+            m.observe(now + TIMEOUT, sample, TIMEOUT, true, || unreachable!()),
+            Action::Avoid(Stall::Send)
+        );
+        sample.reading = true;
+        for n in 2..=5 {
+            assert_eq!(
+                m.observe(now + TIMEOUT * n, sample, TIMEOUT, true, || TIMEOUT * 10),
+                Action::Watch
+            );
+        }
+        m.completed(0, false);
+        assert_eq!(
+            m.observe(now + TIMEOUT * 6, sample, TIMEOUT, true, || TIMEOUT * 10),
+            Action::Watch
+        );
+        assert_eq!(
+            m.observe(now + TIMEOUT * 7, sample, TIMEOUT, true, || TIMEOUT * 10),
+            Action::Restore
+        );
+    }
+
+    #[test]
     fn no_idle_timer_for_a_completion_that_precedes_publication() {
         let mut monitor = Monitor::default();
-        monitor.sent(42);
+        monitor.completed(42, false);
         let sample = Sample {
             expected: 44,
             ..Default::default()
         };
         assert_eq!(
-            monitor.observe(Instant::now(), sample, TIMEOUT, false),
+            monitor.observe(Instant::now(), sample, TIMEOUT, false, || Duration::ZERO),
             Action::Idle
         );
         let activity = Activity::default();
@@ -345,16 +443,18 @@ mod tests {
         let sample = Sample {
             expected: 2,
             reading: true,
-            read_time: 2 * TIMEOUT,
             ..Default::default()
         };
-        assert_eq!(monitor.observe(now, sample, TIMEOUT, false), Action::Watch);
         assert_eq!(
-            monitor.observe(now + 2 * TIMEOUT, sample, TIMEOUT, false),
+            monitor.observe(now, sample, TIMEOUT, false, || 2 * TIMEOUT),
             Action::Watch
         );
         assert_eq!(
-            monitor.observe(now + 3 * TIMEOUT, sample, TIMEOUT, false),
+            monitor.observe(now + 2 * TIMEOUT, sample, TIMEOUT, false, || 2 * TIMEOUT),
+            Action::Watch
+        );
+        assert_eq!(
+            monitor.observe(now + 3 * TIMEOUT, sample, TIMEOUT, false, || 2 * TIMEOUT),
             Action::Avoid(Stall::Read)
         );
     }
@@ -367,26 +467,26 @@ mod tests {
             expected: 2,
             ..Default::default()
         };
-        monitor.observe(now, sample, TIMEOUT, false);
+        monitor.observe(now, sample, TIMEOUT, false, || Duration::ZERO);
         assert_eq!(
-            monitor.observe(now + TIMEOUT, sample, TIMEOUT, false),
+            monitor.observe(now + TIMEOUT, sample, TIMEOUT, false, || Duration::ZERO),
             Action::Avoid(Stall::Send)
         );
-        monitor.sent(0);
+        monitor.completed(0, false);
         assert_eq!(
-            monitor.observe(now + 2 * TIMEOUT, sample, TIMEOUT, true),
+            monitor.observe(now + 2 * TIMEOUT, sample, TIMEOUT, false, || Duration::ZERO),
+            Action::Verify
+        );
+        assert_eq!(
+            monitor.observe(now + 3 * TIMEOUT, sample, TIMEOUT, false, || Duration::ZERO),
             Action::Watch
         );
         assert_eq!(
-            monitor.observe(now + 3 * TIMEOUT, sample, TIMEOUT, false),
-            Action::Watch
-        );
-        assert_eq!(
-            monitor.observe(now + 4 * TIMEOUT, sample, TIMEOUT, true),
+            monitor.observe(now + 4 * TIMEOUT, sample, TIMEOUT, true, || Duration::ZERO),
             Action::Restore
         );
         assert_eq!(
-            monitor.observe(now + 5 * TIMEOUT, sample, TIMEOUT, false),
+            monitor.observe(now + 5 * TIMEOUT, sample, TIMEOUT, false, || Duration::ZERO),
             Action::Idle
         );
     }

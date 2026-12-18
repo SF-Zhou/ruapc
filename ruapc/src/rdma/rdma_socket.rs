@@ -765,24 +765,15 @@ impl RdmaSocket {
     fn try_post(&self, buffer: Buffer) -> Result<Option<Buffer>> {
         match self.state.try_acquire() {
             SendPermit::Granted { window_tail } => {
-                // Invariant: a fully consumed send window must contain at
-                // least one signaled WR, otherwise its slots stay stranded
-                // (unsignaled completions are only swept by later signaled
-                // ones) and the connection stalls until the 5s keepalive.
-                // Direct sends within the window make the window-tail send
-                // signaled; pending flushes (the other way credits get
-                // consumed) are always signaled by the poll thread.
-                // A shared request can be the last send on this lane.
-                // Settle its client grant without waiting for another WR.
-                let posted = if window_tail || buffer.is_imported() || self.progress.signal_first()
-                {
-                    self.queue_pair
-                        .send_signaled(buffer, ibv_send_flags::IBV_SEND_SIGNALED)
-                        .map(|sequence| (sequence, true))
-                } else {
-                    self.queue_pair
-                        .send_with_status(buffer, ibv_send_flags::IBV_SEND_SIGNALED)
-                };
+                // The last credit can post first. Recheck fullness in SQ
+                // order so that whichever WR actually closes the window
+                // produces a CQE. Imported buffers must also settle on idle.
+                let forced = window_tail || buffer.is_imported();
+                let posted = self.queue_pair.send_with_signal_if(
+                    buffer,
+                    ibv_send_flags::IBV_SEND_SIGNALED,
+                    || forced || self.progress.signal_first() || self.state.window_full(),
+                );
                 // The window credit cannot be refunded: a rejected WR never
                 // completes or gets acknowledged, so the window would shrink
                 // permanently. Fail the connection like the poller's posts do;

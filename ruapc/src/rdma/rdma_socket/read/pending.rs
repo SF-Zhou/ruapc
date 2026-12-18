@@ -23,6 +23,7 @@ struct Inner {
 #[derive(Debug)]
 struct PendingRead {
     handle: ReadHandle,
+    largest_wr: u64,
     deadlines: Deadlines,
 }
 
@@ -64,6 +65,7 @@ impl PendingReads {
     pub(super) fn register(
         &self,
         handle: ReadHandle,
+        largest_wr: u64,
         read: Option<Instant>,
         request: Option<Instant>,
     ) {
@@ -77,6 +79,7 @@ impl PendingReads {
         };
         inner.entries.push(PendingRead {
             handle,
+            largest_wr,
             deadlines: Deadlines {
                 read,
                 request,
@@ -133,6 +136,20 @@ impl PendingReads {
             }
         }
         self.restore(scan);
+    }
+
+    /// Only consulted when the base stall interval has already elapsed.
+    /// Keep the same weak observations and drop discipline as the watchdog.
+    pub(super) fn largest_in_flight(&self) -> u64 {
+        let mut largest = 0;
+        let scan = Self::collect(&mut self.lock(), |entry, observation| {
+            if observation.has_in_flight() {
+                largest = largest.max(entry.largest_wr);
+            }
+            None
+        });
+        self.restore(scan);
+        largest
     }
 
     pub(super) fn expire(&self, now: Instant) -> bool {
@@ -288,8 +305,9 @@ mod tests {
         let (posting, mut completion) = fixture.plan();
         let pending = PendingReads::default();
         let now = Instant::now();
-        pending.register(posting.handle(), Some(now), Some(now));
+        pending.register(posting.handle(), 64, Some(now), Some(now));
         assert!(!pending.expire(now));
+        assert_eq!(pending.largest_in_flight(), 0);
         assert!(completion.try_recv().is_none());
         assert!(posting.cancel().is_some());
         assert!(!pending.expire(now));
@@ -302,7 +320,7 @@ mod tests {
         let pending = PendingReads::default();
         for _ in 0..10_000 {
             let (posting, completion) = fixture.qp.prepare_reads(Vec::new(), Vec::new()).unwrap();
-            pending.register(posting.handle(), None, None);
+            pending.register(posting.handle(), 64, None, None);
             drop(posting);
             drop(completion);
         }
@@ -319,7 +337,7 @@ mod tests {
         for _ in 0..4 {
             let (posting, completion) = fixture.plan();
             let handle = posting.handle();
-            pending.register(handle.clone(), None, None);
+            pending.register(handle.clone(), 64, None, None);
             plans.push((posting, completion));
             handles.push(handle);
         }
@@ -345,7 +363,7 @@ mod tests {
         .join()
         .unwrap_err();
         let (posting, mut completion) = fixture.plan();
-        pending.register(posting.handle(), None, None);
+        pending.register(posting.handle(), 64, None, None);
         pending.fail();
         assert_eq!(
             completion.try_recv().unwrap().unwrap_err(),
@@ -368,7 +386,7 @@ mod tests {
         let fixture = Fixture::new();
         let pending = Arc::new(PendingReads::default());
         let (posting, mut completion) = fixture.plan();
-        pending.register(posting.handle(), None, None);
+        pending.register(posting.handle(), 64, None, None);
         let waker = Waker::from(Arc::new(LockProbe(pending.clone())));
         let mut context = Context::from_waker(&waker);
         assert!(Pin::new(&mut completion).poll(&mut context).is_pending());

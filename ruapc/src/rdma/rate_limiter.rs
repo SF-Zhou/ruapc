@@ -218,6 +218,29 @@ impl RdmaBandwidthLimiter {
         tat.saturating_sub(duration_nanos(self.send.start.elapsed())) / 1_000
     }
 
+    /// Advisory only. A recovery check can defer before local SEND pacing
+    /// consumes its RPC deadline. The normal reservation still owns admission.
+    pub(super) fn can_send_within(&self, bytes: u64, budget: Duration) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let Some(rate) = self.rate() else {
+            return false;
+        };
+        if rate == 0 {
+            return true;
+        }
+        let Some(cost) = cost_nanos(bytes, rate) else {
+            return false;
+        };
+        // As in reserve_within_at, the burst covers at least this transfer.
+        let slack = duration_nanos(self.burst).saturating_sub(cost);
+        let latest = duration_nanos(self.send.start.elapsed())
+            .saturating_add(slack)
+            .saturating_add(duration_nanos(self.max_wait.min(budget)));
+        self.send.tat_nanos.load(Ordering::Relaxed) <= latest
+    }
+
     /// Only reservations beyond the configured burst count as congestion.
     #[cfg(target_os = "linux")]
     pub(super) fn backlogged(&self, inbound: bool) -> bool {
@@ -383,6 +406,28 @@ mod tests {
             assert_eq!(limiter.recv.tat_nanos.load(Ordering::Relaxed), 0);
         }
         assert_eq!(limiter.send.tat_nanos.load(Ordering::Relaxed), tat);
+    }
+
+    #[test]
+    fn recovery_estimate_respects_burst_and_both_wait_limits_without_spending() {
+        let port = RdmaBandwidthLimiter::new(
+            "nic".into(),
+            1,
+            1,
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+        );
+        assert!(port.can_send_within(8, Duration::ZERO));
+        assert_eq!(port.send.tat_nanos.load(Ordering::Relaxed), 0);
+        port.send
+            .reserve_within(8, 1, port.burst, Duration::ZERO)
+            .unwrap();
+        let tat = port.send.tat_nanos.load(Ordering::Relaxed);
+        assert!(port.can_send_within(2, Duration::ZERO));
+        assert!(!port.can_send_within(4, Duration::from_millis(50)));
+        assert!(port.can_send_within(4, Duration::from_secs(3)));
+        assert!(!port.can_send_within(8, Duration::from_secs(10)));
+        assert_eq!(port.send.tat_nanos.load(Ordering::Relaxed), tat);
     }
 
     #[test]

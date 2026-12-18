@@ -63,8 +63,10 @@ If one peer has `A - 1` unconfirmed ACKs and owes no ACK confirmations, it
 cannot spend the reserve to return DATA credits alone. For `A >= 3` the
 other peer has enough ACKs to trigger a batched confirmation. For `A = 2`
 it confirms even one ACK when it has locally completed DATA awaiting peer
-confirmation. The last grant of a full DATA window requires a signaled
-SEND, so a blocked sender observes that condition. After DATA confirmations
+confirmation. A full DATA window ends in a
+[signaled SEND](wrid.md#sendrecv-slots-and-selective-signaling) even when
+senders reserve credits out of posting order, so a blocked sender observes
+that condition. After DATA confirmations
 catch up, a lone ACK cannot start an endless exchange. Progress does not
 depend on the keepalive timer.
 

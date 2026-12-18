@@ -330,47 +330,65 @@ Implementations are `rdma_socket_pool/placement.rs`, `reconcile.rs`,
 ## Fast stall detection
 
 Each end watches its own transport progress. For a QP with accepted work,
-the [poller](qp-registry.md#bounded-drains-and-maintenance) samples three
-independent signals at roughly 1 ms intervals.
+the [poller](qp-registry.md#bounded-drains-and-maintenance) samples two
+independent clocks at roughly 1 ms intervals.
 
-- An outstanding signaled DATA SEND needs a local completion. The first
-  direct SEND after the watch goes idle requests one. Selective signaling
-  still applies within a burst. An unsignaled tail alone has no timer.
-- Posted READs need READ completions. When the local link speed is known,
-  the shared send queue gets extra time for the largest READ WR in the
-  outstanding plans to cross that link. The bandwidth policy applies
-  before posting and does not extend this allowance.
-- A full window of locally completed DATA needs peer DATA acknowledgements.
-  Smaller tails can legitimately wait for batching.
+- An outstanding signaled DATA SEND or posted READ starts the send queue
+  clock. RC orders completions on that queue. Each successful SQ completion
+  advances the clock, including earlier READs ahead of a waiting SEND.
+  The first direct SEND after an idle watch requests a completion. Senders
+  recheck window exhaustion in SQ posting order so a full window ends with
+  a signaled WR even when threads obtained credits in a different order.
+  Selective signaling still applies within a burst. An unsignaled tail
+  alone has no timer.
+- A full window of locally completed DATA starts the peer ACK clock.
+  Only new peer DATA acknowledgements advance it. Smaller tails can
+  legitimately wait for batching.
 
-The first sample starts each clock. Progress resets only its own clock.
-New posts, slow handlers, queue waits, bandwidth reservations and waiting for
-the first READ credit do not by themselves establish a stall. Scheduling
-delays can lengthen detection time. Congestion and a link interruption
-can produce the same observation.
+The first sample starts each clock. When the SQ clock reaches the base
+timeout with READs outstanding, the poller checks the existing weak plan
+registry. If it knows the local link speed, it allows the largest WR among
+plans with accepted, unsettled READs time to cross that link. Each overlapping
+plan keeps its own size information. The bandwidth policy applies before
+posting and does not extend this allowance.
 
-After `stall_timeout_ms` without progress, the QP loses preference locally.
+New posts, inbound RPCs, slow handlers, queue waits and bandwidth reservations
+do not indicate SQ progress. Scheduling delays can lengthen detection time.
+Congestion and a link interruption can produce the same observation.
+
+When either clock reaches its threshold, the QP loses preference locally.
 The session wakes senders still waiting for admission when a healthy sibling
 exists, including on the same NIC. New requests prefer that sibling even
 with `Client::max_retries = 0`. An interrupted request needs one remaining
-retry to change QPs and keeps its original response deadline. This also
-applies to a group that the manager tried to submit in one SEND. Replies
-and READs waiting for their first post can move within their deadlines.
+retry to change QPs and keeps its original response deadline. If the pool
+snapshot still points to a stalled or retired member, selection checks the
+same session for newly activated siblings and respects excluded remote NICs.
+This also applies to a group that the manager tried to submit in one SEND.
+Replies and READs waiting for their first post can move within their deadlines.
 If all paths are suspect the session can still use them. Physical control
 traffic stays pinned. An accepted SEND, including queued work, stays on its
 QP. After the first accepted READ, the entire plan stays there. A stall
 leaves session waiters, DMA ownership and credit accounting intact.
 
-At the first stall the poller can send one signaled keepalive using a spare
-standalone ACK credit. Restoration requires a full stable interval and,
-when RPC probes are enabled, two consecutive successful
-[physical challenges](#periodic-connection-probes) for this stall. Recovery
-checks start after a jittered 5–15 ms delay, use at most 50 ms per attempt
-and back off on failure. Up to four can run per device. They share a
-per-QP lock with periodic probes and never count as periodic strikes.
-A response from an earlier stall cannot verify a newer one. The independent
-READ watchdog, transport errors and periodic timeout threshold continue
-to govern hard failure and replacement.
+The poller waits for progress on each stalled clock before starting
+recovery. A new READ cannot clear a stall by increasing the time allowance.
+Detection itself posts no extra WR to a potentially full SQ. Restoration
+requires a full stable interval and, when RPC probes are enabled, two
+successful [physical challenges](#periodic-connection-probes) on this QP
+without an intervening failure. Another stall during verification invalidates
+the earlier results and keeps the QP suspect.
+
+After progress resumes, recovery checks start after a jittered 5–15 ms
+delay, use at most 50 ms per attempt and back off on failure. They defer
+when the DATA window is full, ingress is busy or local SEND pacing would
+exceed the budget. These checks are advisory. A racing sender can still
+consume the last credit before submission. Overload and rate limiting
+defer verification without erasing an earlier success. Up to four checks
+can run per device. They share a per-QP lock with periodic probes and
+never count as periodic strikes. The independent READ watchdog, transport
+errors and periodic timeout threshold continue to govern hard failure and
+replacement. A replacement QP can carry a late reply. A request that the
+transport accepted may still time out if its reply never arrives.
 
 ## Periodic connection probes
 

@@ -49,6 +49,8 @@ pub struct RdmaState {
     finished: AtomicU64,
     /// Periodic probe suspicion and stall epoch. Odd epochs are stalls.
     health: AtomicU64,
+    /// Only challenge a stalled epoch after the blocked work made progress.
+    verifying: AtomicU64,
     confirmed: AtomicU64,
     changed: Arc<Notify>,
     pub(super) probe: Mutex<()>,
@@ -62,6 +64,7 @@ impl RdmaState {
             submitted: AtomicU64::new(0),
             finished: AtomicU64::new(0),
             health: AtomicU64::new(0),
+            verifying: AtomicU64::new(0),
             confirmed: AtomicU64::new(0),
             changed: Arc::default(),
             probe: Mutex::default(),
@@ -115,6 +118,14 @@ impl RdmaState {
         }
     }
 
+    /// Recheck under the SQ posting lock. Credit reservation order can
+    /// differ from hardware order. Unpublished returns only cause an extra
+    /// completion, never a missed one.
+    pub(super) fn window_full(&self) -> bool {
+        let submitted = self.submitted.load(Ordering::Relaxed) & !ERROR;
+        submitted.saturating_sub(self.finished.load(Ordering::Relaxed)) >= self.limit
+    }
+
     /// Approximate used fraction in units of 2^-32, comparable across
     /// different negotiated windows. Poll-thread flushing can spend credits
     /// before publishing them, so cap the observation at a full window.
@@ -162,12 +173,30 @@ impl RdmaState {
 
     // Single writer: the poller. Late probe replies cannot clear a later stall.
     pub(super) fn set_stalled(&self, stalled: bool) -> bool {
-        if self.is_stalled() == stalled {
+        let step = if self.is_stalled() != stalled {
+            1
+        } else if stalled && self.verification_epoch().is_some() {
+            // Progress stopped during verification. Cancel the old checks
+            // without even momentarily advertising a healthy route.
+            2
+        } else {
             return false;
-        }
-        self.health.fetch_add(1, Ordering::Release);
+        };
+        self.health.fetch_add(step, Ordering::Release);
         self.changed.notify_waiters();
         true
+    }
+
+    pub(super) fn begin_verification(&self) {
+        let epoch = self.stall_epoch();
+        debug_assert_eq!(epoch & STALLED, STALLED);
+        self.verifying.store(epoch, Ordering::Release);
+        self.changed.notify_waiters();
+    }
+
+    pub(super) fn verification_epoch(&self) -> Option<u64> {
+        let epoch = self.stall_epoch();
+        (epoch & STALLED != 0 && self.verifying.load(Ordering::Acquire) == epoch).then_some(epoch)
     }
 
     pub(super) fn confirm_recovery(&self, epoch: u64) {
@@ -175,8 +204,8 @@ impl RdmaState {
     }
 
     pub(super) fn recovery_confirmed(&self) -> bool {
-        let epoch = self.stall_epoch();
-        epoch & 1 != 0 && self.confirmed.load(Ordering::Acquire) == epoch
+        self.verification_epoch()
+            .is_some_and(|epoch| self.confirmed.load(Ordering::Acquire) == epoch)
     }
 
     /// Sets the error state.
@@ -221,6 +250,25 @@ mod tests {
         );
         assert_eq!(state.try_acquire(), SendPermit::Full);
         assert!(state.is_ok());
+    }
+
+    #[test]
+    fn last_reserved_credit_can_be_the_first_posted() {
+        let state = RdmaState::new(4);
+        let tails = [(); 4].map(|()| {
+            let SendPermit::Granted { window_tail } = state.try_acquire() else {
+                panic!("the window has four credits");
+            };
+            window_tail
+        });
+        assert_eq!(tails, [false, false, false, true]);
+        // Let the fourth sender win the SQ lock. Its CQE alone returns
+        // no credits without a peer ACK. The actual tail must still signal.
+        for i in [3, 0, 1, 2] {
+            assert!(tails[i] || state.window_full());
+        }
+        state.update_send_finished(1);
+        assert!(!state.window_full());
     }
 
     #[test]
@@ -274,8 +322,14 @@ mod tests {
         assert!(state.set_stalled(true));
         let previous = state.stall_epoch();
         assert!(!state.set_stalled(true));
-        assert!(state.set_stalled(false));
+        assert_eq!(state.verification_epoch(), None);
+        state.begin_verification();
+        assert_eq!(state.verification_epoch(), Some(previous));
+        // A new stall before restoration invalidates any ongoing challenge.
         assert!(state.set_stalled(true));
+        assert_eq!(state.path_health(), (true, true, 2));
+        assert_eq!(state.verification_epoch(), None);
+        state.begin_verification();
         state.confirm_recovery(previous);
         assert!(!state.recovery_confirmed());
         state.confirm_recovery(state.stall_epoch());
