@@ -285,6 +285,13 @@ impl QueuePair {
     /// stay stranded until an unrelated signaled WR (e.g. a keepalive ACK)
     /// happens to sweep them.
     pub fn send(&self, buffer: Buffer, flags: ibv_send_flags) -> Result<u64> {
+        self.send_with_status(buffer, flags).map(|(id, _)| id)
+    }
+
+    /// Posts like [`send`](Self::send) and reports whether the accepted WR
+    /// requested its own completion. This is a progress hint only. The CQ
+    /// still supplies the sole evidence for settling the WR.
+    pub fn send_with_status(&self, buffer: Buffer, flags: ibv_send_flags) -> Result<(u64, bool)> {
         self.send_buffer(buffer, None, flags, SendSignaling::Selective)
     }
 
@@ -292,6 +299,7 @@ impl QueuePair {
     /// selective signaling policy.
     pub fn send_signaled(&self, buffer: Buffer, flags: ibv_send_flags) -> Result<u64> {
         self.send_buffer(buffer, None, flags, SendSignaling::Always)
+            .map(|(id, _)| id)
     }
 
     /// Builds the one-buffer SGE before transferring ownership to the SQ.
@@ -302,7 +310,7 @@ impl QueuePair {
         imm: Option<u32>,
         flags: ibv_send_flags,
         signaling: SendSignaling,
-    ) -> Result<u64> {
+    ) -> Result<(u64, bool)> {
         let mut sge = [ibv_sge {
             addr: buffer.as_ptr() as u64,
             length: buffer.len() as u32,
@@ -357,11 +365,13 @@ impl QueuePair {
             ibv_send_flags::IBV_SEND_SIGNALED,
             SendSignaling::Always,
         )
+        .map(|(id, _)| id)
     }
 
     /// Posts a send with immediate data and returns its send-queue id.
     pub fn send_imm(&self, buffer: Buffer, imm: u32, flags: ibv_send_flags) -> Result<u64> {
         self.send_buffer(buffer, Some(imm), flags, SendSignaling::Explicit)
+            .map(|(id, _)| id)
     }
 
     pub fn send_imm_only(&self, imm: u32, flags: ibv_send_flags) -> Result<()> {
@@ -382,7 +392,7 @@ impl QueuePair {
         imm: Option<u32>,
         flags: ibv_send_flags,
         signaling: SendSignaling,
-    ) -> Result<u64> {
+    ) -> Result<(u64, bool)> {
         // The sequence guard serializes allocation, ownership registration
         // and provider posting. SQ IDs must follow hardware post order for
         // the selective completion sweep to be safe.
@@ -434,7 +444,7 @@ impl QueuePair {
             self.send_wrs.take(id);
             err
         })?;
-        Ok(id)
+        Ok((id, wr.send_flags & ibv_send_flags::IBV_SEND_SIGNALED.0 != 0))
     }
 
     /// Adds `IBV_SEND_INLINE` when the gathered payload fits the granted
@@ -1285,7 +1295,8 @@ mod completion_tests {
             receiver.recv(make_buffer()).unwrap();
             let mut sent = make_buffer();
             sent.as_mut_slice().fill(0x3c);
-            let send_id = sender.send(sent, ibv_send_flags(0)).unwrap();
+            let (send_id, signaled) = sender.send_with_status(sent, ibv_send_flags(0)).unwrap();
+            assert!(!signaled);
             let (mut posting, mut result) = sender
                 .prepare_reads(
                     vec![make_buffer()],
