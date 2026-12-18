@@ -39,6 +39,9 @@ pub(crate) struct RdmaBandwidthLimiter {
     max_wait: Duration,
     send: GcraRateLimiter,
     recv: GcraRateLimiter,
+    // Raw port speed, independent of the shaping ratio (even when disabled).
+    // Zero means unavailable. Only the READ stall check needs this value.
+    link_bps: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -194,6 +197,19 @@ impl RdmaBandwidthLimiter {
             max_wait,
             send: GcraRateLimiter::default(),
             recv: GcraRateLimiter::default(),
+            link_bps: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn set_link_bps(&self, bps: Option<u64>) {
+        self.link_bps.store(bps.unwrap_or(0), Ordering::Release);
+    }
+
+    /// Serialization time of one WR at the latest physical link speed.
+    pub(super) fn link_time(&self, bytes: u64) -> Duration {
+        match self.link_bps.load(Ordering::Acquire) {
+            0 => Duration::ZERO,
+            bps => Duration::from_micros(bytes.saturating_mul(8_000_000).div_ceil(bps)),
         }
     }
 
@@ -216,6 +232,29 @@ impl RdmaBandwidthLimiter {
             return 0;
         }
         tat.saturating_sub(duration_nanos(self.send.start.elapsed())) / 1_000
+    }
+
+    /// Advisory only. A recovery check can defer before local SEND pacing
+    /// consumes its RPC deadline. The normal reservation still owns admission.
+    pub(super) fn can_send_within(&self, bytes: u64, budget: Duration) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let Some(rate) = self.rate() else {
+            return false;
+        };
+        if rate == 0 {
+            return true;
+        }
+        let Some(cost) = cost_nanos(bytes, rate) else {
+            return false;
+        };
+        // As in reserve_within_at, the burst covers at least this transfer.
+        let slack = duration_nanos(self.burst).saturating_sub(cost);
+        let latest = duration_nanos(self.send.start.elapsed())
+            .saturating_add(slack)
+            .saturating_add(duration_nanos(self.max_wait.min(budget)));
+        self.send.tat_nanos.load(Ordering::Relaxed) <= latest
     }
 
     /// Only reservations beyond the configured burst count as congestion.
@@ -383,6 +422,28 @@ mod tests {
             assert_eq!(limiter.recv.tat_nanos.load(Ordering::Relaxed), 0);
         }
         assert_eq!(limiter.send.tat_nanos.load(Ordering::Relaxed), tat);
+    }
+
+    #[test]
+    fn recovery_estimate_respects_burst_and_both_wait_limits_without_spending() {
+        let port = RdmaBandwidthLimiter::new(
+            "nic".into(),
+            1,
+            1,
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+        );
+        assert!(port.can_send_within(8, Duration::ZERO));
+        assert_eq!(port.send.tat_nanos.load(Ordering::Relaxed), 0);
+        port.send
+            .reserve_within(8, 1, port.burst, Duration::ZERO)
+            .unwrap();
+        let tat = port.send.tat_nanos.load(Ordering::Relaxed);
+        assert!(port.can_send_within(2, Duration::ZERO));
+        assert!(!port.can_send_within(4, Duration::from_millis(50)));
+        assert!(port.can_send_within(4, Duration::from_secs(3)));
+        assert!(!port.can_send_within(8, Duration::from_secs(10)));
+        assert_eq!(port.send.tat_nanos.load(Ordering::Relaxed), tat);
     }
 
     #[test]

@@ -61,6 +61,7 @@ pub(super) struct ConnState {
     /// Listed once in the poller's active maintenance queue. Never shared
     /// with posting tasks and never used to authorize completion ownership.
     pub(super) dirty: bool,
+    pub(super) progress: super::progress::Monitor,
     /// Only the poll thread requests provider ERR, after any receive repost
     /// already in progress. Software closure alone does not start that flush.
     /// Records the transition attempt, never evidence of DMA completion.
@@ -72,7 +73,9 @@ pub(super) struct ConnState {
     /// Window-blocked framed sends in FIFO order. Staging is bounded by the
     /// ingress channel's capacity, so draining cannot bypass backpressure.
     pub(super) pending_sends: VecDeque<Buffer>,
-    pending_receiver: tokio::sync::mpsc::Receiver<Buffer>,
+    // Taken exactly once with the FIFO on hard failure. The receiver also
+    // owns deliveries from producers that already reserved an ingress slot.
+    pending_receiver: Option<tokio::sync::mpsc::Receiver<Buffer>>,
     /// Progress of the QP-owned selective SEND reclamation.
     completion_cursor: CompletionCursor,
     /// Negotiated receive buffer size (`max_msg_size`).
@@ -113,11 +116,12 @@ impl ConnState {
             .swap(false, std::sync::atomic::Ordering::AcqRel);
         Self {
             dirty: false,
+            progress: Default::default(),
             qp_error_requested: false,
             identity: reg.socket.queue_pair.identity(),
             flow: FlowControl::new(reg.send_window, reg.recv_submitted, Instant::now()),
             pending_sends: VecDeque::new(),
-            pending_receiver: reg.pending_receiver,
+            pending_receiver: Some(reg.pending_receiver),
             completion_cursor: CompletionCursor::default(),
             recv_buf_size: reg.recv_buf_size,
             msg_aggregation: reg.msg_aggregation,
@@ -338,6 +342,10 @@ impl ConnState {
     }
 
     fn handle_send_completion(&mut self, wc: &ibv_wc, buffer: Option<WrBuffers>) -> Result<()> {
+        if wc.succ() {
+            self.progress
+                .completed(wc.wr_id.sequence(), wc.wr_id.get_type() == WRType::Read);
+        }
         match wc.wr_id.get_type() {
             // RDMA one-sided operation: account the completion on its
             // batch (the batch owns the memory, not the WR slot table).
@@ -383,8 +391,11 @@ impl ConnState {
     /// toward the channel's bound. A batch removed for synchronous posting
     /// still fits the staging bound because only this poller can refill it.
     pub(super) fn drain_pending(&mut self) {
-        for _ in self.pending_sends.len()..self.pending_receiver.max_capacity() {
-            let Ok(buf) = self.pending_receiver.try_recv() else {
+        let Some(receiver) = &mut self.pending_receiver else {
+            return;
+        };
+        for _ in self.pending_sends.len()..receiver.max_capacity() {
+            let Ok(buf) = receiver.try_recv() else {
                 break;
             };
             self.pending_sends.push_back(buf);
@@ -396,8 +407,6 @@ impl ConnState {
     pub(super) fn update_flow_control(&mut self) -> Result<()> {
         if !self.socket.state.is_ok() {
             self.start_error_flush();
-            // Pending sends never acquired a credit; just drop them.
-            self.pending_sends.clear();
             return Ok(());
         }
         // Activation consumes the same bounded ACK capacity as keepalives.
@@ -495,10 +504,8 @@ impl ConnState {
                 // `post_data`), so the tail flag needs no handling here.
                 SendPermit::Granted { .. } => {}
                 SendPermit::Full => break,
-                SendPermit::Error => {
-                    self.pending_sends.clear();
-                    break;
-                }
+                // The next error pass transfers the untouched suffix.
+                SendPermit::Error => break,
             }
 
             // Determine the FIFO run that fits one aggregate. The first
@@ -604,22 +611,23 @@ impl ConnState {
                 if posted.is_ok() {
                     self.flow.mark_acked(imm, Instant::now());
                 }
-                posted.map(|_| ())
+                posted
             }
             None => self
                 .socket
                 .queue_pair
-                .send_signaled(buf, ibv_send_flags::IBV_SEND_SIGNALED)
-                .map(|_| ()),
+                .send_signaled(buf, ibv_send_flags::IBV_SEND_SIGNALED),
         };
-        result.map_err(|e| {
-            tracing::error!("failed to send pending buffer: {e}");
-            self.socket.set_error();
-            Error::new(
-                ErrorKind::RdmaSendFailed,
-                format!("failed to send pending buffer: {e}"),
-            )
-        })
+        result
+            .map(|sequence| self.socket.progress.sent(&self.socket, sequence))
+            .map_err(|e| {
+                tracing::error!("failed to send pending buffer: {e}");
+                self.socket.set_error();
+                Error::new(
+                    ErrorKind::RdmaSendFailed,
+                    format!("failed to send pending buffer: {e}"),
+                )
+            })
     }
 
     /// Posts an aggregated pending send as one gather-list WR (one WR =
@@ -630,7 +638,8 @@ impl ConnState {
     fn post_gather(&mut self, frames: Box<[Buffer]>, ack: &mut Option<u32>) -> Result<()> {
         let imm = ack.take();
         match self.socket.queue_pair.send_gather(frames, imm) {
-            Ok(_) => {
+            Ok(sequence) => {
+                self.socket.progress.sent(&self.socket, sequence);
                 if let Some(imm) = imm {
                     self.flow.mark_acked(imm, Instant::now());
                 }
@@ -691,6 +700,13 @@ impl ConnState {
     pub(super) fn start_error_flush(&mut self) {
         if !self.qp_error_requested {
             self.qp_error_requested = true;
+            if let Some(receiver) = self.pending_receiver.take() {
+                self.socket.session.recover_pending(
+                    &self.socket,
+                    std::mem::take(&mut self.pending_sends),
+                    receiver,
+                );
+            }
             super::set_qp_error(&self.socket);
         }
     }

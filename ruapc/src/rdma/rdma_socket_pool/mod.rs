@@ -561,6 +561,13 @@ mod session_tests {
 
     const WAIT: Duration = Duration::from_secs(5);
 
+    fn manual_stalls() -> SocketPoolConfig {
+        let mut config = small_rdma_config();
+        // Drive both edges explicitly while exercising real QPs.
+        config.rdma.as_mut().unwrap().probe.stall_timeout_ms = 0;
+        config
+    }
+
     #[derive(Serialize, Deserialize, JsonSchema)]
     struct EchoAttachment {
         tag: String,
@@ -647,8 +654,8 @@ mod session_tests {
             mut router: Router,
         ) -> Self {
             let peers = &mut config.rdma.as_mut().unwrap().peers;
-            peers.connections_per_peer = 2;
-            peers.preconnect_max_per_peer = 2;
+            peers.connections_per_peer = peers.connections_per_peer.max(2);
+            peers.preconnect_max_per_peer = peers.connections_per_peer;
             let (tx, started) = mpsc::unbounded_channel();
             let handler = Arc::new(Handler {
                 started: tx,
@@ -676,7 +683,9 @@ mod session_tests {
             else {
                 panic!("expected an RDMA connection");
             };
-            let peer = state.socket_pool.rdma_pool().unwrap().peer(endpoint);
+            let pool = state.socket_pool.rdma_pool().unwrap();
+            let count = pool.config.peers.connections_per_peer as usize;
+            let peer = pool.peer(endpoint);
             let server = self.server.state().socket_pool.rdma_pool().unwrap();
             let ready = |socket: &Arc<RdmaSocket>| {
                 socket.state.is_ok() && socket.is_active() && socket.is_path_verified()
@@ -693,11 +702,13 @@ mod session_tests {
                         .filter(|socket| socket.session.token == first.session.token)
                         .filter(ready)
                         .collect();
-                    if client.len() == 2 && inbound.len() == 2 {
+                    if client.len() == count && inbound.len() == count {
                         for sockets in [&client, &inbound] {
-                            assert!(Arc::ptr_eq(&sockets[0].session, &sockets[1].session));
-                            assert_ne!(sockets[0].conn_id, sockets[1].conn_id);
                             assert_eq!(sockets[0].session.token, first.session.token);
+                            for (i, socket) in sockets.iter().enumerate() {
+                                assert!(Arc::ptr_eq(&sockets[0].session, &socket.session));
+                                assert!(sockets[..i].iter().all(|s| s.conn_id != socket.conn_id));
+                            }
                         }
                         return client
                             .into_iter()
@@ -714,7 +725,7 @@ mod session_tests {
                 }
             })
             .await
-            .expect("both QPs must join and activate on both sides")
+            .expect("all QPs must join and activate on both sides")
         }
 
         /// Issue one READ on the chosen QP without session rerouting.
@@ -775,7 +786,7 @@ mod session_tests {
     #[tokio::test]
     async fn affinity_skips_foreign_sessions_and_draining_paths() {
         use crate::rdma::ManagedTraffic;
-        let fixture = Fixture::new().await;
+        let fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
         let paths = fixture.connect(&fixture.endpoint).await;
         let (out, incoming) = &paths[0];
         let session = &out.session;
@@ -795,6 +806,17 @@ mod session_tests {
             &session.preferred_ingress(&ingress).unwrap(),
             out
         ));
+        out.set_stalled(true);
+        assert!(session.preferred_ingress(&ingress).is_none());
+        let other = &paths[1].0;
+        let _ = session.managed_path(other, ManagedTraffic::WriteTarget);
+        assert!(
+            session
+                .managed_path(other, ManagedTraffic::Request)
+                .is_none_or(|chosen| chosen.conn_id == other.conn_id)
+        );
+        out.set_stalled(false);
+        assert!(session.preferred_ingress(&ingress).is_some());
         out.mark_draining();
         assert!(out.state.is_ok());
         assert!(session.preferred_ingress(&ingress).is_none());
@@ -887,6 +909,296 @@ mod session_tests {
         reply_after_path_loss(7).await;
     }
 
+    fn fill_send_window(path: &RdmaSocket) {
+        // Hold every DATA credit without posting a WR that could return one.
+        while let crate::rdma::SendPermit::Granted { .. } = path.state.try_acquire() {}
+        assert!(path.state.window_full());
+    }
+
+    #[tokio::test]
+    async fn hard_failure_moves_a_queued_reply_without_reexecuting_the_handler() {
+        let mut fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+        let (call, gate) = fixture.start(13).await;
+        let peer = fixture
+            .context
+            .state
+            .socket_pool
+            .rdma_pool()
+            .unwrap()
+            .peer(&fixture.endpoint);
+        let connecting = peer.connect.lock().await;
+        let (client, server) = &paths[0];
+        fill_send_window(server);
+        paths[1].1.state.set_suspect(true);
+        gate.resume.send(()).unwrap();
+        // Dispatch finishes only after the reply has been accepted.
+        timeout(WAIT, async {
+            while fixture
+                .server
+                .state()
+                .server_inflight
+                .load(Ordering::Relaxed)
+                != 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!call.is_finished());
+        paths[1].1.state.set_suspect(false);
+        client.set_error();
+        server.set_error();
+        assert_eq!(
+            timeout(WAIT, call).await.unwrap().unwrap().unwrap(),
+            "x".repeat(13)
+        );
+        assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 1);
+        drop(connecting);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hard_failure_moves_a_queued_request_with_its_original_deadline() {
+        let mut fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+        let (out, incoming) = &paths[0];
+        let (other, sibling) = &paths[1];
+        let mut ctx = fixture.context.clone();
+        let state = &ctx.state;
+        let peer = state
+            .socket_pool
+            .rdma_pool()
+            .unwrap()
+            .peer(&fixture.endpoint);
+        let connecting = peer.connect.lock().await;
+        fill_send_window(out);
+        other.state.set_suspect(true);
+        let client = Client {
+            timeout: WAIT * 6,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let deadline = Instant::now() + WAIT;
+        ctx.deadline = Some(deadline);
+        let mut call = Box::pin(client.gated_reply(&ctx, &7));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        assert_eq!(state.waiter.pending_count(), 1);
+        // Once the ingress slot is free, the poller owns the frame in its
+        // FIFO. Keep it there long enough to distinguish the wire budgets.
+        timeout(WAIT, async {
+            while out.pending_sender.capacity() != out.pending_sender.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 0);
+        other.state.set_suspect(false);
+        out.set_error();
+        incoming.set_error();
+        let gate = timeout(WAIT, fixture.started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(gate.inbound, sibling.conn_id);
+        assert_eq!(
+            state
+                .waiter
+                .deadline_on_connection(gate.request.msgid, out.session.conn_id),
+            Some(deadline)
+        );
+        assert!(u128::from(gate.request.timeout_ms) <= WAIT.as_millis() - 40);
+        gate.resume.send(()).unwrap();
+        assert_eq!(timeout(WAIT, call).await.unwrap().unwrap(), "xxxxxxx");
+        assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 1);
+        drop(connecting);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hard_failure_drains_a_late_permit_and_filters_each_packed_request() {
+        let mut fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+        let (out, incoming) = &paths[0];
+        let state = &fixture.context.state;
+        let peer = state
+            .socket_pool
+            .rdma_pool()
+            .unwrap()
+            .peer(&fixture.endpoint);
+        let connecting = peer.connect.lock().await;
+        fill_send_window(out);
+        let slot = out.pending_sender.try_reserve().unwrap();
+        let waiter = &state.waiter;
+        let (first, a) = waiter.alloc(WAIT * 2);
+        let (cancelled, cancel) = waiter.alloc(WAIT * 2);
+        let (expired, expire) = waiter.alloc(Duration::ZERO);
+        let (last, b) = waiter.alloc(WAIT * 2);
+        let mut packed = state.buffer_pool.allocate(4096).unwrap();
+        packed.set_len(0);
+        for (msgid, len) in [(first, 3u32), (cancelled, 4), (expired, 5), (last, 6)] {
+            waiter.bind_connection(msgid, out.session.conn_id);
+            let meta = MsgMeta {
+                method: "SessionRpc/gated_reply".into(),
+                flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
+                msgid,
+                timeout_ms: 10_000,
+                ..Default::default()
+            };
+            ruapc_wire::frame::append_message(&mut packed, &meta, &len).unwrap();
+        }
+        // Model a sender paused between the final state check and slot.send.
+        // close() rejects new permits but this permit can still publish.
+        out.set_error();
+        incoming.set_error();
+        timeout(WAIT, out.pending_sender.closed()).await.unwrap();
+        drop(cancel);
+        slot.send(packed);
+        let mut live = vec![first, last];
+        for _ in 0..2 {
+            let gate = timeout(WAIT, fixture.started.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(gate.inbound, paths[1].1.conn_id);
+            assert!(live.contains(&gate.request.msgid));
+            live.retain(|id| *id != gate.request.msgid);
+            gate.resume.send(()).unwrap();
+        }
+        for (receiver, len) in [(a, 3), (b, 6)] {
+            let msg = timeout(WAIT, receiver.recv()).await.unwrap().unwrap();
+            let reply = msg
+                .payload
+                .deserialize::<Result<String>>(&msg.meta)
+                .unwrap();
+            assert_eq!(reply.unwrap(), "x".repeat(len));
+        }
+        assert_eq!(
+            timeout(WAIT, expire.recv())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .kind,
+            ErrorKind::Timeout
+        );
+        assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 2);
+        drop(connecting);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hard_failures_share_and_release_the_session_recovery_limit() {
+        let mut fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
+        let original = fixture.connect(&fixture.endpoint).await;
+        let (running, gate) = fixture.start(11).await;
+        let session = &original[0].0.session;
+        let state = &fixture.context.state;
+        let (msgid, cancelled) = state.waiter.alloc(WAIT * 6);
+        state.waiter.bind_connection(msgid, session.conn_id);
+        let mut late = state.buffer_pool.allocate(512).unwrap();
+        late.set_len(0);
+        let mut meta = gate.request.clone();
+        meta.msgid = msgid;
+        ruapc_wire::frame::append_message(&mut late, &meta, &9u32).unwrap();
+        let wait_for_capacity = |expected| async move {
+            timeout(WAIT, async {
+                while session.available_recovery_permits() != Some(expected) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the session must account for outstanding ingress reservations");
+        };
+
+        // Leave every ingress permit outstanding at closure. Each recovery
+        // task must wait for its last producer, even across QP replacement.
+        let mut held = Vec::new();
+        let per_qp = original[0].0.pending_sender.max_capacity();
+        assert_eq!(2 * per_qp, 2048);
+        for (out, incoming) in &original {
+            held.push(out.pending_sender.try_reserve_many(per_qp).unwrap());
+            out.retire_from_peer();
+            incoming.retire_from_peer();
+            wait_for_capacity((2 - held.len()) * per_qp).await;
+            let repaired = fixture.connect(&fixture.endpoint).await;
+            assert!(Arc::ptr_eq(session, &repaired[0].0.session));
+        }
+
+        let peer = state
+            .socket_pool
+            .rdma_pool()
+            .unwrap()
+            .peer(&fixture.endpoint);
+        let client = Client {
+            timeout: WAIT * 6,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let paths = fixture.connect(&fixture.endpoint).await;
+        let connecting = peer.connect.lock().await;
+        let (out, incoming) = &paths[0];
+        fill_send_window(out);
+        paths[1].0.state.set_suspect(true);
+        let mut first = Box::pin(client.gated_reply(&fixture.context, &3));
+        let mut second = Box::pin(client.gated_reply(&fixture.context, &5));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        paths[1].0.state.set_suspect(false);
+        out.retire_from_peer();
+        incoming.retire_from_peer();
+        for call in [first, second] {
+            let error = timeout(WAIT, call).await.unwrap().unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Overloaded);
+        }
+        assert_eq!(session.available_recovery_permits(), Some(0));
+        assert!(
+            state
+                .waiter
+                .pending_on_connection(gate.request.msgid, session.conn_id)
+        );
+        gate.resume.send(()).unwrap();
+        assert_eq!(
+            timeout(WAIT, running).await.unwrap().unwrap().unwrap(),
+            "x".repeat(11)
+        );
+        assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 1);
+        drop(connecting);
+
+        // One cancelled frame frees just its own slot. The next QP can
+        // hand off a live request even though neither batch has drained.
+        drop(cancelled);
+        held[0].next().unwrap().send(late);
+        wait_for_capacity(1).await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+        assert!(Arc::ptr_eq(session, &paths[0].0.session));
+        let connecting = peer.connect.lock().await;
+        fill_send_window(&paths[0].0);
+        paths[1].0.state.set_suspect(true);
+        let mut call = Box::pin(client.gated_reply(&fixture.context, &7));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        paths[1].0.state.set_suspect(false);
+        paths[0].0.retire_from_peer();
+        paths[0].1.retire_from_peer();
+        let gate = timeout(WAIT, fixture.started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(gate.inbound, paths[1].1.conn_id);
+        gate.resume.send(()).unwrap();
+        assert_eq!(timeout(WAIT, call).await.unwrap().unwrap(), "xxxxxxx");
+        wait_for_capacity(1).await;
+        assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 2);
+        drop(held.pop().unwrap());
+        wait_for_capacity(per_qp + 1).await;
+        drop(held);
+        wait_for_capacity(2048).await;
+        drop(connecting);
+        fixture.shutdown().await;
+    }
+
     #[tokio::test]
     async fn large_response_uses_the_remaining_qp_for_offer_read_and_finish() {
         // The fixture negotiates a 16 KiB inline limit.
@@ -931,8 +1243,10 @@ mod session_tests {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FaultStage {
+        Queued,
         Request,
         ReadAdmission,
+        StalledAdmission,
         RefreshTimeout,
         SenderAdmissionTimeout,
         ReverseRead,
@@ -986,7 +1300,11 @@ mod session_tests {
             };
             (path.remote_domain, path.path.remote.port_num)
         };
-        let expected_exports = usize::from(export_domain(&paths[0]) != export_domain(&paths[1]));
+        // Queued requests re-export locally before the first SEND. The peer
+        // sees the new ingress and should never have to refresh those keys.
+        let expected_exports = usize::from(
+            stage != FaultStage::Queued && export_domain(&paths[0]) != export_domain(&paths[1]),
+        );
         let state = &fixture.context.state;
         let peer = state
             .socket_pool
@@ -1011,6 +1329,15 @@ mod session_tests {
         let mut destination = make_buffer(1927 + 4009);
         destination.fill(0xff);
         let ptr = destination.as_ptr() as usize;
+        let expected_regions = (stage == FaultStage::Queued).then(|| {
+            let device = paths[1].0.queue_pair.device_index;
+            (
+                sources
+                    .each_ref()
+                    .map(|b| b.remote_buffer_info(device).unwrap()),
+                [destination.remote_buffer_info(device).unwrap()],
+            )
+        });
         let request = EchoAttachment {
             tag: "y".repeat(tag_size),
         };
@@ -1022,7 +1349,19 @@ mod session_tests {
         let attached = client
             .with_read_buffers(&sources)
             .with_write_buffers(vec![destination]);
-        let call = attached.echo_attachment(&fixture.context, &request);
+        let mut call = Box::pin(attached.echo_attachment(&fixture.context, &request));
+        if stage == FaultStage::Queued {
+            // Publish the inline request to the first QP's full window.
+            // The borrowing future stays live to service both memory routes.
+            fill_send_window(&paths[0].0);
+            paths[1].0.state.set_suspect(true);
+            assert!(futures_util::poll!(&mut call).is_pending());
+            assert_eq!(state.waiter.pending_count(), 1);
+            assert!(paths[0].0.bandwidth_limiter.send_debt_us() > 0);
+            paths[1].0.state.set_suspect(false);
+            paths[0].0.set_error();
+            paths[0].1.set_error();
+        }
         let fault = async {
             let gate = fixture.started.recv().await.unwrap();
             assert!(gate.request.rdma_binding() == RdmaBinding::Session);
@@ -1036,7 +1375,15 @@ mod session_tests {
                 server.set_error();
             };
             match stage {
-                FaultStage::ReadAdmission => {
+                FaultStage::Queued => {
+                    assert_eq!(gate.inbound, paths[1].1.conn_id);
+                    let (reads, writes) = expected_regions.unwrap();
+                    assert_eq!(&gate.request.read_regions[..], &reads);
+                    assert_eq!(&gate.request.write_regions[..], &writes);
+                    assert!(paths[1].0.bandwidth_limiter.send_debt_us() > 0);
+                    gate.resume.send(()).unwrap();
+                }
+                FaultStage::ReadAdmission | FaultStage::StalledAdmission => {
                     let (_, origin) = paths
                         .iter()
                         .find(|(_, s)| s.conn_id == gate.inbound)
@@ -1048,7 +1395,23 @@ mod session_tests {
                     while origin.read_credits.is_idle() {
                         tokio::task::yield_now().await;
                     }
-                    close(gate.inbound);
+                    if stage == FaultStage::StalledAdmission {
+                        origin.set_stalled(true);
+                        // Both QPs share this device. Keep it blocked until
+                        // the unposted READ moves to the other SQ.
+                        let (_, sibling) = paths
+                            .iter()
+                            .find(|(_, s)| s.conn_id != gate.inbound)
+                            .unwrap();
+                        while sibling.read_credits.is_idle() {
+                            tokio::task::yield_now().await;
+                        }
+                        assert!(origin.is_active() && origin.state.is_ok());
+                        assert!(origin.read_credits.is_idle());
+                        assert_eq!(origin.queue_pair.pending_read_count(), 0);
+                    } else {
+                        close(gate.inbound);
+                    }
                     drop(blocked);
                 }
                 FaultStage::SenderAdmissionTimeout => {
@@ -1139,6 +1502,29 @@ mod session_tests {
         fixture.shutdown().await;
     }
 
+    async fn queued_attachments(mut config: SocketPoolConfig) {
+        // Each sender port can admit the source once. Its charge remains
+        // visible until the handler checks the surviving path's keys.
+        let rdma = config.rdma.as_mut().unwrap();
+        rdma.probe.stall_timeout_ms = 0;
+        rdma.remote_memory.bandwidth_limit_ratio = 1e-15;
+        rdma.remote_memory.bandwidth_limit_max_wait_ms = 0;
+        round_trip_after_path_loss(config, 11, FaultStage::Queued).await;
+    }
+
+    #[tokio::test]
+    async fn hard_failure_moves_queued_read_and_write_attachments_without_recharging() {
+        queued_attachments(small_rdma_config()).await;
+    }
+
+    #[tokio::test]
+    async fn hard_failure_reexports_queued_attachments_across_nics_when_available() {
+        let config = attachment_config();
+        if config.rdma.as_ref().unwrap().path.device_filter.len() == 2 {
+            queued_attachments(config).await;
+        }
+    }
+
     #[tokio::test]
     async fn read_and_write_attachments_after_request_path_loss() {
         let mut config = small_rdma_config();
@@ -1163,6 +1549,11 @@ mod session_tests {
     #[tokio::test]
     async fn unposted_attachment_changes_qps_while_blocked_on_its_first_credit() {
         round_trip_after_path_loss(small_rdma_config(), 11, FaultStage::ReadAdmission).await;
+    }
+
+    #[tokio::test]
+    async fn stall_moves_an_attachment_before_its_first_wr_without_closing_the_qp() {
+        round_trip_after_path_loss(manual_stalls(), 11, FaultStage::StalledAdmission).await;
     }
 
     #[tokio::test]
@@ -1683,11 +2074,179 @@ mod session_tests {
 
     #[tokio::test]
     async fn drain_reroutes_an_unaccepted_request_and_reply_but_preserves_physical_controls() {
+        move_unaccepted_sends(false, 2).await;
+    }
+
+    #[tokio::test]
+    async fn stall_reroutes_unaccepted_sends_within_the_original_budget_on_the_same_nic() {
+        move_unaccepted_sends(true, 1).await;
+    }
+
+    #[tokio::test]
+    async fn stall_respects_zero_retries_while_waiting_for_admission() {
+        move_unaccepted_sends(true, 0).await;
+    }
+
+    #[tokio::test]
+    async fn last_retry_uses_a_healthy_sibling_when_the_other_nic_is_stalled() {
+        let mut config = attachment_config();
+        let rdma = config.rdma.as_mut().unwrap();
+        if rdma.path.device_filter.len() != 2 {
+            return;
+        }
+        rdma.peers.connections_per_peer = 3;
+        rdma.probe.stall_timeout_ms = 0;
+        let mut fixture = Fixture::with_config(config, Router::default()).await;
+        let mut paths = fixture.connect(&fixture.endpoint).await;
+        // Either NIC can get the third QP. Put the pair on the same NIC first.
+        paths.sort_by(|(a, _), (b, _)| a.path.remote.device.cmp(&b.path.remote.device));
+        if paths[0].0.path.remote.device != paths[1].0.path.remote.device {
+            paths.reverse();
+        }
+        let (first, incoming) = &paths[0];
+        let (sibling, expected) = &paths[1];
+        let stalled = &paths[2].0;
+        assert_eq!(first.path.remote.device, sibling.path.remote.device);
+        assert_ne!(first.path.remote.device, stalled.path.remote.device);
+
+        // Block replacement and suspend the initial attempt before acceptance.
+        let state = &fixture.context.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peer(&fixture.endpoint);
+        let connecting = peer.connect.lock().await;
+        sibling.state.set_suspect(true);
+        stalled.set_stalled(true);
+        fill_send_window(first);
+        let held = first
+            .pending_sender
+            .try_reserve_many(first.pending_sender.max_capacity())
+            .unwrap();
+        let client = Client {
+            timeout: WAIT,
+            max_retries: 1,
+            ..Default::default()
+        };
+        let mut call = Box::pin(client.gated_reply(&fixture.context, &7));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        assert_eq!(state.waiter.pending_count(), 1);
+
+        // The hard failure makes the client prefer a different remote NIC.
+        // The stalled QP there would immediately yield the only retry.
+        sibling.state.set_suspect(false);
+        first.retire_from_peer();
+        incoming.retire_from_peer();
+        let resume = async {
+            let gate = fixture.started.recv().await.unwrap();
+            assert_eq!(gate.inbound, expected.conn_id);
+            gate.resume.send(()).unwrap();
+            Ok(())
+        };
+        let (reply, ()) = timeout(WAIT, async { tokio::try_join!(&mut call, resume) })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, "xxxxxxx");
+        assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 1);
+        drop(call);
+        drop(held);
+        drop(connecting);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn endpoint_can_use_an_activated_sibling_before_snapshot_publication() {
+        let fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
+        fixture.connect(&fixture.endpoint).await;
+        let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peer(&fixture.endpoint);
+        let connecting = peer.connect.lock().await;
+        // Recreate the interval after activate_published has woken waiters
+        // but before dropping the stripes guard updates the peer snapshot.
+        let sibling = peer.lock_stripes().active.pop().unwrap();
+        let first = peer.active_view()[0].socket.clone();
+        first.set_stalled(true);
+        let expected = sibling.socket.conn_id;
+        let excluded = [sibling.socket.path.remote.device.clone()].into();
+        {
+            let mut publishing = peer.lock_stripes();
+            publishing.active.push(sibling);
+            assert_eq!(peer.active_view().len(), 1);
+            assert!(first.should_reroute(RdmaBinding::Session));
+            let pick = || {
+                pool.try_acquire(&fixture.endpoint, &Default::default())
+                    .unwrap()
+                    .conn_id()
+            };
+            assert_eq!(pick(), Some(expected));
+            assert!(pool.try_acquire(&fixture.endpoint, &excluded).is_none());
+            first.mark_draining();
+            assert_eq!(pick(), Some(expected));
+        }
+        drop(connecting);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stall_keeps_a_fallback_until_a_healthy_sibling_returns() {
+        let mut fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+        let (first, sibling) = (&paths[0].0, &paths[1].0);
+        let mut moving = Box::pin(first.send_closed(RdmaBinding::Session));
+        let mut pinned = Box::pin(first.send_closed(RdmaBinding::Path));
+        let mut drain = Box::pin(first.wait_for_drain());
+        assert!(futures_util::poll!(&mut moving).is_pending());
+        assert!(futures_util::poll!(&mut pinned).is_pending());
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        sibling.set_stalled(true);
+        first.set_stalled(true);
+        let report = fixture.context.state.rdma_path_report().await.unwrap();
+        assert_eq!(report.paths.len(), 2);
+        assert!(
+            report.paths.iter().all(|path| {
+                path.healthy && path.suspect && path.stalled && path.stall_count == 1
+            })
+        );
+        assert!(futures_util::poll!(&mut moving).is_pending());
+        assert!(!first.should_reroute(RdmaBinding::Session));
+        // Both members are suspect. Even without retries a request can
+        // still cross the session, and remains accepted through recovery.
+        let (call, gate) = fixture.start(9).await;
+        sibling.set_stalled(false);
+        timeout(WAIT, moving).await.unwrap();
+        assert!(first.should_reroute(RdmaBinding::Session));
+        assert!(!first.should_reroute(RdmaBinding::Path));
+        assert!(futures_util::poll!(&mut pinned).is_pending());
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        gate.resume.send(()).unwrap();
+        assert_eq!(
+            timeout(WAIT, call).await.unwrap().unwrap().unwrap(),
+            "x".repeat(9)
+        );
+        assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 1);
+        fixture.shutdown().await;
+    }
+
+    async fn move_unaccepted_sends(stall: bool, max_retries: u32) {
         use crate::rdma::RdmaService as _;
-        let mut fixture = Fixture::new().await;
+        let mut fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
         let paths = fixture.connect(&fixture.endpoint).await;
         let (out, incoming) = &paths[0];
         let (other, sibling) = &paths[1];
+        assert_eq!(out.path.remote.device, other.path.remote.device);
+        let peer = fixture
+            .context
+            .state
+            .socket_pool
+            .rdma_pool()
+            .unwrap()
+            .peer(&fixture.endpoint);
+        // A QP-local interruption must never require a new discovery or
+        // handshake to reuse the second connection on this same NIC.
+        let connecting = if stall {
+            Some(peer.connect.lock().await)
+        } else {
+            None
+        };
         // Prefer the selected QP despite its full descriptor queue. The
         // sibling is still usable and no health probe runs in this fixture.
         other.state.set_suspect(true);
@@ -1703,6 +2262,7 @@ mod session_tests {
         target.set_len(1);
         let client = Client {
             timeout: WAIT,
+            max_retries,
             ..Default::default()
         };
         let attached = client
@@ -1713,10 +2273,31 @@ mod session_tests {
         };
         let mut call = Box::pin(attached.echo_attachment(&fixture.context, &request));
         assert!(futures_util::poll!(&mut call).is_pending());
-        out.mark_draining();
+        if stall {
+            sleep(Duration::from_millis(50)).await;
+            other.state.set_suspect(false);
+            out.set_stalled(true);
+        } else {
+            out.mark_draining();
+        }
+        if max_retries == 0 {
+            let Err(error) = timeout(WAIT, call).await.unwrap() else {
+                panic!("a blocked request cannot retry with a zero budget");
+            };
+            assert_eq!(error.kind, ErrorKind::ConnectionClosed);
+            assert!(out.state.is_ok());
+            assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 0);
+            drop(held);
+            drop(connecting);
+            fixture.shutdown().await;
+            return;
+        }
         let resume = async {
             let gate = fixture.started.recv().await.unwrap();
             assert_eq!(gate.inbound, sibling.conn_id);
+            if stall {
+                assert!(u128::from(gate.request.timeout_ms) <= WAIT.as_millis() - 40);
+            }
             drop(held);
             gate.resume.send(()).unwrap();
         };
@@ -1748,7 +2329,12 @@ mod session_tests {
             Some(Instant::now() + WAIT),
         ));
         assert!(futures_util::poll!(&mut send).is_pending());
-        incoming.mark_draining();
+        if stall {
+            sibling.state.set_suspect(false);
+            incoming.set_stalled(true);
+        } else {
+            incoming.mark_draining();
+        }
         timeout(WAIT, send).await.unwrap().unwrap();
         let msg = timeout(WAIT, response.recv()).await.unwrap().unwrap();
         assert_eq!(
@@ -1757,11 +2343,13 @@ mod session_tests {
         );
         drop(held);
         // Neither QP was closed. A physically bound control and its response
-        // can still complete on the drained pair.
+        // can still complete on the original pair.
         let physical = out.control_context(state.clone(), None);
         client.retire_path(&physical, &u64::MAX).await.unwrap();
         assert!(out.state.is_ok() && incoming.state.is_ok());
+        assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 1);
         drop(physical);
+        drop(connecting);
         fixture.shutdown().await;
     }
 
@@ -1877,8 +2465,17 @@ mod session_tests {
 
     #[tokio::test]
     async fn drain_wakes_bandwidth_wait_and_takes_precedence_over_port_overload() {
+        interrupt_bandwidth_wait(false).await;
+    }
+
+    #[tokio::test]
+    async fn stall_wakes_bandwidth_wait_without_recharging_the_port() {
+        interrupt_bandwidth_wait(true).await;
+    }
+
+    async fn interrupt_bandwidth_wait(stall: bool) {
         use crate::rdma::SendReservations;
-        let mut config = small_rdma_config();
+        let mut config = manual_stalls();
         let memory = &mut config.rdma.as_mut().unwrap().remote_memory;
         memory.bandwidth_limit_ratio = 1e-15;
         memory.bandwidth_limit_max_wait_ms = 30_000;
@@ -1899,11 +2496,13 @@ mod session_tests {
             &mut ticket,
         ));
         assert!(futures_util::poll!(&mut waiting).is_pending());
-        path.mark_draining();
-        assert_eq!(
-            timeout(WAIT, waiting).await.unwrap().unwrap_err().kind,
-            ErrorKind::ConnectionClosed
-        );
+        if stall {
+            path.set_stalled(true);
+        } else {
+            path.mark_draining();
+        }
+        let interrupted = timeout(WAIT, waiting).await.unwrap().unwrap_err();
+        assert_eq!(interrupted.kind, ErrorKind::ConnectionClosed);
         let overload = path
             .bandwidth_limiter
             .reserve_send_delay(1, budget)
@@ -1915,10 +2514,19 @@ mod session_tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::ConnectionClosed);
+        if stall {
+            path.set_stalled(false);
+        }
+        // Classify the admission decision even if recovery raced it.
+        assert_eq!(
+            path.yielded_submission(RdmaBinding::Session, &interrupted),
+            stall
+        );
+        assert_eq!(path.yielded_submission(RdmaBinding::Session, &error), stall);
         // The interrupted reservation can still be reused on this port.
         assert!(
             ticket
-                .reserve(&path.bandwidth_limiter, 20, Some(budget))
+                .reserve(&paths[1].0.bandwidth_limiter, 20, Some(budget))
                 .is_ok()
         );
         fixture.shutdown().await;

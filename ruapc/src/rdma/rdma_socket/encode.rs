@@ -209,11 +209,11 @@ impl RdmaSocket {
             room: 0,
         };
         if let Err(error) = meta.serialize_to(payload, &mut message) {
-            if message.budget_failed
-                && (self.large.send_bytes.is_closed()
-                    || (binding == RdmaBinding::Session && !self.is_active()))
-            {
-                return Err(ErrorKind::ConnectionClosed.into());
+            if message.budget_failed {
+                self.check_route(binding)?;
+                if self.large.send_bytes.is_closed() {
+                    return Err(ErrorKind::ConnectionClosed.into());
+                }
             }
             return Err(error);
         }

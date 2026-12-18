@@ -1,5 +1,7 @@
 //! A session owns RPC correlation, never a QP or its DMA resources.
 
+mod pending;
+
 use std::{
     fmt,
     sync::{
@@ -174,6 +176,8 @@ pub(crate) struct RdmaSession {
     multiple: AtomicBool,
     cursor: AtomicUsize,
     changed: Notify,
+    // Bound detached queue storage even across repeated replacement failures.
+    recovery: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 
 impl fmt::Debug for RdmaSession {
@@ -200,12 +204,18 @@ impl RdmaSession {
             multiple: AtomicBool::new(false),
             cursor: AtomicUsize::new(0),
             changed: Notify::new(),
+            recovery: Default::default(),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn isolated() -> Arc<Self> {
         Self::with_state([0, 1], Weak::new())
+    }
+
+    #[cfg(test)]
+    pub(super) fn available_recovery_permits(&self) -> Option<usize> {
+        self.recovery.get().map(|slots| slots.available_permits())
     }
 
     pub(crate) fn attach(&self, socket: &Arc<RdmaSocket>) -> Result<()> {
@@ -310,29 +320,54 @@ impl RdmaSession {
         })
     }
 
+    /// A stall can interrupt admission only while a better route exists.
+    /// This check leaves the round-robin cursor for the actual selection.
+    pub(super) fn has_healthy_sibling(&self, path_id: u64) -> bool {
+        self.members.load().all.iter().any(|(id, weak)| {
+            *id != path_id
+                && weak.upgrade().is_some_and(|path| {
+                    path.is_active() && path.state.is_ok() && !path.state.is_suspect()
+                })
+        })
+    }
+
     /// Only published or activated sockets may initiate traffic.
     pub(crate) fn select(&self) -> Option<Arc<RdmaSocket>> {
+        self.select_where(|_| true)
+    }
+
+    pub(super) fn select_where(
+        &self,
+        allowed: impl Fn(&RdmaSocket) -> bool,
+    ) -> Option<Arc<RdmaSocket>> {
+        let usable = |s: &Arc<RdmaSocket>| s.is_active() && s.state.is_ok() && allowed(s);
         let members = &self.members.load().all;
         let start = match members.len() {
             0 => return None,
-            1 => {
-                return members[0]
-                    .1
-                    .upgrade()
-                    .filter(|s| s.is_active() && s.state.is_ok());
-            }
+            1 => return members[0].1.upgrade().filter(usable),
             n => self.cursor.fetch_add(1, Ordering::Relaxed) % n,
         };
         let paths = members[start..]
             .iter()
             .chain(&members[..start])
             .filter_map(|(_, member)| member.upgrade())
-            .filter(|s| s.is_active() && s.state.is_ok());
+            .filter(usable);
         best_route(paths, |s| s.route_rank())
     }
 
     pub(crate) fn activated(&self) {
         self.changed.notify_waiters();
+        // A stalled QP may have been the only usable member when it
+        // initially woke its senders. Recheck them on activation or recovery.
+        if self.multiple.load(Ordering::Relaxed) {
+            for (_, member) in &self.members.load().all {
+                if let Some(path) = member.upgrade()
+                    && path.state.is_stalled()
+                {
+                    path.wake_session_waiters();
+                }
+            }
+        }
     }
 
     /// An accepted sibling may still be awaiting its first receive. Give it
@@ -419,15 +454,9 @@ impl RdmaSession {
                 )
                 .await
             {
-                Err(e)
-                    if (!path.state.is_ok() || !path.is_active())
-                        && matches!(
-                            e.kind,
-                            ErrorKind::ConnectionClosed | ErrorKind::RdmaSendFailed
-                        ) =>
-                {
-                    // Closure is irreversible. Each retry uses a new QP,
-                    // including one attached while the previous send waited.
+                Err(e) if path.can_move_submission(RdmaBinding::Session, &e) => {
+                    // A recovering path may rejoin selection. Preserve the
+                    // original response budget across every route change.
                     if deadline.is_some_and(|d| d <= Instant::now()) {
                         return Err(ErrorKind::Timeout.into());
                     }

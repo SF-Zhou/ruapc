@@ -240,10 +240,10 @@ mod linux {
 
         fn connections(view: &Snapshot) {
             let mut session = group_numbers();
-            println!("SESSION\tQPN\tLOCAL\tREMOTE\tPHASE\tHEALTHY\tSUSPECT\tPEER");
+            println!("SESSION\tQPN\tLOCAL\tREMOTE\tPHASE\tHEALTHY\tSUSPECT\tSTALLED\tSTALLS\tPEER");
             for p in &view.rdma.paths {
                 println!(
-                    "S{}\t{}\t{}/{}\t{}/{}\t{:?}\t{}\t{}\t{}",
+                    "S{}\t{}\t{}/{}\t{}/{}\t{:?}\t{}\t{}\t{}\t{}\t{}",
                     session(p.session_id),
                     p.qp_num,
                     p.path.local.device,
@@ -253,6 +253,8 @@ mod linux {
                     p.phase,
                     p.healthy,
                     p.suspect,
+                    p.stalled,
+                    p.stall_count,
                     show(p.peer.as_ref())
                 );
             }

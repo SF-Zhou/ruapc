@@ -37,6 +37,8 @@ mod budget;
 mod conn;
 mod dispatch;
 mod flow;
+mod progress;
+pub(crate) use progress::Activity;
 mod shards;
 mod wake;
 
@@ -313,6 +315,7 @@ impl DevicePoller {
                         spin: Duration::from_micros(config.spin_us),
                         conns: HashMap::default(),
                         dirty_qps: Vec::new(),
+                        watched: Vec::new(),
                         drain: CqDrain::default(),
                         wake,
                         woken_qps: Vec::new(),
@@ -442,6 +445,8 @@ struct PollLoop {
     conns: HashMap<u32, ConnState, RandomState>,
     /// QPs needing flow maintenance, deduplicated by `ConnState::dirty`.
     dirty_qps: Vec<u32>,
+    /// Reuse of a QPN cannot inherit the old watch.
+    watched: Vec<(u32, u64)>,
     /// Undrained retirement snapshots survive scheduling yields.
     drain: CqDrain,
     /// Pending/error/activation changes produce no CQE identifying their
@@ -485,6 +490,7 @@ impl PollLoop {
         let mut batch: DispatchBatch = Vec::new();
         let mut spin_until = Instant::now();
         let mut next_housekeeping = Instant::now();
+        let mut next_tick = Instant::now();
         let mut next_receive_retry = Instant::now();
         let mut last_dump = Instant::now();
         // Notifications are armed once per idle transition. The drain after
@@ -519,6 +525,10 @@ impl PollLoop {
                 self.maintain_connections(now, true, retry_receives);
             } else if progressed || registered || woken || retry_receives {
                 self.maintain_dirty_connections(now, retry_receives);
+            }
+            if !self.watched.is_empty() && now >= next_tick {
+                self.check_progress(now);
+                next_tick = now + progress::TICK;
             }
             if tracing::enabled!(tracing::Level::DEBUG)
                 && now.duration_since(last_dump) >= Self::DUMP_INTERVAL
@@ -617,6 +627,7 @@ impl PollLoop {
             if let Some(conn) = self.conns.get_mut(&qp_num) {
                 conn.socket.maintenance_queued.swap(false, Ordering::AcqRel);
                 Self::mark_dirty(conn, &mut self.dirty_qps);
+                Self::watch_if_armed(conn, &mut self.watched);
             }
         }
         self.woken_qps.clear();
@@ -695,11 +706,10 @@ impl PollLoop {
         let polled = poll_readable2(
             self.comp_channel.fd().as_raw_fd(),
             self.wake_rx.as_raw_fd(),
-            if self.dirty_qps.is_empty() {
+            if self.dirty_qps.is_empty() && self.watched.is_empty() {
                 Self::IDLE_TIMEOUT_MS
             } else {
-                // Only receive deficits survive maintenance. Recover promptly
-                // without busy-spinning when the buffer pool remains full.
+                // Bound both receive retries and active progress checks.
                 1
             },
         );
@@ -739,6 +749,8 @@ impl PollLoop {
                 Entry::Vacant(entry) => {
                     let mut conn = ConnState::new(incoming);
                     Self::mark_dirty(&mut conn, &mut self.dirty_qps);
+                    // A wake can be drained before its registration.
+                    Self::watch_if_armed(&mut conn, &mut self.watched);
                     entry.insert(conn);
                 }
                 Entry::Occupied(_) => panic!("poller QP {qp_num} already registered"),
@@ -798,6 +810,10 @@ impl PollLoop {
         for conn in self.conns.values_mut() {
             conn.return_read_credits();
             conn.socket.set_error();
+        }
+        // start_error_flush can immediately hand queued requests to a
+        // sibling. Exclude every member of this stopped CQ before doing so.
+        for conn in self.conns.values_mut() {
             conn.start_error_flush();
             // Nobody will poll the flush completions after this thread
             // exits: resolve the waiting tasks now. The memory holds stay
@@ -808,7 +824,13 @@ impl PollLoop {
         // Closing every connection must precede dropping any last socket
         // owner. QP destruction can return unconsumed READ permits; no other
         // connection on this stopped CQ may use them to replenish its CQEs.
-        drop(drained);
+        for incoming in drained {
+            incoming.socket.session.recover_pending(
+                &incoming.socket,
+                Default::default(),
+                incoming.pending_receiver,
+            );
+        }
         // RegisteredConnection guards notify ordinary waiters and close the
         // connection gauges exactly once, including already-failing sockets.
         self.conns.clear();
@@ -1032,6 +1054,7 @@ mod tests {
             spin: Duration::ZERO,
             conns: HashMap::default(),
             dirty_qps: Vec::new(),
+            watched: Vec::new(),
             drain: CqDrain::default(),
             wake,
             woken_qps: Vec::new(),
@@ -1075,20 +1098,24 @@ mod tests {
     }
 
     struct SocketTestConfig {
+        session: Arc<crate::rdma::RdmaSession>,
         send_sge: u32,
         capacity: usize,
         window: u32,
         aggregate: bool,
+        progress: Activity,
         read_timeout: Option<Duration>,
     }
 
     impl Default for SocketTestConfig {
         fn default() -> Self {
             Self {
+                session: crate::rdma::RdmaSession::isolated(),
                 send_sge: 1,
                 capacity: 4,
                 window: 1,
                 aggregate: false,
+                progress: Default::default(),
                 read_timeout: None,
             }
         }
@@ -1144,7 +1171,7 @@ mod tests {
                 remote_domain: 1,
                 accepted_id: None,
                 failure: None,
-                session: crate::rdma::RdmaSession::isolated(),
+                session: pending.session,
                 max_msg_size: 1024,
                 max_large_msg_size: 0,
                 max_inflight_large_bytes: 128 << 20,
@@ -1164,6 +1191,7 @@ mod tests {
                     Duration::ZERO,
                 )),
                 sq_read_cap: 2,
+                progress: pending.progress,
             },
         );
         poller
@@ -1819,6 +1847,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_read_keeps_its_dma_hold_even_if_woken_before_registration() {
+        use crate::remote_memory::{CopyOp, WriteTarget};
+        use ruapc_memory::RemoteSpace;
+
+        let devices = make_rdma_devices();
+        let device = &devices[0];
+        let pool = BufferPool::new(devices.iter().map(|device| device.registrar()).collect());
+        let (poller, mut poll_loop) = manual_poller(device.context());
+        let (state, _stop) = State::create(
+            Router::default(),
+            &SocketPoolConfig {
+                rdma: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let permits = Arc::new(tokio::sync::Semaphore::new(2));
+        let probe = crate::rdma::RdmaProbeConfig {
+            interval_ms: 0,
+            ..Default::default()
+        };
+        let timeout = Duration::from_millis(probe.stall_timeout_ms.into());
+        let socket = register_socket_with_config(
+            &poller,
+            device,
+            &pool,
+            &state,
+            permits.clone(),
+            SocketTestConfig {
+                progress: Activity::new(&probe),
+                ..Default::default()
+            },
+        );
+        // Scale link speed to get multi-ms serialization with tiny
+        // buffers. The CQEs and permit returns use real verbs.
+        socket.bandwidth_limiter.set_link_bps(Some(1_000_000));
+        let peer = register_idle_socket(&poller, device, &pool, &state);
+        connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
+        socket.mark_active();
+        let mut source = pool.allocate(64).unwrap();
+        source.set_len(64);
+        source.fill(0x5a);
+        let regions = [source.remote_buffer_info(device.index()).unwrap()];
+        let remote = RemoteSpace::new(&regions).unwrap();
+        let target = |len| {
+            let mut destination = pool.allocate(len).unwrap();
+            destination.set_len(len);
+            WriteTarget::new(BufferSet::new(vec![destination]))
+        };
+        let first = target(64);
+        let second = target(48);
+        let ops = [CopyOp::new(0, 0, 64)];
+        let validated = CopyBatch::new(&ops).unwrap();
+        let mut read = Box::pin(socket.read_into_target(&remote, &validated, first.clone(), None));
+        assert!(futures_util::poll!(&mut read).is_pending());
+
+        // Delay delivery of the authentic CQE. Consume the notification
+        // while the connecting socket is still in the registration inbox.
+        poll_loop.drain_woken_connections();
+        assert!(poll_loop.watched.is_empty());
+        assert!(poll_loop.drain_incoming(false));
+        assert_eq!(poll_loop.watched.len(), 1);
+        let now = Instant::now();
+        poll_loop.check_progress(now);
+        assert!(!socket.state.is_suspect());
+        let ops = [CopyOp::new(0, 0, 48)];
+        let validated = CopyBatch::new(&ops).unwrap();
+        let mut smaller =
+            Box::pin(socket.read_into_target(&remote, &validated, second.clone(), None));
+        assert!(futures_util::poll!(&mut smaller).is_pending());
+        poll_loop.check_progress(now + timeout);
+        assert!(!socket.state.is_suspect());
+        assert_eq!(socket.largest_in_flight_read(), 64);
+        complete_one_read(&poller, &mut poll_loop).await;
+        read.await.unwrap();
+        assert_eq!(&first.seal(None).await.unwrap()[0][..], &source[..]);
+
+        // Change the link speed while the second plan is outstanding.
+        // Six ms without progress exceeds the original 3 + 0.384 ms
+        // budget but still fits the updated 3 + 3.84 ms budget.
+        assert_eq!(socket.largest_in_flight_read(), 48);
+        poll_loop.check_progress(now + 2 * timeout);
+        socket.bandwidth_limiter.set_link_bps(Some(100_000));
+        for n in 3..=4 {
+            poll_loop.check_progress(now + n * timeout);
+            assert!(!socket.state.is_suspect());
+        }
+        poll_loop.check_progress(now + 5 * timeout);
+        assert!(socket.state.is_stalled());
+        assert!(socket.state.is_ok());
+        assert_eq!(permits.available_permits(), 1);
+        assert_eq!(socket.queue_pair.pending_read_count(), 1);
+        assert_eq!(socket.state.verification_epoch(), None);
+        assert!(futures_util::poll!(&mut smaller).is_pending());
+
+        complete_one_read(&poller, &mut poll_loop).await;
+        smaller.await.unwrap();
+        assert_eq!(permits.available_permits(), 2);
+        assert_eq!(socket.largest_in_flight_read(), 0);
+        assert_eq!(&second.seal(None).await.unwrap()[0][..], &source[..48]);
+        poll_loop.check_progress(now + 6 * timeout);
+        assert!(socket.state.is_stalled());
+        poll_loop.check_progress(now + 7 * timeout);
+        assert!(!socket.state.is_suspect());
+        poll_loop.check_progress(now + 8 * timeout);
+        assert!(poll_loop.watched.is_empty());
+        poll_loop.shutdown_cleanup();
+    }
+
+    #[tokio::test]
     async fn closing_a_posted_read_without_a_watchdog_wakes_before_any_completion() {
         use crate::remote_memory::{CopyOp, WriteTarget};
         use ruapc_memory::RemoteSpace;
@@ -1994,6 +2132,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_moves_registered_and_inbox_requests_only_to_a_surviving_cq() {
+        use std::task::{Context, Wake, Waker};
+
+        // Observe ingress closure synchronously. Waiting for the spawned
+        // recovery tasks alone would hide a handoff before the last detach.
+        struct HandoffProbe {
+            stopped: [Arc<RdmaSocket>; 3],
+            safe: AtomicUsize,
+        }
+        impl Wake for HandoffProbe {
+            fn wake(self: Arc<Self>) {
+                if self.stopped.iter().all(|path| !path.state.is_ok()) {
+                    self.safe.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let devices = make_rdma_devices();
+        let device = &devices[0];
+        let pool = BufferPool::new(devices.iter().map(|device| device.registrar()).collect());
+        let (state, _stop) = State::create(
+            Router::default(),
+            &SocketPoolConfig {
+                rdma: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let session = crate::rdma::RdmaSession::new([1, 2], &state);
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let register = |poller: &DevicePoller| {
+            let socket = register_socket_with_config(
+                poller,
+                device,
+                &pool,
+                &state,
+                permits.clone(),
+                SocketTestConfig {
+                    session: session.clone(),
+                    ..Default::default()
+                },
+            );
+            session.attach(&socket).unwrap();
+            socket.mark_active();
+            // Block all posts, including on the survivor, so the actual
+            // destination queue can be inspected without manufacturing CQEs.
+            assert!(matches!(
+                socket.state.try_acquire(),
+                SendPermit::Granted { .. }
+            ));
+            socket
+        };
+        let (old, mut stopped) = manual_poller(device.context());
+        let (other, mut running) = manual_poller(device.context());
+        let survivor = register(&other);
+        assert!(running.drain_incoming(false));
+        let staged = register(&old);
+        let staged_qpn = staged.queue_pair.qp_num();
+        let queued = register(&old);
+        assert!(stopped.drain_incoming(false));
+        let inbox = register(&old);
+        let probe = Arc::new(HandoffProbe {
+            stopped: [staged, queued, inbox],
+            safe: AtomicUsize::new(0),
+        });
+        let mut pending = HashMap::new();
+        for socket in &probe.stopped {
+            let (msgid, waiter) = state.waiter.alloc(Duration::from_secs(30));
+            let mut meta = MsgMeta {
+                msgid,
+                method: "Echo/run".into(),
+                flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
+                ..Default::default()
+            };
+            socket
+                .send_on_path(
+                    ruapc_wire::RdmaBinding::Session,
+                    &mut meta,
+                    &msgid,
+                    &state,
+                    None,
+                    &mut Default::default(),
+                )
+                .await
+                .unwrap();
+            pending.insert(msgid, waiter);
+        }
+        let staged = stopped.conns.get_mut(&staged_qpn).unwrap();
+        staged.drain_pending();
+        assert_eq!(staged.pending_sends.len(), 1);
+        let waker = Waker::from(probe.clone());
+        let mut context = Context::from_waker(&waker);
+        let mut closed = probe
+            .stopped
+            .each_ref()
+            .map(|s| Box::pin(s.pending_sender.closed()));
+        for signal in &mut closed {
+            assert!(signal.as_mut().poll(&mut context).is_pending());
+        }
+        stopped.shutdown_cleanup();
+        assert_eq!(probe.safe.load(Ordering::Relaxed), probe.stopped.len());
+
+        let live = running
+            .conns
+            .get_mut(&survivor.queue_pair.qp_num())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while live.pending_sends.len() < pending.len() {
+                tokio::task::yield_now().await;
+                live.drain_pending();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.waiter.pending_count(), pending.len());
+        for frame in live.pending_sends.drain(..) {
+            ruapc_wire::frame::decode_frames::<Error>(&bytes::Bytes::from_owner(frame), |bytes| {
+                let message = crate::Message::parse(bytes)?;
+                assert_eq!(
+                    message.payload.deserialize::<u64>(&message.meta)?,
+                    message.meta.msgid
+                );
+                assert!(pending.remove(&message.meta.msgid).is_some());
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert!(pending.is_empty());
+        running.shutdown_cleanup();
+    }
+
+    #[tokio::test]
     async fn shutdown_closes_live_connections_before_refunding_incoming_reads() {
         use crate::remote_memory::{CopyOp, WriteTarget};
         use ruapc_memory::RemoteSpace;
@@ -2128,7 +2398,7 @@ mod tests {
             Ok(()) => {
                 device_permit.forget();
                 assert_eq!(socket.queue_pair.pending_read_count(), 1);
-                socket.register_read_batch(&posting, None, None);
+                socket.register_read_batch(&posting, 64, None, None);
                 let error =
                     tokio::time::timeout(Duration::from_secs(1), socket.await_read_batch(receiver))
                         .await
@@ -2820,6 +3090,7 @@ mod tests {
                     Duration::ZERO,
                 )),
                 sq_read_cap: 1,
+                progress: Default::default(),
             },
         );
         let (state, _stop) = State::create(

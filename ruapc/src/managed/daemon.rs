@@ -748,13 +748,15 @@ impl Peer {
                 .clone(),
         };
         let first = matches!(resume, Resume::Fresh);
+        let resuming_send = matches!(resume, Resume::Deferred(_) | Resume::Rerouted(_));
         let failed = match resume {
             Resume::Fresh => None,
-            Resume::Deferred(by) => {
+            Resume::Deferred(by) | Resume::Rerouted(by) => {
                 ctx.deadline = Some(ctx.deadline.map_or(by, |d| d.min(by)));
-                None
+                matches!(resume, Resume::Rerouted(_))
+                    .then(|| (ErrorKind::ConnectionClosed.into(), None))
             }
-            Resume::Failed(error, nic) => Some((error, nic)),
+            Resume::Failed(error, nic) => Some((error, Some(nic))),
         };
         if let Some(by) = plan.parent {
             ctx.deadline = Some(ctx.deadline.map_or(by, |d| d.min(by)));
@@ -765,7 +767,9 @@ impl Peer {
             max_retries,
             use_msgpack,
         };
-        if client.connect_timeout.is_zero() || ctx.is_expired() {
+        // Deferred and rerouted submissions already acquired a connection.
+        // A zero connect budget still allows reuse under the response deadline.
+        if ctx.is_expired() || (client.connect_timeout.is_zero() && !resuming_send) {
             return Err(ErrorKind::Timeout.into());
         }
         let source_len = layout(&read)?.map_or(0, |layout| layout.total());
@@ -773,6 +777,7 @@ impl Peer {
         let demand = plan.demand(source_len, writes.as_ref(), charge);
         let attachments = Arc::new(Attachments {
             first: AtomicBool::new(first),
+            scheduled: demand.is_some(),
             request: shared,
             id,
             peer: self.clone(),
@@ -808,7 +813,7 @@ fn layout(regions: &[Region]) -> Result<Option<SpaceLayout>> {
 pub(crate) struct Forward {
     pub(crate) traffic: ManagedTraffic,
     demand: Option<(u64, u64)>,
-    pub(crate) failed: Option<(Error, String)>,
+    pub(crate) failed: Option<(Error, Option<String>)>,
     pub(crate) attachments: Arc<Attachments>,
     pub(crate) payload: Bytes,
     pub(crate) charge: u64,
@@ -856,6 +861,8 @@ impl Forward {
 
 pub(crate) struct Attachments {
     first: AtomicBool,
+    // The worker keeps the device reservation until completion or handoff.
+    scheduled: bool,
     request: Option<Region>,
     id: u64,
     peer: Arc<Peer>,
@@ -1103,6 +1110,7 @@ mod tests {
     pub(super) fn route(peer: &Arc<Peer>, id: u64) -> Arc<Attachments> {
         Arc::new(Attachments {
             first: AtomicBool::new(true),
+            scheduled: false,
             id,
             request: None,
             peer: peer.clone(),

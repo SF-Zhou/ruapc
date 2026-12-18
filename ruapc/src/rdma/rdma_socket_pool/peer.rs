@@ -223,20 +223,19 @@ impl PeerState {
             .map(|stripe| stripe.socket.session.clone())
     }
 
-    /// Read a snapshot only. A racing closure is checked again during send.
+    /// Read lock-free snapshots. A racing closure is checked again during send.
     pub(super) fn pick_stripe(
         &self,
         stripes: &[Stripe],
         avoided_remote_nics: &HashSet<String>,
     ) -> Option<Socket> {
-        let allowed = |socket: &RdmaSocket| {
-            socket.state.is_ok()
-                && socket.is_active()
-                && !avoided_remote_nics.contains(&socket.path.remote.device)
-        };
-        match stripes {
-            [] => None,
-            [stripe] => allowed(&stripe.socket).then(|| Socket::from(&stripe.socket)),
+        let allowed =
+            |socket: &RdmaSocket| !avoided_remote_nics.contains(&socket.path.remote.device);
+        let usable =
+            |socket: &RdmaSocket| socket.state.is_ok() && socket.is_active() && allowed(socket);
+        let selected = match stripes {
+            [] => return None,
+            [stripe] => usable(&stripe.socket).then_some(&stripe.socket),
             _ => {
                 let start = self.next_stripe.fetch_add(1, Ordering::Relaxed) % stripes.len();
                 let (head, tail) = stripes.split_at(start);
@@ -244,10 +243,30 @@ impl PeerState {
                     .iter()
                     .chain(head)
                     .map(|stripe| &stripe.socket)
-                    .filter(|socket| allowed(socket));
-                best_route(paths, |socket| socket.route_rank()).map(Socket::from)
+                    .filter(|socket| usable(socket));
+                best_route(paths, |socket| socket.route_rank())
             }
+        };
+        // Activation makes a new member usable and wakes stalled senders
+        // before the writer publishes active_view. Recheck the same session
+        // if this snapshot would send them back to a stalled or retired QP.
+        if let Some(socket) = selected
+            && !socket.state.is_stalled()
+        {
+            return Some(socket.into());
         }
+        let session = &stripes[0].socket.session;
+        let path = session.select_where(allowed)?;
+        // A failed SEND demotes a NIC for this retry. If that leaves only
+        // a stalled QP, admission would reject it while a healthy sibling
+        // exists. Use that sibling before spending another attempt.
+        if !avoided_remote_nics.is_empty()
+            && path.state.is_stalled()
+            && let Some(healthy) = session.select_where(|s| !s.state.is_suspect())
+        {
+            return Some(healthy.into());
+        }
+        Some(path.into())
     }
 
     pub(super) fn touch(&self, now: Instant) {

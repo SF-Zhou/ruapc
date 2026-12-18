@@ -377,16 +377,13 @@ impl RdmaSocketPool {
         let send_window = (config.recv_queue_len / 2).max(1);
         let (tx, rx) = tokio::sync::mpsc::channel::<Buffer>(PENDING_SEND_CAPACITY);
         let read_timeout = self.config.remote_memory.read_timeout();
-        let (read_permits, bandwidth_limiter) = self
-            .devices
-            .get(device_index)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::InvalidArgument,
-                    format!("invalid local RDMA device index {device_index}"),
-                )
-            })?
-            .admission(path.local.port_num)?;
+        let device = self.devices.get(device_index).ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidArgument,
+                format!("invalid local RDMA device index {device_index}"),
+            )
+        })?;
+        let (read_permits, bandwidth_limiter) = device.admission(path.local.port_num)?;
         let (failure, failed) = tokio::sync::oneshot::channel();
         let socket = RdmaSocket::new(
             queue_pair,
@@ -407,6 +404,7 @@ impl RdmaSocketPool {
                 read_permits,
                 bandwidth_limiter,
                 sq_read_cap: (config.qp.max_send_wr / 2).max(1),
+                progress: crate::rdma::poller::Activity::new(&self.config.probe),
             },
         );
 
@@ -465,8 +463,23 @@ impl RdmaSocketPool {
         let session = Arc::downgrade(&socket.session);
         let accepted_id = socket.accepted_id;
         let peer = outbound.map(|(peer, _)| Arc::downgrade(peer));
+        let probe = &self.config.probe;
+        let recovery = (probe.interval_ms != 0 && probe.stall_timeout_ms != 0)
+            .then(|| std::time::Duration::from_millis(probe.timeout_ms));
         let guard = self.task_supervisor.start_async_task();
         tokio::spawn(async move {
+            let failure = async {
+                let mut failed = failed;
+                if let Some(timeout) = recovery {
+                    tokio::select! {
+                        biased;
+                        result = &mut failed => return result,
+                        () = super::probe::watch_stalls(&weak_socket, &weak_state, timeout) => {}
+                    }
+                }
+                // A planned drain stops recovery checks before the QP fails.
+                failed.await
+            };
             tokio::select! {
                 biased;
                 () = guard.stopped() => {
@@ -474,7 +487,7 @@ impl RdmaSocketPool {
                         socket.set_error();
                     }
                 }
-                result = failed => {
+                result = failure => {
                     let Ok(notify_peer) = result else { return };
                     let Some(state) = weak_state.upgrade() else { return };
                     let Some(pool) = state.socket_pool.rdma_pool() else { return };

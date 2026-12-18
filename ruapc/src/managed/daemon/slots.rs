@@ -92,6 +92,7 @@ impl Attachments {
     fn submitted(peer: &Arc<Peer>, id: u64, request: Option<Region>) -> Arc<Self> {
         Arc::new(Self {
             first: false.into(),
+            scheduled: false,
             id,
             request,
             peer: peer.clone(),
@@ -391,6 +392,24 @@ impl Completions {
         Ok(())
     }
 
+    /// A worker may still own the device reservation outside this table.
+    /// Synchronous batches have no such charge, including shared frames.
+    pub(crate) fn device_bound(&self, id: u64, conn: u64) -> bool {
+        let bucket = self.bucket(id).lock().unwrap();
+        bucket.iter().flatten().any(|entry| {
+            entry.matches(id, conn)
+                && match &entry.phase {
+                    Phase::Waiting(_) => entry.route.as_ref().is_some_and(|route| route.scheduled),
+                    Phase::Accepted(permit) => permit.dispatch.is_some(),
+                    Phase::Submitting | Phase::Raced(_) => false,
+                }
+        })
+    }
+
+    pub(crate) fn fail_unposted(&self, id: u64, conn: u64, error: Error) -> Result<()> {
+        self.try_post(id, conn, None, None, error, Err)
+    }
+
     pub(crate) fn fail(&self, scope: FailureScope, err: &Error) {
         let mut failed = Vec::new();
         for bucket in &self.buckets {
@@ -523,7 +542,12 @@ impl ReplyBatch {
 mod tests {
     use super::super::tests::{route, test_peer};
     use super::*;
-    use crate::{ErrorKind, MsgFlags, MsgMeta, Waiter, managed::stream::test_sender};
+    use crate::{
+        ErrorKind, MsgFlags, MsgMeta, Waiter,
+        managed::{protocol::Control, stream::test_sender},
+        sockets::SendRequest,
+    };
+    use ruapc_bufpool::managed::ring;
     use std::time::Duration;
 
     fn response(msgid: u64) -> MsgMeta {
@@ -532,6 +556,118 @@ mod tests {
             flags: MsgFlags::IsRsp | MsgFlags::UseMessagePack,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn failed_recovery_completes_a_synchronous_submission_once_across_commit() {
+        let (tx, _stream, _socket, mut reader) = test_sender();
+        let peer = test_peer(tx);
+        let waiter = Waiter::default();
+        let end = Instant::now() + Duration::from_secs(30);
+        let base = waiter.reserve_ids().unwrap();
+        let table = waiter.completions.get_or_init(Completions::default);
+        let mut buf = bytes::BytesMut::new();
+        for (id, raced) in [(base, true), (base + 1, false)] {
+            let permit = peer.slots.acquire(1).unwrap();
+            let ticket = table.prepare(id, 7, end, &peer).unwrap();
+            assert!(!table.device_bound(id, 7));
+            let request = SendRequest::resume(&waiter, 7, id).unwrap();
+            assert_eq!(request.deadline(), Some(end));
+            assert!(SendRequest::resume(&waiter, 8, id).is_none());
+            waiter.fail_unposted(id, 8, ErrorKind::ConnectionClosed.into());
+            request.check().unwrap();
+            if raced {
+                // Failure before commit retires the binding immediately,
+                // but only the synchronous submitter can publish the result.
+                waiter.fail_unposted(id, 7, ErrorKind::Overloaded.into());
+                assert!(SendRequest::resume(&waiter, 7, id).is_none());
+                assert_eq!(request.check().unwrap_err().kind, ErrorKind::Timeout);
+                assert_eq!(reader.read(&mut buf, ring::CAPACITY).unwrap().0, 0);
+                assert_eq!(waiter.pending_count(), 1);
+                assert_eq!(peer.slots.available(), MAX_CALLS - 1);
+            }
+            ticket.commit(permit);
+            if !raced {
+                assert_eq!(peer.slots.available(), MAX_CALLS - 1);
+                assert!(!table.device_bound(id, 7));
+                request.check().unwrap();
+                assert!(SendRequest::resume(&waiter, 7, id).is_some());
+                waiter.fail_unposted(id, 7, ErrorKind::Overloaded.into());
+            }
+            waiter.fail_unposted(id, 7, ErrorKind::ConnectionClosed.into());
+            waiter.post(id, Some(7), Message::default());
+            assert!(SendRequest::resume(&waiter, 7, id).is_none());
+            assert_eq!(request.check().unwrap_err().kind, ErrorKind::Timeout);
+            assert_eq!(waiter.pending_count(), 0);
+            assert_eq!(peer.slots.available(), MAX_CALLS);
+            reader.read(&mut buf, ring::CAPACITY).unwrap();
+            let (control, _) = ruapc_wire::ipc::decode_frame::<Control>(&mut buf)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(control, Control::Failed { id: actual, error }
+                if actual == id && error.kind == ErrorKind::Overloaded));
+            assert!(buf.is_empty());
+        }
+
+        let id = base + 2;
+        let ticket = table.prepare(id, 7, end, &peer).unwrap();
+        ticket.commit(peer.slots.acquire(1).unwrap());
+        let request = SendRequest::resume(&waiter, 7, id).unwrap();
+        waiter.cancel_managed(&peer, Some(id));
+        assert_eq!(request.check().unwrap_err().kind, ErrorKind::Timeout);
+        waiter.fail_unposted(id, 7, ErrorKind::Overloaded.into());
+        assert_eq!(reader.read(&mut buf, ring::CAPACITY).unwrap().0, 0);
+        assert_eq!(peer.slots.available(), MAX_CALLS);
+        assert_eq!(waiter.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_recovery_of_a_worker_retry_uses_the_bound_wire_id_and_receiver() {
+        let (tx, _stream, _socket, mut reader) = test_sender();
+        let peer = test_peer(tx);
+        let waiter = Waiter::default();
+        let end = Instant::now() + Duration::from_secs(30);
+        let sdk_id = waiter.reserve_ids().unwrap();
+        let owner = route(&peer, sdk_id);
+        let mut permit = Some(peer.slots.acquire(1).unwrap());
+        let alloc = || waiter.alloc_managed(end, MemoryRoutes::default(), owner.clone());
+        let (first, initial) = alloc();
+        waiter.bind_connection(first, 7);
+        let stale = SendRequest::resume(&waiter, 7, first).unwrap();
+        drop(initial);
+        let (wire, retry) = alloc();
+        assert_ne!(wire, sdk_id);
+        assert!(SendRequest::resume(&waiter, 7, wire).is_none());
+        waiter.bind_connection(wire, 7);
+        let current = SendRequest::resume(&waiter, 7, wire).unwrap();
+        let table = waiter.completions.get().unwrap();
+        assert!(!table.device_bound(wire, 7));
+        assert_eq!(current.deadline(), Some(end));
+        assert_eq!(stale.check().unwrap_err().kind, ErrorKind::Timeout);
+        waiter.fail_unposted(sdk_id, 7, ErrorKind::Timeout.into());
+        waiter.fail_unposted(wire, 8, ErrorKind::Timeout.into());
+        current.check().unwrap();
+        waiter.fail_unposted(wire, 7, ErrorKind::Overloaded.into());
+        assert_eq!(retry.recv().await.unwrap_err().kind, ErrorKind::Overloaded);
+        assert!(SendRequest::resume(&waiter, 7, wire).is_none());
+        assert_eq!(waiter.pending_count(), 0);
+        // A waiting worker retains admission and owns SDK publication.
+        assert!(!waiter.handoff(&owner, &mut permit));
+        assert_eq!(peer.slots.available(), MAX_CALLS - 1);
+        drop(permit);
+        assert_eq!(peer.slots.available(), MAX_CALLS);
+        let mut buf = bytes::BytesMut::new();
+        assert_eq!(reader.read(&mut buf, ring::CAPACITY).unwrap().0, 0);
+
+        let mut scheduled = route(&peer, sdk_id + 1);
+        Arc::get_mut(&mut scheduled).unwrap().scheduled = true;
+        let (wire, rx) = waiter.alloc_managed(end, MemoryRoutes::default(), scheduled);
+        waiter.bind_connection(wire, 7);
+        assert!(table.device_bound(wire, 7));
+        assert!(!table.device_bound(wire, 8));
+        drop(rx);
+        assert!(!table.device_bound(wire, 7));
+        assert_eq!(waiter.pending_count(), 0);
     }
 
     #[tokio::test]

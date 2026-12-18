@@ -47,6 +47,7 @@ pub(crate) struct RdmaSocketConfig {
     pub(crate) read_permits: Arc<tokio::sync::Semaphore>,
     pub(crate) bandwidth_limiter: Arc<RdmaBandwidthLimiter>,
     pub(crate) sq_read_cap: u32,
+    pub(crate) progress: super::poller::Activity,
 }
 
 pub(crate) use read::ReadCredits;
@@ -63,6 +64,7 @@ pub struct RdmaSocket {
     pending_reads: read::PendingReads,
     pub(crate) rdmabuf_pool: Arc<BufferPool>,
     pub(crate) state: RdmaState,
+    pub(super) progress: super::poller::Activity,
     /// Window-blocked framed sends, flushed by the poll thread once
     /// credits free up.
     pub(crate) pending_sender: Sender<Buffer>,
@@ -132,6 +134,7 @@ impl RdmaSocket {
             pending_reads: read::PendingReads::default(),
             rdmabuf_pool,
             state: RdmaState::new(config.send_window.max(1)),
+            progress: config.progress,
             pending_sender,
             poller_waker,
             maintenance_queued: AtomicBool::new(false),
@@ -233,18 +236,51 @@ impl RdmaSocket {
             return Err(ErrorKind::ConnectionClosed.into());
         }
         let guard = self.session_submission.read().unwrap();
-        if !self.is_active() || !self.state.is_ok() {
-            return Err(ErrorKind::ConnectionClosed.into());
-        }
+        self.check_route(binding)?;
         Ok(Some(guard))
     }
 
+    /// Keep physical controls and the suffix of an accepted READ on their
+    /// original QP. A soft stall alone must never disable the last route.
+    pub(crate) fn should_reroute(&self, binding: RdmaBinding) -> bool {
+        binding == RdmaBinding::Session
+            && self.state.is_stalled()
+            && self.session.has_healthy_sibling(self.conn_id)
+    }
+
+    /// Classify only local pre-acceptance errors. Hard closure and drain
+    /// are irreversible. A live session member with an open queue could
+    /// only have withdrawn admission for a stall, even if it has since
+    /// recovered. Never infer this from a peer response.
+    pub(crate) fn yielded_submission(&self, binding: RdmaBinding, error: &Error) -> bool {
+        binding == RdmaBinding::Session
+            && error.kind == ErrorKind::ConnectionClosed
+            && self.is_active()
+            && self.state.is_ok()
+            && !self.pending_sender.is_closed()
+    }
+
+    pub(super) fn can_move_submission(&self, binding: RdmaBinding, error: &Error) -> bool {
+        self.yielded_submission(binding, error)
+            || (binding == RdmaBinding::Session && self.failed_path(error))
+    }
+
+    fn failed_path(&self, error: &Error) -> bool {
+        (!self.state.is_ok() || !self.is_active())
+            && matches!(
+                error.kind,
+                ErrorKind::ConnectionClosed | ErrorKind::RdmaSendFailed
+            )
+    }
+
     fn check_route(&self, binding: RdmaBinding) -> Result<()> {
-        if self.state.is_ok() && (binding == RdmaBinding::Path || self.is_active()) {
-            Ok(())
-        } else {
-            Err(ErrorKind::ConnectionClosed.into())
+        if !self.state.is_ok()
+            || (binding == RdmaBinding::Session
+                && (!self.is_active() || self.should_reroute(binding)))
+        {
+            return Err(ErrorKind::ConnectionClosed.into());
         }
+        Ok(())
     }
 
     fn admission_error(
@@ -266,12 +302,33 @@ impl RdmaSocket {
         error
     }
 
+    pub(super) fn wake_session_waiters(&self) {
+        self.session_send_closed.notify_waiters();
+    }
+
+    /// Recovery probes must stay on the stalled QP until it leaves service.
+    pub(crate) async fn wait_for_drain(&self) {
+        self.wait_for_withdrawal(false).await;
+    }
+
+    async fn wait_for_withdrawal(&self, movable: bool) {
+        loop {
+            // A short stall may clear or lose its only alternative
+            // between the notification and this task being polled.
+            let closed = self.session_send_closed.notified();
+            if !self.is_active()
+                || !self.state.is_ok()
+                || (movable && self.should_reroute(RdmaBinding::Session))
+            {
+                return;
+            }
+            closed.await;
+        }
+    }
+
     pub(crate) async fn send_closed(&self, binding: RdmaBinding) {
         if binding == RdmaBinding::Session {
-            let closed = self.session_send_closed.notified();
-            if self.is_active() && self.state.is_ok() {
-                closed.await;
-            }
+            self.wait_for_withdrawal(true).await;
         } else {
             self.read_credits.closed().await;
         }
@@ -351,6 +408,16 @@ impl RdmaSocket {
         self.accept_lease_id.store(0, Ordering::Release);
     }
 
+    pub(super) fn set_stalled(&self, stalled: bool) {
+        if self.state.set_stalled(stalled) {
+            if stalled {
+                self.wake_session_waiters();
+            } else {
+                self.session.activated();
+            }
+        }
+    }
+
     pub fn set_error(&self) {
         self.close_path(true);
     }
@@ -403,7 +470,9 @@ impl RdmaSocket {
         if ready > Instant::now() {
             tokio::select! {
                 biased;
-                () = self.send_closed(binding) => return Err(ErrorKind::ConnectionClosed.into()),
+                () = self.send_closed(binding) => {
+                    return Err(ErrorKind::ConnectionClosed.into());
+                }
                 () = tokio::time::sleep_until(ready.into()) => {}
             }
         }
@@ -653,6 +722,29 @@ impl RdmaSocket {
 }
 
 impl RdmaSocket {
+    /// Continue the same inline submission after taking it out of a failed
+    /// QP's software queue. Only the metadata changes. Never call the user's
+    /// serializer or claim a managed request a second time.
+    pub(super) async fn resume_unposted(
+        &self,
+        meta: &mut MsgMeta,
+        payload: &[u8],
+        request: &SendRequest<'_>,
+    ) -> Result<()> {
+        self.check_route(RdmaBinding::Session)?;
+        request.refresh(meta)?;
+        let encoded = self.serialize_msg(
+            RdmaBinding::Session,
+            meta,
+            ruapc_wire::EncodedPayload(payload),
+        )?;
+        if encoded.len() > self.max_msg_size {
+            return Err(ErrorKind::SerializeFailed.into());
+        }
+        self.send_buffer(meta, encoded, request, request.deadline())
+            .await
+    }
+
     /// On error no bytes have been accepted. After success all subsequent
     /// failures belong to the connection/waiter, never the retryable send path.
     async fn send_buffer(
@@ -696,30 +788,26 @@ impl RdmaSocket {
     fn try_post(&self, buffer: Buffer) -> Result<Option<Buffer>> {
         match self.state.try_acquire() {
             SendPermit::Granted { window_tail } => {
-                // Invariant: a fully consumed send window must contain at
-                // least one signaled WR, otherwise its slots stay stranded
-                // (unsignaled completions are only swept by later signaled
-                // ones) and the connection stalls until the 5s keepalive.
-                // Direct sends within the window make the window-tail send
-                // signaled; pending flushes (the other way credits get
-                // consumed) are always signaled by the poll thread.
-                // A shared request can be the last send on this lane.
-                // Settle its client grant without waiting for another WR.
-                let posted = if window_tail || buffer.is_imported() {
-                    self.queue_pair
-                        .send_signaled(buffer, ibv_send_flags::IBV_SEND_SIGNALED)
-                } else {
-                    self.queue_pair
-                        .send(buffer, ibv_send_flags::IBV_SEND_SIGNALED)
-                };
+                // The last credit can post first. Recheck fullness in SQ
+                // order so that whichever WR actually closes the window
+                // produces a CQE. Imported buffers must also settle on idle.
+                let forced = window_tail || buffer.is_imported();
+                let posted = self.queue_pair.send_with_signal_if(
+                    buffer,
+                    ibv_send_flags::IBV_SEND_SIGNALED,
+                    || forced || self.progress.signal_first() || self.state.window_full(),
+                );
                 // The window credit cannot be refunded: a rejected WR never
                 // completes or gets acknowledged, so the window would shrink
                 // permanently. Fail the connection like the poller's posts do;
                 // the request was not accepted and remains retryable.
-                posted.map_err(|e| {
+                let (sequence, tracked) = posted.map_err(|e| {
                     self.set_error();
                     Error::new(ErrorKind::RdmaSendFailed, e.to_string())
                 })?;
+                if tracked {
+                    self.progress.sent(self, sequence);
+                }
                 return Ok(None);
             }
             SendPermit::Error => return Err(ErrorKind::ConnectionClosed.into()),
@@ -786,10 +874,11 @@ impl RdmaSocket {
             SendPermit::Granted { .. } => {
                 // Always signaled. The QP holds every imported buffer until
                 // completion, even if the application cancels the entire group.
-                self.queue_pair.send_gather(frames, None).map_err(|e| {
+                let sequence = self.queue_pair.send_gather(frames, None).map_err(|e| {
                     self.set_error();
                     Error::new(ErrorKind::RdmaSendFailed, e.to_string())
                 })?;
+                self.progress.sent(self, sequence);
             }
             SendPermit::Full => {
                 use tokio::sync::mpsc::error::TrySendError;

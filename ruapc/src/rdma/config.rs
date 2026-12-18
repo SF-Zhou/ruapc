@@ -313,13 +313,18 @@ impl RdmaMaintenanceConfig {
     }
 }
 
-/// Periodic connection health checks for both outbound and inbound RDMA connections.
+/// Transport progress and connection health checks in both RDMA directions.
 #[derive(Deserialize, Serialize, Debug, PartialEq, Eq, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct RdmaProbeConfig {
+    /// Minimum time without transport progress before avoiding a path.
+    /// Zero disables fast detection independently of the periodic probe.
+    /// Only posted work counts. Large READs get additional link time.
+    pub stall_timeout_ms: u32,
     /// Base delay in milliseconds before the first health-check round and
     /// after each completed round, randomized to 0.5–1.5 times this value.
-    /// Zero disables probing.
+    /// Zero disables periodic and on-demand RPC probes. Passive detection
+    /// still follows `stall_timeout_ms`.
     pub interval_ms: u64,
     /// Total budget in milliseconds for one probe's RPC and remote READ checks.
     /// Must be nonzero when probing is enabled.
@@ -332,6 +337,7 @@ pub struct RdmaProbeConfig {
 impl Default for RdmaProbeConfig {
     fn default() -> Self {
         Self {
+            stall_timeout_ms: 3,
             interval_ms: 60_000,
             timeout_ms: 1_000,
             max_consecutive_timeouts: 3,
@@ -671,6 +677,7 @@ mod tests {
     #[test]
     fn probe_defaults_and_nested_roundtrip() {
         let defaults = RdmaProbeConfig::default();
+        assert_eq!(defaults.stall_timeout_ms, 3);
         assert_eq!(defaults.interval_ms, 60_000);
         assert_eq!(defaults.timeout_ms, 1_000);
         assert_eq!(defaults.max_consecutive_timeouts, 3);
@@ -696,6 +703,7 @@ mod tests {
         assert_eq!(
             encoded["rdma"]["probe"],
             serde_json::json!({
+                "stall_timeout_ms": 3,
                 "interval_ms": 250,
                 "timeout_ms": 50,
                 "max_consecutive_timeouts": 3
@@ -738,6 +746,7 @@ mod tests {
                 interval_ms: 0,
                 timeout_ms: 0,
                 max_consecutive_timeouts: 0,
+                ..Default::default()
             },
             ..Default::default()
         }

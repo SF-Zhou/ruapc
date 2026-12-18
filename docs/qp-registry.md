@@ -51,6 +51,15 @@ found after notification arming, so credit publication and pending sends do
 not wait for a periodic scan. List membership belongs to the poll thread and
 needs no shared atomic per CQE.
 
+A separate list tracks [transport progress](rdma-connection.md#fast-stall-detection).
+The first post requiring observation wakes the poller. Both registration and
+wake handling check for an armed watch, covering either order of arrival.
+The poller samples the list after drains about once per millisecond and
+caps idle sleep at 1 ms while the list is nonempty. Each entry carries the
+QP number and connection ID so a replacement cannot inherit an old watch.
+The poller disarms idle watches and rechecks for racing posts. These
+observations cannot settle a WR or release a credit.
+
 Every 100 ms a full pass checks keepalives, READ deadlines and teardown that
 became ready without a CQE. Pending-send, activation and error wakeups queue
 their QPN once (a per-socket flag deduplicates them) and only those
@@ -141,6 +150,13 @@ on providers such as Soft-RoCE, preventing teardown.
 
 Successful receive completions queued before closure still settle their
 receive counts, but do not dispatch messages or replenish the receive ring.
+On the first error pass the poller closes the pending SEND receiver and
+hands it and the staged FIFO to the [session](rdma-connection.md#unposted-requests-on-a-failed-qp).
+The supervised task drains the FIFO and receives until all previously
+reserved slots have been published or released. Frame decoding and waits
+for capacity run outside the poller. The task holds no reference to the
+retired QP. Buffers removed for aggregation or posting cannot be recovered
+from this handoff.
 Removal requires the provider ERR request, settled receive/ACK flow, empty
 pending sends, and closed, idle READ admission with no pending batches.
 Waiting for every SQ permit also covers a poster paused before registering

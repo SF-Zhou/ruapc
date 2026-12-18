@@ -6,6 +6,7 @@ use std::{
 };
 
 use super::{RdmaSocket, RdmaSocketPool};
+use crate::Endpoint;
 use crate::rdma::{RdmaPathEntry, RdmaPathReport, StripePhase};
 
 impl RdmaSocketPool {
@@ -37,16 +38,11 @@ impl RdmaSocketPool {
                 (StripePhase::Draining, &stripes.draining),
             ] {
                 for stripe in entries {
-                    paths.push(RdmaPathEntry {
-                        session_id: stripe.socket.session.conn_id,
-                        peer: Some(peer.endpoint.clone()),
-                        direction: stripe.socket.direction,
-                        path: stripe.socket.path.clone(),
-                        qp_num: stripe.socket.queue_pair.qp_num(),
-                        healthy: stripe.socket.state.is_ok(),
-                        suspect: stripe.socket.state.is_suspect(),
+                    paths.push(path_entry(
+                        &stripe.socket,
+                        Some(peer.endpoint.clone()),
                         phase,
-                    });
+                    ));
                 }
             }
         }
@@ -59,16 +55,7 @@ impl RdmaSocketPool {
             .filter_map(Weak::upgrade)
             .collect();
         for socket in inbound {
-            paths.push(RdmaPathEntry {
-                session_id: socket.session.conn_id,
-                peer: None,
-                direction: socket.direction,
-                path: socket.path.clone(),
-                qp_num: socket.queue_pair.qp_num(),
-                healthy: socket.state.is_ok(),
-                suspect: socket.state.is_suspect(),
-                phase: socket.phase(),
-            });
+            paths.push(path_entry(&socket, None, socket.phase()));
         }
         RdmaPathReport {
             devices,
@@ -77,5 +64,21 @@ impl RdmaSocketPool {
             recovering_peers,
             completion_queues: self.pollers.report(),
         }
+    }
+}
+
+fn path_entry(socket: &RdmaSocket, peer: Option<Endpoint>, phase: StripePhase) -> RdmaPathEntry {
+    let (suspect, stalled, stall_count) = socket.state.path_health();
+    RdmaPathEntry {
+        session_id: socket.session.conn_id,
+        peer,
+        direction: socket.direction,
+        path: socket.path.clone(),
+        qp_num: socket.queue_pair.qp_num(),
+        healthy: socket.state.is_ok(),
+        suspect,
+        stalled,
+        stall_count,
+        phase,
     }
 }
