@@ -1095,6 +1095,14 @@ mod session_tests {
         let original = fixture.connect(&fixture.endpoint).await;
         let (running, gate) = fixture.start(11).await;
         let session = &original[0].0.session;
+        let state = &fixture.context.state;
+        let (msgid, cancelled) = state.waiter.alloc(WAIT * 6);
+        state.waiter.bind_connection(msgid, session.conn_id);
+        let mut late = state.buffer_pool.allocate(512).unwrap();
+        late.set_len(0);
+        let mut meta = gate.request.clone();
+        meta.msgid = msgid;
+        ruapc_wire::frame::append_message(&mut late, &meta, &9u32).unwrap();
         let wait_for_capacity = |expected| async move {
             timeout(WAIT, async {
                 while session.available_recovery_permits() != Some(expected) {
@@ -1119,7 +1127,6 @@ mod session_tests {
             assert!(Arc::ptr_eq(session, &repaired[0].0.session));
         }
 
-        let state = &fixture.context.state;
         let peer = state
             .socket_pool
             .rdma_pool()
@@ -1160,11 +1167,11 @@ mod session_tests {
         assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 1);
         drop(connecting);
 
-        // The very same session can hand off again once both batches drain.
-        drop(held.pop().unwrap());
-        wait_for_capacity(per_qp).await;
-        drop(held);
-        wait_for_capacity(2048).await;
+        // One cancelled frame frees just its own slot. The next QP can
+        // hand off a live request even though neither batch has drained.
+        drop(cancelled);
+        held[0].next().unwrap().send(late);
+        wait_for_capacity(1).await;
         let paths = fixture.connect(&fixture.endpoint).await;
         assert!(Arc::ptr_eq(session, &paths[0].0.session));
         let connecting = peer.connect.lock().await;
@@ -1182,8 +1189,12 @@ mod session_tests {
         assert_eq!(gate.inbound, paths[1].1.conn_id);
         gate.resume.send(()).unwrap();
         assert_eq!(timeout(WAIT, call).await.unwrap().unwrap(), "xxxxxxx");
-        wait_for_capacity(2048).await;
+        wait_for_capacity(1).await;
         assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 2);
+        drop(held.pop().unwrap());
+        wait_for_capacity(per_qp + 1).await;
+        drop(held);
+        wait_for_capacity(2048).await;
         drop(connecting);
         fixture.shutdown().await;
     }

@@ -90,9 +90,14 @@ On [hard closure](rdma-connection.md#unposted-requests-on-a-failed-qp),
 the session can wait for new send capacity with at most 2048 detached
 queue entries across failed QPs. Each handoff reserves its entire backlog,
 including outstanding ingress permits. If it cannot fit, the task drains
-the batch, drops replies and fails live requests with `Overloaded`. Each
-admitted batch processes up to 16 messages concurrently. The destination QP applies its
-own queue and SEND window limits.
+the batch, drops replies and fails live requests with `Overloaded`.
+
+Each admitted batch processes up to 16 messages concurrently. A buffer
+returns its recovery slot as soon as its last message finishes handoff or
+is discarded. Other failed QPs can reuse that slot while the batch still
+waits for late producers. Any unused reservations return when the closed
+ingress drains. The destination QP applies its own queue and SEND window
+limits.
 
 With aggregation enabled, a daemon worker can gather adjacent frames in
 shared client buffers directly into a SEND. The poller can also gather

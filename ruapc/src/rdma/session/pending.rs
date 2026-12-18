@@ -8,9 +8,9 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures_util::{FutureExt, StreamExt, stream};
+use futures_util::{FutureExt, Stream, StreamExt, stream};
 use ruapc_wire::{EncodedPayload, RdmaBinding, frame::decode_frames};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use super::RdmaSession;
 use crate::{
@@ -45,7 +45,8 @@ impl RdmaSession {
             .recovery
             .get_or_init(|| Arc::new(Semaphore::new(2 * ingress.max_capacity())))
             .clone()
-            .try_acquire_many_owned(count as u32);
+            .try_acquire_many_owned(count as u32)
+            .ok();
         let supervisor = state.socket_pool.task_supervisor_handle();
         let recovery = Recovery {
             session: self.clone(),
@@ -55,16 +56,14 @@ impl RdmaSession {
         };
         let path_id = failed.conn_id;
         supervisor.try_spawn(async move {
-            let frames = stream::iter(staged)
-                .chain(stream::unfold(ingress, |mut rx| async move {
-                    rx.recv().await.map(|frame| (frame, rx))
-                }))
+            let admitted = capacity.is_some();
+            let frames = recovery_buffers(staged, ingress, capacity)
                 .flat_map(|buffer| stream::iter(session_messages(buffer)));
             // A blocked attachment export must not serialize the entire
             // backlog. Bound concurrent work without spawning per request.
             let mut results = std::pin::pin!(
                 frames
-                    .map(|message| recovery.submit(message, capacity.is_ok()))
+                    .map(|message| recovery.submit(message, admitted))
                     .buffer_unordered(16)
             );
             let mut moved = 0;
@@ -91,10 +90,48 @@ impl RdmaSession {
     }
 }
 
-/// Each queued buffer is either one frame or a packed run of independent
-/// daemon calls. The payload slices retain the original buffer (and any
-/// imported grant) until the last local copy finishes.
-fn session_messages(buffer: Buffer) -> Vec<Message> {
+// Bind each slot to the same owner as the imported grant and packed payload
+// slices. Even when messages finish out of order the last one frees the slot.
+struct RecoveryBuffer {
+    buffer: Buffer,
+    _slot: Option<OwnedSemaphorePermit>,
+}
+
+impl AsRef<[u8]> for RecoveryBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.buffer
+    }
+}
+
+fn recovery_buffers(
+    staged: VecDeque<Buffer>,
+    ingress: mpsc::Receiver<Buffer>,
+    capacity: Option<OwnedSemaphorePermit>,
+) -> impl Stream<Item = RecoveryBuffer> {
+    stream::unfold(
+        (staged, ingress, capacity),
+        |(mut staged, mut rx, mut remaining)| async move {
+            let buffer = match staged.pop_front() {
+                Some(buffer) => buffer,
+                // End of ingress releases unused slots from cancelled producers,
+                // even if earlier messages are still waiting for admission.
+                None => rx.recv().await?,
+            };
+            let slot = remaining
+                .as_mut()
+                .map(|slots| slots.split(1).expect("closed queue was fully reserved"));
+            Some((
+                RecoveryBuffer {
+                    buffer,
+                    _slot: slot,
+                },
+                (staged, rx, remaining),
+            ))
+        },
+    )
+}
+
+fn session_messages(buffer: RecoveryBuffer) -> Vec<Message> {
     let mut messages = Vec::new();
     let result: Result<()> = decode_frames(&Bytes::from_owner(buffer), |bytes| {
         let message = Message::parse(bytes)?;
@@ -243,6 +280,47 @@ mod tests {
     use ruapc_bufpool::BufferPoolBuilder;
     use ruapc_wire::frame::append_message;
 
+    #[tokio::test]
+    async fn packed_messages_share_a_recovery_slot_until_the_last_one_finishes() {
+        let pool = BufferPoolBuilder::new(Vec::new()).build();
+        let mut packed = pool.allocate(512).unwrap();
+        packed.set_len(0);
+        for msgid in [1, 2] {
+            let meta = MsgMeta {
+                msgid,
+                flags: MsgFlags::IsReq,
+                method: "Echo/run".into(),
+                ..Default::default()
+            };
+            // Even a payload with no bytes must keep its slot during routing.
+            append_message(&mut packed, &meta, EncodedPayload(&[])).unwrap();
+        }
+        let (tx, mut rx) = mpsc::channel(2);
+        let late = tx.try_reserve().unwrap();
+        let cancelled = tx.try_reserve().unwrap();
+        rx.close();
+        let slots = Arc::new(Semaphore::new(3));
+        let capacity = slots.clone().try_acquire_many_owned(3).unwrap();
+        let mut frames = std::pin::pin!(recovery_buffers([packed].into(), rx, Some(capacity)));
+        let mut messages = session_messages(frames.next().await.unwrap());
+        assert_eq!(messages.len(), 2);
+        drop(messages.pop().unwrap());
+        assert_eq!(slots.available_permits(), 0);
+
+        // A discarded buffer and a cancelled producer release their own
+        // slots even while a message from the staged FIFO is still live.
+        let mut malformed = pool.allocate(1).unwrap();
+        malformed.set_len(1);
+        late.send(malformed);
+        assert!(session_messages(frames.next().await.unwrap()).is_empty());
+        assert_eq!(slots.available_permits(), 1);
+        drop(cancelled);
+        assert!(frames.next().await.is_none());
+        assert_eq!(slots.available_permits(), 2);
+        drop(messages);
+        assert_eq!(slots.available_permits(), 3);
+    }
+
     #[test]
     fn queued_physical_controls_and_replies_never_enter_session_recovery() {
         let pool = BufferPoolBuilder::new(Vec::new()).build();
@@ -265,7 +343,10 @@ mod tests {
             meta.set_rdma_binding(binding);
             append_message(&mut buffer, &meta, EncodedPayload(&[0xff, 0])).unwrap();
         }
-        let messages = session_messages(buffer);
+        let messages = session_messages(RecoveryBuffer {
+            buffer,
+            _slot: None,
+        });
         assert_eq!(messages.len(), 2);
         assert!(messages[0].meta.is_req());
         assert!(messages[1].meta.is_rsp());
