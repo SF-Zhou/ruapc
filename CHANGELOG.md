@@ -11,9 +11,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   to a surviving member with their original message IDs and deadlines.
   Queued inline replies can move when a sibling has capacity.
 - RDMA sessions [avoid stalled QPs](docs/rdma-connection.md#fast-stall-detection)
-  while retaining accepted work on the original path. Tune the default 3 ms
-  threshold with `rdma.probe.stall_timeout_ms`. Path reports and
-  `ruapcctl connections` include the current stall and total stall count.
+  while retaining accepted work on the original path. Existing configuration
+  files default to a 3 ms stall threshold even with periodic probes disabled.
+  Set both `rdma.probe.stall_timeout_ms` and `rdma.probe.interval_ms` to zero
+  to disable both checks.
+- **Breaking** Rust struct literals and exhaustive patterns must account for
+  `RdmaProbeConfig::stall_timeout_ms` and the new `RdmaPathEntry` fields
+  `stalled` and `stall_count`. Probe settings can use `..Default::default()`.
+  The `ruapcctl connections` text report adds `STALLED` and `STALLS` before
+  `PEER`.
 - Share [READ credits](docs/rdma-capacity.md#nic-limits) on each registered
   RDMA device. Report credit use and payload rate limits, update existing
   QPs on link speed changes and charge sub-nanosecond transfers. Defaults
