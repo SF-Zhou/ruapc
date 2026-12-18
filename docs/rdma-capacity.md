@@ -82,9 +82,17 @@ maintenance cannot move an unlimited backlog out of the channel.
 A batch being aggregated or synchronously posted still fits this bound: only
 the poller refills the FIFO, after the preceding batch's posting returns.
 Full queues wait within the request's absolute deadline and wake on connection
-closure. Accepted messages are not checked for expiry at dequeue time. See
+closure. Ordinary dequeue does not check accepted messages for expiry. See
 [poller scheduling](qp-registry.md#bounded-drains-and-maintenance) for FIFO
 refill and priority.
+
+On [hard closure](rdma-connection.md#unposted-requests-on-a-failed-qp),
+the session can wait for new send capacity with at most 2048 detached
+queue entries across failed QPs. Each handoff reserves its entire backlog,
+including outstanding ingress permits. If it cannot fit, the task drains
+the batch, drops replies and fails live requests with `Overloaded`. Each
+admitted batch processes up to 16 messages concurrently. The destination QP applies its
+own queue and SEND window limits.
 
 With aggregation enabled, a daemon worker can gather adjacent frames in
 shared client buffers directly into a SEND. The poller can also gather

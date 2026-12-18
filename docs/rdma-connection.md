@@ -91,11 +91,39 @@ periodic tasks disabled. Failed attempts and failed activations use backoff.
 
 For example, a handler that received a request on QP A can continue after A
 fails and return the result on B. Both ends must learn of the failure in
-time. If a request or response was already accepted by the failed path,
-delivery may be uncertain. RuaPC never automatically replays an accepted
-request. A queued response can be lost, and a READ or payload transfer
-already started on A can fail. The original deadline still applies.
+time. Once a request leaves the software queues for posting, neither a
+missing response nor a failed completion proves whether the peer executed
+it. RuaPC never replays such requests. A READ or payload transfer already
+started on A can fail. The original deadline still applies.
 See [DMA ownership](safe-boundaries.md#completion-and-destination-ownership).
+
+### Unposted requests on a failed QP
+
+On hard closure, the session takes ownership of the failed QP's
+[pending queues](rdma-capacity.md#pending-business-sends). Only buffers
+still in those queues are eligible. A session request can complete its
+first SEND on an active sibling, even with `Client::max_retries = 0`.
+It keeps the same waiter, message ID, encoded payload and absolute deadline.
+The session can wait for a prepared sibling to activate within that budget.
+It never acquires a replacement session.
+
+The recovery task checks each request in a packed manager buffer
+independently. Cancelled, completed and expired calls are skipped.
+The sender refreshes the remaining wire budget and uses the new QP's
+ordinary submission gate, window and queue. A change of sender port
+requires the original source future to export READ regions and account for
+bandwidth on that port. A change of device also refreshes write regions.
+Managed requests holding a per-device scheduling reservation need a sibling
+on that device. The re-encoded frame must fit the new QP's inline limit.
+If handoff fails, only that request's waiter receives the error. Physical
+controls including large-payload offers stay path-bound.
+
+An ordinary inline reply in the failed QP's software queues can also
+move. The task forwards the encoded result without invoking the handler
+again. Queued replies carry the peer's message ID and no local deadline,
+so recovery takes only immediately available submission capacity. The
+peer's original waiter and deadline still govern delivery. A reply can
+be lost if no active sibling can accept it immediately.
 
 <a id="模块职责"></a>
 
@@ -107,6 +135,7 @@ Paths are relative to the repository root.
 |---|---|
 | `ruapc/src/rdma/rdma_service.rs` | Connection bootstrap, payload-transfer and health-probe RPCs and types, protocol version, connectable-device advertisements. |
 | `ruapc/src/rdma/session.rs` | Logical connection identity, membership, path retirement and response routing. |
+| `ruapc/src/rdma/session/pending.rs` | Recovery of unposted session requests and replies on hard closure. |
 | `ruapc/src/rdma/endpoint.rs` | Wire types, endpoint validation, directional negotiation, prepare-response validation. |
 | `ruapc/src/rdma/rdma_socket_pool/placement.rs` | Candidate paths, static policy, load ranking, failure preferences. |
 | `ruapc/src/rdma/rdma_socket_pool/connect.rs` | Discovery cache, path failover, stripe publication. |
@@ -366,8 +395,9 @@ same session for newly activated siblings and respects excluded remote NICs.
 This also applies to a group that the manager tried to submit in one SEND.
 Replies and READs waiting for their first post can move within their deadlines.
 If all paths are suspect the session can still use them. Physical control
-traffic stays pinned. An accepted SEND, including queued work, stays on its
-QP. After the first accepted READ, the entire plan stays there. A stall
+traffic stays pinned. A stall alone leaves accepted sends on their QP.
+Only [hard closure](#unposted-requests-on-a-failed-qp) transfers unposted
+requests. After the first accepted READ, the entire plan stays there. A stall
 leaves session waiters, DMA ownership and credit accounting intact.
 
 The poller waits for progress on each stalled clock before starting

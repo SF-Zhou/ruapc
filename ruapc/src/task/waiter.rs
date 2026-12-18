@@ -341,6 +341,27 @@ impl Waiter {
         self.fail_matching(FailureScope::Connection(conn_id), err);
     }
 
+    /// Settle just the request whose unposted frame could not be handed
+    /// over. Other requests on the failed path may still receive replies.
+    #[cfg(feature = "rdma")]
+    pub(crate) fn fail_unposted(&self, msgid: u64, conn_id: u64, error: Error) {
+        #[cfg(target_os = "linux")]
+        let error = if let Some(slots) = self.completions.get() {
+            match slots.fail_unposted(msgid, conn_id, error) {
+                Ok(()) => return,
+                Err(error) => error,
+            }
+        } else {
+            error
+        };
+        if let Some((_, entry)) = self
+            .id_map
+            .remove_if(&msgid, |_, entry| entry.binding.matches(Some(conn_id)))
+        {
+            entry.pending.finish(Err(error));
+        }
+    }
+
     // Complete outside the shard lock. A completion can wake a task or
     // return a descriptor to an IPC ring.
     fn fail_matching(&self, scope: FailureScope, err: &Error) {

@@ -150,6 +150,13 @@ on providers such as Soft-RoCE, preventing teardown.
 
 Successful receive completions queued before closure still settle their
 receive counts, but do not dispatch messages or replenish the receive ring.
+On the first error pass the poller closes the pending SEND receiver and
+hands it and the staged FIFO to the [session](rdma-connection.md#unposted-requests-on-a-failed-qp).
+The supervised task drains the FIFO and receives until all previously
+reserved slots have been published or released. Frame decoding and waits
+for capacity run outside the poller. The task holds no reference to the
+retired QP. Buffers removed for aggregation or posting cannot be recovered
+from this handoff.
 Removal requires the provider ERR request, settled receive/ACK flow, empty
 pending sends, and closed, idle READ admission with no pending batches.
 Waiting for every SQ permit also covers a poster paused before registering

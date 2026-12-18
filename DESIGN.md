@@ -107,7 +107,9 @@ request hot path selects directly from published paths. See
    checks closure. A full queue waits for capacity, deadline or closure;
    submission rechecks state and advertises the remaining admission budget.
    TCP/WS/HTTP share this logic in `sockets/channel.rs`; RDMA uses the same
-   admission helper. Accepted messages stay queued even if their requests expire.
+   admission helper. Ordinary dequeue preserves accepted messages even if
+   their requests expire. An RDMA session can [move unposted requests](docs/rdma-connection.md#unposted-requests-on-a-failed-qp)
+   to a surviving QP within their remaining budget.
 5. Only failures before transport acceptance can retry. After acceptance the
    client waits for one result while its request future services borrowed-source
    copies and validation; ambiguous timeouts and connection loss do not trigger

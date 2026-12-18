@@ -1,5 +1,7 @@
 //! A session owns RPC correlation, never a QP or its DMA resources.
 
+mod pending;
+
 use std::{
     fmt,
     sync::{
@@ -174,6 +176,8 @@ pub(crate) struct RdmaSession {
     multiple: AtomicBool,
     cursor: AtomicUsize,
     changed: Notify,
+    // Bound detached queue storage even across repeated replacement failures.
+    recovery: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 
 impl fmt::Debug for RdmaSession {
@@ -200,6 +204,7 @@ impl RdmaSession {
             multiple: AtomicBool::new(false),
             cursor: AtomicUsize::new(0),
             changed: Notify::new(),
+            recovery: Default::default(),
         })
     }
 

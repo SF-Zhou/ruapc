@@ -777,6 +777,7 @@ impl Peer {
         let demand = plan.demand(source_len, writes.as_ref(), charge);
         let attachments = Arc::new(Attachments {
             first: AtomicBool::new(first),
+            scheduled: demand.is_some(),
             request: shared,
             id,
             peer: self.clone(),
@@ -860,6 +861,8 @@ impl Forward {
 
 pub(crate) struct Attachments {
     first: AtomicBool,
+    // The worker keeps the device reservation until completion or handoff.
+    scheduled: bool,
     request: Option<Region>,
     id: u64,
     peer: Arc<Peer>,
@@ -1107,6 +1110,7 @@ mod tests {
     pub(super) fn route(peer: &Arc<Peer>, id: u64) -> Arc<Attachments> {
         Arc::new(Attachments {
             first: AtomicBool::new(true),
+            scheduled: false,
             id,
             request: None,
             peer: peer.clone(),

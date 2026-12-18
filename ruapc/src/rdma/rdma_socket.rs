@@ -722,6 +722,29 @@ impl RdmaSocket {
 }
 
 impl RdmaSocket {
+    /// Continue the same inline submission after taking it out of a failed
+    /// QP's software queue. Only the metadata changes. Never call the user's
+    /// serializer or claim a managed request a second time.
+    pub(super) async fn resume_unposted(
+        &self,
+        meta: &mut MsgMeta,
+        payload: &[u8],
+        request: &SendRequest<'_>,
+    ) -> Result<()> {
+        self.check_route(RdmaBinding::Session)?;
+        request.refresh(meta)?;
+        let encoded = self.serialize_msg(
+            RdmaBinding::Session,
+            meta,
+            ruapc_wire::EncodedPayload(payload),
+        )?;
+        if encoded.len() > self.max_msg_size {
+            return Err(ErrorKind::SerializeFailed.into());
+        }
+        self.send_buffer(meta, encoded, request, request.deadline())
+            .await
+    }
+
     /// On error no bytes have been accepted. After success all subsequent
     /// failures belong to the connection/waiter, never the retryable send path.
     async fn send_buffer(

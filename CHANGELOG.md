@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ## [Unreleased]
 
 ### Changed
+- On hard QP failure, RDMA sessions can [move unposted requests](docs/rdma-connection.md#unposted-requests-on-a-failed-qp)
+  to a surviving member with their original message IDs and deadlines.
+  Queued inline replies can move when a sibling has capacity.
 - RDMA sessions [avoid stalled QPs](docs/rdma-connection.md#fast-stall-detection)
   while retaining accepted work on the original path. Tune the default 3 ms
   threshold with `rdma.probe.stall_timeout_ms`. Path reports and

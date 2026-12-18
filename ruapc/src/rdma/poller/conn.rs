@@ -73,7 +73,9 @@ pub(super) struct ConnState {
     /// Window-blocked framed sends in FIFO order. Staging is bounded by the
     /// ingress channel's capacity, so draining cannot bypass backpressure.
     pub(super) pending_sends: VecDeque<Buffer>,
-    pending_receiver: tokio::sync::mpsc::Receiver<Buffer>,
+    // Taken exactly once with the FIFO on hard failure. The receiver also
+    // owns deliveries from producers that already reserved an ingress slot.
+    pending_receiver: Option<tokio::sync::mpsc::Receiver<Buffer>>,
     /// Progress of the QP-owned selective SEND reclamation.
     completion_cursor: CompletionCursor,
     /// Negotiated receive buffer size (`max_msg_size`).
@@ -119,7 +121,7 @@ impl ConnState {
             identity: reg.socket.queue_pair.identity(),
             flow: FlowControl::new(reg.send_window, reg.recv_submitted, Instant::now()),
             pending_sends: VecDeque::new(),
-            pending_receiver: reg.pending_receiver,
+            pending_receiver: Some(reg.pending_receiver),
             completion_cursor: CompletionCursor::default(),
             recv_buf_size: reg.recv_buf_size,
             msg_aggregation: reg.msg_aggregation,
@@ -389,8 +391,11 @@ impl ConnState {
     /// toward the channel's bound. A batch removed for synchronous posting
     /// still fits the staging bound because only this poller can refill it.
     pub(super) fn drain_pending(&mut self) {
-        for _ in self.pending_sends.len()..self.pending_receiver.max_capacity() {
-            let Ok(buf) = self.pending_receiver.try_recv() else {
+        let Some(receiver) = &mut self.pending_receiver else {
+            return;
+        };
+        for _ in self.pending_sends.len()..receiver.max_capacity() {
+            let Ok(buf) = receiver.try_recv() else {
                 break;
             };
             self.pending_sends.push_back(buf);
@@ -402,8 +407,6 @@ impl ConnState {
     pub(super) fn update_flow_control(&mut self) -> Result<()> {
         if !self.socket.state.is_ok() {
             self.start_error_flush();
-            // Pending sends never acquired a credit; just drop them.
-            self.pending_sends.clear();
             return Ok(());
         }
         // Activation consumes the same bounded ACK capacity as keepalives.
@@ -501,10 +504,8 @@ impl ConnState {
                 // `post_data`), so the tail flag needs no handling here.
                 SendPermit::Granted { .. } => {}
                 SendPermit::Full => break,
-                SendPermit::Error => {
-                    self.pending_sends.clear();
-                    break;
-                }
+                // The next error pass transfers the untouched suffix.
+                SendPermit::Error => break,
             }
 
             // Determine the FIFO run that fits one aggregate. The first
@@ -699,6 +700,13 @@ impl ConnState {
     pub(super) fn start_error_flush(&mut self) {
         if !self.qp_error_requested {
             self.qp_error_requested = true;
+            if let Some(receiver) = self.pending_receiver.take() {
+                self.socket.session.recover_pending(
+                    &self.socket,
+                    std::mem::take(&mut self.pending_sends),
+                    receiver,
+                );
+            }
             super::set_qp_error(&self.socket);
         }
     }

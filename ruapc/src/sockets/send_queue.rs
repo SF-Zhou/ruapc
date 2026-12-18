@@ -18,6 +18,18 @@ pub(crate) struct SendRequest<'a> {
 }
 
 impl<'a> SendRequest<'a> {
+    /// An unposted RDMA request is already bound. In particular a daemon
+    /// completion slot may be past the phase in which it can be bound.
+    #[cfg(feature = "rdma")]
+    pub(crate) fn resume(waiter: &'a Waiter, conn_id: u64, msgid: u64) -> Option<Self> {
+        let deadline = waiter.deadline_on_connection(msgid, conn_id)?;
+        (deadline > Instant::now()).then_some(Self {
+            waiter,
+            conn_id,
+            request: Some((msgid, deadline)),
+        })
+    }
+
     pub(crate) fn bind(meta: &mut MsgMeta, waiter: &'a Waiter, conn_id: u64) -> Result<Self> {
         let request = if meta.is_req() {
             // Bind before checking closure so teardown cannot miss the waiter.

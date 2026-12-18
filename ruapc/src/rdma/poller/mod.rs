@@ -810,6 +810,10 @@ impl PollLoop {
         for conn in self.conns.values_mut() {
             conn.return_read_credits();
             conn.socket.set_error();
+        }
+        // start_error_flush can immediately hand queued requests to a
+        // sibling. Exclude every member of this stopped CQ before doing so.
+        for conn in self.conns.values_mut() {
             conn.start_error_flush();
             // Nobody will poll the flush completions after this thread
             // exits: resolve the waiting tasks now. The memory holds stay
@@ -820,7 +824,13 @@ impl PollLoop {
         // Closing every connection must precede dropping any last socket
         // owner. QP destruction can return unconsumed READ permits; no other
         // connection on this stopped CQ may use them to replenish its CQEs.
-        drop(drained);
+        for incoming in drained {
+            incoming.socket.session.recover_pending(
+                &incoming.socket,
+                Default::default(),
+                incoming.pending_receiver,
+            );
+        }
         // RegisteredConnection guards notify ordinary waiters and close the
         // connection gauges exactly once, including already-failing sockets.
         self.conns.clear();
