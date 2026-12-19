@@ -3,7 +3,7 @@
 pub mod coverage;
 pub mod rebalance;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -91,11 +91,18 @@ pub fn choose_path(
                 .is_none_or(|required| candidate.path.remote == required)
         })
         .collect();
-    retain_if_any(&mut eligible, |(_, candidate)| {
-        !preference
-            .avoided_remote_nics
-            .contains(candidate.path.remote)
-    });
+    // A retry often avoids just the NIC of the previous attempt.
+    let avoided = preference.avoided_remote_nics;
+    if avoided.len() == 1 {
+        let excluded = avoided.iter().next().unwrap();
+        retain_if_any(&mut eligible, |(_, candidate)| {
+            candidate.path.remote != excluded
+        });
+    } else if !avoided.is_empty() {
+        retain_if_any(&mut eligible, |(_, candidate)| {
+            !avoided.contains(candidate.path.remote)
+        });
+    }
     retain_if_any(&mut eligible, |(_, candidate)| !candidate.blacklisted);
     retain_preferred_paths(&mut eligible, subnet_policy, |(_, candidate)| {
         candidate.path
@@ -109,16 +116,17 @@ pub fn choose_path(
         .max()?;
     eligible.retain(|(_, candidate)| candidate.new_nics == most_new);
 
-    let mut remote_loads = HashMap::<&str, u64>::new();
+    // Give each remote NIC one entry, even when it has many local routes.
+    // Keep the first route's load alongside its name to avoid hashing it again.
+    let mut seen = HashSet::new();
     let mut remotes = Vec::new();
-    for (_, candidate) in &eligible {
-        let remote = candidate.path.remote;
-        if !remote_loads.contains_key(remote) {
-            remotes.push(remote);
-            remote_loads.insert(remote, candidate.remote_load);
+    for group in eligible.chunk_by(|(_, a), (_, b)| a.path.remote == b.path.remote) {
+        let candidate = group[0].1;
+        if seen.insert(candidate.path.remote) {
+            remotes.push(candidate);
         }
     }
-    let chosen_remote = if remotes.len() == 1 {
+    let chosen = if remotes.len() == 1 {
         remotes[0]
     } else {
         let a = draws[0] as usize % remotes.len();
@@ -126,7 +134,7 @@ pub fn choose_path(
         if b >= a {
             b += 1;
         }
-        if remote_loads[remotes[b]] < remote_loads[remotes[a]] {
+        if remotes[b].remote_load < remotes[a].remote_load {
             remotes[b]
         } else {
             remotes[a]
@@ -135,7 +143,7 @@ pub fn choose_path(
 
     eligible
         .into_iter()
-        .filter(|(_, candidate)| candidate.path.remote == chosen_remote)
+        .filter(|(_, candidate)| candidate.path.remote == chosen.path.remote)
         .min_by_key(|(_, candidate)| (candidate.local_load, candidate.local_index))
         .map(|(index, _)| index)
 }
@@ -289,6 +297,31 @@ mod tests {
             ),
             Some(2)
         );
+    }
+
+    #[test]
+    fn retry_keeps_one_draw_per_nic_even_for_interleaved_routes() {
+        let mut first = candidate(1, "a", false);
+        first.local_load = 2;
+        let mut candidates = [
+            first,
+            candidate(2, "b", false),
+            candidate(1, "a", false),
+            candidate(0, "avoid", false),
+        ];
+        let avoided_remote_nics = HashSet::from(["avoid".to_owned()]);
+        let preference = PathPreference {
+            remote_device: None,
+            avoided_remote_nics: &avoided_remote_nics,
+        };
+        // The second route to a wins locally. A repeated a must not
+        // occupy the second draw and hide b when its load drops.
+        let pick = |paths: &[Candidate<'_>]| {
+            choose_path(paths, preference, RdmaSubnetPolicy::Prefer, [0, 1])
+        };
+        assert_eq!(pick(&candidates), Some(2));
+        candidates[1].remote_load = 0;
+        assert_eq!(pick(&candidates), Some(1));
     }
 
     #[test]

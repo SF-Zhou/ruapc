@@ -58,8 +58,8 @@ pub fn choose_rebalance(
                 || stripes
                     .iter()
                     .filter(|other| other.remote == stripe.remote)
-                    .count()
-                    > min_remote_coverage
+                    .nth(min_remote_coverage)
+                    .is_some()
         })
         .map(|(index, stripe)| {
             let load = score(
@@ -69,38 +69,45 @@ pub fn choose_rebalance(
             (index, stripe, load)
         })
         .max_by_key(|&(_, _, load)| load)?;
-    // Do not undo the peer's NIC diversity on a periodic load migration.
-    let siblings = || {
-        stripes
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| *index != victim_index)
-            .map(|(_, stripe)| stripe)
-    };
-    let last_local = !siblings().any(|stripe| stripe.local == victim.local);
-    let last_remote =
-        victim.remote_advertised && !siblings().any(|stripe| stripe.remote == victim.remote);
-    let (replacement_score, replacement_index) = candidates
+    // Only a move away from the last stripe on a NIC can reduce diversity.
+    let last_local = !stripes
         .iter()
         .enumerate()
-        .filter(|(_, candidate)| {
-            !siblings().any(|stripe| {
-                (last_local && stripe.local == candidate.local)
-                    || (last_remote && stripe.remote == candidate.remote)
-            })
-        })
-        .map(|(index, candidate)| {
-            let local = candidate
-                .local_load
-                .saturating_sub(u64::from(candidate.local == victim.local));
-            let remote = candidate
-                .remote_load
-                .saturating_sub(u64::from(candidate.remote == victim.remote));
-            (score(local, remote), index)
-        })
-        .min_by_key(|(load, _)| *load)?;
-    (replacement_score + u128::from(threshold) <= victim_score)
-        .then_some((victim_index, replacement_index))
+        .any(|(i, stripe)| i != victim_index && stripe.local == victim.local);
+    let last_remote = victim.remote_advertised
+        && !stripes
+            .iter()
+            .enumerate()
+            .any(|(i, stripe)| i != victim_index && stripe.remote == victim.remote);
+
+    let mut best = None;
+    let mut limit = victim_score.checked_sub(u128::from(threshold))?;
+    for (index, candidate) in candidates.iter().enumerate() {
+        // Removing the victim can discount at most one connection per NIC.
+        // Skip name comparisons for pairs that cannot beat the current choice.
+        let load = score(candidate.local_load, candidate.remote_load);
+        if load > limit + 2 {
+            continue;
+        }
+        let same_local = candidate.local == victim.local;
+        let same_remote = candidate.remote == victim.remote;
+        let adjusted = load
+            - u128::from(same_local && candidate.local_load != 0)
+            - u128::from(same_remote && candidate.remote_load != 0);
+        if adjusted > limit
+            || (last_local && !same_local && stripes.iter().any(|s| s.local == candidate.local))
+            || (last_remote && !same_remote && stripes.iter().any(|s| s.remote == candidate.remote))
+        {
+            continue;
+        }
+        best = Some((victim_index, index));
+        // Require a strict improvement to retain the first candidate on ties.
+        let Some(lower) = adjusted.checked_sub(1) else {
+            break;
+        };
+        limit = lower;
+    }
+    best
 }
 
 #[cfg(test)]
@@ -125,6 +132,34 @@ mod tests {
         assert_eq!(choose_rebalance(&stripes, &candidates, 1, 2), Some((1, 0)));
         assert_eq!(choose_rebalance(&stripes, &candidates, 2, 2), None);
         assert_eq!(choose_rebalance(&stripes, &candidates, 1, 20), None);
+    }
+
+    #[test]
+    fn a_shared_pair_can_meet_the_threshold_after_both_discounts() {
+        let stripes = [ExistingStripe {
+            local: "a",
+            remote: "b",
+            local_load: 3,
+            remote_load: 3,
+            remote_advertised: true,
+        }];
+        let candidates = [
+            Replacement {
+                local: "c",
+                remote: "d",
+                local_load: 1,
+                remote_load: 2,
+            },
+            Replacement {
+                local: "a",
+                remote: "b",
+                local_load: 2,
+                remote_load: 2,
+            },
+        ];
+        // The second candidate's raw score exceeds the allowed score by two.
+        assert_eq!(choose_rebalance(&stripes, &candidates, 0, 2), Some((0, 1)));
+        assert_eq!(choose_rebalance(&stripes, &candidates, 0, 3), None);
     }
 
     #[test]
