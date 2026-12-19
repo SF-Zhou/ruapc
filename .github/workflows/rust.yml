@@ -8,9 +8,12 @@ on:
   pull_request:
     branches: [ "main" ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
-  RUAPC_PREFER_RXE: "1"
 
 jobs:
   streams:
@@ -81,39 +84,41 @@ jobs:
         cargo check -p ruapc --no-default-features --lib
         cargo check --workspace --tests
 
-  build:
-    name: Build and test (${{ matrix.runner }})
+  checks:
+    name: ${{ matrix.suite }} (${{ matrix.runner }})
     env:
-      # Keep the demo, RDMA suites and coverage build within the runner's disk budget.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      RUAPC_PREFER_RXE: "1"
     strategy:
+      fail-fast: false
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
+        suite: [Lint, RDMA tests, Coverage]
+        include:
+          - suite: Lint
+            components: rustfmt,clippy
+          - suite: Coverage
+            components: llvm-tools-preview
     runs-on: ${{ matrix.runner }}
 
     steps:
     - uses: actions/checkout@v6
+    - uses: mozilla-actions/sccache-action@v0.0.9
 
-    - name: Configure
-      run: |
-        echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
-        echo "SCCACHE_GHA_ENABLED=true" >> $GITHUB_ENV
-
-    - name: Run sccache-cache
-      uses: mozilla-actions/sccache-action@v0.0.9
-
-    - name: Setup Soft-RoCE
+    - name: Set up Soft-RoCE
+      if: matrix.suite != 'Lint'
       uses: SF-Zhou/setup-soft-roce-action@v1
 
-    - name: Install llvm-tools
-      uses: dtolnay/rust-toolchain@stable
+    - uses: dtolnay/rust-toolchain@stable
       with:
-        toolchain: stable
-        components: llvm-tools-preview,rustfmt,clippy
+        components: ${{ matrix.components }}
 
     - name: Install cargo-llvm-cov
+      if: matrix.suite == 'Coverage'
       uses: taiki-e/install-action@v2
       with:
         tool: cargo-llvm-cov
@@ -122,22 +127,26 @@ jobs:
       run: sudo apt-get update && sudo apt-get install -y clang pkg-config libibverbs-dev ibverbs-utils
 
     - name: Test RDMA query wrappers
+      if: matrix.suite == 'Lint'
       run: |
         bash ruapc-rdma/tests/test_queries.sh --native
         CC=clang CFLAGS='-fsanitize=address,undefined' bash ruapc-rdma/tests/test_queries.sh --native
 
-    - name: Test the stream-only demo with both core configurations
-      run: |
-        cargo test -p ruapc-demo --no-default-features
-        cargo test -p ruapc-demo --no-default-features --features ruapc/rdma --test test_endpoint --test test_client_cli
-
     - name: Check formatting and lint all targets
+      if: matrix.suite == 'Lint'
       run: |
         cargo fmt --all -- --check
         cargo clippy -p ruapc-rdma --all-targets --no-default-features -- -D warnings
         cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+    - name: Test the stream-only demo with both core configurations
+      if: matrix.suite == 'RDMA tests'
+      run: |
+        cargo test -p ruapc-demo --no-default-features
+        cargo test -p ruapc-demo --no-default-features --features ruapc/rdma --test test_endpoint --test test_client_cli
+
     - name: Test direct RDMA with and without metrics
+      if: matrix.suite == 'RDMA tests'
       run: |
         sudo prlimit --pid $$ -l=unlimited
         ibv_devinfo -d rxe_0 -v
@@ -149,11 +158,14 @@ jobs:
         cargo test --doc -p ruapc -p ruapc-memory --all-features
 
     - name: Collect coverage with the extended GID backend
+      if: matrix.suite == 'Coverage'
       run: |
         sudo prlimit --pid $$ -l=unlimited
+        ibv_devinfo -d rxe_0 -v
         cargo llvm-cov --all-features --ignore-filename-regex "ruapc-demo/*|ruapc-macro/*|ruapc/src/bin/*|ruapc-rdma/src/bin/*" --cobertura --output-path cobertura.xml
 
     - name: Upload coverage reports to Codecov
+      if: matrix.suite == 'Coverage'
       uses: codecov/codecov-action@v5
       with:
         token: ${{ secrets.CODECOV_TOKEN }}

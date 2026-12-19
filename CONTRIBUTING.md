@@ -88,11 +88,14 @@ with and without metrics. The all-feature workspace suite exercises the
 extended libibverbs backend. Each `cargo test` command above includes doctests.
 
 Run formatting and Clippy before committing. PRs target `main`, and all CI
-checks must pass before merging. [CI](.github/workflows/rust.yml) runs the
-RDMA suites on Linux x86-64 and ARM64 with Soft-RoCE. It runs all-feature
-doctests separately from coverage. The stream job tests the core with
-and without metrics and blocks libibverbs detection.
-The buffer initialization tests also run under Miri. Run them locally with
+checks must pass before merging. [CI](.github/workflows/rust.yml) runs lint,
+RDMA tests and coverage in parallel on Linux x86-64 and ARM64. Both the RDMA
+and coverage jobs use Soft-RoCE. The RDMA job includes the demo tests and
+runs all-feature doctests separately because `cargo llvm-cov` skips doctests.
+Pushing a new commit to a PR cancels the previous run for that PR.
+
+The stream job tests the core with and without metrics and blocks libibverbs
+detection. Buffer initialization tests also run under Miri. Run them locally with
 `cargo +nightly miri test -p ruapc-bufpool --lib zero_initialized`.
 
 Use two-component `x.y` version requirements for dependencies by default
