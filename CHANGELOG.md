@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   Applications can keep using `ruapc::rdma::RdmaSubnetPolicy`.
 
 ### Changed
+- **Breaking** WebSocket can now carry a [batch of message frames](DESIGN.md#message-ownership-and-framing)
+  in one binary message. Upgrade both peers together. Older receivers reject
+  batches and close the connection. HTTP/2 also groups queued messages into
+  body chunks without changing its wire format.
 - The Linux [diagnostics client](docs/rdma-manager.md#read-only-diagnostics)
   `ruapcctl` now builds without the `rdma` feature or libibverbs. The daemon
   `ruapcd` still requires `rdma`.

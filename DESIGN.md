@@ -172,7 +172,7 @@ the payload view without copying.
 | TCP, HTTP/2 stream, RDMA | `[RUA!: 4B][body_len: 4B][meta_len: 4B][meta][payload]` |
 | TCP, HTTP/2 stream data | `[RUAD: 4B][body_len: 4B][head_len: 4B][head][raw bytes]` |
 | [Local manager ring](docs/rdma-manager.md#data-flow-and-resource-sizing) | 16–64 byte descriptor with optional memory extension and inline bytes, or `[control_len: 4B][inline_len: 4B][named MessagePack control][inline bytes]` |
-| WebSocket binary message | one shared frame of either kind per binary message |
+| WebSocket binary message | one or more complete `RUA!` frames or a single complete `RUAD` frame |
 | Unary HTTP | JSON bodies; routing comes from the URL |
 
 Lengths are big-endian `u32`s. `body_len` counts everything after it.
@@ -182,19 +182,30 @@ reader's local copy plan. An explicit write frame supplies destination ranges
 as `[offset, len]` pairs and may request an acknowledgement. The raw byte count
 is `body_len - 4 - head_len`. See the [wire crate](ruapc-wire/README.md).
 
-Stream send queues hold one frame per entry. Producers reserve wire bytes
-before preparing a payload. TCP and HTTP/2 can share source buffers through
-a bounded list of `Bytes` segments. WebSocket writes a contiguous frame.
-TCP can receive data with nonblocking vectored reads under the write target's
-mutex. HTTP/2 and WebSocket copy from incoming chunks. See
+Stream send queues hold one frame per entry. WebSocket and HTTP/2 combine
+up to 64 consecutive message frames in queue order without waiting for
+more work. A batch of two or more frames must fit in 64 KiB, including
+all RuaPC frame headers. A single message frame may exceed 64 KiB but
+must stay below `MAX_MSG_SIZE` (64 MiB).
+
+Each WebSocket binary message carries one such batch or one data frame
+with exactly the raw bytes its head describes. The receiver enforces these
+boundaries and limits. The HTTP/2 sender yields a batch as one body
+chunk. The receiver reads a byte stream whose chunk boundaries can fall
+anywhere in a frame.
+
+Producers reserve wire bytes before preparing a data frame's payload.
+TCP and HTTP/2 can share source buffers through a bounded list of `Bytes`
+segments. WebSocket writes each data frame contiguously. TCP can receive
+data with nonblocking vectored reads under the write target's mutex.
+HTTP/2 and WebSocket copy from incoming chunks. See
 [stream data frames](docs/remote-memory.md#stream-transports-data-frames).
 
-TCP, HTTP/2, WebSocket and RDMA share header validation and size limits in
-[`ruapc-wire/src/frame.rs`](ruapc-wire/src/frame.rs); a WebSocket binary message
-carries exactly one stream frame, so every stream carrier rejects oversized
-messages before sending. Message metadata and MessagePack payloads
-are decoded with the shared `MAX_DECODE_DEPTH` nesting limit; JSON
-payloads are bounded internally by `serde_json` at the same depth.
+TCP, HTTP/2, WebSocket and RDMA share header validation and per-frame size
+limits in [`ruapc-wire/src/frame.rs`](ruapc-wire/src/frame.rs).
+Every stream carrier rejects oversized messages before sending.
+Message metadata and MessagePack payloads share the `MAX_DECODE_DEPTH`
+nesting limit. `serde_json` bounds JSON payloads at the same depth.
 HTTP/2 decodes complete frames directly from incoming byte chunks; only frames
 that span chunks need a lazily allocated assembly buffer. TCP keeps its
 incremental receive buffer. Both paths split complete bodies without copying.

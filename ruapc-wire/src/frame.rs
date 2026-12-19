@@ -37,8 +37,9 @@ pub fn encode_header(body_len: usize) -> CodecResult<[u8; HEADER_LEN]> {
 /// Encodes directly into the final allocation, including both length prefixes.
 /// The same size limit applies to all framed senders and receivers.
 ///
-/// TCP and HTTP/2 streams carry frames back to back; each WebSocket binary
-/// message carries exactly one frame. One RDMA SEND can carry multiple frames.
+/// TCP and HTTP/2 streams carry frames back to back. A WebSocket binary
+/// message or an RDMA SEND can carry multiple complete message frames.
+/// WebSocket carries each data frame in its own binary message.
 pub fn encode<P: Serialize>(meta: &MsgMeta, payload: &P) -> CodecResult<Bytes> {
     let mut frame = StreamFrame(BytesMut::with_capacity(512));
     meta.serialize_to(payload, &mut frame)?;

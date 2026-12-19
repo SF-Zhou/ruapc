@@ -365,13 +365,16 @@ impl std::fmt::Debug for HttpSocketPool {
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
+    use std::{convert::Infallible, time::Duration};
 
+    use futures_util::FutureExt;
     use http_body_util::StreamBody;
     use hyper::body::Frame as BodyFrame;
+    use tokio::sync::Semaphore;
 
     use super::*;
     use crate::sockets::test_util::{data_frame, pending_write_space};
+    use crate::{MsgFlags, MsgMeta};
 
     /// A request or response body that delivers `chunks` and then ends.
     fn body(chunks: &[Bytes]) -> impl hyper::body::Body<Data = Bytes, Error = Infallible> + Unpin {
@@ -392,6 +395,80 @@ mod tests {
         let (sender, queue) = mpsc::channel(8);
         let socket = Socket::HTTP(HttpSocket::Stream(StreamSocket::new(sender)));
         (state, socket, queue)
+    }
+
+    fn ready_chunk(body: &mut ChannelBody) -> Bytes {
+        body.frame()
+            .now_or_never()
+            .expect("queued messages must be sent without waiting")
+            .expect("body ended before the next chunk")
+            .unwrap()
+            .into_data()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ready_replies_share_one_body_chunk_and_reach_distinct_waiters() {
+        let (state, socket, queue) = stream();
+        let mut outgoing = ChannelBody::new(queue);
+        let mut replies = Vec::new();
+        let conn_id = socket.conn_id().unwrap();
+        for value in ["one", "two", "three"] {
+            let (msgid, reply) = state.waiter.alloc(Duration::from_secs(10));
+            state.waiter.bind_connection(msgid, conn_id);
+            let mut meta = MsgMeta {
+                msgid,
+                flags: MsgFlags::IsRsp,
+                ..Default::default()
+            };
+            socket.send(&mut meta, &value, &state).await.unwrap();
+            replies.push((value, reply));
+        }
+
+        // The sender stays open. The first poll must yield the whole burst.
+        let chunk = ready_chunk(&mut outgoing);
+        HttpSocketPool::recv_loop(Full::new(chunk), &socket, &state)
+            .await
+            .unwrap();
+        for (value, reply) in replies {
+            let msg = reply.recv().now_or_never().unwrap().unwrap();
+            assert_eq!(msg.payload.deserialize::<String>(&msg.meta).unwrap(), value);
+        }
+        assert!(outgoing.frame().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn data_segments_stay_shared_and_ordered_between_messages() {
+        let (tx, rx) = mpsc::channel(3);
+        let mut outgoing = ChannelBody::new(rx);
+        let before = crate::msg::frame::encode(&MsgMeta::default(), &"before").unwrap();
+        let after = crate::msg::frame::encode(&MsgMeta::default(), &"after").unwrap();
+        let data = data_frame(1, None, &[(0, 4)], b"abcd");
+        let head = data.slice(..data.len() - 4);
+        let payload = data.slice(head.len()..);
+        let budget = Arc::new(Semaphore::new(data.len()));
+        let permit = budget
+            .clone()
+            .try_acquire_many_owned(data.len() as u32)
+            .unwrap();
+        let frame = Outbound::with_data(head.clone(), vec![payload.clone()]).admitted(permit);
+        tx.try_send(before.clone().into()).unwrap();
+        tx.try_send(frame).unwrap();
+        tx.try_send(after.clone().into()).unwrap();
+        drop(tx);
+
+        for (expected, available) in [
+            (&before, 0),
+            (&head, 0),
+            (&payload, 0),
+            (&after, data.len()),
+        ] {
+            let chunk = ready_chunk(&mut outgoing);
+            assert_eq!(&chunk, expected);
+            assert_eq!(chunk.as_ptr(), expected.as_ptr());
+            assert_eq!(budget.available_permits(), available);
+        }
+        assert!(outgoing.frame().await.is_none());
     }
 
     /// A data frame's bytes reach their destination from whatever body

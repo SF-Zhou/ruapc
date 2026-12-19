@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use crate::{
     Error, ErrorKind, Message, MsgMeta, Result, State,
     msg::{SendMsg, frame::encode},
-    sockets::{ChannelConnection, Outbound, PoolConnection, Segment},
+    sockets::{ChannelConnection, Outbound, OutboundQueue, PoolConnection, Segment},
 };
 
 #[derive(Clone, Debug)]
@@ -82,14 +82,13 @@ impl HttpSocket {
     }
 }
 
-/// A streaming body backed by an mpsc channel.
+/// Request and response body for a bidirectional HTTP/2 RPC stream.
 ///
-/// Implements `http_body::Body` so it can be used as both
-/// request and response body for HTTP/2 bidirectional streaming.
-/// Each segment of a queued frame becomes one body chunk, so the buffers a
-/// data frame shares with its sender reach the connection without a copy.
+/// Adjacent small messages can share a body chunk. Each segment of a data
+/// frame gets its own chunk so shared buffers reach the connection without
+/// a copy.
 pub struct ChannelBody {
-    rx: mpsc::Receiver<Outbound>,
+    queue: OutboundQueue,
     /// Segments of the frame being sent that have not been yielded yet.
     pending: VecDeque<Segment>,
 }
@@ -97,7 +96,7 @@ pub struct ChannelBody {
 impl ChannelBody {
     pub(crate) fn new(rx: mpsc::Receiver<Outbound>) -> Self {
         Self {
-            rx,
+            queue: OutboundQueue::new(rx),
             pending: VecDeque::new(),
         }
     }
@@ -115,7 +114,7 @@ impl hyper::body::Body for ChannelBody {
             if let Some(segment) = self.pending.pop_front() {
                 return Poll::Ready(Some(Ok(Frame::data(segment.into_bytes()))));
             }
-            match self.rx.poll_recv(cx) {
+            match self.queue.poll_recv(cx) {
                 Poll::Ready(Some(frame)) => self.pending.extend(frame.segments()),
                 Poll::Ready(None) => return Poll::Ready(None),
                 Poll::Pending => return Poll::Pending,

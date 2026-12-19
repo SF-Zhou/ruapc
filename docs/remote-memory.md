@@ -92,7 +92,7 @@ For writes, TCP and HTTP/2 can share the source buffers with the send queue.
 TCP uses vectored writes, and HTTP/2 yields each segment as a body chunk. A
 write frame spanning more than 64 source slices is gathered into contiguous
 storage. For HTTP/2 frames of at most 64 KiB of raw bytes the threshold is 16
-slices. WebSocket always packs the write into one binary message. On receive,
+slices. WebSocket packs each data frame into its own binary message. On receive,
 TCP can read directly into destination slices. WebSocket and HTTP/2 copy from
 incoming chunks.
 
