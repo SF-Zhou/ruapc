@@ -83,9 +83,11 @@ metadata. Its `remote_*` methods live in `remote_memory/context.rs`.
 An endpoint selects one transport and a complete group of equivalent server
 addresses. An RDMA endpoint also names the stream transport that carries
 bootstrap RPCs. Transport pools own address fallback and group connection
-caching. TCP, WebSocket and HTTP/2 share `sockets/connect.rs` to coalesce
-connection attempts for each complete endpoint and divide the deadline
-among its addresses.
+caching. TCP, WebSocket and HTTP/2 share `sockets/connect.rs`. Each complete
+endpoint has one cache entry containing a stream and address history or
+a subscription to the current dial. The elected caller owns address history
+while dividing its deadline among addresses. No cache guard spans network
+I/O. Publishing the stream wakes all subscribers.
 See [endpoint identity](docs/endpoints.md) for normalization and caller obligations.
 
 An RDMA application context holds its session and an ingress QP hint for
@@ -143,7 +145,7 @@ connection identity so an old connection cannot remove its replacement.
 TCP, WebSocket and HTTP/2 share queue setup and teardown in
 `sockets/lifecycle.rs`. Losing either direction ends the RPC stream.
 A close request stops admission and wakes I/O. One task fails the waiters
-before awaiting cache eviction. Dropping an outgoing HTTP/2 body signals
+before evicting the connection. Dropping an outgoing HTTP/2 body signals
 closure synchronously so a reader dispatching buffered requests observes
 the reset without waiting for another I/O poll.
 Each client connection drives one RPC stream, so cancelling a dial or ending

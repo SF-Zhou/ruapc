@@ -14,7 +14,7 @@ pub(crate) use channel::ChannelConnection;
 #[cfg(test)]
 pub(crate) use channel::MAX_DEFERRED_RESPONSES;
 mod lifecycle;
-pub(crate) use lifecycle::{ConnectionLifecycle, ConnectionMap, PoolConnection};
+pub(crate) use lifecycle::ConnectionLifecycle;
 
 mod endpoint;
 pub use endpoint::{Endpoint, ListenMode, Transport};

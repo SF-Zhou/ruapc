@@ -16,11 +16,11 @@ use tokio_util::sync::DropGuard;
 
 use super::WebSocket;
 use crate::{
-    ConnectionMap, Endpoint, Message, RawStream, Socket, State, TaskSupervisor,
+    Endpoint, Message, RawStream, Socket, State, TaskSupervisor,
     error::{Error, ErrorKind, Result},
     msg::frame::{Frame, FrameDecoder, MAX_MSG_SIZE, decode_frames},
     remote_memory::IncomingData,
-    sockets::{Outbound, OutboundQueue, connect::ConnectGroups, lifecycle::DuplexConnection, tcp},
+    sockets::{Outbound, OutboundQueue, connect::ConnectionMap, lifecycle::DuplexConnection, tcp},
 };
 
 /// Keep room for a single large stream frame. Aggregates have a smaller limit.
@@ -32,7 +32,6 @@ pub(crate) fn web_socket_config() -> tungstenite::protocol::WebSocketConfig {
 
 pub struct WebSocketPool {
     socket_map: ConnectionMap<WebSocket>,
-    connect_groups: ConnectGroups,
     task_supervisor: TaskSupervisor,
 }
 
@@ -40,7 +39,6 @@ impl WebSocketPool {
     pub(crate) fn new() -> Self {
         Self {
             socket_map: ConnectionMap::default(),
-            connect_groups: Default::default(),
             task_supervisor: TaskSupervisor::create(),
         }
     }
@@ -79,8 +77,8 @@ impl WebSocketPool {
         deadline: Option<std::time::Instant>,
         state: &Arc<State>,
     ) -> Result<Socket> {
-        self.connect_groups
-            .acquire(&self.socket_map, endpoint, deadline, |addr| {
+        self.socket_map
+            .acquire(endpoint, deadline, |addr| {
                 self.connect_address(endpoint, addr, state)
             })
             .await
@@ -107,19 +105,15 @@ impl WebSocketPool {
         .await
         .map_err(|e| Error::new(ErrorKind::WebSocketConnectFailed, e.to_string()))?;
 
-        self.socket_map
-            .try_publish_with(endpoint.clone(), || {
-                self.add_socket(Some(endpoint.clone()), addr, stream, state)
-            })
-            .await
+        self.add_socket(Some(endpoint.clone()), addr, stream, state)
     }
 
     pub(crate) fn try_acquire(&self, endpoint: &Endpoint) -> Option<Socket> {
         self.socket_map.try_get_live(endpoint).map(Into::into)
     }
 
-    pub(crate) async fn acquire_existing(&self, endpoint: &Endpoint) -> Option<Socket> {
-        self.socket_map.get_live(endpoint).await.map(Into::into)
+    pub(crate) fn acquire_existing(&self, endpoint: &Endpoint) -> Option<Socket> {
+        self.socket_map.get_live(endpoint).map(Into::into)
     }
 
     pub fn add_socket<S>(
@@ -259,7 +253,7 @@ mod tests {
 
     use super::*;
     use crate::msg::frame::encode;
-    use crate::sockets::{MAX_DEFERRED_RESPONSES, PoolConnection};
+    use crate::sockets::{MAX_DEFERRED_RESPONSES, lifecycle::DuplexSocket};
     use crate::{Context, ListenMode, MsgFlags, MsgMeta, RawStream, SocketPoolConfig};
     use tokio_tungstenite::tungstenite::protocol::Role;
 

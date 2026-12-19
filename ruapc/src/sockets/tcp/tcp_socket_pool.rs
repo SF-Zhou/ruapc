@@ -13,16 +13,15 @@ use tokio_util::sync::DropGuard;
 
 use super::TcpSocket;
 use crate::{
-    ConnectionMap, Endpoint, Message, Socket, State, TaskSupervisor,
+    Endpoint, Message, Socket, State, TaskSupervisor,
     error::{Error, ErrorKind, Result},
     msg::frame::{self, Frame, Parsed},
     remote_memory::IncomingData,
-    sockets::{Outbound, connect::ConnectGroups, lifecycle::DuplexConnection},
+    sockets::{Outbound, connect::ConnectionMap, lifecycle::DuplexConnection},
 };
 
 pub struct TcpSocketPool {
     socket_map: ConnectionMap<TcpSocket>,
-    connect_groups: ConnectGroups,
     task_supervisor: TaskSupervisor,
 }
 
@@ -41,8 +40,8 @@ impl TcpSocketPool {
         deadline: Option<std::time::Instant>,
         state: &Arc<State>,
     ) -> Result<Socket> {
-        self.connect_groups
-            .acquire(&self.socket_map, endpoint, deadline, |addr| {
+        self.socket_map
+            .acquire(endpoint, deadline, |addr| {
                 self.connect_address(endpoint, addr, state)
             })
             .await
@@ -60,25 +59,20 @@ impl TcpSocketPool {
             .map_err(|e| Error::new(ErrorKind::TcpConnectFailed, e.to_string()))?;
         super::configure_stream(&stream);
 
-        self.socket_map
-            .try_publish_with(endpoint.clone(), || {
-                self.add_socket(Some(endpoint.clone()), addr, stream, state)
-            })
-            .await
+        self.add_socket(Some(endpoint.clone()), addr, stream, state)
     }
 
     pub(crate) fn try_acquire(&self, endpoint: &Endpoint) -> Option<Socket> {
         self.socket_map.try_get_live(endpoint).map(Into::into)
     }
 
-    pub(crate) async fn acquire_existing(&self, endpoint: &Endpoint) -> Option<Socket> {
-        self.socket_map.get_live(endpoint).await.map(Into::into)
+    pub(crate) fn acquire_existing(&self, endpoint: &Endpoint) -> Option<Socket> {
+        self.socket_map.get_live(endpoint).map(Into::into)
     }
 
     pub fn new() -> Self {
         Self {
             socket_map: ConnectionMap::default(),
-            connect_groups: Default::default(),
             task_supervisor: TaskSupervisor::create(),
         }
     }
@@ -263,7 +257,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::sockets::PoolConnection;
+    use crate::sockets::lifecycle::DuplexSocket;
     use crate::{Context, MsgFlags, MsgMeta, RawStream, SocketPoolConfig, sockets::AcquireOptions};
 
     #[tokio::test]

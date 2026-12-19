@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     net::SocketAddr,
     sync::{
         Arc,
@@ -7,11 +6,10 @@ use std::{
     },
 };
 
-use foldhash::fast::RandomState;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::{ChannelConnection, Outbound};
+use super::{ChannelConnection, Outbound, connect::ConnectionMap};
 use crate::{Endpoint, Error, ErrorKind, Result, State, TaskSupervisor, task::next_conn_id};
 
 /// Identity and close-once state shared by stream transports.
@@ -77,82 +75,6 @@ impl ConnectionLifecycle {
     }
 }
 
-/// Operations required by the client-side one-connection-per-endpoint maps.
-/// This is a static generic bound; RuaPC never dispatches through `dyn`.
-pub(crate) trait PoolConnection: Clone {
-    fn is_closed(&self) -> bool;
-    fn same_connection(&self, other: &Self) -> bool;
-}
-
-#[derive(Debug)]
-pub(crate) struct ConnectionMap<S> {
-    inner: Arc<RwLock<HashMap<Endpoint, S, RandomState>>>,
-}
-
-impl<S> Clone for ConnectionMap<S> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
-    }
-}
-
-impl<S> Default for ConnectionMap<S> {
-    fn default() -> Self {
-        Self {
-            inner: Arc::default(),
-        }
-    }
-}
-
-impl<S: PoolConnection> ConnectionMap<S> {
-    pub(crate) fn try_get_live(&self, endpoint: &Endpoint) -> Option<S> {
-        self.inner
-            .try_read()
-            .ok()?
-            .get(endpoint)
-            .filter(|socket| !socket.is_closed())
-            .cloned()
-    }
-
-    pub(crate) async fn get_live(&self, endpoint: &Endpoint) -> Option<S> {
-        self.inner
-            .read()
-            .await
-            .get(endpoint)
-            .filter(|socket| !socket.is_closed())
-            .cloned()
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn publish(&self, endpoint: Endpoint, socket: S) {
-        self.inner.write().await.insert(endpoint, socket);
-    }
-
-    /// Creates and publishes a socket while holding the map lock. Use this
-    /// when creation starts teardown tasks that may immediately evict it.
-    pub(crate) async fn try_publish_with(
-        &self,
-        endpoint: Endpoint,
-        create: impl FnOnce() -> Result<S>,
-    ) -> Result<S> {
-        let mut sockets = self.inner.write().await;
-        let socket = create()?;
-        sockets.insert(endpoint, socket.clone());
-        Ok(socket)
-    }
-
-    pub(crate) async fn evict_if_current(&self, endpoint: &Endpoint, socket: &S) {
-        let mut sockets = self.inner.write().await;
-        if sockets
-            .get(endpoint)
-            .is_some_and(|current| current.same_connection(socket))
-        {
-            sockets.remove(endpoint);
-        }
-    }
-}
-
 /// TCP and WebSocket run the two halves of a connection as separate tasks.
 /// HTTP/2 sends through the HTTP body instead.
 pub(super) trait DuplexSocket: Clone + Send + Sync + 'static {
@@ -167,9 +89,7 @@ pub(super) trait DuplexSocket: Clone + Send + Sync + 'static {
         let (tx, rx) = mpsc::channel(super::channel::STREAM_QUEUE_CAPACITY);
         (Self::from_sender(tx), rx)
     }
-}
 
-impl<S: DuplexSocket> PoolConnection for S {
     fn is_closed(&self) -> bool {
         self.channel().is_closed()
     }
@@ -279,41 +199,14 @@ impl<S: DuplexSocket> DuplexConnection<S> {
         );
         self.state.connection_closed(channel.conn_id(), &error);
         if let Some((sockets, endpoint)) = &self.registration {
-            sockets.evict_if_current(endpoint, &self.socket).await;
+            sockets.evict_if_current(endpoint, &self.socket);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     use super::*;
-
-    #[derive(Clone)]
-    struct TestConnection {
-        id: u64,
-        closed: Arc<AtomicBool>,
-    }
-
-    impl TestConnection {
-        fn new(id: u64) -> Self {
-            Self {
-                id,
-                closed: Arc::new(AtomicBool::new(false)),
-            }
-        }
-    }
-
-    impl PoolConnection for TestConnection {
-        fn is_closed(&self) -> bool {
-            self.closed.load(Ordering::Acquire)
-        }
-
-        fn same_connection(&self, other: &Self) -> bool {
-            self.id == other.id
-        }
-    }
 
     #[test]
     fn lifecycle_closes_once() {
@@ -325,7 +218,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn requested_close_fails_waiters_before_waiting_for_eviction() {
+    async fn requested_close_fails_waiters_and_evicts_the_socket() {
         use std::{future::pending, time::Duration};
 
         use crate::{Context, SocketPoolConfig, tcp::TcpSocket};
@@ -336,55 +229,29 @@ mod tests {
         let addr = "127.0.0.1:10001".parse().unwrap();
         let endpoint = Endpoint::tcp([addr]).unwrap();
         let (socket, _queue) = TcpSocket::open_queue();
-        map.publish(endpoint.clone(), socket.clone()).await;
+        map.acquire(&endpoint, None, |_| async { Ok(socket.clone()) })
+            .await
+            .unwrap();
         let connection = DuplexConnection::new(
             socket.clone(),
-            Some((map.clone(), endpoint)),
+            Some((map.clone(), endpoint.clone())),
             addr,
             &ctx.state,
         );
         let (id, reply) = ctx.state.waiter.alloc(Duration::from_secs(30));
         ctx.state.waiter.bind_connection(id, socket.conn_id());
 
-        let locked = map.inner.read().await;
         let mut run = std::pin::pin!(connection.run("receive", pending(), pending()));
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         socket.channel().request_close();
         socket.channel().request_close();
         assert!(socket.is_closed());
-        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert!(futures_util::poll!(run.as_mut()).is_ready());
         assert_eq!(
             reply.recv().now_or_never().unwrap().unwrap_err().kind,
             ErrorKind::ConnectionClosed
         );
         assert!(!socket.channel().close_once());
-        drop(locked);
-        run.await;
-        assert!(map.inner.read().await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn stale_eviction_preserves_replacement() {
-        let map = ConnectionMap::default();
-        let endpoint: Endpoint = "tcp://127.0.0.1:10001".parse().unwrap();
-        let old = TestConnection::new(1);
-        let replacement = TestConnection::new(2);
-        map.publish(endpoint.clone(), old.clone()).await;
-        map.publish(endpoint.clone(), replacement.clone()).await;
-
-        map.evict_if_current(&endpoint, &old).await;
-
-        assert_eq!(map.get_live(&endpoint).await.unwrap().id, replacement.id);
-    }
-
-    #[tokio::test]
-    async fn closed_connections_are_not_returned() {
-        let map = ConnectionMap::default();
-        let endpoint: Endpoint = "tcp://127.0.0.1:10001".parse().unwrap();
-        let connection = TestConnection::new(1);
-        map.publish(endpoint.clone(), connection.clone()).await;
-        connection.closed.store(true, Ordering::Release);
-
-        assert!(map.get_live(&endpoint).await.is_none());
+        assert!(map.get_live(&endpoint).is_none());
     }
 }

@@ -1,3 +1,4 @@
+//! One cached stream and one dial at a time for each complete endpoint.
 use std::{
     future::Future,
     net::SocketAddr,
@@ -5,94 +6,230 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::{Mutex, OwnedMutexGuard, watch};
+use dashmap::DashMap;
+use foldhash::fast::RandomState;
+use tokio::sync::watch;
 
-use super::{ConnectionMap, PoolConnection};
+use super::lifecycle::DuplexSocket;
 use crate::{Endpoint, Error, ErrorKind, Result};
 
-/// Complete endpoint keys keep overlapping address groups independent.
-/// Entries live for the pool lifetime to avoid removing a lock with waiters.
-#[derive(Debug, Default)]
-pub(super) struct ConnectGroups {
-    groups: dashmap::DashMap<Endpoint, ConnectGroup>,
+#[derive(Clone)]
+pub(super) struct ConnectionMap<S> {
+    slots: Arc<DashMap<Endpoint, Slot<S>, RandomState>>,
 }
 
-#[derive(Debug)]
-struct ConnectGroup {
-    state: Arc<Mutex<ConnectState>>,
-    /// Only callers already waiting for this dial receive its failure.
-    failed: watch::Sender<Option<Error>>,
+impl<S> Default for ConnectionMap<S> {
+    fn default() -> Self {
+        Self {
+            slots: Arc::default(),
+        }
+    }
 }
 
-impl ConnectGroups {
-    /// Reuse a live socket or serialize setup for this complete endpoint.
-    /// The transport publishes its socket before `dial` returns, while the
-    /// group lock is still held. A queued caller must recheck the map.
-    pub(super) async fn acquire<S: PoolConnection, Fut: Future<Output = Result<S>>>(
+enum Slot<S> {
+    /// Keep address ranking across reconnects, even while disconnected.
+    Available {
+        socket: Option<S>,
+        addresses: ConnectState,
+    },
+    /// Only callers that joined this round can observe its failure.
+    Dialing(watch::Receiver<Option<Error>>),
+}
+
+impl<S: DuplexSocket> Slot<S> {
+    fn live(&self) -> Option<S> {
+        match self {
+            Self::Available {
+                socket: Some(socket),
+                ..
+            } if !socket.is_closed() => Some(socket.clone()),
+            _ => None,
+        }
+    }
+
+    fn current<'a>(&self) -> Option<Acquisition<'a, S>> {
+        match self {
+            Self::Dialing(round) => Some(Acquisition::Wait(round.clone())),
+            Self::Available { .. } => self.live().map(Acquisition::Live),
+        }
+    }
+}
+
+enum Acquisition<'a, S> {
+    Live(S),
+    Wait(watch::Receiver<Option<Error>>),
+    Dial(Dial<'a, S>),
+}
+
+impl<S: DuplexSocket> ConnectionMap<S> {
+    /// The common case takes a shared shard lock for just the lookup.
+    pub(super) fn try_get_live(&self, endpoint: &Endpoint) -> Option<S> {
+        self.slots.try_get(endpoint).try_unwrap()?.live()
+    }
+
+    pub(super) fn get_live(&self, endpoint: &Endpoint) -> Option<S> {
+        self.slots.get(endpoint)?.live()
+    }
+
+    /// Serialize election and subscription, never the network operation.
+    fn join<'a>(&'a self, endpoint: &'a Endpoint) -> Acquisition<'a, S> {
+        // Joining an existing dial only needs a shared lock. Recheck if
+        // another caller won election while we acquired the write lock.
+        if let Some(current) = self.slots.get(endpoint).and_then(|slot| slot.current()) {
+            return current;
+        }
+        let mut slot = self
+            .slots
+            .entry(endpoint.clone())
+            .or_insert_with(|| Slot::Available {
+                socket: None,
+                addresses: ConnectState::new(endpoint),
+            });
+        if let Some(current) = slot.current() {
+            return current;
+        }
+        let (notify, round) = watch::channel(None);
+        let previous = std::mem::replace(&mut *slot, Slot::Dialing(round));
+        drop(slot);
+        let Slot::Available { addresses, .. } = previous else {
+            unreachable!("already joined the ongoing dial")
+        };
+        Acquisition::Dial(Dial {
+            map: self,
+            endpoint,
+            addresses: Some(addresses),
+            notify,
+        })
+    }
+
+    pub(super) async fn acquire<Fut: Future<Output = Result<S>>>(
         &self,
-        sockets: &ConnectionMap<S>,
         endpoint: &Endpoint,
         deadline: Option<Instant>,
         dial: impl FnMut(SocketAddr) -> Fut,
     ) -> Result<S> {
-        if let Some(socket) = sockets.try_get_live(endpoint) {
-            return Ok(socket);
-        }
-        let mut group = self.lock(endpoint, deadline).await?;
-        if let Some(socket) = sockets.get_live(endpoint).await {
-            return Ok(socket);
-        }
-        match group.connect(deadline, dial).await {
-            Ok(socket) => Ok(socket),
-            Err(ConnectFailure::Caller(error)) => Err(error),
-            Err(ConnectFailure::Group(error)) => {
-                // Rotate before waking waiters, while still holding the dial
-                // lock. A later caller may immediately try a fresh round.
-                let failed = {
-                    let mut entry = self.groups.get_mut(endpoint).expect("group is permanent");
-                    std::mem::replace(&mut entry.failed, watch::channel(None).0)
-                };
-                let _ = failed.send(Some(error.clone()));
-                Err(error)
+        loop {
+            match self.join(endpoint) {
+                Acquisition::Live(socket) => return Ok(socket),
+                Acquisition::Dial(round) => {
+                    // Only the elected caller needs handshake state. Keep it
+                    // out of every RPC's future, including warm cache hits.
+                    return Box::pin(round.connect(deadline, dial)).await;
+                }
+                Acquisition::Wait(mut round) => {
+                    // Success and cancellation close the channel. Recheck the
+                    // live socket or compete for a fresh dial in either case.
+                    if let Some(end) = deadline {
+                        let _ = tokio::time::timeout_at(end.into(), round.changed())
+                            .await
+                            .map_err(|_| {
+                                Error::new(
+                                    ErrorKind::Timeout,
+                                    "waiting for endpoint connection timed out".into(),
+                                )
+                            })?;
+                    } else {
+                        let _ = round.changed().await;
+                    }
+                    if let Some(error) = round.borrow().as_ref() {
+                        return Err(error.clone());
+                    }
+                }
             }
         }
     }
 
-    async fn lock(
-        &self,
-        endpoint: &Endpoint,
-        deadline: Option<Instant>,
-    ) -> Result<OwnedMutexGuard<ConnectState>> {
-        let (state, mut failed) = {
-            let group = self
-                .groups
-                .entry(endpoint.clone())
-                .or_insert_with(|| ConnectGroup {
-                    state: Arc::new(Mutex::new(ConnectState::new(endpoint))),
-                    failed: watch::channel(None).0,
-                });
-            (group.state.clone(), group.failed.subscribe())
-        };
-        let wait = async {
-            let guard = tokio::select! {
-                guard = state.lock_owned() => Some(guard),
-                _ = failed.changed() => None,
-            };
-            // A failed dial may have both published and unlocked before we
-            // were polled. Its result wins even if we also got the lock.
-            if let Some(error) = failed.borrow().as_ref() {
-                return Err(error.clone());
+    pub(super) fn evict_if_current(&self, endpoint: &Endpoint, socket: &S) {
+        let mut evicted = None;
+        self.slots.remove_if_mut(endpoint, |_, slot| {
+            if let Slot::Available {
+                socket: current, ..
+            } = slot
+                && current.as_ref().is_some_and(|s| s.same_connection(socket))
+            {
+                // A single address has no relative ranking to remember.
+                evicted = current.take();
+                return endpoint.addrs().len() == 1;
             }
-            Ok(guard.expect("only a published failure wakes waiters"))
+            false
+        });
+        // Release the last sender, if any, outside the shard lock.
+        drop(evicted);
+    }
+}
+
+/// The elected caller alone owns the address history and the sender.
+/// Restore the slot before dropping the sender, even when cancelled.
+struct Dial<'a, S> {
+    map: &'a ConnectionMap<S>,
+    endpoint: &'a Endpoint,
+    addresses: Option<ConnectState>,
+    notify: watch::Sender<Option<Error>>,
+}
+
+impl<S> Dial<'_, S> {
+    fn restore(&mut self) {
+        let Some(addresses) = self.addresses.take() else {
+            return;
         };
-        match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline.into(), wait)
-                .await
-                .map_err(|_| {
-                    Error::new(ErrorKind::Timeout, "endpoint connect lock timed out".into())
-                })?,
-            None => wait.await,
+        if self.endpoint.addrs().len() == 1 {
+            self.map.slots.remove(self.endpoint);
+        } else {
+            self.map.slots.insert(
+                self.endpoint.clone(),
+                Slot::Available {
+                    socket: None,
+                    addresses,
+                },
+            );
         }
+    }
+}
+
+impl<S> Drop for Dial<'_, S> {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+impl<S: DuplexSocket> Dial<'_, S> {
+    async fn connect<Fut: Future<Output = Result<S>>>(
+        mut self,
+        deadline: Option<Instant>,
+        mut dial: impl FnMut(SocketAddr) -> Fut,
+    ) -> Result<S> {
+        let addresses = self.addresses.as_mut().expect("dial owns address history");
+        let (map, endpoint) = (self.map, self.endpoint);
+        let result = addresses
+            .connect(deadline, |addr| {
+                let handshake = dial(addr);
+                async move {
+                    let socket = handshake.await?;
+                    // Teardown can win even before the handshake returns. Treat
+                    // it as an address failure and try the remaining candidates.
+                    // Keep eviction excluded from this check through publication.
+                    let slot = map.slots.get_mut(endpoint).expect("dial owns slot");
+                    if socket.is_closed() {
+                        return Err(ErrorKind::ConnectionClosed.into());
+                    }
+                    Ok((socket, slot))
+                }
+            })
+            .await;
+        let (socket, mut slot) = match result {
+            Ok(ready) => ready,
+            Err(ConnectFailure::Caller(error)) => return Err(error),
+            Err(ConnectFailure::Group(error)) => {
+                self.restore();
+                let _ = self.notify.send(Some(error.clone()));
+                return Err(error);
+            }
+        };
+        *slot = Slot::Available {
+            socket: Some(socket.clone()),
+            addresses: self.addresses.take().expect("dial owns address history"),
+        };
+        Ok(socket)
     }
 }
 
@@ -103,8 +240,7 @@ struct AddressState {
     retry_after: Option<Instant>,
 }
 
-/// Serializes establishment for one group, including address selection and
-/// cooldown. A successful socket is published before releasing this guard.
+/// Address selection, cooldown and rotation for one complete endpoint.
 #[derive(Debug)]
 struct ConnectState {
     addresses: Vec<AddressState>,
@@ -220,43 +356,122 @@ mod tests {
     use futures_util::FutureExt;
 
     #[tokio::test]
-    async fn queued_and_new_callers_reuse_a_published_socket() {
-        let groups = ConnectGroups::default();
+    async fn success_reaches_all_waiters_without_polling_the_first_one() {
         let sockets = ConnectionMap::default();
         let endpoint: Endpoint = "tcp://127.0.0.1:10001".parse().unwrap();
-        let guard = groups.lock(&endpoint, None).await.unwrap();
+        let (socket, _queue) = TcpSocket::open_queue();
+        let release = tokio::sync::Notify::new();
+        let mut first = std::pin::pin!(sockets.acquire(&endpoint, None, |_| async {
+            release.notified().await;
+            Ok(socket.clone())
+        }));
         let acquire = || {
-            groups.acquire(&sockets, &endpoint, None, |_| async {
-                panic!("the first caller already established a connection")
+            sockets.acquire(&endpoint, None, |_| async {
+                panic!("a queued caller repeated a successful dial")
             })
         };
-        let mut queued = std::pin::pin!(acquire());
-        assert!(futures_util::poll!(queued.as_mut()).is_pending());
+        let mut second = std::pin::pin!(acquire());
+        let mut third = std::pin::pin!(acquire());
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+        assert!(futures_util::poll!(third.as_mut()).is_pending());
 
-        let (sender, _queue) = tokio::sync::mpsc::channel(1);
-        let socket = TcpSocket::new(sender);
-        sockets.publish(endpoint.clone(), socket.clone()).await;
-
-        // A fresh caller can reuse the socket before the group lock is released.
+        release.notify_one();
+        assert!(first.await.unwrap().same_connection(&socket));
         let fresh = acquire().now_or_never().unwrap().unwrap();
         assert!(fresh.same_connection(&socket));
-        drop(guard);
-        assert!(queued.await.unwrap().same_connection(&socket));
+        // The queued third caller must make progress just like a fresh one.
+        let third = third.now_or_never().unwrap().unwrap();
+        assert!(third.same_connection(&socket));
+        assert!(second.await.unwrap().same_connection(&socket));
+    }
+
+    #[tokio::test]
+    async fn stale_eviction_preserves_a_replacement_and_idle_single_addresses_are_removed() {
+        let sockets = ConnectionMap::default();
+        let endpoint: Endpoint = "tcp://127.0.0.1:10001".parse().unwrap();
+        let (old, _old_queue) = TcpSocket::open_queue();
+        let (new, _new_queue) = TcpSocket::open_queue();
+        sockets
+            .acquire(&endpoint, None, |_| async { Ok(old.clone()) })
+            .await
+            .unwrap();
+        old.mark_closed();
+        assert!(sockets.get_live(&endpoint).is_none());
+        sockets
+            .acquire(&endpoint, None, |_| async { Ok(new.clone()) })
+            .await
+            .unwrap();
+        sockets.evict_if_current(&endpoint, &old);
+        let cached = sockets.try_get_live(&endpoint).unwrap();
+        assert!(cached.same_connection(&new));
+        sockets.evict_if_current(&endpoint, &new);
+        assert!(sockets.slots.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_connection_closed_during_setup_is_never_published() {
+        let sockets = ConnectionMap::default();
+        let endpoint: Endpoint = "tcp://127.0.0.1:10001".parse().unwrap();
+        let (socket, _queue) = TcpSocket::open_queue();
+        let release = tokio::sync::Notify::new();
+        let mut first = std::pin::pin!(sockets.acquire(&endpoint, None, |_| async {
+            release.notified().await;
+            socket.mark_closed();
+            sockets.evict_if_current(&endpoint, &socket);
+            Ok(socket.clone())
+        }));
+        let mut next = std::pin::pin!(sockets.acquire(&endpoint, None, |_| async {
+            panic!("a closed connection should fail the whole round")
+        }));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        assert!(futures_util::poll!(next.as_mut()).is_pending());
+        release.notify_one();
+        assert_eq!(first.await.unwrap_err().kind, ErrorKind::ConnectionClosed);
+        assert_eq!(next.await.unwrap_err().kind, ErrorKind::ConnectionClosed);
+        assert!(sockets.slots.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_closed_handshake_falls_back_within_the_same_dial() {
+        let sockets = ConnectionMap::default();
+        let endpoint: Endpoint = "tcp://127.0.0.1:10001,127.0.0.1:10002".parse().unwrap();
+        let (old, _old_queue) = TcpSocket::open_queue();
+        let (new, _new_queue) = TcpSocket::open_queue();
+        let release = tokio::sync::Notify::new();
+        let mut first = std::pin::pin!(sockets.acquire(&endpoint, None, |addr| {
+            let (old, new, release) = (&old, &new, &release);
+            async move {
+                if addr.port() == 10001 {
+                    release.notified().await;
+                    old.mark_closed();
+                    return Ok(old.clone());
+                }
+                Ok(new.clone())
+            }
+        }));
+        let mut next = std::pin::pin!(sockets.acquire(&endpoint, None, |_| async {
+            panic!("the waiting caller repeated a dial")
+        }));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        assert!(futures_util::poll!(next.as_mut()).is_pending());
+        release.notify_one();
+        assert!(first.await.unwrap().same_connection(&new));
+        assert!(next.await.unwrap().same_connection(&new));
     }
 
     #[tokio::test]
     async fn only_callers_waiting_for_the_same_round_share_its_failure() {
-        let groups = ConnectGroups::default();
         let sockets = ConnectionMap::<TcpSocket>::default();
         let endpoint: Endpoint = "tcp://127.0.0.1:10001".parse().unwrap();
         let release = tokio::sync::Notify::new();
         let error = Error::new(ErrorKind::TcpConnectFailed, "refused".into());
-        let mut first = std::pin::pin!(groups.acquire(&sockets, &endpoint, None, |_| async {
+        let mut first = std::pin::pin!(sockets.acquire(&endpoint, None, |_| async {
             release.notified().await;
             Err(error.clone())
         }));
         let queued = || {
-            groups.acquire(&sockets, &endpoint, None, |_| async {
+            sockets.acquire(&endpoint, None, |_| async {
                 panic!("a queued caller retried the failed dial")
             })
         };
@@ -268,42 +483,34 @@ mod tests {
 
         release.notify_one();
         assert_eq!(first.await.unwrap_err(), error);
-        // The third caller need not wait for the second to take the lock.
+        // Failure wakes every subscriber, even if the second is still idle.
         assert_eq!(third.now_or_never().unwrap().unwrap_err(), error);
-        assert_eq!(second.await.unwrap_err(), error);
-        let (sender, _queue) = tokio::sync::mpsc::channel(1);
-        let socket = TcpSocket::new(sender);
-        let fresh = groups
-            .acquire(&sockets, &endpoint, None, |_| async {
-                sockets.publish(endpoint.clone(), socket.clone()).await;
-                Ok(socket.clone())
-            })
+        assert!(sockets.slots.is_empty());
+        let (socket, _queue) = TcpSocket::open_queue();
+        let fresh = sockets
+            .acquire(&endpoint, None, |_| async { Ok(socket.clone()) })
             .await
             .unwrap();
         assert!(fresh.same_connection(&socket));
+        // An old subscriber still observes its own failed round.
+        assert_eq!(second.await.unwrap_err(), error);
     }
 
     #[tokio::test]
     async fn a_short_address_budget_does_not_fail_a_longer_waiter() {
-        let groups = ConnectGroups::default();
         let sockets = ConnectionMap::<TcpSocket>::default();
         let endpoint: Endpoint = "tcp://127.0.0.1:10001,127.0.0.1:10002".parse().unwrap();
         let short = Instant::now() + Duration::from_millis(100);
         let mut first =
-            std::pin::pin!(
-                groups.acquire(&sockets, &endpoint, Some(short), |addr| async move {
-                    if addr.port() == 10001 {
-                        std::future::pending::<()>().await;
-                    }
-                    Err(ErrorKind::TcpConnectFailed.into())
-                })
-            );
-        let (sender, _queue) = tokio::sync::mpsc::channel(1);
-        let socket = TcpSocket::new(sender);
-        let mut queued = std::pin::pin!(groups.acquire(&sockets, &endpoint, None, |_| async {
-            sockets.publish(endpoint.clone(), socket.clone()).await;
-            Ok(socket.clone())
-        }));
+            std::pin::pin!(sockets.acquire(&endpoint, Some(short), |addr| async move {
+                if addr.port() == 10001 {
+                    std::future::pending::<()>().await;
+                }
+                Err(ErrorKind::TcpConnectFailed.into())
+            }));
+        let (socket, _queue) = TcpSocket::open_queue();
+        let mut queued =
+            std::pin::pin!(sockets.acquire(&endpoint, None, |_| async { Ok(socket.clone()) }));
         assert!(futures_util::poll!(first.as_mut()).is_pending());
         assert!(futures_util::poll!(queued.as_mut()).is_pending());
 
@@ -315,37 +522,72 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_a_pending_dial_releases_the_group_for_a_queued_caller() {
-        let groups = ConnectGroups::default();
         let sockets = ConnectionMap::default();
         let endpoint: Endpoint = "tcp://127.0.0.1:10001".parse().unwrap();
-        let (sender, _queue) = tokio::sync::mpsc::channel(1);
-        let socket = TcpSocket::new(sender);
-        let mut first =
-            Box::pin(groups.acquire(&sockets, &endpoint, None, |_| std::future::pending()));
+        let (socket, _queue) = TcpSocket::open_queue();
+        let mut first = Box::pin(sockets.acquire(&endpoint, None, |_| std::future::pending()));
         assert!(futures_util::poll!(first.as_mut()).is_pending());
-        let mut queued = std::pin::pin!(groups.acquire(&sockets, &endpoint, None, |_| async {
-            sockets.publish(endpoint.clone(), socket.clone()).await;
-            Ok(socket.clone())
-        }));
+        let mut queued =
+            std::pin::pin!(sockets.acquire(&endpoint, None, |_| async { Ok(socket.clone()) }));
         assert!(futures_util::poll!(queued.as_mut()).is_pending());
 
         drop(first);
-        let acquired = queued.now_or_never().expect("group lock leaked").unwrap();
+        let acquired = queued.now_or_never().expect("dial not released").unwrap();
         assert!(acquired.same_connection(&socket));
     }
 
     #[tokio::test]
-    async fn normalized_groups_share_locks_but_overlapping_groups_do_not() {
-        let groups = ConnectGroups::default();
+    async fn normalized_groups_share_dials_but_overlapping_groups_do_not() {
+        let sockets = ConnectionMap::<TcpSocket>::default();
         let group: Endpoint = "tcp://127.0.0.1:10001,127.0.0.1:10002".parse().unwrap();
         let reversed: Endpoint = "tcp://127.0.0.1:10002,127.0.0.1:10001".parse().unwrap();
         let subset: Endpoint = "tcp://127.0.0.1:10001".parse().unwrap();
-        let first = groups.lock(&group, None).await.unwrap();
+        let mut first = Box::pin(sockets.acquire(&group, None, |_| std::future::pending()));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
         let deadline = Instant::now() + Duration::from_millis(10);
-        assert!(groups.lock(&reversed, Some(deadline)).await.is_err());
-        groups.lock(&subset, None).await.unwrap();
+        let wait = sockets.acquire(&reversed, Some(deadline), |_| async {
+            panic!("duplicate dial")
+        });
+        assert_eq!(wait.await.unwrap_err().kind, ErrorKind::Timeout);
+        let (socket, _queue) = TcpSocket::open_queue();
+        let independent = sockets.acquire(&subset, None, |_| async { Ok(socket.clone()) });
+        let independent = independent.now_or_never().unwrap().unwrap();
+        assert!(independent.same_connection(&socket));
         drop(first);
-        groups.lock(&reversed, None).await.unwrap();
+        // A cancelled group is independent of the overlapping live connection.
+        assert!(sockets.get_live(&reversed).is_none());
+    }
+
+    #[tokio::test]
+    async fn cancellation_keeps_the_address_history_of_a_partial_dial() {
+        let sockets = ConnectionMap::<TcpSocket>::default();
+        let endpoint: Endpoint = "tcp://127.0.0.1:10001,127.0.0.1:10002".parse().unwrap();
+        let mut first = Box::pin(sockets.acquire(&endpoint, None, |addr| async move {
+            if addr.port() == 10001 {
+                return Err(ErrorKind::TcpConnectFailed.into());
+            }
+            std::future::pending().await
+        }));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        drop(first);
+        let (socket, _queue) = TcpSocket::open_queue();
+        let connected = sockets
+            .acquire(&endpoint, None, |addr| {
+                assert_eq!(addr.port(), 10002);
+                std::future::ready(Ok(socket.clone()))
+            })
+            .await
+            .unwrap();
+        sockets.evict_if_current(&endpoint, &connected);
+        assert!(sockets.get_live(&endpoint).is_none());
+        // Failed addresses remain deprioritized after eviction.
+        sockets
+            .acquire(&endpoint, None, |addr| {
+                assert_eq!(addr.port(), 10002);
+                std::future::ready(Ok(socket.clone()))
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

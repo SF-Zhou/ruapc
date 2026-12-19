@@ -108,7 +108,7 @@ normalized address group** identify an endpoint within a client pool.
 Reordered or duplicated addresses identify the same group. The same addresses
 over `tcp+rdma` and `http+rdma` are different endpoints and keep independent
 state. Different groups remain independent even when they overlap: `[a, b]`,
-`[a]` and `[a, b, c]` have distinct connection caches and acquisition locks.
+`[a]` and `[a, b, c]` have independent connection and acquisition state.
 RuaPC does not merge groups by observed addresses or successful connections.
 
 Callers guarantee that every address in a group reaches the same server state.
@@ -124,7 +124,10 @@ Connection acquisition reuses a group's established connection or tries its
 addresses within one connection budget. Address fallback is part of that
 acquisition and remains available with `Client::max_retries = 0`. Concurrent
 acquisitions of the same normalized group share connection setup. TCP, WS and
-HTTP each cache one outbound stream per group. If every address fails
+HTTP each cache one outbound stream per group. A successful dial wakes all
+waiting callers. A suspended caller cannot delay others from using the stream.
+A stream already closed at publication counts as a failed address.
+If every address fails
 without timing out, callers already waiting for that stream receive the
 same failure. A new acquisition can try immediately. If a dial is cancelled
 or an address times out, a waiting caller can take over within its own budget.

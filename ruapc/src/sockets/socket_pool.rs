@@ -190,18 +190,18 @@ impl SocketPool {
         }
     }
 
-    /// Awaiting variant of [`SocketPool::try_acquire`]: still never creates
-    /// a connection, but may briefly wait on pool locks.
+    /// Like [`SocketPool::try_acquire`], but wait for an in-progress cache
+    /// update. A dial never holds the cache lock.
     #[cfg_attr(not(feature = "rdma"), expect(unused_variables))]
-    pub(crate) async fn acquire_existing(
+    pub(crate) fn acquire_existing(
         &self,
         endpoint: &RpcEndpoint,
         options: AcquireOptions<'_>,
     ) -> Option<Result<Socket>> {
         match endpoint.transport() {
-            Transport::TCP => self.tcp.acquire_existing(endpoint).await.map(Ok),
-            Transport::WS => self.ws.acquire_existing(endpoint).await.map(Ok),
-            Transport::HTTP => self.http.acquire_existing(endpoint).await.map(Ok),
+            Transport::TCP => self.tcp.acquire_existing(endpoint).map(Ok),
+            Transport::WS => self.ws.acquire_existing(endpoint).map(Ok),
+            Transport::HTTP => self.http.acquire_existing(endpoint).map(Ok),
             #[cfg(feature = "rdma")]
             Transport::RDMA => match &self.rdma {
                 Some(pool) => pool

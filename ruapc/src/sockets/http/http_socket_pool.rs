@@ -17,12 +17,12 @@ use super::{
     service::HttpService,
 };
 use crate::{
-    ConnectionMap, Endpoint, Error, ErrorKind, Message, Result, Socket, SocketPoolConfig, State,
-    TaskSupervisor, TaskSupervisorHandle,
+    Endpoint, Error, ErrorKind, Message, Result, Socket, SocketPoolConfig, State, TaskSupervisor,
+    TaskSupervisorHandle,
     msg::frame::{Frame, FrameDecoder},
     remote_memory::IncomingData,
     sockets::{
-        connect::ConnectGroups,
+        connect::ConnectionMap,
         lifecycle::{DuplexConnection, DuplexSocket},
         tcp,
     },
@@ -69,7 +69,6 @@ impl<F: Future<Output = ()> + Send + 'static> Executor<F> for ServerExecutor {
 
 pub struct HttpSocketPool {
     socket_map: ConnectionMap<StreamSocket>,
-    connect_groups: ConnectGroups,
     service: Arc<HttpService>,
     http: Builder<ServerExecutor>,
     task_supervisor: TaskSupervisor,
@@ -82,7 +81,6 @@ impl HttpSocketPool {
         http.http1().keep_alive(true);
         Ok(Self {
             socket_map: ConnectionMap::default(),
-            connect_groups: Default::default(),
             service: Arc::new(HttpService::new(
                 config.normalized_http_base_path()?,
                 config.listen_mode,
@@ -106,8 +104,8 @@ impl HttpSocketPool {
         deadline: Option<std::time::Instant>,
         state: &Arc<State>,
     ) -> Result<Socket> {
-        self.connect_groups
-            .acquire(&self.socket_map, endpoint, deadline, |addr| {
+        self.socket_map
+            .acquire(endpoint, deadline, |addr| {
                 self.connect_address(endpoint, addr, state)
             })
             .await
@@ -118,8 +116,8 @@ impl HttpSocketPool {
         self.socket_map.try_get_live(endpoint).map(Into::into)
     }
 
-    pub(crate) async fn acquire_existing(&self, endpoint: &Endpoint) -> Option<Socket> {
-        self.socket_map.get_live(endpoint).await.map(Into::into)
+    pub(crate) fn acquire_existing(&self, endpoint: &Endpoint) -> Option<Socket> {
+        self.socket_map.get_live(endpoint).map(Into::into)
     }
 
     pub(crate) fn handle_new_stream(
@@ -315,8 +313,7 @@ impl HttpSocketPool {
 
         let (stream, queue) = StreamSocket::open_queue();
         let closed = stream.channel().child_token();
-        // Keep the entire dial cancellable, including a wait for the map
-        // lock. The receive task takes over shutdown after publication.
+        // The receive task takes over shutdown once the handshake succeeds.
         let dialing = closed.clone().drop_guard();
         let executor = ClientExecutor {
             supervisor: self.task_supervisor.handle(),
@@ -349,23 +346,19 @@ impl HttpSocketPool {
             ));
         }
 
-        self.socket_map
-            .try_publish_with(endpoint.clone(), || {
-                if stream.channel().is_closed() {
-                    return Err(ErrorKind::ConnectionClosed.into());
-                }
-                Self::start_stream(
-                    stream.clone(),
-                    rsp.into_body(),
-                    Some((self.socket_map.clone(), endpoint.clone())),
-                    addr,
-                    state.clone(),
-                    &executor.supervisor,
-                )?;
-                dialing.disarm();
-                Ok(stream)
-            })
-            .await
+        if stream.channel().is_closed() {
+            return Err(ErrorKind::ConnectionClosed.into());
+        }
+        Self::start_stream(
+            stream.clone(),
+            rsp.into_body(),
+            Some((self.socket_map.clone(), endpoint.clone())),
+            addr,
+            state.clone(),
+            &executor.supervisor,
+        )?;
+        dialing.disarm();
+        Ok(stream)
     }
 }
 

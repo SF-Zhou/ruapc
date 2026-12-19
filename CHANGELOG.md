@@ -19,6 +19,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   Applications can keep using `ruapc::rdma::RdmaSubnetPolicy`.
 
 ### Changed
+- TCP, WebSocket and HTTP/2 wake all callers waiting for the same
+  [endpoint](docs/endpoints.md#acquisition-and-retries) after connection
+  setup. Disconnected single-address entries are removed from the cache.
 - A stream with 1024 blocked replies rejects new generated calls. Up to 1024
   additional handlers already running can wait before replies are replaced
   with `Overloaded`. Acknowledgements and errors have a separate limit.
