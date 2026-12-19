@@ -7,10 +7,9 @@ use ruapc_rdma::{
     ibv_qp_type,
 };
 
-use super::super::path::RdmaPathInfo;
 use super::super::{
-    DeviceSelection, RdmaConnectionConfig, RdmaConnectionLimits, RdmaDevice, RdmaQpEndpoint,
-    RdmaQueuePairConfig, RdmaSession, RdmaSocket, RdmaSocketConfig, RegisterConn,
+    DeviceSelection, RdmaConnectionConfig, RdmaConnectionLimits, RdmaDevice, RdmaPathInfo,
+    RdmaQpEndpoint, RdmaQueuePairConfig, RdmaSession, RdmaSocket, RdmaSocketConfig, RegisterConn,
 };
 use super::{ConnCountGuard, PeerState, RdmaSocketPool};
 use crate::{Buffer, Error, ErrorKind, Result, State};

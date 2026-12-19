@@ -2,58 +2,36 @@
 //! serves one JSON snapshot per connection. It never accepts SDK messages.
 #[cfg(feature = "metrics")]
 mod recorder;
-use super::*;
-#[cfg(feature = "metrics")]
-pub(super) use recorder::Handles;
-use serde::{Deserialize, Serialize};
+
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, atomic::AtomicUsize},
+    io::Write,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
+
+#[cfg(feature = "metrics")]
+pub(super) use recorder::Handles;
+use ruapc_bufpool::managed::{ArenaBudget, ArenaServer};
 use tokio::io::AsyncWriteExt;
 
-pub const MAX_REPORT: u64 = 8 << 20;
-
-#[derive(Serialize, Deserialize)]
-pub struct Snapshot {
-    pub pid: u32,
-    pub instance: u64,
-    pub uptime_ns: u64,
-    pub lanes: usize,
-    pub workers: usize,
-    pub watchdog_ms: u32,
-    #[serde(default)]
-    pub last_worker_probe_age_ms: Option<u64>,
-    pub application_bytes: usize,
-    pub staging_bytes: usize,
-    pub rx_bytes: usize,
-    pub transport_bytes: usize,
-    pub clients: Vec<ClientLoad>,
-    pub rdma: crate::rdma::RdmaPathReport,
-    pub metrics: Vec<Series>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct ClientLoad {
-    pub id: u64,
-    pub account: u64,
-    pub pid: Option<i32>,
-    pub slots: usize,
-    pub application_bytes: usize,
-    pub staging_bytes: usize,
-    pub rx_bytes: usize,
-    pub admitted: Option<u64>,
-    pub rejected: Option<u64>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct Series {
-    pub name: String,
-    pub labels: BTreeMap<String, String>,
-    /// Counter value or histogram sum. Time sums are in nanoseconds.
-    pub value: u64,
-    pub count: Option<u64>,
-}
+use super::BoundSocket;
+#[cfg(feature = "metrics")]
+use super::Peer;
+use crate::{
+    Error, Result, State,
+    managed::{
+        admin::{ClientLoad, MAX_REPORT, Snapshot},
+        admission::Admission,
+        protocol::invalid,
+        watchdog::daemon as watchdog,
+    },
+    task::next_conn_id,
+};
 
 pub struct Config {
     path: PathBuf,
@@ -180,7 +158,7 @@ impl Write for Limited {
 
 pub(super) struct Server {
     pub clients: Clients,
-    pub state: Arc<crate::State>,
+    pub state: Arc<State>,
     pub budget: Arc<ArenaBudget>,
     pub staging: Arc<ArenaBudget>,
     pub rx_budget: Arc<ArenaBudget>,

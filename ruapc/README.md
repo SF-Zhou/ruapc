@@ -179,8 +179,8 @@ This works with the default client build. The manager owns the devices,
 sessions and memory registrations. Losing the established manager connection
 terminates the client process.
 
-Enable the `rdma` feature for direct RDMA clients, RDMA servers,
-`ruapcd` and `ruapcctl`.
+Enable the `rdma` feature for direct RDMA clients, RDMA servers and
+`ruapcd`. The Linux diagnostics client `ruapcctl` builds without this feature.
 
 ```toml
 ruapc = { version = "0.2.0-alpha.9", features = ["rdma"] }

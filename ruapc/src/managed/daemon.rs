@@ -1,7 +1,7 @@
 //! A single RDMA client State shared by local processes, with independent
 //! per-connection arena namespaces, cancellation, and callback routing.
 
-pub mod admin;
+pub(super) mod admin;
 mod connections;
 mod forward;
 mod handshake;
@@ -21,13 +21,13 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use ruapc_bufpool::managed::{ArenaBudget, ArenaServer, refuse_stream};
 use ruapc_rdma::ReadHandle;
+#[cfg(feature = "metrics")]
+use std::time::Instant;
 use std::{
     fs,
-    io::Write,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Weak, atomic::Ordering},
-    time::{Duration, Instant},
+    sync::{Arc, Weak},
 };
 use tokio::{
     net::UnixListener,
@@ -46,10 +46,7 @@ use super::{
     stream::{Sender, Stream},
     watchdog::daemon as watchdog,
 };
-use crate::{
-    Context, Error, MsgFlags, Result, SocketPoolConfig, Transport, Waiter, rdma::RdmaSocket,
-    task::next_conn_id,
-};
+use crate::{Context, MsgFlags, Result, SocketPoolConfig, Transport, Waiter, rdma::RdmaSocket};
 
 struct BoundSocket(PathBuf, u64);
 impl BoundSocket {
@@ -452,6 +449,7 @@ mod tests {
         task::MemoryRoutes,
     };
     use ruapc_bufpool::managed::ring;
+    use std::time::{Duration, Instant};
 
     pub(super) fn test_peer(tx: Sender) -> Arc<Peer> {
         Peer::new(

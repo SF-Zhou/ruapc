@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ## [Unreleased]
 
 ### Changed
+- The Linux [diagnostics client](docs/rdma-manager.md#read-only-diagnostics)
+  `ruapcctl` now builds without the `rdma` feature or libibverbs. The daemon
+  `ruapcd` still requires `rdma`.
 - Core tests, README doctests and [RPC benchmarks](docs/benchmark.md#rpc-harnesses)
   now follow the selected transport features. Add `--features rdma` to
   include direct RDMA. Use `SocketPoolConfig::stream_only()` for stream

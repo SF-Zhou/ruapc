@@ -128,6 +128,9 @@ pub mod rdma;
 #[cfg(any(feature = "rdma", test))]
 mod rdma_policy;
 
+#[cfg(any(feature = "rdma", target_os = "linux"))]
+mod rdma_report;
+
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;

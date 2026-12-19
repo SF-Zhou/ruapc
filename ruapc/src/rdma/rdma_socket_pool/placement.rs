@@ -3,15 +3,30 @@
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 
-use ruapc_rdma::{Gid, GidType, LinkLayer, Port};
+use ruapc_rdma::{Gid, GidType, LinkLayer, Port, ibv_gid};
 
-use super::super::path::{RdmaNicInfo, RdmaPathInfo, gid_ip};
 use super::super::rdma_service::RdmaPortInfo;
 use super::super::{DeviceSelection, RdmaConnectionConfig, RdmaPeerAdvertisement};
 use super::{PeerState, RdmaSocketPool, Stripe};
-use crate::rdma::RdmaSubnetDomains;
+use crate::rdma::{RdmaNicInfo, RdmaPathInfo, RdmaSubnetDomains};
 use crate::rdma_policy::{self, PathClass, PathPreference};
 use crate::{Error, ErrorKind, Result};
+
+/// Best-effort IP address carried by a GID.
+///
+/// RoCE v2 GIDs embed the IP address of the associated net device
+/// (IPv4-mapped for RoCE v2 over IPv4). IB and RoCE v1 GIDs are link-local
+/// EUI-64 values that do not correspond to an IP, so they yield `None`.
+pub(super) fn gid_ip(gid: &ibv_gid) -> Option<IpAddr> {
+    if gid.is_null() {
+        return None;
+    }
+    let v6 = gid.as_ipv6();
+    if v6.is_unicast_link_local() {
+        return None;
+    }
+    Some(v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4))
+}
 
 fn addresses_share_connectivity_domain(
     local: Option<IpAddr>,
@@ -712,12 +727,35 @@ mod path_selection_tests {
 mod gid_match_tests {
     use super::*;
 
-    fn make_gid(addr: &str) -> ruapc_rdma::ibv_gid {
+    fn make_gid(addr: &str) -> ibv_gid {
         let bits = addr.parse::<std::net::Ipv6Addr>().unwrap().to_bits();
-        let mut gid = ruapc_rdma::ibv_gid::default();
+        let mut gid = ibv_gid::default();
         gid.global.subnet_prefix = ((bits >> 64) as u64).to_be();
         gid.global.interface_id = (bits as u64).to_be();
         gid
+    }
+
+    #[test]
+    fn test_gid_ip_v4_mapped() {
+        assert_eq!(
+            gid_ip(&make_gid("::ffff:10.1.2.3")),
+            Some("10.1.2.3".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn test_gid_ip_v6_global() {
+        assert_eq!(
+            gid_ip(&make_gid("2001:db8::1")),
+            Some("2001:db8::1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn test_gid_ip_link_local_and_null() {
+        // IB / RoCE v1 style link-local GIDs carry no IP.
+        assert_eq!(gid_ip(&make_gid("fe80::a288:c2ff:fe32:1a74")), None);
+        assert_eq!(gid_ip(&ibv_gid::default()), None);
     }
 
     fn gid(index: u8, addr: &str, gid_type: GidType) -> Gid {

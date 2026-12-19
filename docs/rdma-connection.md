@@ -143,6 +143,8 @@ Paths are relative to the repository root.
 | `ruapc/src/rdma_policy.rs` | Filter and rank paths using load snapshots and caller-supplied random draws. |
 | `ruapc/src/rdma_policy/{coverage,rebalance}.rs` | Choose the next coverage action or a lower-load replacement. |
 | `ruapc/src/rdma/rdma_socket_pool/placement.rs` | Enumerate usable NIC pairs, match GIDs and gather live load and failure information. |
+| `ruapc/src/rdma_report.rs` | Path report and device load types for the runtime and diagnostics. |
+| `ruapc/src/rdma/rdma_socket_pool/report.rs` | Collect live device, CQ and peer information for a report. |
 | `ruapc/src/rdma/rdma_socket_pool/connect.rs` | Discovery cache, path failover, stripe publication. |
 | `ruapc/src/rdma/rdma_socket_pool/handshake.rs` | One outbound handshake and rollback until publication. |
 | `ruapc/src/rdma/rdma_socket_pool/setup.rs` | Shared negotiation, poller/QP creation, endpoint generation, connection and registration. |

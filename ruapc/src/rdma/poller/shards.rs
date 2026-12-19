@@ -10,7 +10,7 @@ use foldhash::fast::RandomState;
 use super::{ConnReservation, DevicePoller, Dispatcher, PollerConfig, budget::Demand};
 use crate::{
     Error, Result,
-    rdma::{RdmaConnectionConfig, RdmaDevice, RdmaPollingConfig, path::RdmaCqLoad},
+    rdma::{RdmaConnectionConfig, RdmaCqLoad, RdmaDevice, RdmaPollingConfig},
 };
 
 /// Lazily-created CQ/poll-thread shards, keyed by device name. Connections

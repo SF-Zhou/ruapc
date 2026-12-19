@@ -8,8 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::super::RdmaSocket;
-use super::super::path::RdmaNicInfo;
+use super::super::{RdmaNicInfo, RdmaSocket};
 use super::reconcile::RetryBackoff;
 use super::{PeerState, RdmaSocketPool, Stripe, pseudo_random};
 use crate::rdma_policy::{

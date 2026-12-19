@@ -1,7 +1,7 @@
 //! The bundled daemon installs this recorder only with --admin-sock.
 //! Store fixed-size summaries for known device and scheduling series. Do
 //! not retain method names, request identifiers or samples in the recorder.
-use super::Series;
+use crate::managed::admin::Series;
 use metrics::{
     Counter, Gauge, Histogram, HistogramFn, Key, KeyName, Metadata, Recorder, SharedString, Unit,
 };
