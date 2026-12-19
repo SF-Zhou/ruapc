@@ -259,7 +259,7 @@ impl ReadSourceSender {
                 // business call. Only a fresh poll after admission exports keys.
                 RegionExport::WaitUntil(ready) => tokio::select! {
                     () = self.requests.closed() => return Err(source_unavailable()),
-                    () = tokio::time::sleep_until(ready.into()) => {}
+                    () = port.wait_send_until(ready) => {}
                 },
             }
         }

@@ -46,7 +46,7 @@ impl RdmaSocket {
                 () = self.send_closed(binding) => {
                     return Err(ErrorKind::ConnectionClosed.into());
                 }
-                () = tokio::time::sleep_until(ready.into()) => {}
+                () = self.bandwidth_limiter.wait_send_until(ready) => {}
             }
         }
         if request_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
