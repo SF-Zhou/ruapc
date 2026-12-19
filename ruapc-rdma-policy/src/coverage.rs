@@ -4,8 +4,10 @@ use std::collections::{HashMap, HashSet};
 
 use super::{Path, RdmaSubnetPolicy};
 
-/// Cover every compatible remote NIC, regardless of soft path preferences.
-pub(crate) fn eligible_remote_nics<'a>(
+/// List compatible remote NICs in first-seen order, without duplicates.
+/// Only a required subnet restricts coverage. A preferred subnet, link
+/// class or temporary penalty can affect placement without removing a NIC.
+pub fn eligible_remote_nics<'a>(
     paths: impl IntoIterator<Item = Path<'a>>,
     subnet_policy: RdmaSubnetPolicy,
 ) -> Vec<String> {
@@ -18,16 +20,32 @@ pub(crate) fn eligible_remote_nics<'a>(
         .collect()
 }
 
+/// A single action for the peer's connection controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ReconcileAction {
+pub enum ReconcileAction {
+    /// Add a connection to the named NIC to increase its coverage.
     ConnectCoverage(String),
-    ReplaceCoverage { remote: String, victim: String },
+    /// At the connection cap, move a connection to improve coverage.
+    ReplaceCoverage {
+        /// NIC to connect to.
+        remote: String,
+        /// NIC from which to withdraw a connection after successful setup.
+        victim: String,
+    },
+    /// Add a connection to meet the total target without pinning a NIC.
     ConnectTarget,
 }
 
 /// Choose one action from the current healthy snapshot. The caller must
 /// re-evaluate after each attempt so failed connections never reserve capacity.
-pub(crate) fn next_connection_action(
+///
+/// Supply the eligible NICs in preference order and one entry in
+/// `healthy_remotes` per live connection, including repeats and retired NICs.
+/// NICs in `blocked` cannot receive new connections this pass. Coverage up to
+/// `min_per_remote` takes priority over the total `target`. The cap `max`
+/// applies to both. An unmet target can still request a connection before
+/// discovery has supplied any NICs. [`None`] means no action is due this pass.
+pub fn next_connection_action(
     remote_names: &[String],
     healthy_remotes: &[String],
     blocked: &HashSet<String>,
@@ -88,6 +106,18 @@ mod tests {
     use super::*;
 
     use super::super::{PathClass, path_candidate};
+
+    #[test]
+    fn an_undiscovered_peer_keeps_its_fill_target() {
+        assert_eq!(
+            next_connection_action(&[], &[], &HashSet::new(), 1, 1, 1),
+            Some(ReconcileAction::ConnectTarget)
+        );
+        assert_eq!(
+            next_connection_action(&[], &[], &HashSet::new(), 1, 1, 0),
+            None
+        );
+    }
 
     #[test]
     fn coverage_keeps_remote_nics_with_less_preferred_paths() {

@@ -140,8 +140,9 @@ Paths are relative to the repository root.
 | `ruapc/src/rdma/session.rs` | Logical connection identity, membership, path retirement and response routing. |
 | `ruapc/src/rdma/session/pending.rs` | Recovery of unposted session requests and replies on hard closure. |
 | `ruapc/src/rdma/endpoint.rs` | Wire types, endpoint validation, directional negotiation, prepare-response validation. |
-| `ruapc/src/rdma_policy.rs` | Filter and rank paths using load snapshots and caller-supplied random draws. |
-| `ruapc/src/rdma_policy/{coverage,rebalance}.rs` | Choose the next coverage action or a lower-load replacement. |
+| `ruapc-rdma-policy/src/lib.rs` | Filter and rank paths using load snapshots and caller-supplied random draws. |
+| `ruapc-rdma-policy/src/coverage.rs` | Choose the next action to meet per-NIC coverage and connection targets. |
+| `ruapc-rdma-policy/src/rebalance.rs` | Choose a lower-load replacement. |
 | `ruapc/src/rdma/rdma_socket_pool/placement.rs` | Enumerate usable NIC pairs, match GIDs and gather live load and failure information. |
 | `ruapc/src/rdma_report.rs` | Path report and device load types for the runtime and diagnostics. |
 | `ruapc/src/rdma/rdma_socket_pool/report.rs` | Collect live device, CQ and peer information for a report. |

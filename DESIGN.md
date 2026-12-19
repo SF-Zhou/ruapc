@@ -10,21 +10,22 @@ rustdoc.
 |---|---|---|
 | `ruapc-bufpool` | Allocation, caches and device registration | None |
 | `ruapc-memory` | Logical copy spaces, validation, planning, CPU copies and immutable read sources | Bufpool |
+| `ruapc-rdma-policy` | Path ranking, per-NIC coverage and rebalancing decisions from snapshots | None |
 | `ruapc-rdma` | Verbs resources, owned work requests and completions | `ruapc-bufpool` |
 | `ruapc-macro` | Service validation and code generation | None at runtime |
 | `ruapc-schema` | Schema registry and OpenAPI projection | None |
 | `ruapc-wire` | Message codecs, framing and codec errors | Bufpool |
-| `ruapc` | RPC lifecycle, routing, transports and remote-memory execution | Bufpool, memory, macro, schema, wire; optional RDMA |
+| `ruapc` | RPC lifecycle, routing, transports and remote-memory execution | Bufpool, memory, macro, schema and wire, plus RDMA and RDMA policy with `rdma` |
 | `ruapc-demo` | Service host, typed caller and verified workloads | `ruapc` |
 
 Transport selection uses concrete enums (`Socket`, `SocketPool`, `HttpSocket`)
 and statically dispatched futures. Registered service closures and device
 registrars are the trait-object extension boundaries.
 
-The core, memory and wire crates forbid unsafe code. Allocation, registration
-and verbs belong in bufpool and RDMA, whose APIs enforce local memory ownership
-and completion evidence. See [safety boundaries](docs/safe-boundaries.md) for these
-contracts and the separate application-source validation scheme.
+The core, memory, RDMA policy and wire crates forbid unsafe code. Allocation,
+registration and verbs belong in bufpool and RDMA, whose APIs enforce local
+memory ownership and completion evidence. See [safety boundaries](docs/safe-boundaries.md)
+for these contracts and the separate application-source validation scheme.
 Bufpool allocation and RDMA completion futures are runtime independent.
 They share a safe single-value notification implementation in bufpool's hidden
 `completion` module; it supplies notification, not completion authority.
@@ -42,7 +43,6 @@ the dependencies retain buffer ownership and completion authority.
 | `sockets` | Concrete transports, connection queues, maps and closure |
 | `remote_memory` | Context transfer APIs, reverse RPCs, stream data frames, write targets and completion witnesses |
 | `rdma_report` | Serializable device and path snapshots shared by the RDMA runtime and Linux diagnostics client |
-| `rdma_policy` | Path ranking, per-NIC coverage and rebalancing decisions from snapshots |
 | `rdma` | Device and path discovery, bootstrap, connection maintenance, READ execution and CQ polling |
 | `task` | Background-task supervision and response waiters |
 | `metrics` | Cached recorder handles and scoped request accounting |
@@ -270,6 +270,10 @@ See the [API guide](docs/remote-memory.md) for use and recovery, and
 [safety boundaries](docs/safe-boundaries.md) for success assumptions and failure behavior.
 
 ## RDMA execution
+
+The connection pool enumerates usable NIC pairs and supplies load snapshots
+and random draws to [`ruapc-rdma-policy`](ruapc-rdma-policy/README.md). The pool
+applies the resulting decisions and owns connection setup, migration and shutdown.
 
 CQ poll threads route completion tokens and batch received buffers. Dispatch
 workers parse frames and invoke routing away from the poll thread.

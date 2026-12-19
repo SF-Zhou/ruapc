@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+- [`ruapc-rdma-policy`](ruapc-rdma-policy/README.md) evaluates RDMA path selection,
+  per-NIC coverage and rebalancing without the RPC runtime or libibverbs.
+  Applications can keep using `ruapc::rdma::RdmaSubnetPolicy`.
+
 ### Changed
 - The Linux [diagnostics client](docs/rdma-manager.md#read-only-diagnostics)
   `ruapcctl` now builds without the `rdma` feature or libibverbs. The daemon

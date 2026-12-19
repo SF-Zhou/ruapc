@@ -8,13 +8,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ruapc_rdma_policy::{
+    rebalance::{ExistingStripe, Replacement, choose_rebalance},
+    retain_preferred_paths,
+};
+
 use super::super::{RdmaNicInfo, RdmaSocket};
 use super::reconcile::RetryBackoff;
 use super::{PeerState, RdmaSocketPool, Stripe, pseudo_random};
-use crate::rdma_policy::{
-    self,
-    rebalance::{ExistingStripe, Replacement, choose_rebalance},
-};
 use crate::{
     State,
     rdma::{RdmaService, rdma_service::DrainPathRequest},
@@ -174,18 +175,15 @@ impl RdmaSocketPool {
         let mut eligible: Vec<_> = plan
             .candidates
             .iter()
-            .enumerate()
-            .filter(|(_, candidate)| {
+            .filter(|candidate| {
                 !self.is_blacklisted(peer, candidate)
                     && self.reconnect_ready(peer, &candidate.path.remote.device)
             })
             .collect();
-        rdma_policy::prefer_paths(
-            &mut eligible,
-            self.config.path.subnet_policy,
-            |(_, candidate)| candidate.policy_path(),
-        );
-        if eligible.is_empty() {
+        retain_preferred_paths(&mut eligible, self.config.path.subnet_policy, |candidate| {
+            candidate.policy_path()
+        });
+        if eligible.is_empty() || self.pseudo_random().is_multiple_of(2) {
             return;
         }
 
@@ -211,27 +209,18 @@ impl RdmaSocketPool {
         };
         let stripe_views: Vec<ExistingStripe<'_>> = stripes
             .iter()
-            .enumerate()
-            .map(|(index, stripe)| ExistingStripe {
-                index,
+            .map(|stripe| ExistingStripe {
                 local: &stripe.socket.path.local.device,
                 remote: &stripe.socket.path.remote.device,
                 local_load: local_count(&stripe.socket.path.local.device),
                 remote_load: remote_count(&stripe.socket.path.remote.device),
-                remote_healthy: stripes
-                    .iter()
-                    .filter(|other| {
-                        other.socket.path.remote.device == stripe.socket.path.remote.device
-                    })
-                    .count(),
                 remote_advertised: advertised_remotes
                     .contains(stripe.socket.path.remote.device.as_str()),
             })
             .collect();
         let replacements: Vec<Replacement<'_>> = eligible
-            .into_iter()
-            .map(|(index, candidate)| Replacement {
-                index,
+            .iter()
+            .map(|candidate| Replacement {
                 local: &candidate.path.local.device,
                 remote: &candidate.path.remote.device,
                 local_load: local_count_by_index(candidate.local_device_index),
@@ -243,12 +232,11 @@ impl RdmaSocketPool {
             &replacements,
             self.config.peers.min_connections_per_remote_nic as usize,
             u64::from(self.config.maintenance.rebalance_threshold),
-            !self.pseudo_random().is_multiple_of(2),
         ) else {
             return;
         };
         let victim = &stripes[victim_index];
-        let best = &plan.candidates[best_index];
+        let best = eligible[best_index];
 
         let result = async {
             let established = self.connect_stripe(peer, state, best, true).await?;

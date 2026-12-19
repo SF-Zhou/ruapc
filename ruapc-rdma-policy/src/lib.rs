@@ -1,12 +1,9 @@
-//! RDMA path selection, connection coverage and load balancing.
-//!
-//! The pool supplies NIC identities, load snapshots and random draws. Decisions
-//! here use only those inputs and return indices or the next coverage action.
+#![doc = include_str!("../README.md")]
 
-pub(crate) mod coverage;
-pub(crate) mod rebalance;
+pub mod coverage;
+pub mod rebalance;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -14,46 +11,72 @@ use serde::{Deserialize, Serialize};
 #[derive(Deserialize, Serialize, Debug, Default, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 pub enum RdmaSubnetPolicy {
+    /// Favor a shared connectivity domain when one is available.
     #[default]
     Prefer,
+    /// Exclude all paths outside a shared connectivity domain.
     Require,
 }
 
+/// Link classes in preference order, most preferred first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum PathClass {
+pub enum PathClass {
+    /// Native InfiniBand.
     InfiniBand,
+    /// RDMA over Converged Ethernet v2.
     RoceV2,
+    /// Other compatible Ethernet paths.
     RoceOther,
 }
 
 /// Negotiated path attributes shared by placement, coverage and migration.
-#[derive(Clone, Copy)]
-pub(crate) struct Path<'a> {
-    pub(crate) remote: &'a str,
-    pub(crate) same_connectivity_domain: bool,
-    pub(crate) class: PathClass,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Path<'a> {
+    /// Peer-local NIC name, shared across its ports and GIDs.
+    pub remote: &'a str,
+    /// Both addresses belong to one configured connectivity domain.
+    pub same_connectivity_domain: bool,
+    /// Link class of the negotiated pair.
+    pub class: PathClass,
 }
 
-pub(crate) struct Candidate<'a> {
-    pub(crate) path: Path<'a>,
-    pub(crate) local_index: usize,
-    pub(crate) blacklisted: bool,
-    /// How many of this pair's NICs would be new to the peer's live stripes.
-    pub(crate) new_nics: u8,
-    pub(crate) local_load: u64,
-    pub(crate) remote_load: u64,
+/// Snapshot of one usable NIC pair for [`choose_path`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Candidate<'a> {
+    /// Attributes shared with the coverage and migration policies.
+    pub path: Path<'a>,
+    /// Stable local NIC order used to break ties in local load.
+    pub local_index: usize,
+    /// Temporarily penalize this pair after a connection failure.
+    pub blacklisted: bool,
+    /// Number of endpoints (0, 1 or 2) new to this peer's live connections.
+    pub new_nics: u8,
+    /// Current number of connections on the local NIC.
+    pub local_load: u64,
+    /// Estimated connection count on the remote NIC. Use the same value
+    /// for every path to that NIC. The first eligible path supplies its load.
+    pub remote_load: u64,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct PathPreference<'a> {
-    pub(crate) remote_device: Option<&'a str>,
-    pub(crate) avoided_remote_nics: &'a HashSet<String>,
+/// Per-attempt constraints, applied before subnet and link preferences.
+#[derive(Clone, Copy, Debug)]
+pub struct PathPreference<'a> {
+    /// Only consider paths to this NIC when set.
+    pub remote_device: Option<&'a str>,
+    /// Avoid these NICs when at least one alternative remains.
+    pub avoided_remote_nics: &'a HashSet<String>,
 }
 
-/// Pick the index of the preferred path. Compare two distinct remote NICs
-/// to avoid herding clients onto one NIC from a stale load snapshot, then
-/// choose the least-loaded local NIC that can reach the selected remote.
-pub(crate) fn choose_path(
+/// Return the original slice index of the preferred path, or [`None`] if
+/// the required NIC or subnet leaves no eligible candidate.
+///
+/// Apply NIC avoidance and pair penalties in order, falling back at each
+/// step if it would eliminate every choice. After subnet and link filtering,
+/// maximize NIC diversity. Use the caller's two random draws to compare two
+/// distinct remaining remote NICs in first-seen order, favoring the first
+/// draw on a load tie. For that remote, minimize local load, then local
+/// device index, then input position.
+pub fn choose_path(
     candidates: &[Candidate<'_>],
     preference: PathPreference<'_>,
     subnet_policy: RdmaSubnetPolicy,
@@ -68,13 +91,20 @@ pub(crate) fn choose_path(
                 .is_none_or(|required| candidate.path.remote == required)
         })
         .collect();
-    retain_if_any(&mut eligible, |(_, candidate)| {
-        !preference
-            .avoided_remote_nics
-            .contains(candidate.path.remote)
-    });
+    // A retry often avoids just the NIC of the previous attempt.
+    let avoided = preference.avoided_remote_nics;
+    if avoided.len() == 1 {
+        let excluded = avoided.iter().next().unwrap();
+        retain_if_any(&mut eligible, |(_, candidate)| {
+            candidate.path.remote != excluded
+        });
+    } else if !avoided.is_empty() {
+        retain_if_any(&mut eligible, |(_, candidate)| {
+            !avoided.contains(candidate.path.remote)
+        });
+    }
     retain_if_any(&mut eligible, |(_, candidate)| !candidate.blacklisted);
-    prefer_paths(&mut eligible, subnet_policy, |(_, candidate)| {
+    retain_preferred_paths(&mut eligible, subnet_policy, |(_, candidate)| {
         candidate.path
     });
 
@@ -86,16 +116,17 @@ pub(crate) fn choose_path(
         .max()?;
     eligible.retain(|(_, candidate)| candidate.new_nics == most_new);
 
-    let mut remote_loads = HashMap::<&str, u64>::new();
+    // Give each remote NIC one entry, even when it has many local routes.
+    // Keep the first route's load alongside its name to avoid hashing it again.
+    let mut seen = HashSet::new();
     let mut remotes = Vec::new();
-    for (_, candidate) in &eligible {
-        let remote = candidate.path.remote;
-        if !remote_loads.contains_key(remote) {
-            remotes.push(remote);
-            remote_loads.insert(remote, candidate.remote_load);
+    for group in eligible.chunk_by(|(_, a), (_, b)| a.path.remote == b.path.remote) {
+        let candidate = group[0].1;
+        if seen.insert(candidate.path.remote) {
+            remotes.push(candidate);
         }
     }
-    let chosen_remote = if remotes.len() == 1 {
+    let chosen = if remotes.len() == 1 {
         remotes[0]
     } else {
         let a = draws[0] as usize % remotes.len();
@@ -103,7 +134,7 @@ pub(crate) fn choose_path(
         if b >= a {
             b += 1;
         }
-        if remote_loads[remotes[b]] < remote_loads[remotes[a]] {
+        if remotes[b].remote_load < remotes[a].remote_load {
             remotes[b]
         } else {
             remotes[a]
@@ -112,14 +143,17 @@ pub(crate) fn choose_path(
 
     eligible
         .into_iter()
-        .filter(|(_, candidate)| candidate.path.remote == chosen_remote)
+        .filter(|(_, candidate)| candidate.path.remote == chosen.path.remote)
         .min_by_key(|(_, candidate)| (candidate.local_load, candidate.local_index))
         .map(|(index, _)| index)
 }
 
-/// Apply the common subnet and link-class priorities after each caller's
-/// reachability checks. Keep the original order for ties and random draws.
-pub(crate) fn prefer_paths<'a, T>(
+/// Retain the preferred subnet and then the best link class, preserving order.
+///
+/// Callers can keep their own path handles and indices in the vector. The
+/// projection may run more than once per entry. Exclude unreachable paths
+/// before calling this function. For migration also exclude penalized pairs.
+pub fn retain_preferred_paths<'a, T>(
     eligible: &mut Vec<T>,
     subnet_policy: RdmaSubnetPolicy,
     path: impl Fn(&T) -> Path<'a>,
@@ -263,6 +297,31 @@ mod tests {
             ),
             Some(2)
         );
+    }
+
+    #[test]
+    fn retry_keeps_one_draw_per_nic_even_for_interleaved_routes() {
+        let mut first = candidate(1, "a", false);
+        first.local_load = 2;
+        let mut candidates = [
+            first,
+            candidate(2, "b", false),
+            candidate(1, "a", false),
+            candidate(0, "avoid", false),
+        ];
+        let avoided_remote_nics = HashSet::from(["avoid".to_owned()]);
+        let preference = PathPreference {
+            remote_device: None,
+            avoided_remote_nics: &avoided_remote_nics,
+        };
+        // The second route to a wins locally. A repeated a must not
+        // occupy the second draw and hide b when its load drops.
+        let pick = |paths: &[Candidate<'_>]| {
+            choose_path(paths, preference, RdmaSubnetPolicy::Prefer, [0, 1])
+        };
+        assert_eq!(pick(&candidates), Some(2));
+        candidates[1].remote_load = 0;
+        assert_eq!(pick(&candidates), Some(1));
     }
 
     #[test]

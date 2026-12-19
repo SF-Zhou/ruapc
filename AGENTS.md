@@ -11,8 +11,9 @@ Use [DESIGN.md](DESIGN.md) for crate/module ownership and
 - Use enum dispatch for transport selection (`Socket`, `SocketPool`,
   `HttpSocket`) and statically dispatched futures. Application service closures
   and device registration are explicit trait-object extension boundaries.
-- `ruapc`, `ruapc-memory` and `ruapc-wire` forbid unsafe code. Allocation,
-  registration and verbs operations belong in `ruapc-bufpool` / `ruapc-rdma`.
+- `ruapc`, `ruapc-memory`, `ruapc-rdma-policy` and `ruapc-wire` forbid unsafe
+  code. Allocation, registration and verbs operations belong in
+  `ruapc-bufpool` / `ruapc-rdma`.
   Safe APIs must enforce memory ownership and completion evidence, not accept
   caller-supplied lifetime promises.
 - `BufferPool` owns an immutable ordered list of `MemoryRegistrar` trait objects;
@@ -36,6 +37,9 @@ Use [DESIGN.md](DESIGN.md) for crate/module ownership and
   server addresses. Cache and coalesce by the complete group; never merge
   different or overlapping groups. Callers guarantee shared server `State`
   and RDMA lease records across all group addresses.
+- Keep path ranking, per-NIC coverage and rebalancing decisions in
+  `ruapc-rdma-policy`, independent of the RPC runtime and verbs. The pool
+  in `ruapc` supplies snapshots and applies the decisions.
 - Propagate deadlines and cap nested calls at the parent's remaining budget.
   Allocate response waiters after connection acquisition. Retry only failures
   before transport acceptance; never retry ambiguous in-flight requests.
@@ -123,7 +127,7 @@ benchmarks opt into direct RDMA with `--features rdma`. The core self
 dev-dependency enables only `test-support`.
 Always run formatting and Clippy before committing. PRs target `main`; all CI
 checks must pass before merging. Release order is bufpool, memory, macro,
-schema, RDMA, wire, core.
+schema, RDMA policy, RDMA, wire, core.
 
 Follow the [documentation ownership rules](docs/README.md#maintaining-the-docs):
 keep each contract in its owning guide, link to it from summaries, and keep

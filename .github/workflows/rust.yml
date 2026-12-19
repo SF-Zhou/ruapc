@@ -28,6 +28,11 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
       with:
         components: clippy
+    - name: Check RDMA path policy without verbs
+      run: |
+        cargo test -p ruapc-rdma-policy
+        cargo clippy -p ruapc-rdma-policy --all-targets -- -D warnings
+        RUSTDOCFLAGS='-D warnings' cargo doc -p ruapc-rdma-policy --no-deps
     - name: Test stream transports and README examples with and without metrics
       run: |
         cargo test -p ruapc

@@ -60,10 +60,41 @@ pub fn crc32c_of(bufs: impl IntoIterator<Item = impl AsRef<[u8]>>) -> u32 {
 /// Fills `buf` with a cheap deterministic pattern derived from `seed`.
 pub fn fill_pattern(buf: &mut [u8], seed: u64) {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    for chunk in buf.chunks_mut(8) {
+    let mut next_word = || {
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
-        chunk.copy_from_slice(&x.to_le_bytes()[..chunk.len()]);
+        x.to_le_bytes()
+    };
+    // Keep the variable-length copy out of the full-word loop.
+    let (words, tail) = buf.as_chunks_mut::<8>();
+    for word in words {
+        *word = next_word();
+    }
+    if !tail.is_empty() {
+        tail.copy_from_slice(&next_word()[..tail.len()]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_pattern_preserves_every_prefix() {
+        let seed = 0xFEDC_BA98_7654_3210;
+        let words = [
+            0x5F1C_2D13_33DE_A0A7,
+            0xB4F7_5BF5_9E49_D426,
+            0xA8EF_40E5_C198_8E0E,
+        ];
+        let expected = words.map(u64::to_le_bytes);
+        let expected = expected.as_flattened();
+        for len in 0..=expected.len() {
+            let mut buf = [0; 25];
+            let dst = &mut buf[1..][..len];
+            fill_pattern(dst, seed);
+            assert_eq!(dst, &expected[..len], "len={len}");
+        }
     }
 }

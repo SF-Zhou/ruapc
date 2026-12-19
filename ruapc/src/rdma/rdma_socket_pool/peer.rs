@@ -11,6 +11,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use foldhash::fast::RandomState;
+use ruapc_rdma_policy::coverage::next_connection_action;
 
 use crate::{Context, Endpoint, Socket, State, rdma::RdmaSession};
 
@@ -19,7 +20,6 @@ use super::controller::PeerController;
 use super::reconcile::RetryBackoff;
 use super::{PathKey, RdmaSocket, RdmaSocketPool, Stripe};
 use crate::rdma::{RdmaPeerPoolConfig, session::best_route};
-use crate::rdma_policy::coverage::next_connection_action;
 
 /// Connection stripes of one peer, guarded by a *synchronous* mutex that
 /// only writers and bookkeeping take: critical sections must stay short and
