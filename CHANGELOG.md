@@ -19,6 +19,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   Applications can keep using `ruapc::rdma::RdmaSubnetPolicy`.
 
 ### Changed
+- A stream with 1024 blocked replies rejects new generated calls. Up to 1024
+  additional handlers already running can wait before replies are replaced
+  with `Overloaded`. Acknowledgements and errors have a separate limit.
 - Stream replies reuse their queue slot on encoding failure. Small messages
   start with a smaller buffer, and servers with no handler limit skip the
   shared admission counter while keeping per-method metrics.

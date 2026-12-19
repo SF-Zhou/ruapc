@@ -72,7 +72,7 @@ pub enum ErrorKind {
     ConnectionClosed,
     /// A capacity limit was reached. A refused SDK connection can be
     /// retried after backoff. An RPC may already have executed if the
-    /// manager could not enqueue its reply. This error alone does not
+    /// server or manager could not enqueue its reply. This error alone does not
     /// authorize replay.
     Overloaded,
     /// The service handler panicked while processing the request.

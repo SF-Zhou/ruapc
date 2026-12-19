@@ -210,6 +210,14 @@ committing either frame. The method may already have executed. These limits
 count wire bytes and exclude application values, allocator overhead and
 transport buffers.
 
+After 1024 completed handlers on one connection are waiting for a full
+send queue, new generated calls receive `Overloaded`. Up to 1024 more
+handlers already running may wait for their results to be queued. Beyond
+this limit the server discards the result and sends a small framework
+error. An `Overloaded` response can therefore follow method execution.
+These counts exclude application heap sizes and do not limit running
+handlers. The per-`State` handler cap remains independent.
+
 Overload errors, unknown-method replies and data acknowledgements never block
 a receive loop. When the queue is full, they share a limit of 1024 deferred
 responses per connection. If another response needs deferral, the connection

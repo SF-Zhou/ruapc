@@ -14,6 +14,7 @@ use crate::{
     CallStatus, Endpoint, Error, ErrorKind, Result, Router, Socket, SocketPoolConfig, State,
     http::HttpSocket,
     msg::{MsgFlags, MsgMeta},
+    sockets::ChannelConnection,
 };
 
 /// Shared by the handlers receiving requests on this path. Its session and
@@ -320,20 +321,29 @@ impl Context {
         }
     }
 
-    /// Unadmitted requests hold no handler slot. Never block the receive
-    /// loop on its own send queue or let these replies create unlimited tasks.
+    pub(super) fn reply_channel(&self) -> Option<&Arc<ChannelConnection>> {
+        match &self.endpoint {
+            ContextEndpoint::Connected(socket) => socket.stream_channel(),
+            _ => None,
+        }
+    }
+
+    /// Never block the receive loop on its own send queue.
     pub(super) fn reject(mut self, error: Error) {
-        if let ContextEndpoint::Connected(socket) = &self.endpoint
-            && let Some(channel) = socket.stream_channel()
-        {
-            let meta = self.response_meta(MsgFlags::IsFrameworkError);
-            if let Err(error) = channel.send_or_defer(meta, Err::<(), _>(error), self.deadline)
-                && error.kind == ErrorKind::Overloaded
-            {
-                channel.request_close();
-            }
+        if let Some(channel) = self.reply_channel() {
+            self.reject_stream(channel, error);
         } else {
             tokio::spawn(async move { self.send_err_rsp(error).await });
+        }
+    }
+
+    #[cold]
+    fn reject_stream(&self, channel: &Arc<ChannelConnection>, error: Error) {
+        let meta = self.response_meta(MsgFlags::IsFrameworkError);
+        if let Err(error) = channel.send_or_defer(meta, Err(error), self.deadline)
+            && error.kind == ErrorKind::Overloaded
+        {
+            channel.request_close();
         }
     }
 
@@ -344,8 +354,23 @@ impl Context {
             }
             ContextEndpoint::Connected(socket) => {
                 let channel = socket.stream_channel().ok_or(ErrorKind::NotConnected)?;
-                let slot = channel.reserve_response(self.deadline).await?;
-                slot.reply(self.response_meta(flags), rsp)
+                match channel.reserve_response(self.deadline).await {
+                    Ok(slot) => slot.reply(self.response_meta(flags), rsp),
+                    Err(error) => {
+                        // Saturation can race execution. Discard the result
+                        // and defer only a small error, never the handler.
+                        if error.kind == ErrorKind::Overloaded {
+                            self.reject_stream(
+                                channel,
+                                Error::new(
+                                    ErrorKind::Overloaded,
+                                    "reply backlog full, method may have executed".into(),
+                                ),
+                            );
+                        }
+                        Err(error)
+                    }
+                }
             }
             #[cfg(target_os = "linux")]
             ContextEndpoint::ManagedCallback(token) => {

@@ -53,36 +53,20 @@ where
 {
     let start = Instant::now();
     #[cfg(feature = "metrics")]
-    let transport = ctx.metric_transport();
-    let state = &ctx.state;
+    let (transport, state) = (ctx.metric_transport(), &ctx.state);
 
-    // The local count exists only for admission. Per-method gauges still
-    // cover every handler when the cap is disabled.
-    let cap = state.max_inflight_requests;
-    let guard = if cap == 0 {
-        None
-    } else if state
-        .server_inflight
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            (n < cap).then(|| n + 1)
-        })
-        .is_ok()
-    {
-        Some(InflightGuard {
-            state: state.clone(),
-        })
-    } else {
-        #[cfg(feature = "metrics")]
-        state.metrics.server_method(method).record_unadmitted(
-            transport,
-            start,
-            CallStatus::Overloaded,
-        );
-        ctx.reject(Error::new(
-            ErrorKind::Overloaded,
-            format!("server over capacity ({cap} requests in flight) for {method}"),
-        ));
-        return;
+    let guard = match InflightGuard::admit(&ctx, method) {
+        Ok(guard) => guard,
+        Err(error) => {
+            #[cfg(feature = "metrics")]
+            state.metrics.server_method(method).record_unadmitted(
+                transport,
+                start,
+                CallStatus::Overloaded,
+            );
+            ctx.reject(error);
+            return;
+        }
     };
 
     // Use the same dispatch timestamp for expiry and method timing.
@@ -118,6 +102,33 @@ where
 /// and panic alike.
 struct InflightGuard {
     state: std::sync::Arc<State>,
+}
+
+impl InflightGuard {
+    fn admit(ctx: &Context, method: &str) -> crate::Result<Option<Self>> {
+        if ctx.reply_channel().is_some_and(|ch| ch.replies_saturated()) {
+            return Err(ErrorKind::Overloaded.into());
+        }
+        let state = &ctx.state;
+        let cap = state.max_inflight_requests;
+        if cap == 0 {
+            return Ok(None);
+        }
+        state
+            .server_inflight
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < cap).then(|| n + 1)
+            })
+            .map_err(|_| {
+                Error::new(
+                    ErrorKind::Overloaded,
+                    format!("server over capacity ({cap} requests in flight) for {method}"),
+                )
+            })?;
+        Ok(Some(Self {
+            state: state.clone(),
+        }))
+    }
 }
 
 impl Drop for InflightGuard {

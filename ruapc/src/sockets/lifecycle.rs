@@ -164,7 +164,7 @@ pub(super) trait DuplexSocket: Clone + Send + Sync + 'static {
     fn channel(&self) -> &Arc<ChannelConnection>;
 
     fn open_queue() -> (Self, mpsc::Receiver<Outbound>) {
-        let (tx, rx) = mpsc::channel(1024);
+        let (tx, rx) = mpsc::channel(super::channel::STREAM_QUEUE_CAPACITY);
         (Self::from_sender(tx), rx)
     }
 }
