@@ -1,7 +1,8 @@
 # Safety boundaries
 
-`ruapc`, `ruapc-memory` and `ruapc-wire` forbid unsafe Rust. Allocation,
-registration and verbs operations live in `ruapc-bufpool` and `ruapc-rdma`.
+`ruapc`, `ruapc-memory`, `ruapc-rdma-policy` and `ruapc-wire` forbid unsafe
+Rust. Allocation, registration and verbs operations live in `ruapc-bufpool`
+and `ruapc-rdma`.
 Their safe interfaces retain posted local buffers until completion evidence
 or successful QP destruction permits reclamation. Application remote sources
 use the separate [validation and recovery contract](#application-read-source-validation-and-recovery)

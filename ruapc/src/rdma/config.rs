@@ -1,10 +1,10 @@
 //! Public RDMA transport configuration.
 
+use ruapc_rdma_policy::RdmaSubnetPolicy;
 use ruapc_wire::frame::MAX_MSG_SIZE;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::rdma_policy::RdmaSubnetPolicy;
 use crate::{Error, ErrorKind, Result};
 
 /// RDMA socket pool configuration grouped by runtime responsibility.

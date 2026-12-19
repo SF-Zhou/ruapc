@@ -15,6 +15,7 @@ run `cargo doc -p ruapc --no-deps --open`.
 | Attach buffers, copy logical ranges and recover memory | [Remote memory](remote-memory.md) |
 | Allocate and register buffers | [Buffer pool](../ruapc-bufpool/README.md) |
 | Validate and plan memory copies without the RPC runtime | [Memory crate](../ruapc-memory/README.md) |
+| Evaluate RDMA path selection and rebalancing without verbs | [RDMA policy crate](../ruapc-rdma-policy/README.md) |
 | Use the low-level verbs crate | [RDMA crate](../ruapc-rdma/README.md) |
 | Generate schemas and OpenAPI documents without the RPC runtime | [Schema crate](../ruapc-schema/README.md) |
 | Encode and decode RPC messages without the RPC runtime | [Wire crate](../ruapc-wire/README.md) |

@@ -4,12 +4,12 @@ use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 
 use ruapc_rdma::{Gid, GidType, LinkLayer, Port, ibv_gid};
+use ruapc_rdma_policy::{Candidate, Path, PathClass, PathPreference, choose_path};
 
 use super::super::rdma_service::RdmaPortInfo;
 use super::super::{DeviceSelection, RdmaConnectionConfig, RdmaPeerAdvertisement};
 use super::{PeerState, RdmaSocketPool, Stripe};
 use crate::rdma::{RdmaNicInfo, RdmaPathInfo, RdmaSubnetDomains};
-use crate::rdma_policy::{self, PathClass, PathPreference};
 use crate::{Error, ErrorKind, Result};
 
 /// Best-effort IP address carried by a GID.
@@ -192,7 +192,7 @@ impl RdmaSocketPool {
         remote_info: &RdmaPeerAdvertisement,
         peer_stripes: &[Stripe],
     ) -> Result<&'a PathCandidate> {
-        let views: Vec<rdma_policy::Candidate<'_>> = candidates
+        let views: Vec<Candidate<'_>> = candidates
             .iter()
             .map(|candidate| {
                 let advertised = remote_info
@@ -207,7 +207,7 @@ impl RdmaSocketPool {
                     used_local |= path.local.device == candidate.path.local.device;
                     ours += u64::from(path.remote.device == candidate.path.remote.device);
                 }
-                rdma_policy::Candidate {
+                Candidate {
                     path: candidate.policy_path(),
                     local_index: candidate.local_device_index,
                     blacklisted: self.is_blacklisted(peer, candidate),
@@ -220,7 +220,7 @@ impl RdmaSocketPool {
                 }
             })
             .collect();
-        let index = rdma_policy::choose_path(
+        let index = choose_path(
             &views,
             preference,
             self.config.path.subnet_policy,
@@ -311,8 +311,8 @@ pub(super) struct PathCandidate {
 }
 
 impl PathCandidate {
-    pub(super) fn policy_path(&self) -> rdma_policy::Path<'_> {
-        rdma_policy::Path {
+    pub(super) fn policy_path(&self) -> Path<'_> {
+        Path {
             remote: &self.path.remote.device,
             same_connectivity_domain: self.path.same_connectivity_domain,
             class: self.class,

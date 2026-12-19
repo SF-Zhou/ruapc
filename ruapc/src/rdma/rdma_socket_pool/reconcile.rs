@@ -6,15 +6,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ruapc_rdma_policy::{
+    PathPreference,
+    coverage::{ReconcileAction, eligible_remote_nics, next_connection_action},
+};
+
 use super::connect::{ConnectPlan, PathFailure, PathResult};
 use super::controller::NextPass;
 use super::placement::PathCandidate;
 use super::{PeerState, RdmaSocketPool, Stripe};
 use crate::State;
-use crate::rdma_policy::{
-    PathPreference,
-    coverage::{ReconcileAction, eligible_remote_nics, next_connection_action},
-};
 
 pub(super) const PEER_BACKOFF_KEY: &str = "";
 

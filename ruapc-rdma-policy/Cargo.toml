@@ -1,0 +1,19 @@
+[package]
+name = "ruapc-rdma-policy"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "RDMA path selection, NIC coverage and load balancing for RuaPC"
+readme = "README.md"
+license.workspace = true
+keywords = ["rpc", "rdma", "load-balancing"]
+categories = ["network-programming"]
+
+[dependencies]
+serde.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"

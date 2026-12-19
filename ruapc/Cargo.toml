@@ -22,6 +22,7 @@ metrics = ["dep:metrics"]
 test-support = []
 rdma = [
     "dep:ruapc-rdma",
+    "dep:ruapc-rdma-policy",
     "dep:arc-swap",
     "dep:getrandom",
     "dep:ipnet",
@@ -41,6 +42,7 @@ ruapc-macro.workspace = true
 ruapc-bufpool.workspace = true
 ruapc-memory.workspace = true
 ruapc-rdma = { workspace = true, optional = true }
+ruapc-rdma-policy = { workspace = true, optional = true }
 ruapc-schema.workspace = true
 ruapc-wire.workspace = true
 

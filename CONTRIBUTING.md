@@ -7,7 +7,7 @@ Read [DESIGN.md](DESIGN.md) for module boundaries and use the
 
 | Work | Requirements |
 |---|---|
-| Standalone schema tests | Stable Rust; no RDMA libraries or device required |
+| Standalone schema and RDMA policy tests | Stable Rust. No RDMA libraries or device required |
 | Standalone buffer, memory, wire and default core tests or benchmarks | Stable Rust and a C compiler for the jemalloc dev-dependency. No RDMA libraries or device required |
 | Downstream TCP/WS/HTTP application | Stable Rust; RDMA disabled by default |
 | Whole workspace, `ruapc-rdma` or direct RDMA builds | Stable Rust, C compiler, `pkg-config`, libclang and libibverbs development files (`libibverbs-dev` on Debian/Ubuntu) |
@@ -48,14 +48,15 @@ These commands exercise packages without the RDMA build prerequisites.
 ```bash
 cargo test -p ruapc-bufpool -p ruapc-macro -p ruapc-schema
 cargo test -p ruapc-memory
+cargo test -p ruapc-rdma-policy
 cargo test -p ruapc-wire
 cargo test -p ruapc
 cargo test -p ruapc --no-default-features
 cargo test -p ruapc-demo --no-default-features
 ```
 
-Run `cargo test -p ruapc --lib rdma_policy` to exercise path ranking,
-coverage and rebalancing without libibverbs or an RDMA device.
+`cargo test -p ruapc-rdma-policy` exercises path ranking, per-NIC coverage
+and rebalancing without building the RPC runtime or verbs.
 
 To check schema generation and OpenAPI projection without building
 the RPC runtime, run `cargo test -p ruapc-schema`.
@@ -97,8 +98,9 @@ and coverage jobs use Soft-RoCE. The RDMA job includes the demo tests and
 runs all-feature doctests separately because `cargo llvm-cov` skips doctests.
 Pushing a new commit to a PR cancels the previous run for that PR.
 
-The stream job tests the core with and without metrics and blocks libibverbs
-detection. Buffer initialization tests also run under Miri. Run them locally with
+The stream job blocks libibverbs detection, checks the standalone RDMA
+policy crate and tests the core with and without metrics.
+Buffer initialization tests also run under Miri. Run them locally with
 `cargo +nightly miri test -p ruapc-bufpool --lib zero_initialized`.
 
 Use two-component `x.y` version requirements for dependencies by default
@@ -185,8 +187,8 @@ create one. With physical RDMA hardware, omit that environment variable.
 - Documentation changes belong in the [owning guide](docs/README.md#maintaining-the-docs).
   Keep examples, links and public API descriptions consistent with the code.
 
-Release tags publish bufpool, memory, macro, schema, RDMA, wire and core in
-dependency order through [the release workflow](.github/workflows/release.yml).
+Release tags publish bufpool, memory, macro, schema, RDMA policy, RDMA, wire
+and core in dependency order through [the release workflow](.github/workflows/release.yml).
 The demo is not published.
 
 <a id="license"></a>
