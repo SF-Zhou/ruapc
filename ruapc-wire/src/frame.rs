@@ -150,7 +150,9 @@ where
 {
     fn new(initial: usize, reserve: F) -> Self {
         Self {
-            bytes: BytesMut::with_capacity(512),
+            // A short method name and a small payload typically fit in 128
+            // bytes. Larger frames grow under the wire allowance.
+            bytes: BytesMut::with_capacity(128),
             allowed: initial.min(MAX_MSG_SIZE - 1),
             reserve,
             error: None,
@@ -160,11 +162,24 @@ where
     #[cold]
     fn grow(&mut self, needed: usize) -> Result<(), E> {
         check_size(needed - HEADER_LEN)?;
-        self.allowed = (self.reserve)(needed)?.min(MAX_MSG_SIZE - 1);
-        if self.allowed < needed {
+        let allowed = (self.reserve)(needed)?.min(MAX_MSG_SIZE - 1);
+        if allowed < needed {
             return Err(CodecError::kind(CodecErrorKind::InvalidArgument).into());
         }
+        self.allowed = allowed;
         Ok(())
+    }
+
+    // Keep the transport error and its conversion out of each small Serde write.
+    #[cold]
+    fn grow_for_write(&mut self, needed: usize) -> io::Result<()> {
+        if self.error.is_some() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.grow(needed).map_err(|error| {
+            self.error = Some(error);
+            io::ErrorKind::WriteZero.into()
+        })
     }
 }
 
@@ -183,13 +198,7 @@ where
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         let needed = self.bytes.len() + buf.len();
         if needed > self.allowed {
-            if self.error.is_some() {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            if let Err(err) = self.grow(needed) {
-                self.error = Some(err);
-                return Err(io::ErrorKind::WriteZero.into());
-            }
+            self.grow_for_write(needed)?;
         }
         self.bytes.extend_from_slice(buf);
         Ok(())
@@ -701,6 +710,22 @@ mod tests {
             });
             assert_eq!(short.unwrap_err().kind, CodecErrorKind::InvalidArgument);
         }
+    }
+
+    #[test]
+    fn frame_reservations_follow_wire_length_across_buffer_growth() {
+        const ALLOWED: usize = 777;
+        let mut requests = Vec::new();
+        let mut frame = StreamFrame::new(ALLOWED, |needed| {
+            requests.push(needed);
+            Ok::<_, CodecError>(needed)
+        });
+        frame.prepare().unwrap();
+        frame.write_all(&[0; ALLOWED - HEADER_LEN]).unwrap();
+        frame.write_all(b"a").unwrap();
+        frame.write_all(b"bc").unwrap();
+        assert_eq!(&frame.bytes[ALLOWED..], b"abc");
+        assert_eq!(requests, [ALLOWED + 1, ALLOWED + 3]);
     }
 
     #[test]

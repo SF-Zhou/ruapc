@@ -141,7 +141,9 @@ connection identity so an old connection cannot remove its replacement.
 TCP, WebSocket and HTTP/2 share queue setup and teardown in
 `sockets/lifecycle.rs`. Losing either direction ends the RPC stream.
 A close request stops admission and wakes I/O. One task fails the waiters
-before awaiting cache eviction. HTTP/2 uses a Hyper body for outgoing frames.
+before awaiting cache eviction. Dropping an outgoing HTTP/2 body signals
+closure synchronously so a reader dispatching buffered requests observes
+the reset without waiting for another I/O poll.
 Each client connection drives one RPC stream, so cancelling a dial or ending
 that stream also stops its driver. On the server, Hyper runs each HTTP/2
 request and its response body in a separate task. The RPC receive task holds
@@ -152,8 +154,10 @@ stay open. RDMA shutdown additionally follows the
 
 The default `metrics` feature enables [RPC instrumentation](docs/metrics.md).
 Applications install a recorder before traffic. `State` caches handles, and
-guards record completed calls with an outcome and duration. Server admission
-tracks in-flight handlers independently of the feature.
+guards record completed calls with an outcome and duration. With a nonzero
+`max_inflight_requests`, server admission tracks occupied slots independently
+of the feature. An unlimited server skips the local count. Its per-method
+gauges still track running handlers when metrics are enabled.
 
 ## Message ownership and framing
 
@@ -198,8 +202,9 @@ from a separate 64 MiB budget per connection. The encoder reserves before
 growing and releases the reservation on failure. A successful reservation
 travels with the frame through queueing and carrier writes. Exhaustion returns
 `Overloaded` before submission. If a handler's reply cannot be encoded or
-admitted for lack of bytes, the server attempts a small framework error
-instead. The method may already have executed. These limits count wire bytes
+admitted for lack of bytes, the server reuses the same queue slot for one
+small framework error. It checks closure and the deadline again before
+committing either frame. The method may already have executed. These limits count wire bytes
 and exclude application values, allocator overhead and transport buffers.
 
 Overload errors, unknown-method replies and data acknowledgements never block

@@ -19,6 +19,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   Applications can keep using `ruapc::rdma::RdmaSubnetPolicy`.
 
 ### Changed
+- Stream replies reuse their queue slot on encoding failure. Small messages
+  start with a smaller buffer, and servers with no handler limit skip the
+  shared admission counter while keeping per-method metrics.
 - TCP, WebSocket and HTTP/2 [bound queued message bytes and deferred replies](DESIGN.md#message-ownership-and-framing).
   A large request or response can return `Overloaded` when its connection's
   budget runs out. The server may already have executed the method when

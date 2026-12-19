@@ -267,10 +267,10 @@ impl<S: DuplexSocket> DuplexConnection<S> {
             )),
         };
         let addr = self.addr;
-        tracing::debug!("{direction} loop for {addr} ended: {error}");
         if !channel.close_once() {
             return;
         }
+        tracing::debug!("{direction} loop for {addr} ended: {error}");
         #[cfg(feature = "metrics")]
         self.state.metrics.connection_closed(S::METRIC_LABEL);
         let error = Error::new(

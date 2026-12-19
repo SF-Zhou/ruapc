@@ -15,9 +15,7 @@
 //! at await points can break application invariants. Long-running handlers
 //! should check [`Context::is_expired`] to stop cooperatively.
 
-use std::sync::atomic::Ordering;
-#[cfg(feature = "metrics")]
-use std::time::Instant;
+use std::{sync::atomic::Ordering, time::Instant};
 
 use futures_util::FutureExt as _;
 
@@ -53,14 +51,27 @@ where
     F: FnOnce(Context, Payload) -> Fut,
     Fut: Future<Output = CallStatus> + Send + 'static,
 {
+    let start = Instant::now();
     #[cfg(feature = "metrics")]
-    let (start, transport) = (Instant::now(), ctx.metric_transport());
-    let state = ctx.state.clone();
+    let transport = ctx.metric_transport();
+    let state = &ctx.state;
 
+    // The local count exists only for admission. Per-method gauges still
+    // cover every handler when the cap is disabled.
     let cap = state.max_inflight_requests;
-    let inflight = state.server_inflight.fetch_add(1, Ordering::Relaxed);
-    if cap > 0 && inflight >= cap as i64 {
-        state.server_inflight.fetch_sub(1, Ordering::Relaxed);
+    let guard = if cap == 0 {
+        None
+    } else if state
+        .server_inflight
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < cap).then(|| n + 1)
+        })
+        .is_ok()
+    {
+        Some(InflightGuard {
+            state: state.clone(),
+        })
+    } else {
         #[cfg(feature = "metrics")]
         state.metrics.server_method(method).record_unadmitted(
             transport,
@@ -72,14 +83,12 @@ where
             format!("server over capacity ({cap} requests in flight) for {method}"),
         ));
         return;
-    }
+    };
 
-    let guard = InflightGuard { state };
-
-    // Deadline enforcement: the client stopped waiting already.
-    if ctx.is_expired() {
+    // Use the same dispatch timestamp for expiry and method timing.
+    if ctx.deadline().is_some_and(|end| end <= start) {
         #[cfg(feature = "metrics")]
-        guard.state.metrics.server_method(method).record_unadmitted(
+        state.metrics.server_method(method).record_unadmitted(
             transport,
             start,
             CallStatus::Timeout,
@@ -92,8 +101,7 @@ where
     }
 
     #[cfg(feature = "metrics")]
-    let method_call = guard
-        .state
+    let method_call = state
         .metrics
         .server_method(method)
         .start_at(transport, start);
@@ -189,21 +197,42 @@ mod tests {
         stream_ctx(config, timeout_ms).0
     }
 
-    fn tcp_config() -> SocketPoolConfig {
-        SocketPoolConfig::default()
+    fn limited_config(max_inflight_requests: usize) -> SocketPoolConfig {
+        SocketPoolConfig {
+            max_inflight_requests,
+            ..SocketPoolConfig::stream_only()
+        }
+    }
+
+    #[tokio::test]
+    async fn unlimited_handlers_skip_local_admission_accounting() {
+        #[cfg(feature = "metrics")]
+        let recorder = TestRecorder::new();
+        #[cfg(feature = "metrics")]
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let ctx = make_ctx(&SocketPoolConfig::stream_only(), 30_000);
+        let state = ctx.state.clone();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        spawn_handler(ctx, "TestSvc/x", Payload::Empty, move |_, _| async move {
+            done.send(()).unwrap();
+        });
+        // On this current-thread runtime, the task has not yet been polled.
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 0);
+        #[cfg(feature = "metrics")]
+        assert!(recorder.snapshot().iter().any(|(key, _, _, value)| {
+            key.name() == "ruapc.server.calls.inflight" && matches!(value, DebugValue::Gauge(1.0))
+        }));
+        finished.await.unwrap();
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 0);
+        #[cfg(feature = "metrics")]
+        assert_completion(&recorder, "ok");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn simultaneous_arrivals_cannot_exceed_capacity() {
         const CAP: usize = 4;
         const THREADS: usize = 32;
-        let ctx = make_ctx(
-            &SocketPoolConfig {
-                max_inflight_requests: CAP,
-                ..Default::default()
-            },
-            30_000,
-        );
+        let ctx = make_ctx(&limited_config(CAP), 30_000);
         let admitted = Arc::new(AtomicUsize::new(0));
         let barrier = std::sync::Barrier::new(THREADS);
         let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
@@ -224,10 +253,7 @@ mod tests {
                 });
             }
         });
-        assert_eq!(
-            ctx.state.server_inflight.load(Ordering::Relaxed),
-            CAP as i64
-        );
+        assert_eq!(ctx.state.server_inflight.load(Ordering::Relaxed), CAP);
         release.add_permits(CAP);
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             while ctx.state.server_inflight.load(Ordering::Relaxed) != 0 {
@@ -245,7 +271,7 @@ mod tests {
         let recorder = TestRecorder::new();
         #[cfg(feature = "metrics")]
         let _recording = metrics::set_default_local_recorder(&recorder);
-        let ctx = make_ctx(&SocketPoolConfig::stream_only(), 50);
+        let ctx = make_ctx(&limited_config(1), 50);
         let state = ctx.state.clone();
         let (started, ran) = tokio::sync::oneshot::channel();
         spawn_handler(ctx, "TestSvc/x", Payload::Empty, move |_, _| {
@@ -293,7 +319,7 @@ mod tests {
         let ran = Arc::new(AtomicBool::new(false));
         let mut router = crate::Router::default();
         ran.clone().ruapc_export(&mut router);
-        let (ctx, mut queue) = stream_ctx(&SocketPoolConfig::stream_only(), 50);
+        let (ctx, mut queue) = stream_ctx(&limited_config(1), 50);
         let state = ctx.state.clone();
         router.dispatch(ctx, bytes::Bytes::from_static(b"55").into());
         assert!(queue.recv().await.is_none());
@@ -305,7 +331,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_expired_request_is_dropped() {
-        let ctx = make_ctx(&tcp_config(), 0);
+        let ctx = make_ctx(&limited_config(1), 0);
         // The zero budget expired on arrival.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let state = ctx.state.clone();
@@ -332,11 +358,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_load_shedding_rejects_over_cap() {
-        let config = SocketPoolConfig {
-            max_inflight_requests: 1,
-            ..Default::default()
-        };
-        let (ctx, mut queue) = stream_ctx(&config, 30_000);
+        let (ctx, mut queue) = stream_ctx(&limited_config(1), 30_000);
         let state = ctx.state.clone();
         // Simulate one request already in flight.
         state.server_inflight.fetch_add(1, Ordering::Relaxed);
@@ -407,7 +429,7 @@ mod tests {
 
     #[tokio::test]
     async fn blocked_handler_reply_releases_admission_at_its_deadline() {
-        let (ctx, mut queue) = stream_ctx(&SocketPoolConfig::stream_only(), 100);
+        let (ctx, mut queue) = stream_ctx(&limited_config(1), 100);
         let state = ctx.state.clone();
         state.router.dispatch(ctx.clone(), Payload::Empty);
         let (started, ready) = tokio::sync::oneshot::channel();
@@ -436,16 +458,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_handler_releases_its_admission_slot() {
-        let ctx = make_ctx(&tcp_config(), 30_000);
+    async fn handler_takes_and_releases_a_slot_at_the_largest_cap() {
+        let ctx = make_ctx(&limited_config(usize::MAX), 30_000);
         let state = ctx.state.clone();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         spawn_handler(ctx, "TestSvc/x", Payload::Empty, move |_, _| async {
             let _ = done_tx.send(());
         });
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 1);
         done_rx.await.unwrap();
-        // Give the guard drop a moment to run after the handler body.
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert_eq!(state.server_inflight.load(Ordering::Relaxed), 0);
     }
 
@@ -462,7 +483,7 @@ mod tests {
             .unwrap();
         let state = {
             let _entered = runtime.enter();
-            let ctx = make_ctx(&tcp_config(), 30_000);
+            let ctx = make_ctx(&limited_config(1), 30_000);
             let state = ctx.state.clone();
             spawn_handler_with_status(ctx, "TestSvc/x", Payload::Empty, |_, _| {
                 std::future::pending()

@@ -1,6 +1,6 @@
 use std::{
     net::SocketAddr,
-    sync::{Arc, atomic::AtomicI64},
+    sync::{Arc, atomic::AtomicUsize},
 };
 
 use tokio_util::sync::DropGuard;
@@ -47,8 +47,8 @@ pub struct State {
     /// storage/export belongs to the user-installed [`metrics::Recorder`].
     #[cfg(feature = "metrics")]
     pub(crate) metrics: Metrics,
-    /// Requests currently holding a server admission slot across all methods.
-    pub(crate) server_inflight: AtomicI64,
+    /// Admission slots held across all methods. Unused when the cap is zero.
+    pub(crate) server_inflight: AtomicUsize,
     /// Shared server-side request cap for all methods (0 = unlimited).
     /// Excess requests, including built-in payload-transfer RPCs,
     /// are rejected with [`ErrorKind::Overloaded`](crate::ErrorKind).
@@ -140,7 +140,7 @@ impl State {
             rdma_devices,
             #[cfg(feature = "metrics")]
             metrics: Metrics::default(),
-            server_inflight: AtomicI64::new(0),
+            server_inflight: AtomicUsize::new(0),
             max_inflight_requests: config.max_inflight_requests,
         };
         let state = Arc::new(state);
@@ -221,7 +221,7 @@ impl State {
             // The outer I/O task sees the close signal only on its next poll.
             if socket
                 .stream_channel()
-                .is_some_and(|channel| channel.is_closed())
+                .is_some_and(|channel| channel.close_requested())
             {
                 return Err(ErrorKind::ConnectionClosed.into());
             }

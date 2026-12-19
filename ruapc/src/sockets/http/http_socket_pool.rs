@@ -170,7 +170,7 @@ impl HttpSocketPool {
         supervisor: &TaskSupervisorHandle,
     ) -> Result<Response<Either<Full<Bytes>, ChannelBody>>> {
         let (stream, queue) = StreamSocket::open_queue();
-        let outgoing = ChannelBody::new(queue, stream.channel().child_token());
+        let outgoing = ChannelBody::new(queue, &stream);
         Self::start_stream(stream, req.into_body(), None, addr, state, supervisor)?;
         Ok(Response::builder()
             .header("Content-Type", "application/octet-stream")
@@ -209,15 +209,9 @@ impl HttpSocketPool {
         let connection = DuplexConnection::new(stream.clone(), registration, addr, &state);
         tokio::spawn(async move {
             let _driver = driver;
-            let socket = Socket::from(stream.clone());
+            let socket = Socket::from(stream);
             let receive = async {
-                let result = tokio::select! {
-                    () = stream.channel().send_queue_closed() => Err(Error::new(
-                        ErrorKind::ConnectionClosed,
-                        "HTTP outgoing body dropped".into(),
-                    )),
-                    r = Self::recv_loop(incoming, &socket, &state) => r,
-                };
+                let result = Self::recv_loop(incoming, &socket, &state).await;
                 Self::log_stream_result(addr, side, &result);
                 result
             };
@@ -326,7 +320,7 @@ impl HttpSocketPool {
         let dialing = closed.clone().drop_guard();
         let executor = ClientExecutor {
             supervisor: self.task_supervisor.handle(),
-            closed: closed.clone(),
+            closed,
         };
         let (mut sender, conn) = http2::handshake(executor.clone(), TokioIo::new(tcp))
             .await
@@ -341,7 +335,7 @@ impl HttpSocketPool {
         let req = Request::builder()
             .uri(format!("http://{addr}{base_path}/_rpc"))
             .method(hyper::Method::POST)
-            .body(ChannelBody::new(queue, closed))
+            .body(ChannelBody::new(queue, &stream))
             .map_err(|e| Error::new(ErrorKind::HttpBuildReqFailed, e.to_string()))?;
 
         let rsp = sender
@@ -383,7 +377,7 @@ impl std::fmt::Debug for HttpSocketPool {
 
 #[cfg(test)]
 mod tests {
-    use std::{convert::Infallible, time::Duration};
+    use std::{convert::Infallible, sync::Mutex, time::Duration};
 
     use futures_util::FutureExt;
     use http_body_util::StreamBody;
@@ -416,7 +410,7 @@ mod tests {
             .unwrap()
             .state;
         let (stream, queue) = StreamSocket::open_queue();
-        let outgoing = ChannelBody::new(queue, stream.channel().child_token());
+        let outgoing = ChannelBody::new(queue, &stream);
         (state, stream.into(), outgoing)
     }
 
@@ -435,7 +429,7 @@ mod tests {
         let ctx = crate::Context::create(&SocketPoolConfig::stream_only()).unwrap();
         let supervisor = TaskSupervisor::create();
         let (stream, queue) = StreamSocket::open_queue();
-        let mut outgoing = ChannelBody::new(queue, stream.channel().child_token());
+        let mut outgoing = ChannelBody::new(queue, &stream);
         HttpSocketPool::start_stream(
             stream.clone(),
             Full::new(Bytes::new()),
@@ -458,12 +452,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_body_during_dispatch_stops_the_current_data_chunk() {
+        let (stream, queue) = StreamSocket::open_queue();
+        let outgoing = ChannelBody::new(queue, &stream);
+        let body = Mutex::new(Some(outgoing));
+        let mut router = crate::Router::default();
+        router.add_method::<(), ()>(
+            "Test/close",
+            Box::new(move |_, _| {
+                // Hyper may drop the body before the receive task yields.
+                let outgoing = body.lock().unwrap().take().expect("second request ran");
+                drop(outgoing);
+                Ok(())
+            }),
+        );
+        let ctx =
+            crate::Context::create_with_router(router, &SocketPoolConfig::stream_only()).unwrap();
+        let frame = crate::msg::frame::encode(
+            &MsgMeta {
+                method: "Test/close".into(),
+                flags: MsgFlags::IsReq,
+                timeout_ms: 30_000,
+                ..Default::default()
+            },
+            &(),
+        )
+        .unwrap();
+        let chunk = Bytes::from([frame.as_ref(), frame.as_ref()].concat());
+        let result = HttpSocketPool::recv_loop(Full::new(chunk), &stream.into(), &ctx.state).await;
+        assert_eq!(result.unwrap_err().kind, ErrorKind::ConnectionClosed);
+    }
+
+    #[tokio::test]
     async fn dropping_outgoing_body_stops_a_stalled_receiver_and_fails_waiters() {
         let ctx = crate::Context::create(&SocketPoolConfig::stream_only()).unwrap();
         let supervisor = TaskSupervisor::create();
         let baseline = supervisor.running_tasks();
         let (stream, queue) = StreamSocket::open_queue();
-        let outgoing = ChannelBody::new(queue, stream.channel().child_token());
+        let outgoing = ChannelBody::new(queue, &stream);
         let (id, reply) = ctx.state.waiter.alloc(Duration::from_secs(30));
         ctx.state.waiter.bind_connection(id, stream.conn_id());
         let incoming = StreamBody::new(futures_util::stream::pending::<
@@ -505,7 +531,7 @@ mod tests {
             async move {
                 let (tx, rx) = mpsc::channel(1);
                 let stream = StreamSocket::from_sender(tx.clone());
-                let body = ChannelBody::new(rx, stream.channel().child_token());
+                let body = ChannelBody::new(rx, &stream);
                 HttpSocketPool::start_stream(
                     stream.clone(),
                     request.into_body(),
@@ -528,11 +554,11 @@ mod tests {
                     .unwrap();
             let driver = tokio::spawn(driver);
             let open = || {
-                let (tx, rx) = mpsc::channel(1);
+                let (stream, rx) = StreamSocket::open_queue();
                 let request = Request::post("http://localhost/_rpc")
-                    .body(ChannelBody::new(rx, CancellationToken::new()))
+                    .body(ChannelBody::new(rx, &stream))
                     .unwrap();
-                (tx, request)
+                (stream, request)
             };
             let (_first_body, request) = open();
             let _first_response = client.send_request(request).await.unwrap();
@@ -669,7 +695,7 @@ mod tests {
     #[tokio::test]
     async fn data_segments_stay_shared_and_ordered_between_messages() {
         let (tx, rx) = mpsc::channel(3);
-        let mut outgoing = ChannelBody::new(rx, CancellationToken::new());
+        let mut outgoing = ChannelBody::new(rx, &StreamSocket::from_sender(tx.clone()));
         let before = crate::msg::frame::encode(&MsgMeta::default(), &"before").unwrap();
         let after = crate::msg::frame::encode(&MsgMeta::default(), &"after").unwrap();
         let data = data_frame(1, None, &[(0, 4)], b"abcd");

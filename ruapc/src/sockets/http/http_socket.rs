@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Weak},
     task::{Context as TaskContext, Poll},
 };
 
@@ -9,7 +9,7 @@ use bytes::{Bytes, BytesMut};
 use hyper::body::Frame;
 use serde::Serialize;
 use tokio::sync::mpsc;
-use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+use tokio_util::sync::WaitForCancellationFutureOwned;
 
 use crate::{
     Error, ErrorKind, Message, MsgMeta, Result, Socket, State,
@@ -68,6 +68,8 @@ impl From<StreamSocket> for Socket {
 /// a copy.
 pub struct ChannelBody {
     queue: OutboundQueue,
+    /// Notify the reader on drop without keeping our own sender alive.
+    channel: Weak<ChannelConnection>,
     /// Socket clones can outlive receive EOF. Register once per stream so
     /// shutdown wakes an idle body even while a handler retains its sender.
     closed: Pin<Box<WaitForCancellationFutureOwned>>,
@@ -76,11 +78,22 @@ pub struct ChannelBody {
 }
 
 impl ChannelBody {
-    pub(super) fn new(rx: mpsc::Receiver<Outbound>, closed: CancellationToken) -> Self {
+    pub(super) fn new(rx: mpsc::Receiver<Outbound>, stream: &StreamSocket) -> Self {
         Self {
             queue: OutboundQueue::new(rx),
-            closed: Box::pin(closed.cancelled_owned()),
+            channel: Arc::downgrade(stream.channel()),
+            closed: Box::pin(stream.channel().child_token().cancelled_owned()),
             pending: VecDeque::new(),
+        }
+    }
+}
+
+impl Drop for ChannelBody {
+    fn drop(&mut self) {
+        // Hyper can reset the stream while the reader is still dispatching
+        // a buffered DATA chunk. Publish closure before dropping the queue.
+        if let Some(channel) = self.channel.upgrade() {
+            channel.request_close();
         }
     }
 }
