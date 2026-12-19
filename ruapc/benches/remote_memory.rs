@@ -1,6 +1,6 @@
 //! Serial remote-memory RPC benchmark across transports.
 //!
-//! Run with: `cargo bench -p ruapc --bench remote_memory`
+//! Run `cargo bench -p ruapc --bench remote_memory`. Add `--features rdma` for RDMA.
 //! `RUAPC_BENCH_TRANSPORT` selects one transport (`TCP`, `WS`, `HTTP`, `RDMA`).
 //! `RUAPC_BENCH_RDMA_DEVICE` restricts both peers to one named RDMA device.
 //! `RUAPC_BENCH_SERIAL_ITERS` overrides the measured iteration count for each size;
@@ -22,8 +22,8 @@ use std::{
 };
 
 use ruapc::{
-    Buffer, BufferPool, Client, Context, CopyOp, ListenMode, Result, ResultBufferReply, Router,
-    Server, SocketPoolConfig, Transport,
+    Buffer, BufferPool, Client, Context, CopyOp, Result, ResultBufferReply, Router, Server,
+    Transport, bench_support::BenchOptions,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -37,45 +37,6 @@ const WARMUP_ITERS: usize = 8;
 const FRAGMENTS: usize = 32;
 /// Size in bytes and measured iterations; the larger case moves more bytes.
 const CASES: [(usize, usize); 2] = [(64 * 1024, 512), (1024 * 1024, 128)];
-
-struct BenchOptions {
-    transport: Option<Transport>,
-    rdma_device: Option<String>,
-    serial_iters: Option<usize>,
-    warmup_iters: usize,
-}
-
-impl BenchOptions {
-    fn from_env() -> Self {
-        Self {
-            transport: optional_env("RUAPC_BENCH_TRANSPORT")
-                .map(|value| value.parse().expect("invalid RUAPC_BENCH_TRANSPORT")),
-            rdma_device: optional_env("RUAPC_BENCH_RDMA_DEVICE"),
-            serial_iters: positive_env("RUAPC_BENCH_SERIAL_ITERS"),
-            warmup_iters: positive_env("RUAPC_BENCH_WARMUP_ITERS").unwrap_or(WARMUP_ITERS),
-        }
-    }
-
-    fn includes(&self, transport: Transport) -> bool {
-        self.transport.is_none_or(|selected| selected == transport)
-    }
-}
-
-fn positive_env(name: &str) -> Option<usize> {
-    optional_env(name).map(|value| {
-        let count = value.parse().unwrap_or_else(|_| panic!("invalid {name}"));
-        assert!(count > 0, "{name} must be positive");
-        count
-    })
-}
-
-fn optional_env(name: &str) -> Option<String> {
-    match std::env::var(name) {
-        Ok(value) => Some(value),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(error) => panic!("invalid {name}: {error}"),
-    }
-}
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 struct BenchRequest {
@@ -269,38 +230,13 @@ async fn run(options: BenchOptions) {
     let service = Arc::new(BenchService::new());
     let mut router = Router::default();
     service.clone().ruapc_export(&mut router);
-    let config = SocketPoolConfig {
-        listen_mode: ListenMode::UNIFIED,
-        buffer_pool_memory: 512 * 1024 * 1024,
-        ..Default::default()
-    };
-    #[cfg(feature = "rdma")]
-    let config = {
-        let mut config = config;
-        if let Some(device) = &options.rdma_device {
-            config
-                .rdma
-                .get_or_insert_with(Default::default)
-                .path
-                .device_filter = vec![device.clone()];
-        }
-        config
-    };
+    let config = options.config(512 * 1024 * 1024);
     let server = Server::create(router, &config).unwrap();
     service.initialize_sources(&server.state().buffer_pool);
     let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let base_ctx = Context::create(&config).unwrap();
 
-    for (transport, scheme) in [
-        (Transport::TCP, "tcp"),
-        (Transport::WS, "ws"),
-        (Transport::HTTP, "http"),
-        #[cfg(feature = "rdma")]
-        (Transport::RDMA, "tcp+rdma"),
-    ] {
-        if !options.includes(transport) {
-            continue;
-        }
+    for (transport, scheme) in options.transports() {
         println!("{transport:?}");
         let ctx = base_ctx.with_endpoint(format!("{scheme}://{addr}").parse().unwrap());
         let probe = Client {
@@ -341,17 +277,18 @@ async fn run(options: BenchOptions) {
 }
 
 fn main() {
-    let options = BenchOptions::from_env();
+    let options = BenchOptions::from_env(WARMUP_ITERS);
+    assert!(
+        options.warmup_iters > 0,
+        "RUAPC_BENCH_WARMUP_ITERS must be positive"
+    );
     println!("ruapc: remote-memory RPC + complete-pattern verification");
     println!(
         "serial requests; 4 runtime workers; {} warmup iterations per case; measured override: {:?}",
         options.warmup_iters, options.serial_iters,
     );
     println!("setup and warmup excluded; sources and write destinations reused");
-    println!(
-        "transport: {:?}; RDMA device: {:?}",
-        options.transport, options.rdma_device,
-    );
+    options.report();
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()

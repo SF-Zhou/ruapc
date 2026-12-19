@@ -498,6 +498,9 @@ async fn load_test(args: Args, ctx: Context) -> Result<()> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.runtime.print_build_features_if_requested() {
+        return Ok(());
+    }
     args.validate()?;
     init_tracing();
     args.runtime.build()?.block_on(async_main(args))

@@ -48,18 +48,34 @@ CASES = {
 }
 
 
+def build_features(binary):
+    # Older binaries reject this option. An empty list means a successful
+    # query with all features disabled, while null means unknown.
+    result = subprocess.run(
+        [binary.resolve(), "--build-features"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    return result.stdout.splitlines() if result.returncode == 0 else None
+
+
 def record_environment(args):
     output = args.output
     output.mkdir(parents=True)
     manifest = vars(args).copy()
+    binaries = ["server", "client"]
+    if args.mode != "direct":
+        binaries.append("ruapcd")
     manifest.update(
         {
             "cases": CASES,
-            "profile": "release, default metrics, system allocator",
             "binaries": {
                 name: sha256((args.bin_dir / name).read_bytes()).hexdigest()
-                for name in ("server", "client", "ruapcd")
-                if (args.bin_dir / name).exists()
+                for name in binaries
+            },
+            "features": {
+                name: build_features(args.bin_dir / name) for name in binaries
             },
             "lock": sha256(Path("Cargo.lock").read_bytes()).hexdigest(),
             "revision": subprocess.check_output(

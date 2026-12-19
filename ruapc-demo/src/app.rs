@@ -13,12 +13,39 @@ pub fn init_tracing() {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct RuntimeOptions {
+    /// Print enabled Cargo features for the demo and linked RuaPC library, then exit.
+    #[arg(long, exclusive = true)]
+    build_features: bool,
+
     /// Tokio worker threads per runtime (0 = number of CPUs).
     #[arg(long, default_value = "0")]
     worker_threads: usize,
 }
 
 impl RuntimeOptions {
+    pub fn print_build_features_if_requested(&self) -> bool {
+        if !self.build_features {
+            return false;
+        }
+        const FEATURES: &[&str] = &[
+            #[cfg(feature = "default")]
+            "default",
+            #[cfg(feature = "metrics")]
+            "metrics",
+            #[cfg(feature = "rdma")]
+            "rdma",
+            #[cfg(feature = "test-support")]
+            "test-support",
+        ];
+        for feature in FEATURES {
+            println!("ruapc-demo/{feature}");
+        }
+        for feature in ruapc::BUILD_FEATURES {
+            println!("ruapc/{feature}");
+        }
+        true
+    }
+
     pub fn build(&self) -> std::io::Result<tokio::runtime::Runtime> {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         builder.enable_all();
@@ -45,7 +72,7 @@ impl PoolOptions {
         let mut config = SocketPoolConfig {
             #[cfg(feature = "rdma")]
             rdma: _enable_rdma.then(|| self.rdma.config()),
-            ..Default::default()
+            ..SocketPoolConfig::stream_only()
         };
         if self.memory_limit != 0 {
             config.buffer_pool_memory = self.memory_limit;

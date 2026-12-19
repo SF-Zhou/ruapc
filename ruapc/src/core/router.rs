@@ -76,7 +76,7 @@ impl Default for Router {
 
 impl Router {
     /// Interposes on an existing handler without changing its schemas.
-    #[cfg(all(test, feature = "rdma"))]
+    #[cfg(test)]
     pub(crate) fn wrap_method(&mut self, name: &str, wrap: impl FnOnce(Func) -> Func) {
         let method = self.methods.get_mut(name).expect("test method must exist");
         let original = std::mem::replace(&mut method.func, Box::new(|_, _| Ok(())));

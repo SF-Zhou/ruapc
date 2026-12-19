@@ -94,13 +94,13 @@ impl Server {
     }
 }
 
-#[cfg(all(test, feature = "rdma"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ListenMode;
 
     #[tokio::test]
-    async fn rdma_enabled_server_accepts_every_listener_mode() {
+    async fn server_accepts_every_listener_mode() {
         for listen_mode in [
             ListenMode::TCP,
             ListenMode::WS,

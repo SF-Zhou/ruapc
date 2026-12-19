@@ -1,5 +1,5 @@
 //! Drive the standalone manager and CLI through their actual private sockets.
-#![cfg(all(target_os = "linux", feature = "rdma"))]
+#![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
 use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
@@ -43,6 +43,22 @@ async fn run_cli(path: &Path, args: &[&str]) -> String {
 
 async fn inspect(path: &Path, view: &str) -> Value {
     serde_json::from_str(&run_cli(path, &[view, "--json"]).await).unwrap()
+}
+
+#[tokio::test]
+async fn daemon_reports_build_features_without_a_socket() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ruapcd"))
+        .arg("--build-features")
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        report
+            .lines()
+            .eq(BUILD_FEATURES.iter().map(|name| format!("ruapc/{name}")))
+    );
 }
 
 #[tokio::test]

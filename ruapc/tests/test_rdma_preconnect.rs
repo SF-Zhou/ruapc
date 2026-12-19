@@ -1,7 +1,6 @@
 //! First-use RDMA coverage runs independently of periodic maintenance.
 
 #![forbid(unsafe_code)]
-#![cfg(feature = "rdma")]
 
 use std::{
     collections::{BTreeMap, BTreeSet},

@@ -786,7 +786,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "rdma"))]
+#[cfg(test)]
 mod timeout_tests {
     //! Exercise public remote-memory calls with a live connection whose peer
     //! consumes reverse RPCs without replying. Observe the server's API return
@@ -799,10 +799,12 @@ mod timeout_tests {
     use serde::{Deserialize, Serialize};
     use tokio::sync::mpsc;
 
-    use crate::rdma::test_utils::{small_rdma_config, transport_endpoint as endpoint};
+    #[cfg(feature = "rdma")]
+    use crate::rdma::test_utils::small_rdma_config;
     use crate::{
-        Buffer, Client, Context, Error, ErrorKind, ListenMode, Result, Router, Server, Socket,
-        SocketPoolConfig, State, Transport, core::ContextEndpoint, http::HttpSocket, service,
+        Buffer, Client, Context, Endpoint, Error, ErrorKind, ListenMode, Result, Router, Server,
+        Socket, SocketPoolConfig, State, Transport, core::ContextEndpoint, http::HttpSocket,
+        service,
     };
 
     const BYTES: usize = 64;
@@ -868,6 +870,7 @@ mod timeout_tests {
     }
 
     fn connection_id(ctx: &Context) -> u64 {
+        #[cfg(feature = "rdma")]
         if let Some(path) = ctx.rdma_ingress() {
             return path.conn_id;
         }
@@ -891,21 +894,22 @@ mod timeout_tests {
 
     impl Fixture {
         async fn new(transport: Transport) -> Self {
-            let config = if transport == Transport::RDMA {
-                let mut config = small_rdma_config();
-                let rdma = config.rdma.as_mut().unwrap();
-                rdma.remote_memory.read_timeout_ms = 0;
-                rdma.remote_memory.bandwidth_limit_ratio = 0.0;
-                // The fixture also disables preconnect, maintenance and probes:
-                // only request/response deadlines may resolve the injected fault.
-                config
-            } else {
-                SocketPoolConfig {
+            let config = match transport {
+                #[cfg(feature = "rdma")]
+                Transport::RDMA => {
+                    let mut config = small_rdma_config();
+                    let rdma = config.rdma.as_mut().unwrap();
+                    rdma.remote_memory.read_timeout_ms = 0;
+                    rdma.remote_memory.bandwidth_limit_ratio = 0.0;
+                    // The fixture also disables preconnect, maintenance and probes.
+                    // Only request/response deadlines may resolve the injected fault.
+                    config
+                }
+                _ => SocketPoolConfig {
                     listen_mode: ListenMode::UNIFIED,
                     buffer_pool_memory: 128 << 20,
-                    rdma: None,
-                    ..Default::default()
-                }
+                    ..SocketPoolConfig::stream_only()
+                },
             };
             let (reports_tx, reports) = mpsc::unbounded_channel();
             let mut router = Router::default();
@@ -929,9 +933,14 @@ mod timeout_tests {
                     })
                 });
             }
+            let endpoint = if transport == Transport::RDMA {
+                Endpoint::rdma(Transport::TCP, [address]).unwrap()
+            } else {
+                Endpoint::new(transport, [address]).unwrap()
+            };
             let client = Context::create_with_router(router, &config)
                 .unwrap()
-                .with_endpoint(endpoint(transport, address));
+                .with_endpoint(endpoint);
             Client {
                 timeout: GUARD,
                 ..Default::default()
@@ -1029,6 +1038,7 @@ mod timeout_tests {
             Transport::TCP,
             Transport::WS,
             Transport::HTTP,
+            #[cfg(feature = "rdma")]
             Transport::RDMA,
         ] {
             let mut fixture = Fixture::new(transport).await;

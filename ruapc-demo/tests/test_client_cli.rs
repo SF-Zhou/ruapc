@@ -35,6 +35,37 @@ async fn rejects(args: &[&str], message: &str) {
 }
 
 #[tokio::test]
+async fn binaries_report_demo_and_linked_core_features_separately() {
+    for binary in [env!("CARGO_BIN_EXE_client"), env!("CARGO_BIN_EXE_server")] {
+        let output = timeout(
+            TEST_TIMEOUT,
+            Command::new(binary)
+                .arg("--build-features")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(output.status.success(), "{binary}: {output:?}");
+        let report = String::from_utf8(output.stdout).unwrap();
+        let core: Vec<_> = report
+            .lines()
+            .filter_map(|s| s.strip_prefix("ruapc/"))
+            .collect();
+        assert_eq!(core, ruapc::BUILD_FEATURES);
+        assert_eq!(
+            report.lines().any(|s| s == "ruapc-demo/rdma"),
+            cfg!(feature = "rdma")
+        );
+        assert_eq!(
+            report.lines().any(|s| s == "ruapc-demo/metrics"),
+            cfg!(feature = "metrics")
+        );
+    }
+}
+
+#[tokio::test]
 async fn client_runs_individual_calls_and_load_modes() {
     let server = TestServer::start(env!("CARGO_BIN_EXE_server"), "").await;
     let endpoint = format!("tcp://{}", server.addr);
@@ -173,6 +204,13 @@ async fn client_reports_argument_connection_and_preparation_errors() {
         "InvalidArgument",
     )
     .await;
+}
+
+// Another workspace member can enable ruapc/rdma without enabling it here.
+#[cfg(not(feature = "rdma"))]
+#[tokio::test]
+async fn client_requires_the_demo_feature_for_direct_rdma() {
+    rejects(&["tcp+rdma://127.0.0.1:0"], "RDMA endpoint requires").await;
 }
 
 #[cfg(target_os = "linux")]

@@ -7,6 +7,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ## [Unreleased]
 
 ### Changed
+- Core tests, README doctests and [RPC benchmarks](docs/benchmark.md#rpc-harnesses)
+  now follow the selected transport features. Add `--features rdma` to
+  include direct RDMA. Use `SocketPoolConfig::stream_only()` for stream
+  transports even when another dependency enables RDMA.
+- **Breaking** The implicit `ruapc-rdma` feature on `ruapc` has been removed.
+  Enable `rdma` for the direct transport or depend on the `ruapc-rdma` crate
+  directly for low-level verbs access.
+- The [manager benchmark](ruapc-demo/README.md#comparing-direct-and-managed-rdma)
+  replaces the fixed `profile` string in `manifest.json` with per-binary
+  `features` reported by `client`, `server` and `ruapcd` via `--build-features`.
 - On hard QP failure, RDMA sessions can [move unposted requests](docs/rdma-connection.md#unposted-requests-on-a-failed-qp)
   to a surviving member with their original message IDs and deadlines.
   Queued inline replies can move when a sibling has capacity.

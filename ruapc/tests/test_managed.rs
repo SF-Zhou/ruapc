@@ -1,5 +1,5 @@
 //! Managed request isolation and callback routing over shared RDMA sessions.
-#![cfg(all(target_os = "linux", feature = "rdma"))]
+#![cfg(target_os = "linux")]
 
 use futures_util::future::join_all;
 use ruapc::managed::test_utils::{Daemon, config, shared_replies};

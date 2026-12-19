@@ -90,9 +90,11 @@ connecting to the server.
 
 `Transport::RDMA` and the `<bootstrap>+rdma` schemes are available in every
 build. Constructing, parsing, serializing and deserializing an RDMA endpoint do
-not require the `rdma` Cargo feature. Acquiring an RDMA connection or making a
-call requires that feature and an enabled pool
-(`SocketPoolConfig.rdma = Some(...)`); otherwise it returns `InvalidArgument`.
+not require the `rdma` Cargo feature. A direct RDMA connection requires that
+feature and an enabled pool (`SocketPoolConfig.rdma = Some(...)`). A Linux
+client can also route RDMA calls through a [local manager](rdma-manager.md)
+without compiling direct RDMA support. Without either backend the call
+returns `InvalidArgument`.
 
 ## Identity and caller obligations
 

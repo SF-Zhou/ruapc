@@ -238,10 +238,12 @@ listener:
 cargo run -p ruapc-demo --features rdma --bin server -- --no-rdma --listen-mode http
 ```
 
-`--no-rdma` is available only in RDMA-enabled server builds. A build without
-the feature needs neither this flag nor RDMA libraries. The client enables
-RDMA automatically only for a `<bootstrap>+rdma://` endpoint. A Linux client
-without the feature can use these endpoints through `ruapcd`.
+`--no-rdma` is available only in RDMA-enabled server builds. Use
+`--features rdma` on `ruapc-demo` for direct RDMA. If another workspace
+member enables `ruapc/rdma` alone, the demo still starts without opening
+devices. The client enables direct RDMA only for a `<bootstrap>+rdma://`
+endpoint. A Linux client without the feature can use these endpoints
+through `ruapcd`.
 
 Feature-enabled server/client builds also expose `--rdma-devices` (a
 comma-separated local allowlist), `--poll-threads`, `--conns-per-peer`,
@@ -303,6 +305,13 @@ release client binary. The script alternates the order of direct and managed
 runs each round. `--seconds` specifies the measurement window after warmup.
 The manager has a 1 GiB pool limit to cover four clients at the default
 256 MiB per process.
+
+Before the first trial, the script saves each participating binary's SHA-256
+and enabled Cargo features in `manifest.json`. Run `client --build-features`,
+`server --build-features` or `ruapcd --build-features` to inspect them directly.
+The demo reports `ruapc-demo/` and `ruapc/` features separately because Cargo
+can enable extra features in the linked library. The manifest records `null`
+for older binaries that reject this option and `[]` for a build with no features.
 
 Use repeated `--case` arguments for a subset. For example, compare 16-byte
 echo calls at 256 and 2048 coroutines in one process, then 256 coroutines

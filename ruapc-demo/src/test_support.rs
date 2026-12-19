@@ -18,9 +18,7 @@ pub fn config(base_path: &str) -> SocketPoolConfig {
         listen_mode: ListenMode::UNIFIED,
         buffer_pool_memory: 64 * 1024 * 1024,
         http_base_path: base_path.into(),
-        #[cfg(feature = "rdma")]
-        rdma: None,
-        ..Default::default()
+        ..SocketPoolConfig::stream_only()
     }
 }
 
