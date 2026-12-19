@@ -7,17 +7,38 @@ use std::{
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+use super::{ConnectionMap, PoolConnection};
 use crate::{Endpoint, Error, ErrorKind, Result};
 
 /// Complete endpoint keys keep overlapping address groups independent.
 /// Entries live for the pool lifetime to avoid removing a lock with waiters.
 #[derive(Debug, Default)]
-pub(crate) struct ConnectGroups {
+pub(super) struct ConnectGroups {
     groups: dashmap::DashMap<Endpoint, Arc<Mutex<ConnectState>>>,
 }
 
 impl ConnectGroups {
-    pub(crate) async fn lock(
+    /// Reuse a live socket or serialize setup for this complete endpoint.
+    /// The transport publishes its socket before `dial` returns, while the
+    /// group lock is still held. A queued caller must recheck the map.
+    pub(super) async fn acquire<S: PoolConnection, Fut: Future<Output = Result<S>>>(
+        &self,
+        sockets: &ConnectionMap<S>,
+        endpoint: &Endpoint,
+        deadline: Option<Instant>,
+        dial: impl FnMut(SocketAddr) -> Fut,
+    ) -> Result<S> {
+        if let Some(socket) = sockets.try_get_live(endpoint) {
+            return Ok(socket);
+        }
+        let mut group = self.lock(endpoint, deadline).await?;
+        if let Some(socket) = sockets.get_live(endpoint).await {
+            return Ok(socket);
+        }
+        group.connect(deadline, dial).await
+    }
+
+    async fn lock(
         &self,
         endpoint: &Endpoint,
         deadline: Option<Instant>,
@@ -48,7 +69,7 @@ struct AddressState {
 /// Serializes establishment for one group, including address selection and
 /// cooldown. A successful socket is published before releasing this guard.
 #[derive(Debug)]
-pub(crate) struct ConnectState {
+struct ConnectState {
     addresses: Vec<AddressState>,
     cursor: usize,
 }
@@ -73,11 +94,7 @@ impl ConnectState {
     /// its share of the remaining budget, leaving time for other addresses.
     /// Without a caller deadline, each address gets five seconds. Cooldown
     /// ranks candidates but never sleeps a caller when all addresses failed.
-    pub(crate) async fn connect<T, F, Fut>(
-        &mut self,
-        deadline: Option<Instant>,
-        mut dial: F,
-    ) -> Result<T>
+    async fn connect<T, F, Fut>(&mut self, deadline: Option<Instant>, mut dial: F) -> Result<T>
     where
         F: FnMut(SocketAddr) -> Fut,
         Fut: Future<Output = Result<T>>,
@@ -143,6 +160,54 @@ impl ConnectState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tcp::TcpSocket;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn queued_and_new_callers_reuse_a_published_socket() {
+        let groups = ConnectGroups::default();
+        let sockets = ConnectionMap::default();
+        let endpoint: Endpoint = "tcp://127.0.0.1:10001".parse().unwrap();
+        let guard = groups.lock(&endpoint, None).await.unwrap();
+        let acquire = || {
+            groups.acquire(&sockets, &endpoint, None, |_| async {
+                panic!("the first caller already established a connection")
+            })
+        };
+        let mut queued = std::pin::pin!(acquire());
+        assert!(futures_util::poll!(queued.as_mut()).is_pending());
+
+        let (sender, _queue) = tokio::sync::mpsc::channel(1);
+        let socket = TcpSocket::new(sender);
+        sockets.publish(endpoint.clone(), socket.clone()).await;
+
+        // A fresh caller can reuse the socket before the group lock is released.
+        let fresh = acquire().now_or_never().unwrap().unwrap();
+        assert!(fresh.same_connection(&socket));
+        drop(guard);
+        assert!(queued.await.unwrap().same_connection(&socket));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_pending_dial_releases_the_group_for_a_queued_caller() {
+        let groups = ConnectGroups::default();
+        let sockets = ConnectionMap::default();
+        let endpoint: Endpoint = "tcp://127.0.0.1:10001".parse().unwrap();
+        let (sender, _queue) = tokio::sync::mpsc::channel(1);
+        let socket = TcpSocket::new(sender);
+        let mut first =
+            Box::pin(groups.acquire(&sockets, &endpoint, None, |_| std::future::pending()));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        let mut queued = std::pin::pin!(groups.acquire(&sockets, &endpoint, None, |_| async {
+            sockets.publish(endpoint.clone(), socket.clone()).await;
+            Ok(socket.clone())
+        }));
+        assert!(futures_util::poll!(queued.as_mut()).is_pending());
+
+        drop(first);
+        let acquired = queued.now_or_never().expect("group lock leaked").unwrap();
+        assert!(acquired.same_connection(&socket));
+    }
 
     #[tokio::test]
     async fn normalized_groups_share_locks_but_overlapping_groups_do_not() {

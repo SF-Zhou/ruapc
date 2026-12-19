@@ -20,10 +20,8 @@ use crate::{
     sockets::{Outbound, connect::ConnectGroups, tcp},
 };
 
-type HttpSocketMap = ConnectionMap<HttpSocket>;
-
 pub struct HttpSocketPool {
-    socket_map: HttpSocketMap,
+    socket_map: ConnectionMap<HttpSocket>,
     connect_groups: ConnectGroups,
     service: Arc<HttpService>,
     http: Builder<TokioExecutor>,
@@ -60,29 +58,12 @@ impl HttpSocketPool {
         deadline: Option<std::time::Instant>,
         state: &Arc<State>,
     ) -> Result<Socket> {
-        if let Some(socket) = self.try_acquire(endpoint) {
-            return Ok(socket);
-        }
-        let mut group = self.connect_groups.lock(endpoint, deadline).await?;
-        if let Some(socket) = self.acquire_existing(endpoint).await {
-            return Ok(socket);
-        }
-        let supervisor = self.task_supervisor.handle();
-        let supervisor = &supervisor;
-        group
-            .connect(deadline, |addr| async move {
-                Self::connect_stream(
-                    endpoint,
-                    &addr,
-                    state,
-                    &self.socket_map,
-                    supervisor,
-                    self.service.base_path(),
-                )
-                .await
-                .map(Into::into)
+        self.connect_groups
+            .acquire(&self.socket_map, endpoint, deadline, |addr| {
+                self.connect_address(endpoint, addr, state)
             })
             .await
+            .map(Into::into)
     }
 
     pub(crate) fn try_acquire(&self, endpoint: &Endpoint) -> Option<Socket> {
@@ -270,13 +251,11 @@ impl HttpSocketPool {
     ///
     /// Sends a POST request with a streaming body and starts a recv loop
     /// on the response body. Returns an `HttpSocket::Stream` for sending.
-    async fn connect_stream(
+    async fn connect_address(
+        &self,
         endpoint: &Endpoint,
-        addr: &SocketAddr,
+        addr: SocketAddr,
         state: &Arc<State>,
-        socket_map: &HttpSocketMap,
-        supervisor: &TaskSupervisorHandle,
-        base_path: &str,
     ) -> Result<HttpSocket> {
         use hyper::client::conn::http2;
 
@@ -288,7 +267,8 @@ impl HttpSocketPool {
         let (mut sender, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
             .await
             .map_err(|e| Error::new(ErrorKind::HttpWaitRspFailed, e.to_string()))?;
-        let conn_task = supervisor
+        let conn_task = self
+            .task_supervisor
             .try_start_async_task()
             .ok_or_else(|| Error::new(ErrorKind::ConnectionClosed, "HTTP pool stopped".into()))?;
         tokio::spawn(async move {
@@ -305,6 +285,7 @@ impl HttpSocketPool {
         // Create send channel for client → server messages (request body).
         let (req_tx, req_rx) = mpsc::channel::<Outbound>(1024);
 
+        let base_path = self.service.base_path();
         let req = Request::builder()
             .uri(format!("http://{addr}{base_path}/_rpc"))
             .method(hyper::Method::POST)
@@ -326,11 +307,14 @@ impl HttpSocketPool {
         let stream_socket = StreamSocket::new(req_tx);
         let socket = HttpSocket::Stream(stream_socket.clone());
 
-        let recv_task = supervisor
+        let recv_task = self
+            .task_supervisor
             .try_start_async_task()
             .ok_or_else(|| Error::new(ErrorKind::ConnectionClosed, "HTTP pool stopped".into()))?;
         // Publish before the receive task can observe EOF and evict it.
-        socket_map.publish(endpoint.clone(), socket.clone()).await;
+        self.socket_map
+            .publish(endpoint.clone(), socket.clone())
+            .await;
         // Publish may wait for the map lock and be cancelled by the connect
         // deadline. Start accounting only after that await; from here to spawn
         // there is no cancellation point that could strand an open connection.
@@ -343,8 +327,7 @@ impl HttpSocketPool {
         let socket_for_recv = Socket::HTTP(socket.clone());
         let socket_for_map = socket.clone();
         let state = state.clone();
-        let socket_map = socket_map.clone();
-        let addr = *addr;
+        let socket_map = self.socket_map.clone();
         let endpoint = endpoint.clone();
         tokio::spawn(async move {
             let r = tokio::select! {

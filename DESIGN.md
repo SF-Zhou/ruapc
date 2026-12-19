@@ -82,9 +82,10 @@ deadline. Changing its destination preserves the deadline and clears message
 metadata. Its `remote_*` methods live in `remote_memory/context.rs`.
 An endpoint selects one transport and a complete group of equivalent server
 addresses. An RDMA endpoint also names the stream transport that carries
-bootstrap RPCs. Transport pools own address fallback, group connection caching
-and coalesced acquisition; the client does not choose among servers or
-transports.
+bootstrap RPCs. Transport pools own address fallback and group connection
+caching. TCP, WebSocket and HTTP/2 share `sockets/connect.rs` to coalesce
+connection attempts for each complete endpoint and divide the deadline
+among its addresses.
 See [endpoint identity](docs/endpoints.md) for normalization and caller obligations.
 
 An RDMA application context holds its session and an ingress QP hint for
@@ -134,7 +135,9 @@ request hot path selects directly from published paths. See
    complete request body and completes it locally.
 
 Connection closure is idempotent and eagerly fails its waiters. Eviction checks
-connection identity so an old connection cannot remove its replacement. RDMA
+connection identity so an old connection cannot remove its replacement.
+TCP and WebSocket share task startup and teardown in `sockets/lifecycle.rs`.
+Each transport supplies its own send and receive loops. RDMA
 shutdown additionally follows the [poller and DMA cleanup rules](docs/qp-registry.md#closing-a-connection).
 
 The default `metrics` feature enables [RPC instrumentation](docs/metrics.md).
@@ -196,7 +199,7 @@ HTTP/2 decodes complete frames directly from incoming byte chunks; only frames
 that span chunks need a lazily allocated assembly buffer. TCP keeps its
 incremental receive buffer. Both paths split complete bodies without copying.
 HTTP routing and unary JSON responses live in `sockets/http/service.rs`, while
-`http_socket_pool.rs` owns connection acquisition and streaming lifecycles.
+`http_socket_pool.rs` owns HTTP/2 handshakes and streaming lifecycles.
 RDMA dispatch workers decode complete, concatenated frames outside the poll
 loop using the same `frame` module. The whole SEND consumes one receive credit.
 Large payloads use the [offer and finish RPCs](docs/builtin-services.md#payload-transfer),

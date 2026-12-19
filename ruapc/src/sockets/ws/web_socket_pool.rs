@@ -20,7 +20,7 @@ use crate::{
     error::{Error, ErrorKind, Result},
     msg::frame::{Frame, FrameDecoder, MAX_MSG_SIZE},
     remote_memory::IncomingData,
-    sockets::{Outbound, connect::ConnectGroups, tcp},
+    sockets::{Outbound, connect::ConnectGroups, lifecycle::DuplexConnection, tcp},
 };
 
 /// WebSocket protocol limits aligned with the shared stream frame limit: one
@@ -81,16 +81,12 @@ impl WebSocketPool {
         deadline: Option<std::time::Instant>,
         state: &Arc<State>,
     ) -> Result<Socket> {
-        if let Some(socket) = self.try_acquire(endpoint) {
-            return Ok(socket);
-        }
-        let mut group = self.connect_groups.lock(endpoint, deadline).await?;
-        if let Some(socket) = self.acquire_existing(endpoint).await {
-            return Ok(socket);
-        }
-        group
-            .connect(deadline, |addr| self.connect_address(endpoint, addr, state))
+        self.connect_groups
+            .acquire(&self.socket_map, endpoint, deadline, |addr| {
+                self.connect_address(endpoint, addr, state)
+            })
             .await
+            .map(Into::into)
     }
 
     async fn connect_address(
@@ -98,7 +94,7 @@ impl WebSocketPool {
         endpoint: &Endpoint,
         addr: SocketAddr,
         state: &Arc<State>,
-    ) -> Result<Socket> {
+    ) -> Result<WebSocket> {
         // Connect the TCP stream ourselves so socket options (nodelay,
         // keepalive) can be applied before the WebSocket handshake.
         let tcp_stream = tokio::net::TcpStream::connect(addr)
@@ -113,13 +109,11 @@ impl WebSocketPool {
         .await
         .map_err(|e| Error::new(ErrorKind::WebSocketConnectFailed, e.to_string()))?;
 
-        let send_socket = self
-            .socket_map
+        self.socket_map
             .try_publish_with(endpoint.clone(), || {
                 self.add_socket(Some(endpoint.clone()), addr, stream, state)
             })
-            .await?;
-        Ok(send_socket.into())
+            .await
     }
 
     pub(crate) fn try_acquire(&self, endpoint: &Endpoint) -> Option<Socket> {
@@ -141,121 +135,21 @@ impl WebSocketPool {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (send_stream, recv_stream) = stream.split();
-        let (sender, receiver) = mpsc::channel(1024);
-        let web_socket = WebSocket::new(sender);
-        let task_supervisor = self.task_supervisor.try_start_async_task().ok_or_else(|| {
-            Error::new(ErrorKind::ConnectionClosed, "WebSocket pool stopped".into())
-        })?;
-        let recv_task = self.task_supervisor.try_start_async_task().ok_or_else(|| {
-            Error::new(ErrorKind::ConnectionClosed, "WebSocket pool stopped".into())
-        })?;
-        #[cfg(feature = "metrics")]
-        state.metrics.connection_opened("WS");
-
-        tokio::spawn({
-            let socket_map = self.socket_map.clone();
-            let endpoint = endpoint.clone();
-            let web_socket = web_socket.clone();
-            let state = state.clone();
-            async move {
-                let error = tokio::select! {
-                    () = task_supervisor.stopped() => {
-                        Error::new(ErrorKind::ConnectionClosed, "WebSocket pool stopped".into())
-                    }
-                    // Teardown from the receive loop must also end this task:
-                    // it owns the sink half and keeps the send queue's only
-                    // sender alive through `web_socket`, so dropping them is
-                    // what closes the underlying stream. Waiting for `recv` to
-                    // observe channel closure cannot work while this task
-                    // itself keeps the sender alive.
-                    () = web_socket.closed() => {
-                        Error::new(ErrorKind::ConnectionClosed, "WebSocket connection closed".into())
-                    }
-                    result = Self::start_send_loop(send_stream, receiver) => result.err()
-                        .unwrap_or_else(|| Error::new(
-                            ErrorKind::ConnectionClosed,
-                            "WebSocket send loop ended".into(),
-                        )),
-                };
-                tracing::debug!("send loop for {addr} ended: {error}");
-                Self::evict_socket(
-                    &socket_map,
-                    endpoint.as_ref(),
-                    &addr,
-                    &web_socket,
-                    &state,
-                    &error,
-                )
-                .await;
-            }
-        });
-
-        tokio::spawn({
-            let socket_map = self.socket_map.clone();
-            let endpoint = endpoint.clone();
-            let web_socket = web_socket.clone();
-            let state = state.clone();
-            async move {
-                let error = tokio::select! {
-                    () = recv_task.stopped() => {
-                        Error::new(ErrorKind::ConnectionClosed, "WebSocket pool stopped".into())
-                    }
-                    // Symmetric teardown: a failed send loop must release the
-                    // receive half too instead of leaving the descriptor alive.
-                    () = web_socket.closed() => {
-                        Error::new(ErrorKind::ConnectionClosed, "WebSocket connection closed".into())
-                    }
-                    result = Self::start_recv_loop(recv_stream, web_socket.clone(), &state) =>
-                        result.err().unwrap_or_else(|| Error::new(
-                            ErrorKind::ConnectionClosed,
-                            "WebSocket receive loop ended".into(),
-                        )),
-                };
-                tracing::debug!("receive loop for {addr} ended: {error}");
-                Self::evict_socket(
-                    &socket_map,
-                    endpoint.as_ref(),
-                    &addr,
-                    &web_socket,
-                    &state,
-                    &error,
-                )
-                .await;
-            }
-        });
-        Ok(web_socket)
-    }
-
-    /// Removes a dead socket from the map (if it is still the mapped one)
-    /// and eagerly fails every request pending on the connection.
-    async fn evict_socket(
-        socket_map: &ConnectionMap<WebSocket>,
-        endpoint: Option<&Endpoint>,
-        addr: &SocketAddr,
-        socket: &WebSocket,
-        state: &Arc<State>,
-        err: &Error,
-    ) {
-        // The send and recv loops both report failures; run teardown once.
-        if !socket.mark_closed() {
-            return;
-        }
-        #[cfg(feature = "metrics")]
-        state.metrics.connection_closed("WS");
-        if let Some(endpoint) = endpoint {
-            socket_map.evict_if_current(endpoint, socket).await;
-        }
-        let err = Error::new(
-            ErrorKind::ConnectionClosed,
-            format!("connection to {addr} closed: {err}"),
-        );
-        state.connection_closed(socket.conn_id(), &err);
+        DuplexConnection::start(
+            &self.socket_map,
+            &self.task_supervisor,
+            endpoint,
+            addr,
+            state,
+            |queue| Self::start_send_loop(send_stream, queue),
+            |socket, state| Self::start_recv_loop(recv_stream, socket, state),
+        )
     }
 
     async fn start_recv_loop<S>(
         mut recv_stream: SplitStream<WebSocketStream<S>>,
         web_socket: WebSocket,
-        state: &Arc<State>,
+        state: Arc<State>,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -264,7 +158,7 @@ impl WebSocketPool {
         while let Some(msg) = recv_stream.next().await {
             let msg = msg.map_err(|e| Error::new(ErrorKind::WebSocketRecvFailed, e.to_string()))?;
             match msg {
-                tungstenite::Message::Binary(bytes) => Self::handle_binary(bytes, &socket, state)?,
+                tungstenite::Message::Binary(bytes) => Self::handle_binary(bytes, &socket, &state)?,
                 tungstenite::Message::Close(_) => {
                     return Err(Error::kind(ErrorKind::WebSocketClosed));
                 }
@@ -351,6 +245,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::sockets::PoolConnection;
     use crate::{Context, ListenMode, MsgFlags, MsgMeta, RawStream, SocketPoolConfig};
     use tokio_tungstenite::tungstenite::protocol::Role;
 
@@ -500,13 +395,18 @@ mod tests {
 
         // One queued request makes the send loop attempt the failing send. The
         // response receiver stays bound: teardown eagerly fails it.
-        let (msgid, _response) = ctx.state.waiter.alloc(Duration::from_secs(10));
+        let (msgid, response) = ctx.state.waiter.alloc(Duration::from_secs(10));
         let mut meta = MsgMeta {
             msgid,
             flags: MsgFlags::IsReq,
             ..Default::default()
         };
         socket.send(&mut meta, &(), &ctx.state).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(2), response.recv())
+            .await
+            .expect("teardown must fail the bound waiter before its deadline")
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ConnectionClosed);
 
         // The receive loop future owned the stream halves and one task
         // registration; returning to the idle count proves both were released.
