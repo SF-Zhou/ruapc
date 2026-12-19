@@ -1,10 +1,26 @@
 //! Immutable endpoint and reusable metadata for a lane's request template.
-use std::vec::Drain;
+use std::{sync::Arc, time::Instant, vec::Drain};
 
-use super::*;
-use crate::{Socket, client::wire_timeout_ms, managed::ids::Issued, sockets::AcquireOptions};
+use super::{Completions, Peer};
+use crate::{
+    Buffer, Context, CopyOp, Error, ErrorKind, MsgFlags, MsgMeta, Result, Socket,
+    client::wire_timeout_ms,
+    managed::{
+        Permit,
+        ids::Issued,
+        protocol::{
+            Call, Control, Deadline, Descriptor, Direction, HEADROOM, Op, Route, SHARE_AT,
+            SLOT_BYTES, Submission, Template, invalid, request_len,
+        },
+    },
+    rdma::{ManagedTraffic, RdmaSocket},
+    sockets::AcquireOptions,
+};
+use bytes::Bytes;
+use ruapc_bufpool::managed::Region;
+use ruapc_memory::SpaceLayout;
 use ruapc_wire::{
-    RdmaBinding,
+    EncodedPayload, RdmaBinding,
     frame::{append_message, prepend_message},
 };
 
@@ -418,9 +434,19 @@ impl Prepared {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{tests::test_peer, worker::Worker};
     use super::*;
-    use crate::{BufferPool, Waiter, managed::stream::test_sender};
-    use ruapc_bufpool::managed::WriteGrant;
+    use crate::{
+        BufferPool, Message, Transport, Waiter,
+        managed::{
+            admission::{Admission, Shared},
+            protocol::MAX_CALLS,
+            stream::{Sender, test_sender},
+        },
+    };
+    use ruapc_bufpool::managed::{ArenaServer, WriteGrant, ring};
+    use std::{os::unix::net::UnixStream, time::Duration};
+    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn plans_classify_wire_storage_separately_from_process_and_device_admission() {
@@ -457,8 +483,9 @@ mod tests {
         let memory = plan(&request, 0);
         assert_eq!(memory.mode, Mode::Worker);
         assert!(matches!(memory.traffic, ManagedTraffic::WriteTarget));
+        let writes = SpaceLayout::from_lens([region.len]).unwrap();
         assert_eq!(
-            memory.demand(4096, layout(&[region]).unwrap().as_ref(), 6000),
+            memory.demand(4096, Some(&writes), 6000),
             Some((SHARE_AT as u64 + 6000, region.len))
         );
         request.parent_deadline = Some(request.connect_by);
@@ -494,114 +521,71 @@ mod tests {
         WriteGrant::new(vec![buffer]).unwrap()
     }
 
-    fn rerouted_member(
-        id: u64,
-        endpoint: crate::Endpoint,
-        connect_by: Instant,
-        end: Instant,
-        max_retries: u32,
-    ) -> PendingRequest {
-        let request = Submission {
-            id,
-            connect_by: Deadline::new(connect_by).0,
-            parent_deadline: None,
-            shared: None,
-            memory: None,
-        };
-        PendingRequest {
-            plan: RequestPlan::new(&request, 1, false).unwrap(),
-            call: Call {
-                request,
-                route: Route::Peer(endpoint),
-                method: "Group/check".into(),
-                timeout: Duration::from_secs(30),
-                max_retries,
-                use_msgpack: true,
-            },
-            payload: Bytes::from_static(&[0xc0]),
-            resume: Resume::Rerouted(end),
-        }
-    }
-
     #[tokio::test]
-    async fn rerouted_group_member_with_zero_retries_stops_before_reacquisition() {
-        // The group rolled back all of its tickets. An exhausted attempt
-        // budget must reach the caller before any new connection is opened.
-        let connection = crate::rdma::test_utils::RdmaConnection::establish().await;
-        let (tx, _stream, _socket, _reader) = test_sender();
-        let peer = peer_with_arenas(tx, ArenaServer::new(vec![], 0));
-        let end = Instant::now() + Duration::from_secs(5);
-        let id = connection.context.state.waiter.reserve_ids().unwrap();
-        let endpoint =
-            crate::Endpoint::rdma(Transport::TCP, ["127.0.0.1:0".parse().unwrap()]).unwrap();
-        let pending = rerouted_member(id, endpoint, end, end, 0);
-        let mut slot = Some(peer.reserve(1, false).unwrap());
-        let Err(error) = peer.request(&connection.context, pending, &mut slot).await else {
-            panic!("a rerouted group member consumed its only attempt");
-        };
-        assert_eq!(error.kind, ErrorKind::ConnectionClosed);
-        assert!(slot.is_some());
-        assert_eq!(connection.context.state.waiter.pending_count(), 0);
-        connection.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn rerouted_group_member_reuses_a_connection_after_connect_by() {
+    async fn ready_prefix_rolls_back_on_replay_and_stops_at_a_control() {
         let config = crate::rdma::test_utils::small_rdma_config();
-        let mut router = crate::Router::default();
-        let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
-        router.add_method::<(), ()>(
-            "Group/check",
-            Box::new(move |ctx, _| {
-                tx.send(ctx).unwrap();
-                Ok(())
-            }),
-        );
-        let server = crate::Server::create(router, &config).unwrap();
+        let server = crate::Server::create(crate::Router::default(), &config).unwrap();
         let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let base = Context::create(&config).unwrap();
         let endpoint = crate::Endpoint::rdma(Transport::TCP, [addr]).unwrap();
-        let Socket::RDMA(path) = base
-            .state
+        base.state
             .socket_pool
             .acquire(&endpoint, &base.state)
             .await
-            .unwrap()
-        else {
-            panic!("expected RDMA");
-        };
-        let (tx, _stream, _socket, _reader) = test_sender();
-        let peer = peer_with_arenas(tx, ArenaServer::new(vec![], 0));
-        let waiter = &base.state.waiter;
-        let id = waiter.reserve_ids().unwrap();
-        let end = Instant::now() + Duration::from_secs(5);
-        let pending = rerouted_member(
-            id,
-            endpoint,
-            Instant::now() - Duration::from_millis(1),
-            end,
-            1,
-        );
-        let mut slot = Some(peer.reserve(1, false).unwrap());
-        let send = async {
-            let result = peer.request(&base, pending, &mut slot).await.unwrap();
-            assert!(matches!(result, Some(Completion::Inline(_))));
-        };
-        let reply = async {
-            let mut ctx = received.recv().await.unwrap();
-            let wire_id = ctx.msg_meta.msgid;
-            assert_ne!(wire_id, id);
-            assert_eq!(
-                waiter.deadline_on_connection(wire_id, path.session.conn_id),
-                Some(end)
-            );
-            ctx.send_rsp(Ok::<_, Error>(())).await;
-        };
-        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, reply) })
-            .await
             .unwrap();
-        assert_eq!(waiter.pending_count(), 0);
-        drop(path);
+        let mut spec = Prepared::new(Template {
+            endpoint,
+            method: "RdmaService/discover".into(),
+            timeout: Duration::from_secs(10),
+            max_retries: 0,
+            use_msgpack: true,
+        });
+        let (tx, _stream, _socket, _reader) = test_sender();
+        let peer = test_peer(tx);
+        let start = base.state.waiter.reserve_ids().unwrap();
+        let mut ids = Issued::new(start);
+        let frame = |n| {
+            (
+                Op(Descriptor::Submit {
+                    template: 0,
+                    request: Submission {
+                        id: start + n,
+                        shared: None,
+                        memory: None,
+                        connect_by: Deadline::new(Instant::now() + Duration::from_secs(10)).0,
+                        parent_deadline: None,
+                    },
+                }),
+                Bytes::from_static(&[0xc0]),
+            )
+        };
+        let mut bad = vec![frame(0), frame(1), frame(0)];
+        let error = spec
+            .submit(&base, &peer, &mut ids, &mut bad.drain(..))
+            .unwrap_err();
+        assert!(error.msg.contains("replayed request ID"));
+        for id in [start, start + 1] {
+            assert!(!base.state.waiter.contains_message_id(id));
+        }
+        assert_eq!(peer.slots.available(), MAX_CALLS);
+
+        let cancel = (Op(Descriptor::Cancel { id: start + 2 }), Bytes::new());
+        let mut good = vec![frame(2), frame(3), cancel, frame(4)];
+        let mut pending = good.drain(..);
+        spec.submit(&base, &peer, &mut ids, &mut pending).unwrap();
+        assert!(matches!(
+            pending.next(),
+            Some((Op(Descriptor::Cancel { .. }), _))
+        ));
+        assert_eq!(pending.len(), 1);
+        ids.accept(start + 4).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while peer.slots.available() != MAX_CALLS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         base.state.socket_pool.stop();
         server.stop();
         tokio::join!(base.state.socket_pool.join(), server.join());

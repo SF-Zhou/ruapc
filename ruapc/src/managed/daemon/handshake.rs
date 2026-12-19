@@ -1,0 +1,256 @@
+//! Negotiate an SDK connection, start its arena service and keep the lanes
+//! registered until this client disconnects.
+
+use std::{
+    io::{Read, Write},
+    net::Shutdown,
+    os::unix::net::UnixStream,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use ruapc_bufpool::managed::{ArenaBudget, ArenaServer, refuse_stream, ring, rx, send_stream};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+use super::{Peer, Placement, admin, reply};
+use crate::{
+    Context, ErrorKind, Result, State,
+    managed::{
+        admission::Shared,
+        protocol::{HANDSHAKE, HELLO, MAX_STAGING, ProcessNonce, STAGING_IDLE, configure, invalid},
+        stream::Credits,
+        watchdog::daemon as watchdog,
+    },
+};
+
+// A submission pump competes with network dispatch and callbacks on the
+// same runtime. Limit the automatic fan-out for small runtimes and give
+// the common single-QP setup a single ring pair.
+pub(super) fn lane_count(requested: usize, qps: u32, workers: usize) -> Result<usize> {
+    match requested {
+        0 if qps <= 1 => Ok(1),
+        0 => Ok((workers.saturating_mul(2) / 3)
+            .clamp(1, 10)
+            .min(qps.saturating_mul(3) as usize)),
+        n @ 1..=ring::MAX_LANES => Ok(n),
+        _ => Err(invalid("rdma_manager_lanes must be between 0 and 16")),
+    }
+}
+
+struct Growth(UnixStream);
+impl Drop for Growth {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
+struct Lane {
+    signal: UnixStream,
+    rings: (ring::Writer, ring::Reader),
+    start: u64,
+}
+
+struct Handshake {
+    _growth: Growth,
+    connections: Vec<Lane>,
+    monitor: Option<watchdog::Channel>,
+    process: ProcessNonce,
+    replies: Arc<reply::Replies>,
+}
+
+fn handshake(
+    mut socket: UnixStream,
+    state: Arc<State>,
+    rx_budget: Arc<ArenaBudget>,
+    lanes: usize,
+    heartbeat: Option<watchdog::Heartbeats>,
+) -> Result<(Handshake, UnixStream)> {
+    configure(&socket, Some(HANDSHAKE))?;
+    let mut hello = [0; 8];
+    socket.read_exact(&mut hello)?;
+    if &hello != HELLO {
+        return Err(invalid("unknown ruapcd protocol"));
+    }
+    let (client, growth) = UnixStream::pair()?;
+    let shutdown = Growth(growth.try_clone()?);
+    send_stream(&socket, &client)?;
+    drop(client);
+    let mut process = ProcessNonce::default();
+    socket.read_exact(&mut process)?;
+    let monitor = watchdog::offer(&socket, heartbeat)?;
+    let mut limit = [0; 8];
+    socket.read_exact(&mut limit)?;
+    let limit = u64::from_le_bytes(limit).min(MAX_STAGING as u64) as usize;
+    let pool = rx::Pool::offer(
+        &socket,
+        state.rdma_devices.iter().map(|d| d.registrar()).collect(),
+        limit,
+        rx_budget,
+    )?;
+    let replies = reply::Replies::new(pool, limit);
+    let mut result = Vec::with_capacity(lanes);
+    for rings in ring::offer_lanes(&socket, lanes)? {
+        let start = state.waiter.reserve_ids()?;
+        // Separate wakeups prevent a reader on one lane from consuming
+        // the notification that another lane has armed. On a single lane
+        // the ID completes the handshake, so acquire the socket first.
+        let signal = if result.is_empty() {
+            let signal = socket.try_clone()?;
+            socket.write_all(&start.to_le_bytes())?;
+            signal
+        } else {
+            let (signal, remote) = UnixStream::pair()?;
+            socket.write_all(&start.to_le_bytes())?;
+            send_stream(&socket, &remote)?;
+            signal
+        };
+        result.push(Lane {
+            signal,
+            rings,
+            start,
+        });
+    }
+    Ok((
+        Handshake {
+            _growth: shutdown,
+            connections: result,
+            monitor,
+            process,
+            replies,
+        },
+        growth,
+    ))
+}
+
+pub(super) async fn serve_client(
+    socket: tokio::net::UnixStream,
+    base: Context,
+    arenas: Arc<ArenaServer>,
+    slots: Arc<Shared>,
+    staging: Arc<ArenaBudget>,
+    placement: Placement,
+    clients: Option<admin::Clients>,
+) -> Result<()> {
+    let pid = clients
+        .as_ref()
+        .and_then(|_| socket.peer_cred().ok()?.pid())
+        .filter(|pid| *pid > 0);
+    let lanes = placement.workers.len();
+    let socket = socket.into_std()?;
+    let owner = arenas.clone();
+    let state = base.state.clone();
+    // The handshake and arena service use the same dedicated thread.
+    // Slow SDKs cannot occupy the blocking pool needed for RX registration.
+    let opening = placement.opening;
+    let client = opening.client.clone();
+    let (ready, result) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("ruapcd-arenas".into())
+        .spawn(move || {
+            if !opening.has_headroom(lanes) {
+                let _ = refuse_stream(&socket);
+                let _ = ready.send(Err(ErrorKind::Overloaded.into()));
+                return;
+            }
+            let setup = handshake(
+                socket,
+                state,
+                placement.rx_budget,
+                lanes,
+                placement.heartbeat,
+            );
+            drop(opening.handshake);
+            match setup {
+                Ok((hello, growth)) => {
+                    if ready.send(Ok(hello)).is_ok()
+                        && let Err(error) = owner.serve_with_staging(growth, staging)
+                    {
+                        tracing::debug!(%error, "arena allocator stopped");
+                    }
+                }
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                }
+            }
+        })?;
+    let Handshake {
+        _growth,
+        connections,
+        monitor,
+        process,
+        replies,
+    } = result.await.map_err(invalid)??;
+    let mut slots = slots.for_process(process);
+    let _connected =
+        clients.map(|clients| clients.register(pid, &mut slots, &arenas, &replies.pool));
+    let credits = Credits::default();
+    let mut last_sweep = Instant::now();
+    let stop = CancellationToken::new();
+    let _guard = stop.clone().drop_guard();
+    let mut peers = Vec::with_capacity(lanes);
+    for (
+        worker,
+        Lane {
+            signal,
+            rings,
+            start,
+        },
+    ) in placement.workers.into_iter().zip(connections)
+    {
+        configure(&signal, None)?;
+        let (tx, stream) = credits.open(tokio::net::UnixStream::from_std(signal)?, rings);
+        let peer = Peer::new(
+            worker,
+            stop.clone(),
+            tx,
+            arenas.clone(),
+            slots.clone(),
+            replies.clone(),
+            #[cfg(feature = "metrics")]
+            base.state.metrics.managed(),
+        );
+        #[cfg(feature = "metrics")]
+        if let Some(client) = &_connected {
+            client.attach(&peer);
+        }
+        peer.register(base.clone(), stream, start, client.clone())?;
+        peers.push(peer);
+    }
+    // One housekeeping timer per SDK. No timer needs to poll an idle ring.
+    let mut sweep = tokio::time::interval(Duration::from_secs(1));
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let publish = watchdog::publish(monitor);
+    tokio::pin!(publish);
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return Ok(()),
+            result = &mut publish => return result,
+            _ = sweep.tick() => {
+                for peer in &peers {
+                    peer.reads.retain(|_, (_, handle)| handle.is_pending());
+                }
+                if last_sweep.elapsed() >= STAGING_IDLE {
+                    replies.retire_idle();
+                    last_sweep = Instant::now();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_lanes_follow_the_pool_and_runtime() {
+        assert_eq!(lane_count(0, 1, 16).unwrap(), 1);
+        assert_eq!(lane_count(0, 4, 1).unwrap(), 1);
+        assert_eq!(lane_count(0, 4, 6).unwrap(), 4);
+        assert_eq!(lane_count(0, 2, 16).unwrap(), 6);
+        assert_eq!(lane_count(0, 4, 17).unwrap(), 10);
+        assert_eq!(lane_count(16, 1, 1).unwrap(), 16);
+        assert!(lane_count(17, 1, 1).is_err());
+    }
+}

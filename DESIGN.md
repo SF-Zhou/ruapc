@@ -53,6 +53,12 @@ application services use the same dispatch and metrics; see
 [built-in services](docs/builtin-services.md#discovery-and-dispatch) for their
 wire names, HTTP discovery and handler prerequisites.
 
+The Linux SDK communicates with the manager over local rings. On the daemon,
+`managed/daemon/handshake.rs` sets up SDK lanes and arena growth,
+`submit.rs` plans incoming requests and `forward.rs` runs forwarded RPCs and
+reverse transfers. The daemon's `slots.rs` matches completions to the
+original SDK requests. See [virtual queues](docs/rdma-manager.md#virtual-queues).
+
 The service macro implements each declared service trait for `Client` and
 `ClientWithBuffers`. Handlers and clients share the same method return types;
 the internal response contract selects decoding and buffer recovery without

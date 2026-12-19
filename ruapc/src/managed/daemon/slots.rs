@@ -88,22 +88,6 @@ struct Entry {
     phase: Phase,
 }
 
-impl Attachments {
-    fn submitted(peer: &Arc<Peer>, id: u64, request: Option<Region>) -> Arc<Self> {
-        Arc::new(Self {
-            first: false.into(),
-            scheduled: false,
-            id,
-            request,
-            peer: peer.clone(),
-            read: Vec::new(),
-            write: Vec::new(),
-            source_len: 0,
-            writes: None,
-        })
-    }
-}
-
 impl Entry {
     fn matches(&self, wire_id: u64, conn: u64) -> bool {
         self.wire_id == wire_id
@@ -245,8 +229,9 @@ impl Completions {
     }
 
     pub(crate) fn handoff(&self, route: &Arc<Attachments>, slot: &mut Option<Permit>) -> bool {
-        let mut bucket = self.bucket(route.id()).lock().unwrap();
-        let Some(entry) = bucket.iter_mut().flatten().find(|e| e.wire_id == route.id) else {
+        let id = route.id();
+        let mut bucket = self.bucket(id).lock().unwrap();
+        let Some(entry) = bucket.iter_mut().flatten().find(|e| e.wire_id == id) else {
             return false;
         };
         let Phase::Waiting(service) = &entry.phase else {
@@ -540,7 +525,7 @@ impl ReplyBatch {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{route, test_peer};
+    use super::super::{forward::route, tests::test_peer};
     use super::*;
     use crate::{
         ErrorKind, MsgFlags, MsgMeta, Waiter,
