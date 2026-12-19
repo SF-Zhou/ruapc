@@ -107,6 +107,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   completion share the [READ budget](docs/rdma-capacity.md#read-admission-and-failure).
 
 ### Fixed
+- Unary HTTP returns 500 immediately if a reply cannot be encoded as JSON.
+  Stream readers skip new requests after closure, including buffered input.
+  Generated handlers release decoded requests before waiting to send.
 - Ending either side of an HTTP/2 RPC stream wakes the other side and fails
   pending calls. Cancelling a connection attempt stops its HTTP/2 driver.
 - Generated handlers skip requests that expire during scheduling or decoding.

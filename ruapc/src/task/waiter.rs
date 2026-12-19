@@ -268,6 +268,12 @@ impl Waiter {
         );
     }
 
+    /// Unary HTTP has no peer connection. A local codec failure must
+    /// complete only its own unbound waiter, just like a successful reply.
+    pub(crate) fn fail_unary(&self, msgid: u64, err: Error) {
+        self.finish_response(msgid, None, Err(err));
+    }
+
     pub(crate) fn post_response(
         &self,
         msgid: u64,
@@ -284,11 +290,15 @@ impl Waiter {
         } else {
             result
         };
+        self.finish_response(msgid, conn_id, Ok(result));
+    }
+
+    fn finish_response(&self, msgid: u64, conn_id: Option<u64>, result: Result<Message>) {
         if let Some((_, entry)) = self
             .id_map
             .remove_if(&msgid, |_, entry| entry.binding.matches(conn_id))
         {
-            entry.pending.finish(Ok(result));
+            entry.pending.finish(result);
         } else {
             tracing::warn!(msgid, ?conn_id, "no matching waiter for response");
         }
@@ -567,6 +577,7 @@ mod tests {
         assert_eq!(waiter.bind_connection_deadline(id, 41), None);
         waiter.post(id, Some(41), Message::default());
         waiter.post(id, None, Message::default());
+        waiter.fail_unary(id, ErrorKind::SerdeJsonError.into());
         assert_eq!(waiter.pending_count(), 1);
 
         let mut winner = Message::default();

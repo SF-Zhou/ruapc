@@ -201,6 +201,11 @@ impl State {
             path.validate_received_binding(&msg.meta)?;
         }
         if msg.meta.is_req() {
+            // The stream can close while a ready chunk is being decoded.
+            let channel = socket.stream_channel();
+            if channel.is_some_and(|ch| ch.close_requested()) {
+                return Err(ErrorKind::ConnectionClosed.into());
+            }
             let ctx = Context::server_ctx(self, socket, msg.meta);
             #[cfg(all(feature = "rdma", target_os = "linux"))]
             if let Some(parent) = ctx.msg_meta.parent_msgid
@@ -219,10 +224,7 @@ impl State {
             // A rejection can exhaust the deferral limit and request closure.
             // Stop this batch now, before dispatching more buffered requests.
             // The outer I/O task sees the close signal only on its next poll.
-            if socket
-                .stream_channel()
-                .is_some_and(|channel| channel.close_requested())
-            {
+            if channel.is_some_and(|ch| ch.close_requested()) {
                 return Err(ErrorKind::ConnectionClosed.into());
             }
         } else if msg.meta.is_rsp() {

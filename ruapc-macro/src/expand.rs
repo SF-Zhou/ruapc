@@ -128,13 +128,12 @@ fn registration(method: &Method, krate: &TokenStream) -> TokenStream {
                     if let Some(status) = ctx.expired_dispatch_status() {
                         return status;
                     }
-                    match request {
-                        Ok(req) => {
-                            match #krate::catch_handler_panic(async { this.#ident(&ctx, &req).await }).await {
-                                Ok(result) => ctx.send_rsp_for_dispatch(result).await,
-                                Err(err) => ctx.send_err_rsp_for_dispatch(err).await,
-                            }
-                        }
+                    let outcome = match request {
+                        Ok(req) => #krate::catch_handler_panic(async { this.#ident(&ctx, &req).await }).await,
+                        Err(err) => Err(err),
+                    };
+                    match outcome {
+                        Ok(result) => ctx.send_rsp_for_dispatch(result).await,
                         Err(err) => ctx.send_err_rsp_for_dispatch(err).await,
                     }
                 });

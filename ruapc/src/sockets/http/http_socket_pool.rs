@@ -451,6 +451,42 @@ mod tests {
         assert!(stream.channel().is_closed());
     }
 
+    fn close_request() -> Bytes {
+        crate::msg::frame::encode(
+            &MsgMeta {
+                method: "Test/close".into(),
+                flags: MsgFlags::IsReq,
+                timeout_ms: 30_000,
+                ..Default::default()
+            },
+            &(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn outgoing_body_dropped_while_polling_input_prevents_dispatch() {
+        let (stream, queue) = StreamSocket::open_queue();
+        let outgoing = ChannelBody::new(queue, &stream);
+        // A single poll can observe both a reset and still-buffered input.
+        // The outer select cannot interrupt the reader within this poll.
+        let incoming = StreamBody::new(futures_util::stream::iter(std::iter::once_with(
+            move || {
+                drop(outgoing);
+                Ok::<_, Infallible>(BodyFrame::data(close_request()))
+            },
+        )));
+        let mut router = crate::Router::default();
+        router.add_method::<(), ()>(
+            "Test/close",
+            Box::new(|_, _| panic!("dispatched a request after closure")),
+        );
+        let ctx =
+            crate::Context::create_with_router(router, &SocketPoolConfig::stream_only()).unwrap();
+        let result = HttpSocketPool::recv_loop(incoming, &stream.into(), &ctx.state).await;
+        assert_eq!(result.unwrap_err().kind, ErrorKind::ConnectionClosed);
+    }
+
     #[tokio::test]
     async fn dropping_body_during_dispatch_stops_the_current_data_chunk() {
         let (stream, queue) = StreamSocket::open_queue();
@@ -468,16 +504,7 @@ mod tests {
         );
         let ctx =
             crate::Context::create_with_router(router, &SocketPoolConfig::stream_only()).unwrap();
-        let frame = crate::msg::frame::encode(
-            &MsgMeta {
-                method: "Test/close".into(),
-                flags: MsgFlags::IsReq,
-                timeout_ms: 30_000,
-                ..Default::default()
-            },
-            &(),
-        )
-        .unwrap();
+        let frame = close_request();
         let chunk = Bytes::from([frame.as_ref(), frame.as_ref()].concat());
         let result = HttpSocketPool::recv_loop(Full::new(chunk), &stream.into(), &ctx.state).await;
         assert_eq!(result.unwrap_err().kind, ErrorKind::ConnectionClosed);

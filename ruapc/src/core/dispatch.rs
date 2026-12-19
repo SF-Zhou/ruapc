@@ -311,6 +311,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn generated_handler_releases_decoded_request_before_waiting_for_reply() {
+        static DROPPED: AtomicBool = AtomicBool::new(false);
+        #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+        struct Request(String);
+        impl Drop for Request {
+            fn drop(&mut self) {
+                DROPPED.store(true, Ordering::Relaxed);
+            }
+        }
+        #[crate::service]
+        trait Hold {
+            async fn send(&self, ctx: &Context, req: &Request) -> crate::Result<()>;
+        }
+        struct Handler(tokio::sync::Notify);
+        impl Hold for Handler {
+            async fn send(&self, _: &Context, _: &Request) -> crate::Result<()> {
+                self.0.notify_one();
+                Ok(())
+            }
+        }
+
+        let handler = Arc::new(Handler(tokio::sync::Notify::new()));
+        let mut router = crate::Router::default();
+        handler.clone().ruapc_export(&mut router);
+        let (mut ctx, mut queue) = stream_ctx(&limited_config(1), 30_000);
+        ctx.send_rsp(Ok::<_, Error>(())).await;
+        ctx.msg_meta.method = "Hold/send".into();
+        ctx.msg_meta.msgid += 1;
+        let state = ctx.state.clone();
+        router.dispatch(ctx, bytes::Bytes::from_static(br#""payload""#).into());
+        // The current-thread runtime lets the handler reach the full queue
+        // before resuming the observer. The admission slot stays occupied.
+        tokio::time::timeout(Duration::from_secs(2), handler.0.notified())
+            .await
+            .unwrap();
+        assert!(DROPPED.load(Ordering::Relaxed));
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 1);
+        queue.try_recv().unwrap();
+        let reply = queue.recv().await.unwrap();
+        assert_eq!(Sent::decode(reply).message().meta.msgid, 2);
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
     async fn expiry_while_decoding_skips_generated_handler() {
         #[cfg(feature = "metrics")]
         let recorder = TestRecorder::new();

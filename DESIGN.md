@@ -126,7 +126,8 @@ request hot path selects directly from published paths. See
 6. Server dispatch reserves capacity atomically from the shared
    `max_inflight_requests` cap for built-in and application methods, and drops
    expired requests before execution. Generated handlers check again when
-   scheduled and after decoding. They contain panics and let running methods
+   scheduled and after decoding. They release the decoded request before
+   waiting for a reply slot. They contain panics and let running methods
    finish even if their deadline expires. Handlers can poll
    `Context::is_expired()` to stop cooperatively. Stream replies wait for a
    queue entry only until the handler's deadline.
@@ -134,7 +135,8 @@ request hot path selects directly from published paths. See
    the receiving connection's binding. Closure, cancellation or expiry also
    remove waiters. Response expiry uses a shared 50 ms sweep, subject to
    scheduler delay. Unary HTTP allocates an unbound waiter after receiving its
-   complete request body and completes it locally.
+   complete request body and completes it locally. A unary response encoding
+   failure completes that waiter with an error and returns HTTP 500.
 
 Connection closure is idempotent and eagerly fails its waiters. Eviction checks
 connection identity so an old connection cannot remove its replacement.
@@ -204,8 +206,9 @@ travels with the frame through queueing and carrier writes. Exhaustion returns
 `Overloaded` before submission. If a handler's reply cannot be encoded or
 admitted for lack of bytes, the server reuses the same queue slot for one
 small framework error. It checks closure and the deadline again before
-committing either frame. The method may already have executed. These limits count wire bytes
-and exclude application values, allocator overhead and transport buffers.
+committing either frame. The method may already have executed. These limits
+count wire bytes and exclude application values, allocator overhead and
+transport buffers.
 
 Overload errors, unknown-method replies and data acknowledgements never block
 a receive loop. When the queue is full, they share a limit of 1024 deferred

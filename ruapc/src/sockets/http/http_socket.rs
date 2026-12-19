@@ -144,7 +144,12 @@ impl HttpSocket {
             ));
         }
         let mut bytes = BytesMut::new();
-        serde_json::to_writer(SendMsg::writer(&mut bytes), payload)?;
+        if let Err(err) = serde_json::to_writer(SendMsg::writer(&mut bytes), payload) {
+            state
+                .waiter
+                .fail_unary(msgid, ErrorKind::SerdeJsonError.into());
+            return Err(err.into());
+        }
         let msg = Message {
             meta: meta.clone(),
             payload: bytes.into(),
