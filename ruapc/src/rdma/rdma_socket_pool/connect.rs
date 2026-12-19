@@ -10,10 +10,11 @@ use std::{
 use super::super::{RdmaPeerAdvertisement, RdmaService as _, RdmaSocket};
 use super::super::{probe_connection, rdma_service::RDMA_BOOTSTRAP_PROTOCOL_VERSION};
 use super::handshake::EstablishedSocket;
-use super::placement::{PathCandidate, PathPreference};
+use super::placement::PathCandidate;
 use super::reconcile::PEER_BACKOFF_KEY;
 use super::setup::at_stage;
 use super::{PeerState, RdmaSocketPool, Stripe};
+use crate::rdma_policy::PathPreference;
 use crate::{Error, ErrorKind, Result, Socket, State};
 
 impl RdmaSocketPool {

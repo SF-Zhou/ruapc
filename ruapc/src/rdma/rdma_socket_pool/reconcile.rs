@@ -8,9 +8,13 @@ use std::{
 
 use super::connect::{ConnectPlan, PathFailure, PathResult};
 use super::controller::NextPass;
-use super::placement::{self, PathPreference, ReconcileAction};
+use super::placement::PathCandidate;
 use super::{PeerState, RdmaSocketPool, Stripe};
 use crate::State;
+use crate::rdma_policy::{
+    PathPreference,
+    coverage::{ReconcileAction, eligible_remote_nics, next_connection_action},
+};
 
 pub(super) const PEER_BACKOFF_KEY: &str = "";
 
@@ -161,7 +165,10 @@ impl RdmaSocketPool {
         mut plan: ConnectPlan,
     ) -> PathResult<bool> {
         let policy = self.config.path.subnet_policy;
-        let remote_names = placement::eligible_remote_nics(&plan.candidates, policy);
+        let remote_names = eligible_remote_nics(
+            plan.candidates.iter().map(PathCandidate::policy_path),
+            policy,
+        );
         let mut blocked: HashSet<_> = remote_names
             .iter()
             .filter(|name| !self.reconnect_ready(peer, name))
@@ -182,7 +189,7 @@ impl RdmaSocketPool {
                 .iter()
                 .map(|s| s.socket.path.remote.device.clone())
                 .collect();
-            let action = placement::next_connection_action(
+            let action = next_connection_action(
                 &remote_names,
                 &remotes,
                 &blocked,
@@ -205,7 +212,10 @@ impl RdmaSocketPool {
                     // device. Replan over the remaining pairs without losing
                     // the full coverage goal or penalizing that remote.
                     capacity_failure = Some(failure);
-                    let available = placement::eligible_remote_nics(&plan.candidates, policy);
+                    let available = eligible_remote_nics(
+                        plan.candidates.iter().map(PathCandidate::policy_path),
+                        policy,
+                    );
                     blocked.extend(
                         remote_names
                             .iter()

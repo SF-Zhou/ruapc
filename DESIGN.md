@@ -41,7 +41,8 @@ the dependencies retain buffer ownership and completion authority.
 | `msg` | Owned messages and payloads, delegating codecs to `ruapc-wire` |
 | `sockets` | Concrete transports, connection queues, maps and closure |
 | `remote_memory` | Context transfer APIs, reverse RPCs, stream data frames, write targets and completion witnesses |
-| `rdma` | Path selection, bootstrap, READ execution and CQ polling |
+| `rdma_policy` | Path ranking, per-NIC coverage and rebalancing decisions from snapshots |
+| `rdma` | Device and path discovery, bootstrap, connection maintenance, READ execution and CQ polling |
 | `task` | Background-task supervision and response waiters |
 | `metrics` | Cached recorder handles and scoped request accounting |
 

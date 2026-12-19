@@ -1,10 +1,11 @@
 mod config;
 #[cfg(target_os = "linux")]
 mod numa;
+pub use crate::rdma_policy::RdmaSubnetPolicy;
 pub use config::{
     RdmaConnectionTuningConfig, RdmaMaintenanceConfig, RdmaPathPolicyConfig, RdmaPeerPoolConfig,
     RdmaPollingConfig, RdmaProbeConfig, RdmaQueuePairConfig, RdmaRemoteMemoryConfig,
-    RdmaSocketPoolConfig, RdmaSubnetDomains, RdmaSubnetPolicy,
+    RdmaSocketPoolConfig, RdmaSubnetDomains,
 };
 
 mod endpoint;

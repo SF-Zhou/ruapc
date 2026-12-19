@@ -54,6 +54,9 @@ cargo test -p ruapc --no-default-features
 cargo test -p ruapc-demo --no-default-features
 ```
 
+Run `cargo test -p ruapc --lib rdma_policy` to exercise path ranking,
+coverage and rebalancing without libibverbs or an RDMA device.
+
 To check schema generation and OpenAPI projection without building
 the RPC runtime, run `cargo test -p ruapc-schema`.
 

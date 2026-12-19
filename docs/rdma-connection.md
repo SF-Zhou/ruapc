@@ -140,7 +140,9 @@ Paths are relative to the repository root.
 | `ruapc/src/rdma/session.rs` | Logical connection identity, membership, path retirement and response routing. |
 | `ruapc/src/rdma/session/pending.rs` | Recovery of unposted session requests and replies on hard closure. |
 | `ruapc/src/rdma/endpoint.rs` | Wire types, endpoint validation, directional negotiation, prepare-response validation. |
-| `ruapc/src/rdma/rdma_socket_pool/placement.rs` | Candidate paths, static policy, load ranking, failure preferences. |
+| `ruapc/src/rdma_policy.rs` | Filter and rank paths using load snapshots and caller-supplied random draws. |
+| `ruapc/src/rdma_policy/{coverage,rebalance}.rs` | Choose the next coverage action or a lower-load replacement. |
+| `ruapc/src/rdma/rdma_socket_pool/placement.rs` | Enumerate usable NIC pairs, match GIDs and gather live load and failure information. |
 | `ruapc/src/rdma/rdma_socket_pool/connect.rs` | Discovery cache, path failover, stripe publication. |
 | `ruapc/src/rdma/rdma_socket_pool/handshake.rs` | One outbound handshake and rollback until publication. |
 | `ruapc/src/rdma/rdma_socket_pool/setup.rs` | Shared negotiation, poller/QP creation, endpoint generation, connection and registration. |
@@ -356,8 +358,8 @@ below the stripe-count or per-remote-NIC coverage target, and
 are verified and meet the targets. Servers access the report through
 `Server::state()`. CQ fields are described in
 [capacity introspection](rdma-capacity.md#introspection-and-implementation).
-Implementations are `rdma_socket_pool/placement.rs`, `reconcile.rs`,
-`maintenance.rs`, and `report.rs`.
+The [implementation map](#implementation-map) separates policy decisions from
+connection setup and reporting.
 
 ## Fast stall detection
 

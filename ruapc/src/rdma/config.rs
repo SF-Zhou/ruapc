@@ -4,6 +4,7 @@ use ruapc_wire::frame::MAX_MSG_SIZE;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::rdma_policy::RdmaSubnetPolicy;
 use crate::{Error, ErrorKind, Result};
 
 /// RDMA socket pool configuration grouped by runtime responsibility.
@@ -504,15 +505,6 @@ impl From<Vec<Vec<ipnet::IpNet>>> for RdmaSubnetDomains {
     fn from(domains: Vec<Vec<ipnet::IpNet>>) -> Self {
         Self::new(domains)
     }
-}
-
-/// Policy for selecting paths based on configured RDMA subnets.
-#[derive(Deserialize, Serialize, Debug, Default, PartialEq, Eq, Clone, Copy)]
-#[serde(rename_all = "lowercase")]
-pub enum RdmaSubnetPolicy {
-    #[default]
-    Prefer,
-    Require,
 }
 
 /// Queue Pair capabilities requested for an RDMA connection.

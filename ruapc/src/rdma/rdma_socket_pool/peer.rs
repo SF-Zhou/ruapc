@@ -16,10 +16,10 @@ use crate::{Context, Endpoint, Socket, State, rdma::RdmaSession};
 
 use super::connect::CachedPeerAdvertisement;
 use super::controller::PeerController;
-use super::placement::next_connection_action;
 use super::reconcile::RetryBackoff;
 use super::{PathKey, RdmaSocket, RdmaSocketPool, Stripe};
 use crate::rdma::{RdmaPeerPoolConfig, session::best_route};
+use crate::rdma_policy::coverage::next_connection_action;
 
 /// Connection stripes of one peer, guarded by a *synchronous* mutex that
 /// only writers and bookkeeping take: critical sections must stay short and
