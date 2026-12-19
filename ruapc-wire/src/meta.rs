@@ -4,7 +4,7 @@ use crate::{CodecResult, MAX_DECODE_DEPTH, MethodName};
 use bitflags::bitflags;
 use ruapc_bufpool::RemoteBufferInfo;
 use serde::{Deserialize, Serialize};
-use std::{io::Write, ops::Deref};
+use std::{io::Write, num::NonZeroU64, ops::Deref};
 use thin_vec::ThinVec;
 
 /// Request/response markers and payload-format selection.
@@ -65,9 +65,9 @@ pub struct Metadata<M: Deref<Target = str>> {
     /// Message ID for correlating requests and responses. Allocated IDs start at one.
     pub msgid: u64,
     /// Request on the same session that caused this reverse RPC.
-    /// Zero means no parent and is omitted on top-level calls and responses.
-    #[serde(skip_serializing_if = "is_default")]
-    pub parent_msgid: u64,
+    /// Top-level calls and responses omit this field. A parent ID must be nonzero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_msgid: Option<NonZeroU64>,
     /// Regions of the sender's registered memory the receiver may *read*
     /// (RDMA READ or reverse-RPC copy). In order, they form one logical
     /// contiguous space. Attached by `Client::with_read_buffers`; also
@@ -87,12 +87,12 @@ pub struct Metadata<M: Deref<Target = str>> {
     /// request if it expires before execution, and shrinks the budget of
     /// nested RPCs issued while handling it. Zero means the request is
     /// already expired; messages without timeout semantics also use zero.
-    #[serde(skip_serializing_if = "is_default")]
+    #[serde(skip_serializing_if = "is_zero")]
     pub timeout_ms: u32,
 }
 
-fn is_default<T: Default + PartialEq>(value: &T) -> bool {
-    *value == T::default()
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl<M: Deref<Target = str>> Metadata<M> {

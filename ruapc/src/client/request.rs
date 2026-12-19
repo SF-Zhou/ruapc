@@ -5,6 +5,8 @@ mod body;
 use body::{Direct, Prepared, RequestBody, SendPath};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "rdma")]
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use crate::{
@@ -384,8 +386,8 @@ impl Client {
             msgid,
             parent_msgid: match &ctx.endpoint {
                 #[cfg(feature = "rdma")]
-                ContextEndpoint::RdmaSession(_, id) => *id,
-                _ => 0,
+                ContextEndpoint::RdmaSession(_, id) => NonZeroU64::new(*id),
+                _ => None,
             },
             read_regions,
             write_regions,

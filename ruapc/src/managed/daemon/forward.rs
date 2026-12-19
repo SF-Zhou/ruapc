@@ -477,7 +477,7 @@ mod tests {
     };
     use ruapc_bufpool::managed::ring;
     use ruapc_wire::ipc::decode_frame;
-    use std::time::Duration;
+    use std::{num::NonZeroU64, time::Duration};
 
     #[test]
     fn callbacks_keep_the_original_ingress_and_codec() {
@@ -646,7 +646,7 @@ mod tests {
                 method: "Reverse/test".into(),
                 flags: MsgFlags::IsReq,
                 msgid: u64::from(timeout_ms) + 1,
-                parent_msgid: parent,
+                parent_msgid: NonZeroU64::new(parent),
                 timeout_ms,
                 ..Default::default()
             };

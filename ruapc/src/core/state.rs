@@ -276,12 +276,10 @@ impl State {
         }
         let ctx = Context::server_ctx(self, socket, msg.meta);
         #[cfg(all(feature = "rdma", target_os = "linux"))]
-        if ctx.msg_meta.parent_msgid != 0
+        if let Some(parent) = ctx.msg_meta.parent_msgid
             && method.is_none()
             && let Some(conn_id) = ctx.conn_id()
-            && let Some((route, deadline)) = self
-                .waiter
-                .managed_route(ctx.msg_meta.parent_msgid, conn_id)
+            && let Some((route, deadline)) = self.waiter.managed_route(parent.get(), conn_id)
         {
             // The relative wire budget starts at arrival and may extend
             // past the original request while the callback is in transit.

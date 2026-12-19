@@ -656,9 +656,10 @@ throughput across routes or override the device's physical READ limits.
 ## Reverse calls
 
 For an application RPC issued on an incoming RDMA session, the server sends
-the original request's `msgid` as `MsgMeta.parent_msgid`. Top-level calls and
-responses omit this field, which defaults to zero. A reverse request has its
-own independent `msgid`. The daemon checks the exact session, parent waiter
+the original request's nonzero `msgid` as `MsgMeta.parent_msgid`. Top-level
+calls and responses omit this field, which decodes as `None`. An explicit
+zero parent ID is invalid. A reverse request has its own independent
+`msgid`. The daemon checks the exact session, parent waiter
 and deadline, then sends the callback only to that waiter's local client.
 The callback and its nested operations use the earlier of the local parent
 deadline and the callback deadline derived from the wire timeout.

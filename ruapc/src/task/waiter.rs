@@ -102,7 +102,7 @@ struct WaiterEntry {
     pending: Pending<Message>,
 }
 
-// Reserve zero for MsgMeta::parent_msgid on calls without a parent.
+// Every allocated request ID must be usable as a nonzero reverse RPC parent.
 pub(crate) const FIRST_MSGID: u64 = 1;
 
 /// Response waiter for correlating RPC requests with responses.

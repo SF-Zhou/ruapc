@@ -92,6 +92,7 @@ mod tests {
     use bytes::BytesMut;
     use ruapc_bufpool::BufferPoolBuilder;
     use serde::Serialize;
+    use std::num::NonZeroU64;
 
     fn make_meta(method: &str, use_msgpack: bool) -> MsgMeta {
         let mut flags = MsgFlags::IsReq;
@@ -139,7 +140,7 @@ mod tests {
             len: 1 << 40,
         };
         let meta = MsgMeta {
-            parent_msgid: 1,
+            parent_msgid: Some(NonZeroU64::MIN),
             method: "MemoryService/read_into_target".into(),
             flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
             msgid: u64::MAX - 1,
@@ -213,7 +214,7 @@ mod tests {
     }
 
     #[test]
-    fn test_meta_defaults_and_omits_zero_parent_and_timeout() {
+    fn test_meta_omits_absent_parent_and_zero_timeout() {
         #[derive(Serialize)]
         struct MinimalRequest {
             method: String,
@@ -228,11 +229,24 @@ mod tests {
         })
         .unwrap();
         let meta = MsgMeta::decode(&encoded).unwrap();
-        assert_eq!(meta.parent_msgid, 0);
+        assert_eq!(meta.parent_msgid, None);
         assert_eq!(meta.timeout_ms, 0);
         let mut bytes = Vec::new();
         meta.encode_to(&mut bytes).unwrap();
         assert_eq!(bytes, encoded);
+    }
+
+    #[test]
+    fn explicit_zero_parent_is_invalid_for_owned_and_borrowed_metadata() {
+        let bytes = rmp_serde::to_vec_named(&serde_json::json!({"parent_msgid": 0})).unwrap();
+        assert_eq!(
+            MsgMeta::decode(&bytes).unwrap_err().kind,
+            CodecErrorKind::DeserializeFailed
+        );
+        assert_eq!(
+            Metadata::<&str>::decode(&bytes).unwrap_err().kind,
+            CodecErrorKind::DeserializeFailed
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 use ruapc_bufpool::RemoteBufferInfo;
 use ruapc_rdma::{DeviceInfo, Gid, LinkLayer, Port};
@@ -194,8 +194,8 @@ struct PayloadMetadataSchema {
     flags: u8,
     #[schemars(default)]
     msgid: u64,
-    #[schemars(default)]
-    parent_msgid: u64,
+    #[schemars(default, skip_serializing_if = "Option::is_none")]
+    parent_msgid: Option<NonZeroU64>,
     #[schemars(default)]
     read_regions: Vec<RemoteBufferInfo>,
     #[schemars(default)]
@@ -582,12 +582,19 @@ mod payload_tests {
     use crate::{Client, Endpoint, Router, Server, SocketPoolConfig, Transport};
 
     #[test]
-    fn payload_metadata_schema_matches_method_and_parent_defaults() {
+    fn payload_metadata_schema_allows_an_optional_nonzero_parent() {
         let schema = schemars::schema_for!(PayloadMetadataSchema);
         let fields = &schema.as_value()["properties"];
         assert_eq!(fields["method"]["type"], "string");
         assert_eq!(fields["method"]["default"], "");
-        assert_eq!(fields["parent_msgid"]["default"], 0);
+        let parent = &fields["parent_msgid"];
+        assert_eq!(parent["minimum"], 1);
+        assert!(parent.get("default").is_none());
+        assert!(
+            schema.as_value()["required"]
+                .as_array()
+                .is_none_or(|fields| fields.iter().all(|field| field != "parent_msgid"))
+        );
     }
 
     fn offer() -> LargePayloadOffer {
