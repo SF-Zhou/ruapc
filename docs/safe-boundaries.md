@@ -30,6 +30,13 @@ route source-copy requests to the original borrowing future and resolve write
 targets through its waiter. RDMA exports
 registered addresses and keys for the connection's actual NIC.
 
+`ActiveDevice::register` and `QueuePair::connect` restrict one-sided remote
+access to RDMA READ. The local NIC retains write access to the registered
+memory for RECV and READ destinations, including the client's destination
+for [`remote_write`](#remote_write-and-transport-payloads). An `rkey` covers
+the entire registered block, so peers must still respect the advertised
+source ranges and lifetimes.
+
 The process global allocator zero-initializes new backing memory before
 registration or slice access. Reused buffers retain their contents. Mutable
 slices require exclusive access, and logical buffer lengths determine which

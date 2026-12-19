@@ -150,17 +150,18 @@ impl ActiveDevice {
         &self.info
     }
 
-    /// Registers an `AlignedMemory` for RDMA access with full remote
-    /// read/write permissions.
+    const MR_ACCESS_FLAGS: u32 = ibv_access_flags::IBV_ACCESS_LOCAL_WRITE.0
+        | ibv_access_flags::IBV_ACCESS_REMOTE_READ.0
+        | ibv_access_flags::IBV_ACCESS_RELAXED_ORDERING.0;
+
+    /// Registers an `AlignedMemory` for local writes and remote reads.
+    /// The local NIC writes received messages and RDMA READ results into
+    /// these buffers. Peers have read-only access.
     ///
     /// The returned [`MemoryRegion`] holds a clone of the `Arc`, so the
     /// memory stays alive until the MR is dropped and deregistered.
     pub fn register(&self, memory: &Arc<ruapc_bufpool::AlignedMemory>) -> Result<MemoryRegion> {
-        let access = ibv_access_flags::IBV_ACCESS_LOCAL_WRITE.0
-            | ibv_access_flags::IBV_ACCESS_REMOTE_WRITE.0
-            | ibv_access_flags::IBV_ACCESS_REMOTE_READ.0
-            | ibv_access_flags::IBV_ACCESS_RELAXED_ORDERING.0;
-        MemoryRegion::register(&self.pd, memory, access as _)
+        MemoryRegion::register(&self.pd, memory, Self::MR_ACCESS_FLAGS as _)
     }
 
     /// Queries the hardware and returns a fresh snapshot of the device
@@ -254,6 +255,16 @@ impl std::fmt::Debug for ActiveDevice {
 #[cfg(test)]
 mod tests {
     use crate::*;
+
+    #[test]
+    fn registration_allows_only_local_writes_and_remote_reads() {
+        let permissions =
+            ActiveDevice::MR_ACCESS_FLAGS & !ibv_access_flags::IBV_ACCESS_RELAXED_ORDERING.0;
+        assert_eq!(
+            permissions,
+            (ibv_access_flags::IBV_ACCESS_LOCAL_WRITE | ibv_access_flags::IBV_ACCESS_REMOTE_READ).0
+        );
+    }
 
     #[test]
     fn test_device_available() {

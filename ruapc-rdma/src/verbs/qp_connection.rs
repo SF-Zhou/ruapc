@@ -112,16 +112,12 @@ impl QpConnectionConfig {
     }
 
     pub(super) fn init_attributes(&self) -> (ibv_qp_attr, ibv_qp_attr_mask) {
-        // Relaxed ordering is a memory-registration property, not a QP access
-        // permission. Only access permissions belong in qp_access_flags.
-        let access_flags = ibv_access_flags::IBV_ACCESS_LOCAL_WRITE
-            | ibv_access_flags::IBV_ACCESS_REMOTE_READ
-            | ibv_access_flags::IBV_ACCESS_REMOTE_WRITE;
         let attr = ibv_qp_attr {
             qp_state: ibv_qp_state::IBV_QPS_INIT,
             pkey_index: self.pkey_index,
             port_num: self.local_port_num,
-            qp_access_flags: access_flags.0,
+            // Both transfer directions use RDMA READ initiated by the receiver.
+            qp_access_flags: ibv_access_flags::IBV_ACCESS_REMOTE_READ.0,
             ..Default::default()
         };
         let mask = ibv_qp_attr_mask::IBV_QP_STATE
@@ -217,6 +213,16 @@ mod tests {
             ack_timeout: QpConnectionConfig::DEFAULT_ACK_TIMEOUT,
             retry_count: QpConnectionConfig::DEFAULT_RETRY_COUNT,
         }
+    }
+
+    #[test]
+    fn init_allows_only_remote_reads() {
+        let (attr, mask) = config().init_attributes();
+        assert_ne!(mask.0 & ibv_qp_attr_mask::IBV_QP_ACCESS_FLAGS.0, 0);
+        assert_eq!(
+            attr.qp_access_flags,
+            ibv_access_flags::IBV_ACCESS_REMOTE_READ.0
+        );
     }
 
     #[test]

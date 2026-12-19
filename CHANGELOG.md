@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Security
+- **Breaking** `ruapc-rdma` now limits one-sided remote access to RDMA READ
+  in `ActiveDevice::register` and `QueuePair::connect`. Explicit access flags
+  passed to `MemoryRegion::register` and `QueuePair::modify` are unaffected.
+  RuaPC's `remote_write` already uses a
+  [client-side READ](docs/safe-boundaries.md#remote_write-and-transport-payloads).
+
 ### Added
 - [`ruapc-rdma-policy`](ruapc-rdma-policy/README.md) evaluates RDMA path selection,
   per-NIC coverage and rebalancing without the RPC runtime or libibverbs.
