@@ -7,7 +7,7 @@ use crate::{
     State,
     error::Result,
     msg::{MsgMeta, frame::encode},
-    sockets::{ChannelConnection, Outbound, PoolConnection},
+    sockets::{ChannelConnection, Outbound, lifecycle::DuplexSocket},
 };
 
 #[derive(Debug, Clone)]
@@ -18,7 +18,7 @@ pub struct WebSocket {
 impl WebSocket {
     pub(crate) fn new(stream: mpsc::Sender<Outbound>) -> Self {
         Self {
-            inner: Arc::new(ChannelConnection::new(stream, "WebSocket")),
+            inner: Arc::new(ChannelConnection::new(stream, Self::NAME)),
         }
     }
 
@@ -27,39 +27,23 @@ impl WebSocket {
         self.inner.conn_id()
     }
 
-    /// Whether `other` refers to the same underlying connection.
-    pub(crate) fn same_socket(&self, other: &Self) -> bool {
-        self.conn_id() == other.conn_id()
-    }
-
-    /// Marks the connection closed; returns `true` exactly once (the send
-    /// and recv loops both report failures — teardown must run once).
+    #[cfg(all(test, feature = "rdma"))]
     pub(crate) fn mark_closed(&self) -> bool {
         self.inner.close_once()
     }
-
-    pub(crate) fn is_closed(&self) -> bool {
-        self.inner.is_closed()
-    }
-
-    /// Completes once teardown marked this connection closed.
-    pub(crate) async fn closed(&self) {
-        self.inner.closed().await;
-    }
-
-    /// The connection's send queue, which also carries data frames.
-    pub(crate) fn channel(&self) -> &ChannelConnection {
-        &self.inner
-    }
 }
 
-impl PoolConnection for WebSocket {
-    fn is_closed(&self) -> bool {
-        self.is_closed()
+impl DuplexSocket for WebSocket {
+    const NAME: &'static str = "WebSocket";
+    #[cfg(feature = "metrics")]
+    const METRIC_LABEL: &'static str = "WS";
+
+    fn from_sender(sender: mpsc::Sender<Outbound>) -> Self {
+        Self::new(sender)
     }
 
-    fn same_connection(&self, other: &Self) -> bool {
-        self.same_socket(other)
+    fn channel(&self) -> &ChannelConnection {
+        &self.inner
     }
 }
 

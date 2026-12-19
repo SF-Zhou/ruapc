@@ -6,27 +6,10 @@
 
 use std::net::IpAddr;
 
-use ruapc_rdma::ibv_gid;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::Endpoint;
-
-/// Best-effort IP address carried by a GID.
-///
-/// RoCE v2 GIDs embed the IP address of the associated net device
-/// (IPv4-mapped for RoCE v2 over IPv4). IB and RoCE v1 GIDs are link-local
-/// EUI-64 values that do not correspond to an IP, so they yield `None`.
-pub(crate) fn gid_ip(gid: &ibv_gid) -> Option<IpAddr> {
-    if gid.is_null() {
-        return None;
-    }
-    let v6 = gid.as_ipv6();
-    if v6.is_unicast_link_local() {
-        return None;
-    }
-    Some(v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4))
-}
 
 /// Identity of one NIC endpoint (device + port + GID) of an RDMA path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -169,40 +152,4 @@ pub struct RdmaPathReport {
     /// connections remain and `paths` therefore lists none of them.
     #[serde(default)]
     pub recovering_peers: Vec<Endpoint>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_gid(addr: &str) -> ibv_gid {
-        let bits = addr.parse::<std::net::Ipv6Addr>().unwrap().to_bits();
-        let mut gid = ibv_gid::default();
-        gid.global.subnet_prefix = ((bits >> 64) as u64).to_be();
-        gid.global.interface_id = (bits as u64).to_be();
-        gid
-    }
-
-    #[test]
-    fn test_gid_ip_v4_mapped() {
-        assert_eq!(
-            gid_ip(&make_gid("::ffff:10.1.2.3")),
-            Some("10.1.2.3".parse().unwrap())
-        );
-    }
-
-    #[test]
-    fn test_gid_ip_v6_global() {
-        assert_eq!(
-            gid_ip(&make_gid("2001:db8::1")),
-            Some("2001:db8::1".parse().unwrap())
-        );
-    }
-
-    #[test]
-    fn test_gid_ip_link_local_and_null() {
-        // IB / RoCE v1 style link-local GIDs carry no IP.
-        assert_eq!(gid_ip(&make_gid("fe80::a288:c2ff:fe32:1a74")), None);
-        assert_eq!(gid_ip(&ibv_gid::default()), None);
-    }
 }

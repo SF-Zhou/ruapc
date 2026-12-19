@@ -8,9 +8,8 @@ use std::{
 use foldhash::fast::RandomState;
 use tokio_util::sync::DropGuard;
 
-use super::path::RdmaPathInfo;
 use super::{
-    DevicePollers, PollerConfig, RdmaDevice, RdmaSocket, RdmaSocketPoolConfig,
+    DevicePollers, PollerConfig, RdmaDevice, RdmaPathInfo, RdmaSocket, RdmaSocketPoolConfig,
     start_device_refresher,
 };
 use crate::{BufferPool, Client, Endpoint, Result, Socket, State, TaskSupervisor};
@@ -546,14 +545,13 @@ mod session_tests {
         time::{sleep, timeout},
     };
 
-    use super::connect::PathFailure;
+    use super::{connect::PathFailure, placement::gid_ip};
     use crate::{
         Client, Context, Endpoint, ErrorKind, Message, MsgFlags, MsgMeta, Result,
         ResultBufferReply, Router, Server, Socket, SocketPoolConfig, Transport,
         core::ContextEndpoint,
         rdma::{
             RdmaSocket, RdmaSubnetDomains, RdmaSubnetPolicy,
-            path::gid_ip,
             test_utils::{make_rdma_devices, small_rdma_config},
         },
         service,

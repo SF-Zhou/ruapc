@@ -1,10 +1,11 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use foldhash::fast::RandomState;
-
-use crate::{Endpoint, task::next_conn_id};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
+
+use super::{ChannelConnection, Outbound};
+use crate::{Endpoint, Error, ErrorKind, Result, State, TaskSupervisor, task::next_conn_id};
 
 /// Identity and close-once state shared by stream transports.
 #[derive(Debug)]
@@ -97,11 +98,11 @@ impl<S: PoolConnection> ConnectionMap<S> {
 
     /// Creates and publishes a socket while holding the map lock. Use this
     /// when creation starts teardown tasks that may immediately evict it.
-    pub(crate) async fn try_publish_with<E>(
+    pub(crate) async fn try_publish_with(
         &self,
         endpoint: Endpoint,
-        create: impl FnOnce() -> Result<S, E>,
-    ) -> Result<S, E> {
+        create: impl FnOnce() -> Result<S>,
+    ) -> Result<S> {
         let mut sockets = self.inner.write().await;
         let socket = create()?;
         sockets.insert(endpoint, socket.clone());
@@ -116,6 +117,123 @@ impl<S: PoolConnection> ConnectionMap<S> {
         {
             sockets.remove(endpoint);
         }
+    }
+}
+
+/// TCP and WebSocket run the two halves of a connection as separate tasks.
+/// HTTP/2 sends through the HTTP body instead.
+pub(super) trait DuplexSocket: Clone + Send + Sync + 'static {
+    const NAME: &'static str;
+    #[cfg(feature = "metrics")]
+    const METRIC_LABEL: &'static str = Self::NAME;
+
+    fn from_sender(sender: mpsc::Sender<Outbound>) -> Self;
+    fn channel(&self) -> &ChannelConnection;
+}
+
+impl<S: DuplexSocket> PoolConnection for S {
+    fn is_closed(&self) -> bool {
+        self.channel().is_closed()
+    }
+
+    fn same_connection(&self, other: &Self) -> bool {
+        self.channel().conn_id() == other.channel().conn_id()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct DuplexConnection<S> {
+    socket: S,
+    sockets: ConnectionMap<S>,
+    endpoint: Option<Endpoint>,
+    addr: SocketAddr,
+    state: Arc<State>,
+}
+
+impl<S: DuplexSocket> DuplexConnection<S> {
+    pub(super) fn start<Tx, Rx>(
+        sockets: &ConnectionMap<S>,
+        supervisor: &TaskSupervisor,
+        endpoint: Option<Endpoint>,
+        addr: SocketAddr,
+        state: &Arc<State>,
+        send: impl FnOnce(mpsc::Receiver<Outbound>) -> Tx,
+        receive: impl FnOnce(S, Arc<State>) -> Rx,
+    ) -> Result<S>
+    where
+        Tx: Future<Output = Result<()>> + Send + 'static,
+        Rx: Future<Output = Result<()>> + Send + 'static,
+    {
+        // Reserve both registrations before either task can start or record
+        // a connection. Shutdown may race either registration.
+        let register = || {
+            supervisor.try_start_async_task().ok_or_else(|| {
+                Error::new(
+                    ErrorKind::ConnectionClosed,
+                    format!("{} pool stopped", S::NAME),
+                )
+            })
+        };
+        let sender = register()?;
+        let receiver = register()?;
+        let (tx, rx) = mpsc::channel(1024);
+        let socket = S::from_sender(tx);
+        let writer = Self {
+            socket: socket.clone(),
+            sockets: sockets.clone(),
+            endpoint,
+            addr,
+            state: state.clone(),
+        };
+        let reader = writer.clone();
+        let send = send(rx);
+        let receive = receive(socket.clone(), state.clone());
+        #[cfg(feature = "metrics")]
+        state.metrics.connection_opened(S::METRIC_LABEL);
+
+        tokio::spawn(async move {
+            writer.run("send", sender.stopped(), send).await;
+        });
+        tokio::spawn(async move {
+            reader.run("receive", receiver.stopped(), receive).await;
+        });
+        Ok(socket)
+    }
+
+    async fn run(
+        self,
+        direction: &'static str,
+        stopped: impl Future<Output = ()>,
+        io: impl Future<Output = Result<()>>,
+    ) {
+        let channel = self.socket.channel();
+        let closed =
+            |reason: &str| Error::new(ErrorKind::ConnectionClosed, format!("{} {reason}", S::NAME));
+        // Both halves hold the queue sender. Explicitly wake the other half
+        // on EOF or failure even when its own I/O will never make progress.
+        let error = tokio::select! {
+            () = stopped => closed("pool stopped"),
+            () = channel.closed() => closed("connection closed"),
+            result = io => result.err().unwrap_or_else(|| Error::new(
+                ErrorKind::ConnectionClosed,
+                format!("{} {direction} loop ended", S::NAME),
+            )),
+        };
+        let addr = self.addr;
+        tracing::debug!("{direction} loop for {addr} ended: {error}");
+        if !channel.close_once() {
+            return;
+        }
+        #[cfg(feature = "metrics")]
+        self.state.metrics.connection_closed(S::METRIC_LABEL);
+        if let Some(endpoint) = &self.endpoint {
+            self.sockets.evict_if_current(endpoint, &self.socket).await;
+        }
+        let error = Error::new(
+            ErrorKind::ConnectionClosed,
+            format!("connection to {addr} closed: {error}"),
+        );
+        self.state.connection_closed(channel.conn_id(), &error);
     }
 }
 

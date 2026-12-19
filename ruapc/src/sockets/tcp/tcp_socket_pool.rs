@@ -17,7 +17,7 @@ use crate::{
     error::{Error, ErrorKind, Result},
     msg::frame::{self, Frame, Parsed},
     remote_memory::IncomingData,
-    sockets::{Outbound, connect::ConnectGroups},
+    sockets::{Outbound, connect::ConnectGroups, lifecycle::DuplexConnection},
 };
 
 pub struct TcpSocketPool {
@@ -41,16 +41,12 @@ impl TcpSocketPool {
         deadline: Option<std::time::Instant>,
         state: &Arc<State>,
     ) -> Result<Socket> {
-        if let Some(socket) = self.try_acquire(endpoint) {
-            return Ok(socket);
-        }
-        let mut group = self.connect_groups.lock(endpoint, deadline).await?;
-        if let Some(socket) = self.acquire_existing(endpoint).await {
-            return Ok(socket);
-        }
-        group
-            .connect(deadline, |addr| self.connect_address(endpoint, addr, state))
+        self.connect_groups
+            .acquire(&self.socket_map, endpoint, deadline, |addr| {
+                self.connect_address(endpoint, addr, state)
+            })
             .await
+            .map(Into::into)
     }
 
     async fn connect_address(
@@ -58,19 +54,17 @@ impl TcpSocketPool {
         endpoint: &Endpoint,
         addr: SocketAddr,
         state: &Arc<State>,
-    ) -> Result<Socket> {
+    ) -> Result<TcpSocket> {
         let stream = TcpStream::connect(addr)
             .await
             .map_err(|e| Error::new(ErrorKind::TcpConnectFailed, e.to_string()))?;
         super::configure_stream(&stream);
 
-        let send_socket = self
-            .socket_map
+        self.socket_map
             .try_publish_with(endpoint.clone(), || {
                 self.add_socket(Some(endpoint.clone()), addr, stream, state)
             })
-            .await?;
-        Ok(send_socket.into())
+            .await
     }
 
     pub(crate) fn try_acquire(&self, endpoint: &Endpoint) -> Option<Socket> {
@@ -97,124 +91,21 @@ impl TcpSocketPool {
         state: &Arc<State>,
     ) -> Result<TcpSocket> {
         let (recv_stream, send_stream) = stream.into_split();
-        let (sender, receiver) = mpsc::channel(1024);
-        let tcp_socket = TcpSocket::new(sender);
-        let task_supervisor = self
-            .task_supervisor
-            .try_start_async_task()
-            .ok_or_else(|| Error::new(ErrorKind::ConnectionClosed, "TCP pool stopped".into()))?;
-        let recv_task = self
-            .task_supervisor
-            .try_start_async_task()
-            .ok_or_else(|| Error::new(ErrorKind::ConnectionClosed, "TCP pool stopped".into()))?;
-        #[cfg(feature = "metrics")]
-        state.metrics.connection_opened("TCP");
-
-        tokio::spawn({
-            let socket_map = self.socket_map.clone();
-            let endpoint = endpoint.clone();
-            let tcp_socket = tcp_socket.clone();
-            let state = state.clone();
-            async move {
-                let error = tokio::select! {
-                    () = task_supervisor.stopped() => {
-                        Error::new(ErrorKind::ConnectionClosed, "TCP pool stopped".into())
-                    }
-                    // Teardown from the receive loop must also end this task:
-                    // it owns the write half and keeps the send queue's only
-                    // sender alive through `tcp_socket`, so dropping them is
-                    // what reports EOF to the peer and releases the descriptor.
-                    // Waiting for `recv_many` to observe channel closure cannot
-                    // work while this task itself keeps the sender alive.
-                    () = tcp_socket.closed() => {
-                        Error::new(ErrorKind::ConnectionClosed, "TCP connection closed".into())
-                    }
-                    result = Self::start_send_loop(send_stream, receiver) => result.err()
-                        .unwrap_or_else(|| Error::new(
-                            ErrorKind::ConnectionClosed,
-                            "TCP send loop ended".into(),
-                        )),
-                };
-                tracing::debug!("send loop for {addr} ended: {error}");
-                Self::evict_socket(
-                    &socket_map,
-                    endpoint.as_ref(),
-                    &addr,
-                    &tcp_socket,
-                    &state,
-                    &error,
-                )
-                .await;
-            }
-        });
-
-        tokio::spawn({
-            let socket_map = self.socket_map.clone();
-            let endpoint = endpoint.clone();
-            let tcp_socket = tcp_socket.clone();
-            let state = state.clone();
-            async move {
-                let error = tokio::select! {
-                    () = recv_task.stopped() => {
-                        Error::new(ErrorKind::ConnectionClosed, "TCP pool stopped".into())
-                    }
-                    // Symmetric teardown: a failed send loop must release the
-                    // read half too instead of leaving the descriptor alive in
-                    // the pool.
-                    () = tcp_socket.closed() => {
-                        Error::new(ErrorKind::ConnectionClosed, "TCP connection closed".into())
-                    }
-                    result = Self::start_recv_loop(recv_stream, tcp_socket.clone(), &state) =>
-                        result.err().unwrap_or_else(|| Error::new(
-                            ErrorKind::ConnectionClosed,
-                            "TCP receive loop ended".into(),
-                        )),
-                };
-                tracing::debug!("receive loop for {addr} ended: {error}");
-                Self::evict_socket(
-                    &socket_map,
-                    endpoint.as_ref(),
-                    &addr,
-                    &tcp_socket,
-                    &state,
-                    &error,
-                )
-                .await;
-            }
-        });
-        Ok(tcp_socket)
-    }
-
-    /// Removes a dead socket from the map (if it is still the mapped one)
-    /// and eagerly fails every request pending on the connection.
-    async fn evict_socket(
-        socket_map: &ConnectionMap<TcpSocket>,
-        endpoint: Option<&Endpoint>,
-        addr: &SocketAddr,
-        socket: &TcpSocket,
-        state: &Arc<State>,
-        err: &Error,
-    ) {
-        // The send and recv loops both report failures; run teardown once.
-        if !socket.mark_closed() {
-            return;
-        }
-        #[cfg(feature = "metrics")]
-        state.metrics.connection_closed("TCP");
-        if let Some(endpoint) = endpoint {
-            socket_map.evict_if_current(endpoint, socket).await;
-        }
-        let err = Error::new(
-            ErrorKind::ConnectionClosed,
-            format!("connection to {addr} closed: {err}"),
-        );
-        state.connection_closed(socket.conn_id(), &err);
+        DuplexConnection::start(
+            &self.socket_map,
+            &self.task_supervisor,
+            endpoint,
+            addr,
+            state,
+            |queue| Self::start_send_loop(send_stream, queue),
+            |socket, state| Self::start_recv_loop(recv_stream, socket, state),
+        )
     }
 
     async fn start_recv_loop(
         mut recv_stream: OwnedReadHalf,
         tcp_socket: TcpSocket,
-        state: &Arc<State>,
+        state: Arc<State>,
     ) -> Result<()> {
         let mut buffer = BytesMut::with_capacity(1 << 20);
         let socket = Socket::TCP(tcp_socket);
@@ -225,9 +116,9 @@ impl TcpSocketPool {
                     state.handle_recv(&socket, msg)?;
                 }
                 Parsed::Frame(Frame::Data { head, len }) => {
-                    let mut incoming = IncomingData::begin(state, &socket, head, len);
+                    let mut incoming = IncomingData::begin(&state, &socket, head, len);
                     Self::receive_data(&mut recv_stream, &mut buffer, &mut incoming).await?;
-                    incoming.finish(state, &socket)?;
+                    incoming.finish(&state, &socket)?;
                 }
                 // The parser sized the buffer for a frame known to be
                 // incomplete, instead of doubling and copying it through
@@ -372,6 +263,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::sockets::PoolConnection;
     use crate::{Context, MsgFlags, MsgMeta, RawStream, SocketPoolConfig, sockets::AcquireOptions};
 
     #[tokio::test]
@@ -495,13 +387,18 @@ mod tests {
 
         // One queued request makes the send loop attempt the failing write. The
         // response receiver stays bound: teardown eagerly fails it.
-        let (msgid, _response) = ctx.state.waiter.alloc(Duration::from_secs(10));
+        let (msgid, response) = ctx.state.waiter.alloc(Duration::from_secs(10));
         let mut meta = MsgMeta {
             msgid,
             flags: MsgFlags::IsReq,
             ..Default::default()
         };
         socket.send(&mut meta, &(), &ctx.state).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(2), response.recv())
+            .await
+            .expect("teardown must fail the bound waiter before its deadline")
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ConnectionClosed);
 
         // The receive loop future owned the read half and one task registration;
         // returning to the idle count proves both were released. The supervisor

@@ -8,11 +8,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::super::RdmaSocket;
-use super::super::path::RdmaNicInfo;
-use super::placement;
+use super::super::{RdmaNicInfo, RdmaSocket};
 use super::reconcile::RetryBackoff;
 use super::{PeerState, RdmaSocketPool, Stripe, pseudo_random};
+use crate::rdma_policy::{
+    self,
+    rebalance::{ExistingStripe, Replacement, choose_rebalance},
+};
 use crate::{
     State,
     rdma::{RdmaService, rdma_service::DrainPathRequest},
@@ -168,33 +170,22 @@ impl RdmaSocketPool {
         }
 
         let remote_info = &plan.remote_info;
-        let views: Vec<placement::Candidate<'_>> = plan
+        // Migration is optional, so never fall back to a penalized path.
+        let mut eligible: Vec<_> = plan
             .candidates
             .iter()
             .enumerate()
-            .map(|(index, candidate)| placement::Candidate {
-                index,
-                local_index: candidate.local_device_index,
-                remote: &candidate.path.remote.device,
-                same_connectivity_domain: candidate.path.same_connectivity_domain,
-                class: candidate.class,
-                blacklisted: self.is_blacklisted(peer, candidate)
-                    || !self.reconnect_ready(peer, &candidate.path.remote.device),
-                new_nics: 0,
-                local_load: 0,
-                remote_load: 0,
+            .filter(|(_, candidate)| {
+                !self.is_blacklisted(peer, candidate)
+                    && self.reconnect_ready(peer, &candidate.path.remote.device)
             })
             .collect();
-        let indices = placement::eligible_paths(
-            &views,
-            &placement::Selection {
-                required_remote: None,
-                avoided_remotes: &HashSet::new(),
-                subnet_policy: self.config.path.subnet_policy,
-            },
-            false,
+        rdma_policy::prefer_paths(
+            &mut eligible,
+            self.config.path.subnet_policy,
+            |(_, candidate)| candidate.policy_path(),
         );
-        if indices.is_empty() {
+        if eligible.is_empty() {
             return;
         }
 
@@ -218,10 +209,10 @@ impl RdmaSocketPool {
                 .find(|(_, device)| device.info().name == name)
                 .map_or(GONE, |(index, _)| local_count_by_index(index))
         };
-        let stripe_views: Vec<placement::ExistingStripe<'_>> = stripes
+        let stripe_views: Vec<ExistingStripe<'_>> = stripes
             .iter()
             .enumerate()
-            .map(|(index, stripe)| placement::ExistingStripe {
+            .map(|(index, stripe)| ExistingStripe {
                 index,
                 local: &stripe.socket.path.local.device,
                 remote: &stripe.socket.path.remote.device,
@@ -237,20 +228,17 @@ impl RdmaSocketPool {
                     .contains(stripe.socket.path.remote.device.as_str()),
             })
             .collect();
-        let replacements: Vec<placement::Replacement<'_>> = indices
-            .iter()
-            .map(|&index| {
-                let candidate = &plan.candidates[index];
-                placement::Replacement {
-                    index,
-                    local: &candidate.path.local.device,
-                    remote: &candidate.path.remote.device,
-                    local_load: local_count_by_index(candidate.local_device_index),
-                    remote_load: remote_count(&candidate.path.remote.device),
-                }
+        let replacements: Vec<Replacement<'_>> = eligible
+            .into_iter()
+            .map(|(index, candidate)| Replacement {
+                index,
+                local: &candidate.path.local.device,
+                remote: &candidate.path.remote.device,
+                local_load: local_count_by_index(candidate.local_device_index),
+                remote_load: remote_count(&candidate.path.remote.device),
             })
             .collect();
-        let Some((victim_index, best_index)) = placement::choose_rebalance(
+        let Some((victim_index, best_index)) = choose_rebalance(
             &stripe_views,
             &replacements,
             self.config.peers.min_connections_per_remote_nic as usize,

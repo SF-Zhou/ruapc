@@ -6,12 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::super::path::{RdmaNicInfo, RdmaPathInfo, gid_ip};
 use super::super::{
     ConnectionLease, PrepareConnectionRequest, PrepareConnectionResponse, RdmaConnectionLimits,
-    RdmaPeerAdvertisement, RdmaSession, StripePhase,
+    RdmaNicInfo, RdmaPathInfo, RdmaPeerAdvertisement, RdmaSession, StripePhase,
 };
 use super::super::{endpoint::SessionRequest, rdma_service::DrainPathRequest};
+use super::placement::gid_ip;
 use super::{RdmaSocket, RdmaSocketPool};
 use crate::{Error, ErrorKind, Result, State};
 

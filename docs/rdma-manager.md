@@ -125,6 +125,10 @@ The socket has mode `0600` and exposes process IDs, endpoints and resource
 usage. Each connection receives one JSON snapshot, limited to 8 MiB.
 Queries use no SDK slots or QPs.
 
+The Linux client `ruapcctl` only reads the admin socket. Build it on an
+operator host without libibverbs using
+`cargo build --release -p ruapc --bin ruapcctl`.
+
 ```bash
 target/release/ruapcctl --sock /run/ruapc/admin.sock health
 target/release/ruapcctl --sock /run/ruapc/admin.sock clients --sample-ms 1000

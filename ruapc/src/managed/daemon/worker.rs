@@ -1,15 +1,31 @@
 //! A fixed set of Tokio tasks drives all daemon-side lanes. A worker owns
 //! both the FIFO reader and its suspended submissions, so a handoff and
 //! the next Cancel can never execute concurrently.
-use std::{future::poll_fn, panic::AssertUnwindSafe, task::ready};
+use std::{
+    future::poll_fn,
+    panic::AssertUnwindSafe,
+    sync::Arc,
+    task::ready,
+    time::{Duration, Instant},
+};
 
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::JoinSet,
 };
+use tokio_util::sync::CancellationToken;
 
-use super::*;
+use super::{Attachments, Peer, serve_lane, submit::Operation};
+use crate::{
+    Context, Error, ErrorKind, Payload, Result,
+    managed::{
+        Permit,
+        protocol::{MAX_CALLS, invalid, request_slots},
+        stream::Stream,
+        watchdog::daemon as watchdog,
+    },
+};
 
 pub(super) fn worker_count(
     requested: usize,
@@ -362,6 +378,16 @@ async fn drive(mut inbox: mpsc::UnboundedReceiver<Work>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        SocketPoolConfig,
+        managed::{
+            admission::Admission,
+            protocol::{Control, Direction},
+            stream::test_sender,
+        },
+    };
+    use bytes::Bytes;
+    use ruapc_bufpool::managed::ArenaServer;
 
     #[tokio::test]
     async fn heartbeat_requires_progress_from_every_worker() {
@@ -420,8 +446,6 @@ mod tests {
 
     #[tokio::test]
     async fn registered_lanes_share_tasks_and_eof_retires_only_the_affected_sdk() {
-        use crate::managed::stream::test_sender;
-
         let base = Context::create(&SocketPoolConfig {
             rdma: None,
             ..Default::default()

@@ -7,7 +7,7 @@ use ruapc_wire::RdmaBinding;
 use serde::Serialize;
 use thin_vec::ThinVec;
 
-use super::ChannelConnection;
+use super::{ChannelConnection, lifecycle::DuplexSocket};
 use crate::{Buffer, MsgMeta, Result, State, http::HttpSocket, tcp::TcpSocket, ws::WebSocket};
 #[cfg(feature = "rdma")]
 use crate::{

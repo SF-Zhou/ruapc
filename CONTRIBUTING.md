@@ -27,7 +27,7 @@ instrumentation and `--features rdma` adds direct RDMA independently.
 
 | Target | Default | With `--features rdma` |
 |---|---|---|
-| `cargo build -p ruapc` or `cargo doc -p ruapc` | Stream transports | Adds direct RDMA and the manager binaries |
+| `cargo build -p ruapc` or `cargo doc -p ruapc` | Stream transports and the `ruapcctl` diagnostics client | Adds direct RDMA and `ruapcd` |
 | `cargo test -p ruapc` | Stream tests, including both README doctests | Adds RDMA cases and the RDMA-only integration targets |
 | `cargo test -p ruapc --doc` | README example uses TCP, WS and HTTP | Also runs the example over TCP-bootstrapped RDMA |
 | [RPC benchmarks](docs/benchmark.md#rpc-harnesses) | Stream cases | Adds RDMA cases |
@@ -53,6 +53,9 @@ cargo test -p ruapc
 cargo test -p ruapc --no-default-features
 cargo test -p ruapc-demo --no-default-features
 ```
+
+Run `cargo test -p ruapc --lib rdma_policy` to exercise path ranking,
+coverage and rebalancing without libibverbs or an RDMA device.
 
 To check schema generation and OpenAPI projection without building
 the RPC runtime, run `cargo test -p ruapc-schema`.

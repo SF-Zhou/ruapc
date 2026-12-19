@@ -1,12 +1,17 @@
 //! A single RDMA client State shared by local processes, with independent
 //! per-connection arena namespaces, cancellation, and callback routing.
-pub mod admin;
+
+pub(super) mod admin;
 mod connections;
+mod forward;
+mod handshake;
 mod reply;
 mod slots;
 mod submit;
 mod worker;
-use crate::rdma::ManagedTraffic;
+
+pub(crate) use forward::{Attachments, Forward};
+use handshake::{lane_count, serve_client};
 pub(crate) use reply::Receipt;
 pub(crate) use slots::{Completion, Completions, ReplyBatch};
 use submit::{Operation, PendingRequest, Prepared, RequestPlan, Resume};
@@ -14,29 +19,16 @@ use worker::{Worker, Workers};
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use ruapc_bufpool::{
-    RemoteBufferInfo,
-    managed::{ArenaBudget, ArenaServer, Region, refuse_stream, ring, send_stream},
-};
-use ruapc_memory::SpaceLayout;
+use ruapc_bufpool::managed::{ArenaBudget, ArenaServer, refuse_stream};
 use ruapc_rdma::ReadHandle;
-use ruapc_wire::{EncodedPayload, RdmaBinding};
+#[cfg(feature = "metrics")]
+use std::time::Instant;
 use std::{
-    fmt, fs,
-    io::{Read, Write},
-    net::Shutdown,
-    os::unix::{
-        fs::{MetadataExt, PermissionsExt},
-        net::UnixStream,
-    },
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
+    sync::{Arc, Weak},
 };
-use thin_vec::ThinVec;
 use tokio::{
     net::UnixListener,
     signal::unix::{SignalKind, signal},
@@ -46,14 +38,15 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     admission::{Admission, Permit, Shared},
-    protocol::*,
-    stream::{Credits, Sender, Stream},
+    ids::Issued,
+    protocol::{
+        Call, Control, Descriptor, MAX_STAGING, Op, Route, Submission, TEMPLATES, Template,
+        invalid, request_slots,
+    },
+    stream::{Sender, Stream},
     watchdog::daemon as watchdog,
 };
-use crate::{
-    Buffer, Client, Context, CopyOp, Error, ErrorKind, Message, MsgFlags, MsgMeta, Payload, Result,
-    SocketPoolConfig, Transport, core::ContextEndpoint, rdma::RdmaSocket, task::next_conn_id,
-};
+use crate::{Context, MsgFlags, Result, SocketPoolConfig, Transport, Waiter, rdma::RdmaSocket};
 
 struct BoundSocket(PathBuf, u64);
 impl BoundSocket {
@@ -72,18 +65,11 @@ impl Drop for BoundSocket {
     }
 }
 
-// A submission pump competes with network dispatch and callbacks on the
-// same runtime. Limit the automatic fan-out for small runtimes and give
-// the common single-QP setup a single ring pair.
-fn lane_count(requested: usize, qps: u32, workers: usize) -> Result<usize> {
-    match requested {
-        0 if qps <= 1 => Ok(1),
-        0 => Ok((workers.saturating_mul(2) / 3)
-            .clamp(1, 10)
-            .min(qps.saturating_mul(3) as usize)),
-        n @ 1..=ring::MAX_LANES => Ok(n),
-        _ => Err(invalid("rdma_manager_lanes must be between 0 and 16")),
-    }
+struct Placement {
+    opening: connections::Opening,
+    rx_budget: Arc<ArenaBudget>,
+    workers: Vec<Worker>,
+    heartbeat: Option<watchdog::Heartbeats>,
 }
 
 /// Runs a local communication manager until interrupted. Use a private directory
@@ -207,98 +193,6 @@ pub async fn serve_with_admin(
     Ok(())
 }
 
-struct Growth(UnixStream);
-impl Drop for Growth {
-    fn drop(&mut self) {
-        let _ = self.0.shutdown(Shutdown::Both);
-    }
-}
-
-struct Lane {
-    signal: UnixStream,
-    rings: (ring::Writer, ring::Reader),
-    start: u64,
-}
-
-struct Placement {
-    opening: connections::Opening,
-    rx_budget: Arc<ArenaBudget>,
-    workers: Vec<Worker>,
-    heartbeat: Option<watchdog::Heartbeats>,
-}
-
-struct Handshake {
-    _growth: Growth,
-    connections: Vec<Lane>,
-    monitor: Option<watchdog::Channel>,
-    process: ProcessNonce,
-    replies: Arc<reply::Replies>,
-}
-
-fn handshake(
-    mut socket: UnixStream,
-    state: Arc<crate::State>,
-    rx_budget: Arc<ArenaBudget>,
-    lanes: usize,
-    heartbeat: Option<watchdog::Heartbeats>,
-) -> Result<(Handshake, UnixStream)> {
-    configure(&socket, Some(HANDSHAKE))?;
-    let mut hello = [0; 8];
-    socket.read_exact(&mut hello)?;
-    if &hello != HELLO {
-        return Err(invalid("unknown ruapcd protocol"));
-    }
-    let (client, growth) = UnixStream::pair()?;
-    let shutdown = Growth(growth.try_clone()?);
-    send_stream(&socket, &client)?;
-    drop(client);
-    let mut process = ProcessNonce::default();
-    socket.read_exact(&mut process)?;
-    let monitor = watchdog::offer(&socket, heartbeat)?;
-    let mut limit = [0; 8];
-    socket.read_exact(&mut limit)?;
-    let limit = u64::from_le_bytes(limit).min(MAX_STAGING as u64) as usize;
-    let pool = ruapc_bufpool::managed::rx::Pool::offer(
-        &socket,
-        state.rdma_devices.iter().map(|d| d.registrar()).collect(),
-        limit,
-        rx_budget,
-    )?;
-    let replies = reply::Replies::new(pool, limit);
-    let mut result = Vec::with_capacity(lanes);
-    for rings in ring::offer_lanes(&socket, lanes)? {
-        let start = state.waiter.reserve_ids()?;
-        // Separate wakeups prevent a reader on one lane from consuming
-        // the notification that another lane has armed. On a single lane
-        // the ID completes the handshake, so acquire the socket first.
-        let signal = if result.is_empty() {
-            let signal = socket.try_clone()?;
-            socket.write_all(&start.to_le_bytes())?;
-            signal
-        } else {
-            let (signal, remote) = UnixStream::pair()?;
-            socket.write_all(&start.to_le_bytes())?;
-            send_stream(&socket, &remote)?;
-            signal
-        };
-        result.push(Lane {
-            signal,
-            rings,
-            start,
-        });
-    }
-    Ok((
-        Handshake {
-            _growth: shutdown,
-            connections: result,
-            monitor,
-            process,
-            replies,
-        },
-        growth,
-    ))
-}
-
 struct Callback {
     ctx: Context,
     reply: oneshot::Sender<(MsgFlags, Bytes)>,
@@ -321,127 +215,11 @@ pub(crate) struct Peer {
     worker: Worker,
 }
 
-async fn serve_client(
-    socket: tokio::net::UnixStream,
-    base: Context,
-    arenas: Arc<ArenaServer>,
-    slots: Arc<Shared>,
-    staging: Arc<ArenaBudget>,
-    placement: Placement,
-    clients: Option<admin::Clients>,
-) -> Result<()> {
-    let pid = clients
-        .as_ref()
-        .and_then(|_| socket.peer_cred().ok()?.pid())
-        .filter(|pid| *pid > 0);
-    let lanes = placement.workers.len();
-    let socket = socket.into_std()?;
-    let owner = arenas.clone();
-    let state = base.state.clone();
-    // The handshake and arena service use the same dedicated thread.
-    // Slow SDKs cannot occupy the blocking pool needed for RX registration.
-    let opening = placement.opening;
-    let client = opening.client.clone();
-    let (ready, result) = oneshot::channel();
-    std::thread::Builder::new()
-        .name("ruapcd-arenas".into())
-        .spawn(move || {
-            if !opening.has_headroom(lanes) {
-                let _ = refuse_stream(&socket);
-                let _ = ready.send(Err(ErrorKind::Overloaded.into()));
-                return;
-            }
-            let setup = handshake(
-                socket,
-                state,
-                placement.rx_budget,
-                lanes,
-                placement.heartbeat,
-            );
-            drop(opening.handshake);
-            match setup {
-                Ok((hello, growth)) => {
-                    if ready.send(Ok(hello)).is_ok()
-                        && let Err(error) = owner.serve_with_staging(growth, staging)
-                    {
-                        tracing::debug!(%error,"arena allocator stopped");
-                    }
-                }
-                Err(error) => {
-                    let _ = ready.send(Err(error));
-                }
-            }
-        })?;
-    let Handshake {
-        _growth,
-        connections,
-        monitor,
-        process,
-        replies,
-    } = result.await.map_err(invalid)??;
-    let mut slots = slots.for_process(process);
-    let _connected =
-        clients.map(|clients| clients.register(pid, &mut slots, &arenas, &replies.pool));
-    let credits = Credits::default();
-    let mut last_sweep = Instant::now();
-    let stop = CancellationToken::new();
-    let _guard = stop.clone().drop_guard();
-    let mut peers = Vec::with_capacity(lanes);
-    for (
-        worker,
-        Lane {
-            signal,
-            rings,
-            start,
-        },
-    ) in placement.workers.into_iter().zip(connections)
-    {
-        configure(&signal, None)?;
-        let (tx, stream) = credits.open(tokio::net::UnixStream::from_std(signal)?, rings);
-        let peer = Peer::new(
-            worker,
-            stop.clone(),
-            tx,
-            arenas.clone(),
-            slots.clone(),
-            replies.clone(),
-            #[cfg(feature = "metrics")]
-            base.state.metrics.managed(),
-        );
-        #[cfg(feature = "metrics")]
-        if let Some(client) = &_connected {
-            client.attach(&peer);
-        }
-        peer.register(base.clone(), stream, start, client.clone())?;
-        peers.push(peer);
-    }
-    // One housekeeping timer per SDK. No timer needs to poll an idle ring.
-    let mut sweep = tokio::time::interval(Duration::from_secs(1));
-    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let publish = watchdog::publish(monitor);
-    tokio::pin!(publish);
-    loop {
-        tokio::select! {
-            () = stop.cancelled() => return Ok(()),
-            result = &mut publish => return result,
-            _ = sweep.tick() => {
-                for peer in &peers {
-                    peer.reads.retain(|_, (_, handle)| handle.is_pending());
-                }
-                if last_sweep.elapsed()>=STAGING_IDLE {
-                    replies.retire_idle();
-                    last_sweep=Instant::now();
-                }
-            }
-        }
-    }
-}
-
 /// Dropping a worker can discard a lane without returning from its read loop.
 /// Cancel its jobs and release only this lane's handed-off slots.
 struct LaneGuard<'a> {
     peer: &'a Peer,
-    waiter: Option<&'a crate::Waiter>,
+    waiter: Option<&'a Waiter>,
 }
 
 impl Drop for LaneGuard<'_> {
@@ -467,7 +245,7 @@ async fn serve_lane(peer: Arc<Peer>, base: Context, stream: Stream, start: u64) 
             // Arm cleanup before its first submission, including on panic.
             guard.waiter = Some(&base.state.waiter);
             (
-                super::ids::Issued::new(start),
+                Issued::new(start),
                 (0..TEMPLATES).map(|_| None::<Prepared>).collect::<Vec<_>>(),
             )
         });
@@ -656,443 +434,22 @@ impl Peer {
         }
         Ok(())
     }
-
-    async fn execute(
-        self: &Arc<Self>,
-        base: &Context,
-        id: u64,
-        operation: Operation,
-        slot: Permit,
-    ) {
-        let mut slot = Some(slot);
-        let result = match operation {
-            Operation::Request(request) => match self.request(base, *request, &mut slot).await {
-                Ok(None) => return,
-                Ok(Some(reply)) => Ok(reply),
-                Err(err) => Err(err),
-            },
-            Operation::Transfer {
-                token,
-                regions,
-                ops,
-                direction,
-            } => self
-                .transfer(token, &regions, &ops, direction)
-                .await
-                .map(Completion::Inline),
-        };
-        drop(slot);
-        self.respond(id, result);
-    }
-
-    async fn transfer(
-        &self,
-        token: u64,
-        regions: &[Region],
-        ops: &[CopyOp],
-        direction: Direction,
-    ) -> Result<Message> {
-        let ctx = self
-            .callbacks
-            .get(&token)
-            .ok_or(ErrorKind::NotConnected)?
-            .ctx
-            .clone();
-        if ctx.is_expired() {
-            return Err(ErrorKind::Timeout.into());
-        }
-        let local = self.arenas.claim(regions).map_err(invalid)?;
-        match direction {
-            Direction::Read => drop(ctx.remote_read(ops, local).await?),
-            Direction::Write => drop(ctx.remote_write(ops, local).await?),
-        }
-        Ok(Message::new(MsgMeta::default(), Payload::Empty))
-    }
-
-    async fn request(
-        self: &Arc<Self>,
-        base: &Context,
-        pending: PendingRequest,
-        slot: &mut Option<Permit>,
-    ) -> Result<Option<Completion>> {
-        let PendingRequest {
-            call,
-            plan,
-            payload,
-            resume,
-        } = pending;
-        let Call {
-            request,
-            route,
-            method,
-            timeout,
-            max_retries,
-            use_msgpack,
-        } = call;
-        let Submission {
-            id, shared, memory, ..
-        } = request;
-        let ruapc_wire::ipc::Memory {
-            read,
-            write,
-            charge,
-        } = memory.map(|m| *m).unwrap_or_default();
-        let mut ctx = match route {
-            Route::Peer(ep) if ep.transport() == Transport::RDMA => base.with_endpoint(ep),
-            Route::Peer(_) => return Err(invalid("expected RDMA endpoint")),
-            Route::Callback(token) => self
-                .callbacks
-                .get(&token)
-                .ok_or(ErrorKind::NotConnected)?
-                .ctx
-                .clone(),
-        };
-        let first = matches!(resume, Resume::Fresh);
-        let resuming_send = matches!(resume, Resume::Deferred(_) | Resume::Rerouted(_));
-        let failed = match resume {
-            Resume::Fresh => None,
-            Resume::Deferred(by) | Resume::Rerouted(by) => {
-                ctx.deadline = Some(ctx.deadline.map_or(by, |d| d.min(by)));
-                matches!(resume, Resume::Rerouted(_))
-                    .then(|| (ErrorKind::ConnectionClosed.into(), None))
-            }
-            Resume::Failed(error, nic) => Some((error, Some(nic))),
-        };
-        if let Some(by) = plan.parent {
-            ctx.deadline = Some(ctx.deadline.map_or(by, |d| d.min(by)));
-        }
-        let client = Client {
-            connect_timeout: plan.connect_by.saturating_duration_since(Instant::now()),
-            timeout,
-            max_retries,
-            use_msgpack,
-        };
-        // Deferred and rerouted submissions already acquired a connection.
-        // A zero connect budget still allows reuse under the response deadline.
-        if ctx.is_expired() || (client.connect_timeout.is_zero() && !resuming_send) {
-            return Err(ErrorKind::Timeout.into());
-        }
-        let source_len = layout(&read)?.map_or(0, |layout| layout.total());
-        let writes = layout(&write)?;
-        let demand = plan.demand(source_len, writes.as_ref(), charge);
-        let attachments = Arc::new(Attachments {
-            first: AtomicBool::new(first),
-            scheduled: demand.is_some(),
-            request: shared,
-            id,
-            peer: self.clone(),
-            read,
-            write,
-            source_len,
-            writes,
-        });
-        let forward = Forward {
-            demand,
-            traffic: plan.traffic,
-            failed,
-            payload,
-            charge,
-            attachments,
-        };
-        Ok(client
-            .forward(&ctx, &method, &forward, slot)
-            .await?
-            .map(|r| forward.attachments.place(r)))
-    }
-}
-
-fn layout(regions: &[Region]) -> Result<Option<SpaceLayout>> {
-    // A zero-length region still identifies an attachment. Only a missing
-    // region list can skip constructing the checked prefix sums.
-    if regions.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(SpaceLayout::from_lens(regions.iter().map(|r| r.len))?))
-}
-
-pub(crate) struct Forward {
-    pub(crate) traffic: ManagedTraffic,
-    demand: Option<(u64, u64)>,
-    pub(crate) failed: Option<(Error, Option<String>)>,
-    pub(crate) attachments: Arc<Attachments>,
-    pub(crate) payload: Bytes,
-    pub(crate) charge: u64,
-}
-
-impl Forward {
-    pub(crate) async fn schedule(
-        &self,
-        path: &RdmaSocket,
-        binding: RdmaBinding,
-        by: Instant,
-    ) -> Result<Option<Box<super::Reservation>>> {
-        let peer = &self.attachments.peer;
-        let Some((send, receive)) = self.demand else {
-            return Ok(None);
-        };
-        let Some((device, account)) = peer.slots.device(path.queue_pair.device_index) else {
-            return Ok(None);
-        };
-        #[cfg(feature = "metrics")]
-        let start = Instant::now();
-        let permit = device
-            .acquire(path, binding, account, send, receive, by)
-            .await?;
-        #[cfg(feature = "metrics")]
-        peer.metrics.dispatched(permit.limit, start);
-        Ok(Some(permit))
-    }
-
-    /// Each attempt obtains a fresh exclusive view. Only a failure before
-    /// admission can release the view and allow another attempt.
-    pub(crate) fn claim_payload(&self) -> Result<Option<Buffer>> {
-        let Some(region) = self.attachments.request else {
-            return Ok(None);
-        };
-        let mut buffers = self
-            .attachments
-            .peer
-            .arenas
-            .claim(&[region])
-            .map_err(invalid)?;
-        Ok(Some(buffers.pop().expect("claimed one region")))
-    }
-}
-
-pub(crate) struct Attachments {
-    first: AtomicBool,
-    // The worker keeps the device reservation until completion or handoff.
-    scheduled: bool,
-    request: Option<Region>,
-    id: u64,
-    peer: Arc<Peer>,
-    read: Vec<Region>,
-    write: Vec<Region>,
-    source_len: u64,
-    writes: Option<SpaceLayout>,
-}
-
-impl fmt::Debug for Attachments {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Attachments")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
-
-struct Remove<'a, T>(&'a DashMap<u64, T>, u64);
-impl<T> Drop for Remove<'_, T> {
-    fn drop(&mut self) {
-        self.0.remove(&self.1);
-    }
-}
-
-impl Attachments {
-    pub(crate) fn id(&self) -> u64 {
-        self.id
-    }
-
-    pub(crate) fn complete(&self, result: Result<Completion>, slot: Permit) {
-        let result = result.map(|r| self.place(r));
-        drop(slot);
-        self.peer.respond(self.id, result);
-    }
-
-    // A pre-acceptance retry gets a fresh network identity. The original
-    // request ID remains the completion identity on the local link.
-    pub(crate) fn first_id(&self) -> Option<u64> {
-        self.first.swap(false, Ordering::Relaxed).then_some(self.id)
-    }
-
-    pub(crate) fn has_reads(&self) -> bool {
-        !self.read.is_empty()
-    }
-    pub(crate) fn has_writes(&self) -> bool {
-        self.writes.is_some()
-    }
-    pub(crate) fn source_len(&self) -> u64 {
-        self.source_len
-    }
-    pub(crate) fn write_layout(&self) -> &SpaceLayout {
-        self.writes
-            .as_ref()
-            .expect("only calls with write regions create a managed write target")
-    }
-    pub(crate) fn write_regions(&self) -> ThinVec<RemoteBufferInfo> {
-        self.write
-            .iter()
-            .map(|r| RemoteBufferInfo {
-                len: r.len,
-                ..Default::default()
-            })
-            .collect()
-    }
-    pub(crate) fn claim(&self) -> Result<Vec<Buffer>> {
-        self.peer
-            .arenas
-            .claim(&self.write)
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::WouldBlock => ErrorKind::BuffersInUse.into(),
-                _ => invalid(e),
-            })
-    }
-    pub(crate) fn track_read(&self, socket: Weak<RdmaSocket>, handle: ReadHandle) {
-        self.peer.reads.insert(self.id, (socket, handle));
-    }
-    pub(crate) fn initial_regions(&self, device: usize) -> Result<ThinVec<RemoteBufferInfo>> {
-        if !self.has_reads() {
-            return Ok(ThinVec::new());
-        }
-        Ok(self
-            .peer
-            .arenas
-            .regions(&self.read, device)
-            .map_err(invalid)?
-            .into_iter()
-            .collect())
-    }
-
-    pub(crate) async fn validate(&self, deadline: Instant) -> Result<()> {
-        let token = next_conn_id();
-        let (tx, rx) = oneshot::channel();
-        self.peer.probes.insert(token, tx);
-        let _guard = Remove(&self.peer.probes, token);
-        self.peer.tx.notify(Op(Descriptor::Probe {
-            id: self.id,
-            token,
-            by: Deadline::new(deadline).0,
-        }));
-        tokio::select! {
-            () = self.peer.stop.cancelled() => Err(ErrorKind::ConnectionClosed.into()),
-            result = tokio::time::timeout_at(deadline.into(), rx) => match result {
-                Ok(Ok(true)) if Instant::now() < deadline => Ok(()),
-                _ => Err(ErrorKind::Timeout.into()),
-            }
-        }
-    }
-
-    pub(crate) async fn regions(
-        &self,
-        device: usize,
-        deadline: Instant,
-    ) -> Result<Vec<RemoteBufferInfo>> {
-        self.validate(deadline).await?;
-        self.peer
-            .arenas
-            .regions(&self.read, device)
-            .map_err(invalid)
-    }
-
-    pub(crate) fn callback(self: Arc<Self>, ctx: Context, payload: Payload) {
-        self.peer.worker.clone().callback(self, ctx, payload);
-    }
-
-    async fn reverse(&self, ctx: &Context, payload: Payload) -> Result<()> {
-        let ContextEndpoint::RdmaSession(ingress, _) = &ctx.endpoint else {
-            return Err(ErrorKind::NotConnected.into());
-        };
-        let deadline = ctx.deadline.ok_or(ErrorKind::Timeout)?;
-        // A callback can have expired while waiting in the worker inbox.
-        // timeout_at alone would still poll the initial IPC send.
-        if ctx.is_expired() {
-            return Err(ErrorKind::Timeout.into());
-        }
-        if self.peer.stop.is_cancelled() {
-            return Err(ErrorKind::ConnectionClosed.into());
-        }
-        let token = next_conn_id();
-        let (reply, rx) = oneshot::channel();
-        self.peer.callbacks.insert(
-            token,
-            Callback {
-                ctx: ctx.clone(),
-                reply,
-            },
-        );
-        let _guard = Remove(&self.peer.callbacks, token);
-        // The application needs only logical lengths. Keep server keys
-        // and registration addresses on the trusted verbs path.
-        let mut meta = ctx.msg_meta.clone();
-        for region in meta.read_regions.iter_mut().chain(&mut meta.write_regions) {
-            region.addr = 0;
-            region.key = Default::default();
-        }
-        let exchange = async {
-            self.peer.tx.send_received(
-                Control::Callback {
-                    id: self.id,
-                    token,
-                    meta,
-                    by: Deadline::new(deadline),
-                },
-                payload,
-            )?;
-            rx.await
-                .map_err(|_| Error::kind(ErrorKind::ConnectionClosed))
-        };
-        let (flags, data) = tokio::select! {
-            biased;
-            () = self.peer.stop.cancelled() => return Err(ErrorKind::ConnectionClosed.into()),
-            result = tokio::time::timeout_at(deadline.into(), exchange) => {
-                result.map_err(|_| ErrorKind::Timeout)??
-            }
-        };
-        let mut meta = MsgMeta {
-            msgid: ctx.msg_meta.msgid,
-            flags: callback_flags(ctx.msg_meta.flags, flags),
-            ..Default::default()
-        };
-        ingress
-            .session
-            .respond(
-                &ingress.path,
-                &mut meta,
-                EncodedPayload(&data),
-                &ctx.state,
-                Some(deadline),
-            )
-            .await
-    }
-}
-
-// The ingress hint belongs to the incoming route. Only the server's
-// original flags can choose a QP or a codec for a callback response.
-fn callback_flags(incoming: MsgFlags, result: MsgFlags) -> MsgFlags {
-    MsgFlags::IsRsp
-        | (incoming & (MsgFlags::UseMessagePack | MsgFlags::PreferRdmaIngress))
-        | (result & MsgFlags::IsFrameworkError)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::forward::route;
     use super::*;
-
-    use crate::{Waiter, managed::stream::test_sender, task::MemoryRoutes};
-
-    #[test]
-    fn callbacks_keep_the_original_ingress_and_codec() {
-        let routing = MsgFlags::UseMessagePack | MsgFlags::PreferRdmaIngress;
-        let response = MsgFlags::IsRsp | MsgFlags::IsFrameworkError;
-        assert_eq!(
-            callback_flags(MsgFlags::IsReq | routing, response),
-            response | routing
-        );
-        assert_eq!(
-            callback_flags(MsgFlags::IsReq, response | routing),
-            response
-        );
-    }
-
-    #[test]
-    fn automatic_lanes_follow_the_pool_and_runtime() {
-        assert_eq!(lane_count(0, 1, 16).unwrap(), 1);
-        assert_eq!(lane_count(0, 4, 1).unwrap(), 1);
-        assert_eq!(lane_count(0, 4, 6).unwrap(), 4);
-        assert_eq!(lane_count(0, 2, 16).unwrap(), 6);
-        assert_eq!(lane_count(0, 4, 17).unwrap(), 10);
-        assert_eq!(lane_count(16, 1, 1).unwrap(), 16);
-        assert!(lane_count(17, 1, 1).is_err());
-    }
+    use crate::{
+        ErrorKind, Message, MsgMeta,
+        managed::{
+            protocol::{Deadline, MAX_CALLS, SLOT_BYTES},
+            stream::test_sender,
+        },
+        task::MemoryRoutes,
+    };
+    use ruapc_bufpool::managed::ring;
+    use std::time::{Duration, Instant};
 
     pub(super) fn test_peer(tx: Sender) -> Arc<Peer> {
         Peer::new(
@@ -1101,24 +458,10 @@ mod tests {
             tx,
             ArenaServer::new(vec![], 0),
             Admission::default(),
-            crate::managed::daemon::reply::pair().0,
+            reply::pair().0,
             #[cfg(feature = "metrics")]
             crate::metrics::Metrics::default().managed(),
         )
-    }
-
-    pub(super) fn route(peer: &Arc<Peer>, id: u64) -> Arc<Attachments> {
-        Arc::new(Attachments {
-            first: AtomicBool::new(true),
-            scheduled: false,
-            id,
-            request: None,
-            peer: peer.clone(),
-            read: vec![],
-            write: vec![],
-            source_len: 0,
-            writes: None,
-        })
     }
 
     #[tokio::test]
@@ -1281,79 +624,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reverse_calls_preserve_the_earlier_of_parent_and_wire_deadlines() {
-        let connection = crate::rdma::test_utils::RdmaConnection::establish().await;
-        let state = &connection.context.state;
-        let (tx, _stream, _socket, mut reader) = test_sender();
-        let peer = test_peer(tx);
-        let parent = state.waiter.reserve_ids().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        state
-            .waiter
-            .completions
-            .get_or_init(Completions::default)
-            .prepare(parent, connection.socket.session.conn_id, deadline, &peer)
-            .unwrap()
-            .commit(peer.slots.acquire(1).unwrap());
-
-        for timeout_ms in [0, 60_000, 10_000] {
-            let meta = MsgMeta {
-                method: "Reverse/test".into(),
-                flags: MsgFlags::IsReq,
-                msgid: u64::from(timeout_ms),
-                parent_msgid: Some(parent),
-                timeout_ms,
-                ..Default::default()
-            };
-            let wire = Duration::from_millis(u64::from(timeout_ms));
-            let earliest = (Instant::now() + wire).min(deadline);
-            state
-                .handle_recv(
-                    &crate::Socket::RDMA(connection.socket.clone()),
-                    Message::new(meta, Payload::Empty),
-                )
-                .unwrap();
-            let latest = (Instant::now() + wire).min(deadline);
-            let mut buf = bytes::BytesMut::new();
-            if timeout_ms == 0 {
-                // Admission happens before enqueue. The expired callback
-                // must release its permit without publishing an SDK frame.
-                assert_eq!(peer.slots.available(), MAX_CALLS - 2);
-                tokio::time::timeout(Duration::from_secs(3), async {
-                    while peer.slots.available() != MAX_CALLS - 1 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .unwrap();
-                assert!(peer.callbacks.is_empty());
-                assert_eq!(reader.read(&mut buf, ring::CAPACITY).unwrap().0, 0);
-                continue;
-            }
-            tokio::time::timeout(Duration::from_secs(3), async {
-                while reader.read(&mut buf, ring::CAPACITY).unwrap().0 == 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            let (Control::Callback { token, by, .. }, _) =
-                ruapc_wire::ipc::decode_frame(&mut buf).unwrap().unwrap()
-            else {
-                panic!("missing callback");
-            };
-            // The daemon's token governs nested RPCs. The SDK gets the
-            // same absolute limit, including any time already spent in IPC.
-            let actual = peer.callbacks.get(&token).unwrap().ctx.deadline().unwrap();
-            assert!((earliest..=latest).contains(&actual));
-            assert!(by.instant() <= actual);
-        }
-        state.waiter.cancel_managed(&peer, None);
-        peer.stop.cancel();
-        connection.shutdown().await;
-    }
-
-    #[tokio::test]
     async fn synchronous_routes_finish_once_with_the_original_binding() {
         let (tx, _stream, _socket, mut reader) = test_sender();
         let peer = test_peer(tx.clone());
@@ -1463,76 +733,6 @@ mod tests {
             }
         }
         assert!(buf.is_empty());
-    }
-
-    #[tokio::test]
-    async fn ready_prefix_rolls_back_on_replay_and_stops_at_a_control() {
-        let config = crate::rdma::test_utils::small_rdma_config();
-        let server = crate::Server::create(crate::Router::default(), &config).unwrap();
-        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let base = Context::create(&config).unwrap();
-        let endpoint = crate::Endpoint::rdma(Transport::TCP, [addr]).unwrap();
-        base.state
-            .socket_pool
-            .acquire(&endpoint, &base.state)
-            .await
-            .unwrap();
-        let mut spec = Prepared::new(Template {
-            endpoint,
-            method: "RdmaService/discover".into(),
-            timeout: Duration::from_secs(10),
-            max_retries: 0,
-            use_msgpack: true,
-        });
-        let (tx, _stream, _socket, _reader) = test_sender();
-        let peer = test_peer(tx);
-        let start = base.state.waiter.reserve_ids().unwrap();
-        let mut ids = crate::managed::ids::Issued::new(start);
-        let frame = |n| {
-            (
-                Op(Descriptor::Submit {
-                    template: 0,
-                    request: Submission {
-                        id: start + n,
-                        shared: None,
-                        memory: None,
-                        connect_by: Deadline::new(Instant::now() + Duration::from_secs(10)).0,
-                        parent_deadline: None,
-                    },
-                }),
-                Bytes::from_static(&[0xc0]),
-            )
-        };
-        let mut bad = vec![frame(0), frame(1), frame(0)];
-        let error = spec
-            .submit(&base, &peer, &mut ids, &mut bad.drain(..))
-            .unwrap_err();
-        assert!(error.msg.contains("replayed request ID"));
-        for id in [start, start + 1] {
-            assert!(!base.state.waiter.contains_message_id(id));
-        }
-        assert_eq!(peer.slots.available(), MAX_CALLS);
-
-        let cancel = (Op(Descriptor::Cancel { id: start + 2 }), Bytes::new());
-        let mut good = vec![frame(2), frame(3), cancel, frame(4)];
-        let mut pending = good.drain(..);
-        spec.submit(&base, &peer, &mut ids, &mut pending).unwrap();
-        assert!(matches!(
-            pending.next(),
-            Some((Op(Descriptor::Cancel { .. }), _))
-        ));
-        assert_eq!(pending.len(), 1);
-        ids.accept(start + 4).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while peer.slots.available() != MAX_CALLS {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        base.state.socket_pool.stop();
-        server.stop();
-        tokio::join!(base.state.socket_pool.join(), server.join());
     }
 
     #[tokio::test]
@@ -1677,25 +877,6 @@ mod tests {
                 assert_eq!(body.as_ref(), [n as u8]);
             }
             assert!(buf.is_empty());
-        }
-    }
-
-    #[test]
-    fn only_absent_regions_skip_the_checked_layout() {
-        let region = |len| Region {
-            arena: 1,
-            offset: 0,
-            len,
-            grant: 0,
-        };
-        assert!(layout(&[]).unwrap().is_none());
-        assert_eq!(layout(&[region(0)]).unwrap().unwrap().total(), 0);
-        assert_eq!(layout(&[region(2), region(3)]).unwrap().unwrap().total(), 5);
-        for invalid in [
-            vec![region(u64::MAX), region(1)],
-            vec![region(0); crate::MAX_REGIONS + 1],
-        ] {
-            assert_eq!(layout(&invalid).unwrap_err().kind, ErrorKind::InvalidCopyOp);
         }
     }
 }

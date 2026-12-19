@@ -143,8 +143,3 @@ rustix = { workspace = true, features = ["time", "net", "rand"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { workspace = true, features = ["process"] }
-
-[[bin]]
-name = "ruapcctl"
-path = "src/bin/ruapcctl.rs"
-required-features = ["rdma"]

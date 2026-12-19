@@ -124,6 +124,13 @@ pub use ruapc_bufpool::DEFAULT_BUFFER_POOL_MEMORY;
 #[cfg(feature = "rdma")]
 pub mod rdma;
 
+// Policy tests exercise path selection and recovery without verbs or a device.
+#[cfg(any(feature = "rdma", test))]
+mod rdma_policy;
+
+#[cfg(any(feature = "rdma", target_os = "linux"))]
+mod rdma_report;
+
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
