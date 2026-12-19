@@ -2,14 +2,18 @@ use std::{net::SocketAddr, sync::Arc};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Either, Full};
-use hyper::{Request, Response, body::Incoming};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper::{
+    Request, Response, StatusCode,
+    body::{Body, Incoming},
+    rt::Executor,
+};
+use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto::Builder;
-use tokio::{net::TcpStream, sync::mpsc};
-use tokio_util::sync::DropGuard;
+use tokio::net::TcpStream;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::{
-    http_socket::{ChannelBody, HttpSocket, StreamSocket},
+    http_socket::{ChannelBody, StreamSocket},
     service::HttpService,
 };
 use crate::{
@@ -17,20 +21,64 @@ use crate::{
     TaskSupervisor, TaskSupervisorHandle,
     msg::frame::{Frame, FrameDecoder},
     remote_memory::IncomingData,
-    sockets::{Outbound, connect::ConnectGroups, tcp},
+    sockets::{
+        connect::ConnectGroups,
+        lifecycle::{DuplexConnection, DuplexSocket},
+        tcp,
+    },
 };
 
+/// One client HTTP/2 connection serves exactly one RPC stream. Hyper spawns
+/// its driver and request body pump through the executor, independently of
+/// the dispatch future returned by handshake. Stop all three together even
+/// if a dial is cancelled or HTTP flow control has stalled the body pump.
+#[derive(Clone)]
+struct ClientExecutor {
+    supervisor: TaskSupervisorHandle,
+    closed: CancellationToken,
+}
+
+impl<F: Future<Output = ()> + Send + 'static> Executor<F> for ClientExecutor {
+    fn execute(&self, future: F) {
+        let closed = self.closed.clone();
+        let _ = self.supervisor.try_spawn(async move {
+            closed.run_until_cancelled(future).await;
+        });
+    }
+}
+
+tokio::task_local! {
+    // Hyper runs a server request and its outgoing HTTP/2 body in the
+    // same per-stream task. Only /_rpc takes a guard for this task.
+    static SERVER_STREAM: CancellationToken;
+}
+
+#[derive(Clone)]
+struct ServerExecutor(TaskSupervisorHandle);
+
+impl<F: Future<Output = ()> + Send + 'static> Executor<F> for ServerExecutor {
+    fn execute(&self, future: F) {
+        let _ = self.0.try_spawn(async move {
+            let closed = CancellationToken::new();
+            SERVER_STREAM
+                .scope(closed.clone(), closed.run_until_cancelled(future))
+                .await;
+        });
+    }
+}
+
 pub struct HttpSocketPool {
-    socket_map: ConnectionMap<HttpSocket>,
+    socket_map: ConnectionMap<StreamSocket>,
     connect_groups: ConnectGroups,
     service: Arc<HttpService>,
-    http: Builder<TokioExecutor>,
+    http: Builder<ServerExecutor>,
     task_supervisor: TaskSupervisor,
 }
 
 impl HttpSocketPool {
     pub(crate) fn create(config: &SocketPoolConfig) -> Result<Self> {
-        let mut http = Builder::new(TokioExecutor::new());
+        let task_supervisor = TaskSupervisor::create();
+        let mut http = Builder::new(ServerExecutor(task_supervisor.handle()));
         http.http1().keep_alive(true);
         Ok(Self {
             socket_map: ConnectionMap::default(),
@@ -40,7 +88,7 @@ impl HttpSocketPool {
                 config.listen_mode,
             )),
             http,
-            task_supervisor: TaskSupervisor::create(),
+            task_supervisor,
         })
     }
 
@@ -113,57 +161,69 @@ impl HttpSocketPool {
 
     /// Handle a `POST /_rpc` request for bidirectional streaming.
     ///
-    /// Creates a pair of channels:
-    /// - Request body recv loop: reads framed messages from client → `state.handle_recv()`
-    /// - Response body send channel: server sends framed messages back to client via `ChannelBody`
+    /// The request is the incoming direction. Hyper drives the response
+    /// through the outgoing queue.
     pub(super) fn handle_rpc_stream(
         req: Request<Incoming>,
         state: Arc<State>,
         addr: SocketAddr,
         supervisor: &TaskSupervisorHandle,
     ) -> Result<Response<Either<Full<Bytes>, ChannelBody>>> {
-        // Create the send channel for server → client messages.
-        let (tx, rx) = mpsc::channel::<Outbound>(1024);
-        let stream_socket = StreamSocket::new(tx);
-        let socket_for_recv = Socket::HTTP(HttpSocket::Stream(stream_socket.clone()));
+        let (stream, queue) = StreamSocket::open_queue();
+        let outgoing = ChannelBody::new(queue, stream.channel().child_token());
+        Self::start_stream(stream, req.into_body(), None, addr, state, supervisor)?;
+        Ok(Response::builder()
+            .header("Content-Type", "application/octet-stream")
+            .body(Either::Right(outgoing))
+            .unwrap())
+    }
 
-        // Spawn recv loop: read framed messages from the request body.
+    fn start_stream<B>(
+        stream: StreamSocket,
+        incoming: B,
+        registration: Option<(ConnectionMap<StreamSocket>, Endpoint)>,
+        addr: SocketAddr,
+        state: Arc<State>,
+        supervisor: &TaskSupervisorHandle,
+    ) -> Result<()>
+    where
+        B: Body<Data = Bytes> + Unpin + Send + 'static,
+        B::Error: std::fmt::Display + Send,
+    {
         let task = supervisor
             .try_start_async_task()
             .ok_or_else(|| Error::new(ErrorKind::ConnectionClosed, "HTTP pool stopped".into()))?;
-        #[cfg(feature = "metrics")]
-        state.metrics.connection_opened("HTTP");
-        tokio::spawn({
-            let state = state.clone();
-            let socket_for_recv = socket_for_recv.clone();
-            async move {
-                let r = tokio::select! {
-                    () = task.stopped() => Err(Error::new(
+        // A flow-controlled send can hold a chunk and stop polling the
+        // body altogether. End that pump on receive teardown, without
+        // cancelling other streams sharing the server's HTTP/2 connection.
+        let (side, driver) = if registration.is_some() {
+            ("client", None)
+        } else {
+            (
+                "server",
+                SERVER_STREAM
+                    .try_with(|stop| stop.clone().drop_guard())
+                    .ok(),
+            )
+        };
+        let connection = DuplexConnection::new(stream.clone(), registration, addr, &state);
+        tokio::spawn(async move {
+            let _driver = driver;
+            let socket = Socket::from(stream.clone());
+            let receive = async {
+                let result = tokio::select! {
+                    () = stream.channel().send_queue_closed() => Err(Error::new(
                         ErrorKind::ConnectionClosed,
-                        "HTTP pool stopped".into(),
+                        "HTTP outgoing body dropped".into(),
                     )),
-                    r = Self::recv_loop(req.into_body(), &socket_for_recv, &state) => r,
+                    r = Self::recv_loop(incoming, &socket, &state) => r,
                 };
-                Self::log_stream_result(addr, "server", &r);
-                // The stream ended: eagerly fail pending requests (including
-                // reverse RPCs); running handlers retain their own lifetimes.
-                if stream_socket.mark_closed() {
-                    #[cfg(feature = "metrics")]
-                    state.metrics.connection_closed("HTTP");
-                    let err = Error::new(
-                        ErrorKind::ConnectionClosed,
-                        format!("http stream from {addr} closed: {:?}", r.err()),
-                    );
-                    state.connection_closed(stream_socket.conn_id(), &err);
-                }
-            }
+                Self::log_stream_result(addr, side, &result);
+                result
+            };
+            connection.run("receive", task.stopped(), receive).await;
         });
-
-        // Return streaming response.
-        Ok(Response::builder()
-            .header("Content-Type", "application/octet-stream")
-            .body(Either::Right(ChannelBody::new(rx)))
-            .unwrap())
+        Ok(())
     }
 
     fn log_stream_result(addr: SocketAddr, side: &'static str, result: &Result<()>) {
@@ -176,9 +236,7 @@ impl HttpSocketPool {
             // ConnectionClosed errors through the waiter. So is closing the
             // stream of a peer that does not read its acknowledgements: its
             // frames were valid, and TCP and WebSocket log it the same way.
-            ErrorKind::ConnectionClosed | ErrorKind::HttpWaitRspFailed | ErrorKind::Overloaded => {
-                tracing::debug!(%addr, side, %error, "HTTP RPC stream ended");
-            }
+            ErrorKind::ConnectionClosed | ErrorKind::HttpWaitRspFailed | ErrorKind::Overloaded => {}
             _ => tracing::warn!(%addr, side, %error, "invalid HTTP RPC stream"),
         }
     }
@@ -247,113 +305,73 @@ impl HttpSocketPool {
         Ok(())
     }
 
-    /// Client-side: establish an HTTP/2 streaming connection to `/_rpc`.
-    ///
-    /// Sends a POST request with a streaming body and starts a recv loop
-    /// on the response body. Returns an `HttpSocket::Stream` for sending.
+    /// The client sends through the POST body and receives the response body.
     async fn connect_address(
         &self,
         endpoint: &Endpoint,
         addr: SocketAddr,
         state: &Arc<State>,
-    ) -> Result<HttpSocket> {
+    ) -> Result<StreamSocket> {
         use hyper::client::conn::http2;
 
-        let stream = tokio::net::TcpStream::connect(addr)
+        let tcp = TcpStream::connect(addr)
             .await
             .map_err(|e| Error::new(ErrorKind::TcpConnectFailed, e.to_string()))?;
-        tcp::configure_stream(&stream);
+        tcp::configure_stream(&tcp);
 
-        let (mut sender, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+        let (stream, queue) = StreamSocket::open_queue();
+        let closed = stream.channel().child_token();
+        // Keep the entire dial cancellable, including a wait for the map
+        // lock. The receive task takes over shutdown after publication.
+        let dialing = closed.clone().drop_guard();
+        let executor = ClientExecutor {
+            supervisor: self.task_supervisor.handle(),
+            closed: closed.clone(),
+        };
+        let (mut sender, conn) = http2::handshake(executor.clone(), TokioIo::new(tcp))
             .await
             .map_err(|e| Error::new(ErrorKind::HttpWaitRspFailed, e.to_string()))?;
-        let conn_task = self
-            .task_supervisor
-            .try_start_async_task()
-            .ok_or_else(|| Error::new(ErrorKind::ConnectionClosed, "HTTP pool stopped".into()))?;
-        tokio::spawn(async move {
-            tokio::select! {
-                () = conn_task.stopped() => {}
-                result = conn => {
-                    if let Err(err) = result {
-                        tracing::debug!("HTTP/2 client connection ended: {err}");
-                    }
-                }
+        executor.execute(async move {
+            if let Err(err) = conn.await {
+                tracing::debug!("HTTP/2 client connection ended: {err}");
             }
         });
-
-        // Create send channel for client → server messages (request body).
-        let (req_tx, req_rx) = mpsc::channel::<Outbound>(1024);
 
         let base_path = self.service.base_path();
         let req = Request::builder()
             .uri(format!("http://{addr}{base_path}/_rpc"))
             .method(hyper::Method::POST)
-            .body(ChannelBody::new(req_rx))
+            .body(ChannelBody::new(queue, closed))
             .map_err(|e| Error::new(ErrorKind::HttpBuildReqFailed, e.to_string()))?;
 
         let rsp = sender
             .send_request(req)
             .await
             .map_err(|e| Error::new(ErrorKind::HttpSendReqFailed, e.to_string()))?;
-        if !rsp.status().is_success() {
+        if rsp.status() != StatusCode::OK || rsp.body().is_end_stream() {
             return Err(Error::new(
                 ErrorKind::HttpWaitRspFailed,
-                format!("HTTP RPC stream returned {}", rsp.status()),
+                format!("HTTP RPC stream did not open (status {})", rsp.status()),
             ));
         }
 
-        // Create the socket for sending messages.
-        let stream_socket = StreamSocket::new(req_tx);
-        let socket = HttpSocket::Stream(stream_socket.clone());
-
-        let recv_task = self
-            .task_supervisor
-            .try_start_async_task()
-            .ok_or_else(|| Error::new(ErrorKind::ConnectionClosed, "HTTP pool stopped".into()))?;
-        // Publish before the receive task can observe EOF and evict it.
         self.socket_map
-            .publish(endpoint.clone(), socket.clone())
-            .await;
-        // Publish may wait for the map lock and be cancelled by the connect
-        // deadline. Start accounting only after that await; from here to spawn
-        // there is no cancellation point that could strand an open connection.
-        #[cfg(feature = "metrics")]
-        state.metrics.connection_opened("HTTP");
-
-        // Spawn recv loop on the response body. When it exits — error or
-        // clean end of stream — evict the socket from the pool and eagerly
-        // fail every request still pending on the connection.
-        let socket_for_recv = Socket::HTTP(socket.clone());
-        let socket_for_map = socket.clone();
-        let state = state.clone();
-        let socket_map = self.socket_map.clone();
-        let endpoint = endpoint.clone();
-        tokio::spawn(async move {
-            let r = tokio::select! {
-                () = recv_task.stopped() => Err(Error::new(
-                    ErrorKind::ConnectionClosed,
-                    "HTTP pool stopped".into(),
-                )),
-                r = Self::recv_loop(rsp.into_body(), &socket_for_recv, &state) => r,
-            };
-            Self::log_stream_result(addr, "client", &r);
-            if !stream_socket.mark_closed() {
-                return;
-            }
-            #[cfg(feature = "metrics")]
-            state.metrics.connection_closed("HTTP");
-            socket_map
-                .evict_if_current(&endpoint, &socket_for_map)
-                .await;
-            let err = Error::new(
-                ErrorKind::ConnectionClosed,
-                format!("http connection to {addr} closed: {:?}", r.err()),
-            );
-            state.connection_closed(stream_socket.conn_id(), &err);
-        });
-
-        Ok(socket)
+            .try_publish_with(endpoint.clone(), || {
+                if stream.channel().is_closed() {
+                    return Err(ErrorKind::ConnectionClosed.into());
+                }
+                Self::start_stream(
+                    stream.clone(),
+                    rsp.into_body(),
+                    Some((self.socket_map.clone(), endpoint.clone())),
+                    addr,
+                    state.clone(),
+                    &executor.supervisor,
+                )?;
+                dialing.disarm();
+                Ok(stream)
+            })
+            .await
     }
 }
 
@@ -370,11 +388,19 @@ mod tests {
     use futures_util::FutureExt;
     use http_body_util::StreamBody;
     use hyper::body::Frame as BodyFrame;
-    use tokio::sync::Semaphore;
+    use hyper_util::rt::TokioExecutor;
+    use tokio::{
+        io::AsyncReadExt,
+        net::TcpListener,
+        sync::{Semaphore, mpsc},
+        time::timeout,
+    };
 
     use super::*;
     use crate::sockets::test_util::{data_frame, pending_write_space};
-    use crate::{MsgFlags, MsgMeta};
+    use crate::{MsgFlags, MsgMeta, sockets::Outbound};
+
+    const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// A request or response body that delivers `chunks` and then ends.
     fn body(chunks: &[Bytes]) -> impl hyper::body::Body<Data = Bytes, Error = Infallible> + Unpin {
@@ -385,16 +411,13 @@ mod tests {
         StreamBody::new(futures_util::stream::iter(frames))
     }
 
-    fn stream() -> (Arc<State>, Socket, mpsc::Receiver<Outbound>) {
-        let config = SocketPoolConfig {
-            #[cfg(feature = "rdma")]
-            rdma: None,
-            ..Default::default()
-        };
-        let state = crate::Context::create(&config).unwrap().state;
-        let (sender, queue) = mpsc::channel(8);
-        let socket = Socket::HTTP(HttpSocket::Stream(StreamSocket::new(sender)));
-        (state, socket, queue)
+    fn stream() -> (Arc<State>, Socket, ChannelBody) {
+        let state = crate::Context::create(&SocketPoolConfig::stream_only())
+            .unwrap()
+            .state;
+        let (stream, queue) = StreamSocket::open_queue();
+        let outgoing = ChannelBody::new(queue, stream.channel().child_token());
+        (state, stream.into(), outgoing)
     }
 
     fn ready_chunk(body: &mut ChannelBody) -> Bytes {
@@ -408,9 +431,215 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incoming_eof_wakes_idle_body_with_a_live_handler_socket() {
+        let ctx = crate::Context::create(&SocketPoolConfig::stream_only()).unwrap();
+        let supervisor = TaskSupervisor::create();
+        let (stream, queue) = StreamSocket::open_queue();
+        let mut outgoing = ChannelBody::new(queue, stream.channel().child_token());
+        HttpSocketPool::start_stream(
+            stream.clone(),
+            Full::new(Bytes::new()),
+            None,
+            "127.0.0.1:10001".parse().unwrap(),
+            ctx.state.clone(),
+            &supervisor.handle(),
+        )
+        .unwrap();
+
+        // The current-thread runtime only starts the receive task after
+        // this idle body has registered its waker.
+        assert!(
+            timeout(IO_TIMEOUT, outgoing.frame())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(stream.channel().is_closed());
+    }
+
+    #[tokio::test]
+    async fn dropping_outgoing_body_stops_a_stalled_receiver_and_fails_waiters() {
+        let ctx = crate::Context::create(&SocketPoolConfig::stream_only()).unwrap();
+        let supervisor = TaskSupervisor::create();
+        let baseline = supervisor.running_tasks();
+        let (stream, queue) = StreamSocket::open_queue();
+        let outgoing = ChannelBody::new(queue, stream.channel().child_token());
+        let (id, reply) = ctx.state.waiter.alloc(Duration::from_secs(30));
+        ctx.state.waiter.bind_connection(id, stream.conn_id());
+        let incoming = StreamBody::new(futures_util::stream::pending::<
+            std::result::Result<BodyFrame<Bytes>, Infallible>,
+        >());
+        HttpSocketPool::start_stream(
+            stream.clone(),
+            incoming,
+            None,
+            "127.0.0.1:10001".parse().unwrap(),
+            ctx.state.clone(),
+            &supervisor.handle(),
+        )
+        .unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(supervisor.running_tasks(), baseline + 1);
+        drop(outgoing);
+        let error = timeout(IO_TIMEOUT, reply.recv())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ConnectionClosed);
+        assert!(stream.channel().is_closed());
+        assert_eq!(supervisor.running_tasks(), baseline);
+    }
+
+    #[tokio::test]
+    async fn closing_a_flow_controlled_response_releases_only_its_own_queue() {
+        let config = SocketPoolConfig::stream_only();
+        let ctx = crate::Context::create(&config).unwrap();
+        let pool = HttpSocketPool::create(&config).unwrap();
+        let supervisor = pool.task_supervisor.handle();
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (sessions, mut opened) = mpsc::unbounded_channel();
+        let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+            let sessions = sessions.clone();
+            let state = ctx.state.clone();
+            let supervisor = supervisor.clone();
+            async move {
+                let (tx, rx) = mpsc::channel(1);
+                let stream = StreamSocket::from_sender(tx.clone());
+                let body = ChannelBody::new(rx, stream.channel().child_token());
+                HttpSocketPool::start_stream(
+                    stream.clone(),
+                    request.into_body(),
+                    None,
+                    "127.0.0.1:10001".parse().unwrap(),
+                    state,
+                    &supervisor,
+                )?;
+                sessions.send((stream, tx)).unwrap();
+                Ok::<_, Error>(Response::new(body))
+            }
+        });
+        let server = pool.http.serve_connection(TokioIo::new(server), service);
+        let exercise = async {
+            let (mut client, driver) =
+                hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                    .initial_stream_window_size(0)
+                    .handshake(TokioIo::new(client))
+                    .await
+                    .unwrap();
+            let driver = tokio::spawn(driver);
+            let open = || {
+                let (tx, rx) = mpsc::channel(1);
+                let request = Request::post("http://localhost/_rpc")
+                    .body(ChannelBody::new(rx, CancellationToken::new()))
+                    .unwrap();
+                (tx, request)
+            };
+            let (_first_body, request) = open();
+            let _first_response = client.send_request(request).await.unwrap();
+            let (first, first_tx) = opened.recv().await.unwrap();
+            let (_other_body, request) = open();
+            let _other_response = client.send_request(request).await.unwrap();
+            let (_other, other_tx) = opened.recv().await.unwrap();
+
+            // The first send fills the one-entry queue. The next one can
+            // complete only once Hyper owns a chunk with no window to send it.
+            for _ in 0..2 {
+                first_tx
+                    .send(Bytes::from_static(b"blocked").into())
+                    .await
+                    .unwrap();
+            }
+            first.channel().request_close();
+            first_tx.closed().await;
+            assert!(!other_tx.is_closed());
+            let (_third_body, request) = open();
+            assert_eq!(
+                client.send_request(request).await.unwrap().status(),
+                StatusCode::OK
+            );
+            driver.abort();
+        };
+        timeout(IO_TIMEOUT, async {
+            tokio::select! {
+                result = server => panic!("HTTP/2 connection stopped early: {result:?}"),
+                () = exercise => {}
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_stalled_http_dial_releases_the_driver_and_tcp_stream() {
+        let config = SocketPoolConfig::stream_only();
+        let ctx = crate::Context::create(&config).unwrap();
+        let pool = HttpSocketPool::create(&config).unwrap();
+        let baseline = pool.task_supervisor.running_tasks();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://{addr}").parse().unwrap();
+        timeout(IO_TIMEOUT, async {
+            let mut dial = Box::pin(pool.connect_address(&endpoint, addr, &ctx.state));
+            let mut peer = tokio::select! {
+                result = &mut dial => panic!("unexpected handshake result: {result:?}"),
+                stream = async {
+                    let (mut peer, _) = listener.accept().await.unwrap();
+                    let mut preface = [0; 24];
+                    peer.read_exact(&mut preface).await.unwrap();
+                    peer
+                } => stream,
+            };
+            assert!(pool.task_supervisor.running_tasks() > baseline);
+            drop(dial);
+            peer.read_to_end(&mut Vec::new()).await.unwrap();
+            while pool.task_supervisor.running_tasks() != baseline {
+                tokio::task::yield_now().await;
+            }
+            assert!(pool.try_acquire(&endpoint).is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_empty_success_response_cannot_publish_a_stream() {
+        let config = SocketPoolConfig::stream_only();
+        let ctx = crate::Context::create(&config).unwrap();
+        let pool = HttpSocketPool::create(&config).unwrap();
+        let baseline = pool.task_supervisor.running_tasks();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://{addr}").parse().unwrap();
+        let server = async {
+            let (peer, _) = listener.accept().await.unwrap();
+            let service = hyper::service::service_fn(|_: Request<Incoming>| async {
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
+            });
+            // Receiving the failed dial's disconnect also proves the driver
+            // stopped while the pool itself stayed live.
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(peer), service)
+                .await;
+        };
+        let client = async {
+            let err = pool
+                .connect_address(&endpoint, addr, &ctx.state)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::HttpWaitRspFailed);
+            assert!(pool.try_acquire(&endpoint).is_none());
+            while pool.task_supervisor.running_tasks() != baseline {
+                tokio::task::yield_now().await;
+            }
+        };
+        timeout(IO_TIMEOUT, async { tokio::join!(server, client) })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn ready_replies_share_one_body_chunk_and_reach_distinct_waiters() {
-        let (state, socket, queue) = stream();
-        let mut outgoing = ChannelBody::new(queue);
+        let (state, socket, mut outgoing) = stream();
         let mut replies = Vec::new();
         let conn_id = socket.conn_id().unwrap();
         for value in ["one", "two", "three"] {
@@ -440,7 +669,7 @@ mod tests {
     #[tokio::test]
     async fn data_segments_stay_shared_and_ordered_between_messages() {
         let (tx, rx) = mpsc::channel(3);
-        let mut outgoing = ChannelBody::new(rx);
+        let mut outgoing = ChannelBody::new(rx, CancellationToken::new());
         let before = crate::msg::frame::encode(&MsgMeta::default(), &"before").unwrap();
         let after = crate::msg::frame::encode(&MsgMeta::default(), &"after").unwrap();
         let data = data_frame(1, None, &[(0, 4)], b"abcd");

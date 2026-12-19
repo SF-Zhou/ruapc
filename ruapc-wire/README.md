@@ -34,6 +34,8 @@ WebSocket binary messages and complete RDMA SEND aggregates. Every carrier
 uses `[RUA!: 4B][body_len: 4B][meta_len: 4B][meta][payload]` and the same
 per-frame size limit. WebSocket and HTTP/2 can carry several message frames
 together. The runtime enforces the [batch limits](../DESIGN.md#message-ownership-and-framing).
+`frame::encode_with_reservation` checks the frame limit during serialization
+and lets a sender reserve more wire bytes before growing the frame.
 `frame::encode_header` lets registered-buffer serializers backfill that header
 without an intermediate allocation.
 

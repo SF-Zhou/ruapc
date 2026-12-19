@@ -104,7 +104,7 @@ pub(crate) fn pending_write_space<'s>(
             ..Default::default()
         },
     );
-    let channel = socket.data_channel().expect("a data connection");
+    let channel = socket.stream_channel().expect("a data connection");
     state.waiter.bind_connection(id, channel.conn_id());
     (target, id, response)
 }

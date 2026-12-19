@@ -19,6 +19,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   Applications can keep using `ruapc::rdma::RdmaSubnetPolicy`.
 
 ### Changed
+- TCP, WebSocket and HTTP/2 [bound queued message bytes and deferred replies](DESIGN.md#message-ownership-and-framing).
+  A large request or response can return `Overloaded` when its connection's
+  budget runs out. The server may already have executed the method when
+  its response encounters this limit.
+- [Stream connection setup](docs/endpoints.md) shares failures among concurrent
+  callers. Typed `POST /_rpc` requires HTTP/2, and shared listeners enforce
+  the same WebSocket request line as dedicated listeners.
 - **Breaking** WebSocket can now carry a [batch of message frames](DESIGN.md#message-ownership-and-framing)
   in one binary message. Upgrade both peers together. Older receivers reject
   batches and close the connection. HTTP/2 also groups queued messages into
@@ -95,6 +102,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Attachment reads reuse descriptors on the same remote registration domain
   and admitted port. Path selection, fresh keys, bandwidth admission and DMA
   completion share the [READ budget](docs/rdma-capacity.md#read-admission-and-failure).
+
+### Fixed
+- Ending either side of an HTTP/2 RPC stream wakes the other side and fails
+  pending calls. Cancelling a connection attempt stops its HTTP/2 driver.
+- Generated handlers skip requests that expire during scheduling or decoding.
+  Stream response queue waits respect the request deadline.
 
 ## [0.2.0-alpha.9] - 2026-12-10
 

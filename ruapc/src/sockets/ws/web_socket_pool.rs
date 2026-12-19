@@ -229,7 +229,7 @@ impl WebSocketPool {
         let mut queue = OutboundQueue::new(receiver);
         while let Some(frame) = poll_fn(|cx| queue.poll_recv(cx)).await {
             // Tungstenite can drop the bytes before flushing its own buffer.
-            // Leave the data reservation in the segment until send completes.
+            // Leave the byte reservation in the segment until send completes.
             let segment = frame.into_segment();
             send_stream
                 .send(tungstenite::Message::Binary(segment.bytes))
@@ -259,7 +259,7 @@ mod tests {
 
     use super::*;
     use crate::msg::frame::encode;
-    use crate::sockets::PoolConnection;
+    use crate::sockets::{MAX_DEFERRED_RESPONSES, PoolConnection};
     use crate::{Context, ListenMode, MsgFlags, MsgMeta, RawStream, SocketPoolConfig};
     use tokio_tungstenite::tungstenite::protocol::Role;
 
@@ -297,6 +297,42 @@ mod tests {
             assert_eq!(msg.payload.deserialize::<usize>(&msg.meta).unwrap(), value);
         }
         assert!(peer.next().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn exhausted_deferrals_stop_the_current_batch_before_the_next_reply() {
+        let state = Context::create(&SocketPoolConfig::stream_only())
+            .unwrap()
+            .state;
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(Bytes::from_static(b"occupied").into()).unwrap();
+        let socket = Socket::WS(WebSocket::new(tx));
+        let channel = socket.stream_channel().unwrap();
+        let _held: Vec<_> = (0..MAX_DEFERRED_RESPONSES)
+            .map(|_| channel.try_defer_response().unwrap())
+            .collect();
+        let (msgid, _reply) = state.waiter.alloc(Duration::from_secs(30));
+        state.waiter.bind_connection(msgid, channel.conn_id());
+        let unknown = MsgMeta {
+            flags: MsgFlags::IsReq,
+            method: "Unknown/method".into(),
+            timeout_ms: 30_000,
+            ..Default::default()
+        };
+        let response = MsgMeta {
+            flags: MsgFlags::IsRsp,
+            msgid,
+            ..Default::default()
+        };
+        let batch = [
+            encode(&unknown, &()).unwrap(),
+            encode(&response, &()).unwrap(),
+        ]
+        .concat();
+        let err = WebSocketPool::handle_binary(batch.into(), &socket, &state).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ConnectionClosed);
+        assert!(channel.is_closed());
+        assert!(state.waiter.contains_message_id(msgid));
     }
 
     #[tokio::test]
@@ -493,7 +529,10 @@ mod tests {
             flags: MsgFlags::IsReq,
             ..Default::default()
         };
-        socket.send(&mut meta, &(), &ctx.state).await.unwrap();
+        Socket::from(&socket)
+            .send(&mut meta, &(), &ctx.state)
+            .await
+            .unwrap();
         let error = tokio::time::timeout(Duration::from_secs(2), response.recv())
             .await
             .expect("teardown must fail the bound waiter before its deadline")

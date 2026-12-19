@@ -27,18 +27,17 @@ use crate::{CallStatus, Context, Error, ErrorKind, Payload, State};
 #[doc(hidden)]
 pub fn spawn_handler<F, Fut>(ctx: Context, method: &'static str, payload: Payload, f: F)
 where
-    F: FnOnce(Context, Payload) -> Fut,
+    F: FnOnce(Context, Payload) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    #[cfg(feature = "metrics")]
-    let f = |ctx, payload| {
-        let future = f(ctx, payload);
-        async move {
-            future.await;
-            CallStatus::Ok
+    spawn_handler_with_status(ctx, method, payload, move |ctx, payload| async move {
+        if let Some(status) = ctx.expired_dispatch_status() {
+            return status;
         }
-    };
-    spawn_handler_with_status(ctx, method, payload, f);
+        f(ctx, payload).await;
+        #[cfg(feature = "metrics")]
+        return CallStatus::Ok;
+    });
 }
 
 /// Spawns a generated request handler and records its completion status.
@@ -49,12 +48,8 @@ where
 ///
 /// Hidden from docs: this is macro plumbing, not a public API.
 #[doc(hidden)]
-pub fn spawn_handler_with_status<F, Fut>(
-    mut ctx: Context,
-    method: &'static str,
-    payload: Payload,
-    f: F,
-) where
+pub fn spawn_handler_with_status<F, Fut>(ctx: Context, method: &'static str, payload: Payload, f: F)
+where
     F: FnOnce(Context, Payload) -> Fut,
     Fut: Future<Output = CallStatus> + Send + 'static,
 {
@@ -72,13 +67,10 @@ pub fn spawn_handler_with_status<F, Fut>(
             start,
             CallStatus::Overloaded,
         );
-        tokio::spawn(async move {
-            ctx.send_err_rsp(Error::new(
-                ErrorKind::Overloaded,
-                format!("server over capacity ({cap} requests in flight) for {method}"),
-            ))
-            .await;
-        });
+        ctx.reject(Error::new(
+            ErrorKind::Overloaded,
+            format!("server over capacity ({cap} requests in flight) for {method}"),
+        ));
         return;
     }
 
@@ -105,10 +97,9 @@ pub fn spawn_handler_with_status<F, Fut>(
         .metrics
         .server_method(method)
         .start_at(transport, start);
-    let fut = f(ctx, payload);
-    // Keep one copy of the handler future in the task. The callback owns the
-    // admission guard even if the task is cancelled before its first poll.
-    tokio::spawn(fut.map(move |_status| {
+    // The generated future checks expiry on its first poll and after decode.
+    // Build it once so the task need not store another context and payload.
+    tokio::spawn(f(ctx, payload).map(move |_status| {
         #[cfg(feature = "metrics")]
         method_call.finish(_status);
         drop(guard);
@@ -129,10 +120,21 @@ impl Drop for InflightGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize},
+        },
+        time::Duration,
+    };
+
     use super::*;
     #[cfg(feature = "metrics")]
     use crate::test_utils::{DebugValue, TestRecorder};
-    use crate::{Context, MsgFlags, MsgMeta, Socket, SocketPoolConfig, sockets::tcp::TcpSocket};
+    use crate::{
+        Context, MsgFlags, MsgMeta, Socket, SocketPoolConfig,
+        sockets::{MAX_DEFERRED_RESPONSES, Outbound, tcp::TcpSocket, test_util::Sent},
+    };
 
     #[cfg(feature = "metrics")]
     fn assert_completion(recorder: &TestRecorder, status: &str) {
@@ -164,9 +166,12 @@ mod tests {
         ));
     }
 
-    fn make_ctx(config: &SocketPoolConfig, timeout_ms: u32) -> Context {
+    fn stream_ctx(
+        config: &SocketPoolConfig,
+        timeout_ms: u32,
+    ) -> (Context, tokio::sync::mpsc::Receiver<Outbound>) {
         let base = Context::create(config).unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
         let socket = Socket::TCP(TcpSocket::new(tx));
         let meta = MsgMeta {
             parent_msgid: None,
@@ -177,7 +182,11 @@ mod tests {
             write_regions: Default::default(),
             timeout_ms,
         };
-        Context::server_ctx(&base.state, socket, meta)
+        (Context::server_ctx(&base.state, socket, meta), rx)
+    }
+
+    fn make_ctx(config: &SocketPoolConfig, timeout_ms: u32) -> Context {
+        stream_ctx(config, timeout_ms).0
     }
 
     fn tcp_config() -> SocketPoolConfig {
@@ -195,7 +204,7 @@ mod tests {
             },
             30_000,
         );
-        let admitted = std::sync::atomic::AtomicUsize::new(0);
+        let admitted = Arc::new(AtomicUsize::new(0));
         let barrier = std::sync::Barrier::new(THREADS);
         let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
         let runtime = tokio::runtime::Handle::current();
@@ -205,7 +214,8 @@ mod tests {
                     let _entered = runtime.enter();
                     barrier.wait();
                     let release = release.clone();
-                    spawn_handler(ctx.clone(), "TestSvc/x", Payload::Empty, |_, _| {
+                    let admitted = admitted.clone();
+                    spawn_handler(ctx.clone(), "TestSvc/x", Payload::Empty, move |_, _| {
                         admitted.fetch_add(1, Ordering::Relaxed);
                         async move {
                             let _permit = release.acquire().await.unwrap();
@@ -214,7 +224,6 @@ mod tests {
                 });
             }
         });
-        assert_eq!(admitted.load(Ordering::Relaxed), CAP);
         assert_eq!(
             ctx.state.server_inflight.load(Ordering::Relaxed),
             CAP as i64
@@ -227,6 +236,71 @@ mod tests {
         })
         .await
         .unwrap();
+        assert_eq!(admitted.load(Ordering::Relaxed), CAP);
+    }
+
+    #[tokio::test]
+    async fn expiry_while_waiting_for_first_poll_skips_handler() {
+        #[cfg(feature = "metrics")]
+        let recorder = TestRecorder::new();
+        #[cfg(feature = "metrics")]
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let ctx = make_ctx(&SocketPoolConfig::stream_only(), 50);
+        let state = ctx.state.clone();
+        let (started, ran) = tokio::sync::oneshot::channel();
+        spawn_handler(ctx, "TestSvc/x", Payload::Empty, move |_, _| {
+            started.send(()).unwrap();
+            async {}
+        });
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 1);
+        // Deliberately keep the single runtime thread busy until expiry.
+        std::thread::sleep(Duration::from_millis(55));
+        assert!(ran.await.is_err());
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 0);
+        #[cfg(feature = "metrics")]
+        assert_completion(&recorder, "timeout");
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    #[serde(from = "u64")]
+    struct SlowRequest;
+
+    impl From<u64> for SlowRequest {
+        fn from(delay_ms: u64) -> Self {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            Self
+        }
+    }
+
+    #[crate::service]
+    trait TestSvc {
+        async fn x(&self, ctx: &Context, req: &SlowRequest) -> crate::Result<()>;
+    }
+
+    impl TestSvc for AtomicBool {
+        async fn x(&self, _: &Context, _: &SlowRequest) -> crate::Result<()> {
+            self.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn expiry_while_decoding_skips_generated_handler() {
+        #[cfg(feature = "metrics")]
+        let recorder = TestRecorder::new();
+        #[cfg(feature = "metrics")]
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let ran = Arc::new(AtomicBool::new(false));
+        let mut router = crate::Router::default();
+        ran.clone().ruapc_export(&mut router);
+        let (ctx, mut queue) = stream_ctx(&SocketPoolConfig::stream_only(), 50);
+        let state = ctx.state.clone();
+        router.dispatch(ctx, bytes::Bytes::from_static(b"55").into());
+        assert!(queue.recv().await.is_none());
+        assert!(!ran.load(Ordering::Relaxed));
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 0);
+        #[cfg(feature = "metrics")]
+        assert_completion(&recorder, "timeout");
     }
 
     #[tokio::test]
@@ -262,7 +336,7 @@ mod tests {
             max_inflight_requests: 1,
             ..Default::default()
         };
-        let ctx = make_ctx(&config, 30_000);
+        let (ctx, mut queue) = stream_ctx(&config, 30_000);
         let state = ctx.state.clone();
         // Simulate one request already in flight.
         state.server_inflight.fetch_add(1, Ordering::Relaxed);
@@ -280,12 +354,85 @@ mod tests {
         metrics::with_local_recorder(&recorder, dispatch);
         #[cfg(not(feature = "metrics"))]
         dispatch();
+        // A writable queue accepts the rejection before dispatch returns.
+        let reply = Sent::decode(queue.try_recv().unwrap()).message();
+        assert!(reply.meta.flags.contains(MsgFlags::IsFrameworkError));
+        let result: crate::Result<()> = reply.payload.deserialize(&reply.meta).unwrap();
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Overloaded);
         tokio::task::yield_now().await;
         assert!(!ran.load(Ordering::SeqCst));
         // The rejected request must not consume in-flight capacity.
         assert_eq!(state.server_inflight.load(Ordering::Relaxed), 1);
         #[cfg(feature = "metrics")]
         assert_completion(&recorder, "overloaded");
+    }
+
+    #[tokio::test]
+    async fn unadmitted_replies_share_a_bounded_queue_with_data_acks() {
+        let (mut ctx, mut queue) = stream_ctx(&SocketPoolConfig::stream_only(), 30_000);
+        let crate::core::ContextEndpoint::Connected(socket) = &ctx.endpoint else {
+            unreachable!();
+        };
+        let channel = socket.stream_channel().unwrap();
+        let _held: Vec<_> = (1..MAX_DEFERRED_RESPONSES)
+            .map(|_| channel.try_defer_response().unwrap())
+            .collect();
+        // The first unknown method fills the queue. The next one must
+        // return to the reader even with only one deferral slot left.
+        ctx.state.router.dispatch(ctx.clone(), Payload::Empty);
+        ctx.msg_meta.msgid = 2;
+        ctx.state.router.dispatch(ctx.clone(), Payload::Empty);
+        assert!(channel.try_defer_response().is_none());
+        assert!(!channel.is_closed());
+        assert_eq!(
+            Sent::decode(queue.try_recv().unwrap()).message().meta.msgid,
+            1
+        );
+        let deferred = tokio::time::timeout(Duration::from_secs(1), queue.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(Sent::decode(deferred).message().meta.msgid, 2);
+        let _last = channel.try_defer_response().unwrap();
+
+        // Even with every slot held a writable queue is usable. Once
+        // full, signal teardown instead of spawning an unbounded task.
+        ctx.state.router.dispatch(ctx.clone(), Payload::Empty);
+        assert!(!channel.is_closed());
+        ctx.state.router.dispatch(ctx.clone(), Payload::Empty);
+        tokio::time::timeout(Duration::from_secs(1), channel.closed())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocked_handler_reply_releases_admission_at_its_deadline() {
+        let (ctx, mut queue) = stream_ctx(&SocketPoolConfig::stream_only(), 100);
+        let state = ctx.state.clone();
+        state.router.dispatch(ctx.clone(), Payload::Empty);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (returned, done) = tokio::sync::oneshot::channel();
+        spawn_handler(
+            ctx,
+            "TestSvc/x",
+            Payload::Empty,
+            move |mut ctx, _| async move {
+                started.send(()).unwrap();
+                ctx.send_rsp(Ok::<_, Error>(())).await;
+                returned.send(ctx.is_expired()).unwrap();
+            },
+        );
+        ready.await.unwrap();
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), done)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 0);
+        assert!(queue.try_recv().is_ok());
+        assert!(queue.try_recv().is_err());
     }
 
     #[tokio::test]

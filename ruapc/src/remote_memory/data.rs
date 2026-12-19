@@ -16,7 +16,6 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
-use futures_util::FutureExt;
 use ruapc_memory::{CopyBatch, RangeCursor, SpaceLayout};
 use tokio::sync::Notify;
 
@@ -86,8 +85,8 @@ pub(super) fn packed_head(id: u64, len: usize) -> Result<BytesMut> {
 }
 
 /// The stream connection that carries the data frames of `socket`.
-pub(super) fn data_channel(socket: &Socket) -> Result<&ChannelConnection> {
-    socket.data_channel().ok_or_else(|| {
+pub(super) fn data_channel(socket: &Socket) -> Result<&Arc<ChannelConnection>> {
+    socket.stream_channel().ok_or_else(|| {
         Error::new(
             ErrorKind::InvalidArgument,
             "this connection carries no data frames (unary HTTP has JSON bodies only, and RDMA \
@@ -331,7 +330,7 @@ impl IncomingData {
             DataPlacement::Ranges { ack, .. } => *ack,
         };
         let admitted = socket
-            .data_channel()
+            .stream_channel()
             .and_then(|channel| state.waiter.write_target(head.id, channel.conn_id()))
             .ok_or_else(|| request_gone("data frame", "write"))
             .and_then(|target| {
@@ -430,10 +429,10 @@ impl IncomingData {
     /// and with [`ErrorKind::Overloaded`] when the answer can neither be
     /// queued nor deferred: the peer asks for answers faster than it reads
     /// them. The receive loop that gets an error must end its connection.
-    pub(crate) fn finish(self, state: &Arc<State>, socket: &Socket) -> Result<()> {
+    pub(crate) fn finish(self, _state: &Arc<State>, socket: &Socket) -> Result<()> {
         debug_assert_eq!(self.remaining, 0);
         #[cfg(feature = "metrics")]
-        state
+        _state
             .metrics
             .data_frame_received(self.len, self.result.is_ok());
         let Some(ack) = self.ack else {
@@ -442,39 +441,12 @@ impl IncomingData {
             }
             return Ok(());
         };
-        let mut meta = MsgMeta {
+        let meta = MsgMeta {
             msgid: ack,
             flags: MsgFlags::IsRsp | MsgFlags::UseMessagePack,
             ..Default::default()
         };
-        let result = self.result;
-        // The receive loop must never wait for its own connection's send
-        // queue: two peers doing so for each other would both stop reading.
-        // An answer that cannot be queued at once fails here, as on a closed
-        // connection; only a full queue hands the answer to a task instead.
-        if let Some(sent) = socket.send(&mut meta, &result, state).now_or_never() {
-            return sent;
-        }
-        // Such tasks are bounded per connection. A peer that reads its
-        // socket never gets near the bound; one that does not would make
-        // this side keep a task for every frame it sends.
-        let Some(slot) = socket
-            .data_channel()
-            .and_then(ChannelConnection::try_defer_response)
-        else {
-            return Err(Error::new(
-                ErrorKind::Overloaded,
-                "peer requests data frame acknowledgements without reading them".into(),
-            ));
-        };
-        // The task is not counted by the pool's task supervisor: the bound
-        // above limits it, and closing the connection ends its wait.
-        let (state, socket) = (state.clone(), socket.clone());
-        tokio::spawn(async move {
-            let _slot = slot;
-            let _ = socket.send(&mut meta, &result, &state).await;
-        });
-        Ok(())
+        data_channel(socket)?.send_or_defer(meta, self.result, None)
     }
 }
 

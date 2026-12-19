@@ -32,6 +32,11 @@ its HTTP handshake does not enable the HTTP RPC or documentation routes.
 Enabling `HTTP` alone does not enable WebSocket upgrades. RDMA bootstrap requires
 the flag for the client's chosen bootstrap transport.
 
+The WebSocket handshake requires a GET over HTTP/1.1 on both dedicated and
+shared listeners. The typed RPC route `POST /_rpc` under the configured base
+path requires HTTP/2. HTTP/1.1 requests to that route receive status 505.
+Unary JSON methods remain available over HTTP/1.1.
+
 `FromStr`, serde and the demo server's `--listen-mode` option accept
 case-insensitive names separated by `|`, with optional surrounding whitespace,
 for example `tcp|http` or `HTTP | WS`. `unified` enables all three. Display and
@@ -119,8 +124,13 @@ Connection acquisition reuses a group's established connection or tries its
 addresses within one connection budget. Address fallback is part of that
 acquisition and remains available with `Client::max_retries = 0`. Concurrent
 acquisitions of the same normalized group share connection setup. TCP, WS and
-HTTP each cache one outbound stream per group. RDMA manages the group's
-QP pairs as a [logical session](rdma-connection.md#logical-sessions).
+HTTP each cache one outbound stream per group. If every address fails
+without timing out, callers already waiting for that stream receive the
+same failure. A new acquisition can try immediately. If a dial is cancelled
+or an address times out, a waiting caller can take over within its own budget.
+
+RDMA manages the group's QP pairs as a
+[logical session](rdma-connection.md#logical-sessions).
 A session token never merges groups.
 After first use, RDMA also preconnects compatible remote NICs in the background;
 see [coverage targets and limits](rdma-connection.md#path-policy-and-maintenance).

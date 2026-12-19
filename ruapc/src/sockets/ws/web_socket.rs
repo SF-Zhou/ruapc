@@ -1,14 +1,8 @@
 use std::sync::Arc;
 
-use serde::Serialize;
 use tokio::sync::mpsc;
 
-use crate::{
-    State,
-    error::Result,
-    msg::{MsgMeta, frame::encode},
-    sockets::{ChannelConnection, Outbound, lifecycle::DuplexSocket},
-};
+use crate::sockets::{ChannelConnection, Outbound, lifecycle::DuplexSocket};
 
 #[derive(Debug, Clone)]
 pub struct WebSocket {
@@ -42,22 +36,7 @@ impl DuplexSocket for WebSocket {
         Self::new(sender)
     }
 
-    fn channel(&self) -> &ChannelConnection {
+    fn channel(&self) -> &Arc<ChannelConnection> {
         &self.inner
-    }
-}
-
-impl WebSocket {
-    pub(crate) async fn send<P: Serialize>(
-        &self,
-        meta: &mut MsgMeta,
-        payload: &P,
-        state: &Arc<State>,
-    ) -> Result<()> {
-        self.inner
-            .send(meta, &state.waiter, |meta| {
-                encode(meta, payload).map_err(Into::into)
-            })
-            .await
     }
 }

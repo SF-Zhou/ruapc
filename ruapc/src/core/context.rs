@@ -168,7 +168,22 @@ impl Context {
     /// not cancelled on expiry; poll this to stop work cooperatively.
     #[must_use]
     pub fn is_expired(&self) -> bool {
-        self.remaining_time() == Some(std::time::Duration::ZERO)
+        self.deadline
+            .is_some_and(|end| end <= std::time::Instant::now())
+    }
+
+    /// Skip invocation if scheduling or decoding consumed the budget.
+    /// Metrics are a feature of the runtime crate.
+    #[doc(hidden)]
+    pub fn expired_dispatch_status(&self) -> Option<CallStatus> {
+        #[cfg(feature = "metrics")]
+        {
+            self.is_expired().then_some(CallStatus::Timeout)
+        }
+        #[cfg(not(feature = "metrics"))]
+        {
+            self.is_expired().then_some(())
+        }
     }
 
     /// Identity of the connection that delivered the request being handled.
@@ -286,15 +301,7 @@ impl Context {
         let _ = result;
     }
 
-    async fn send_rsp_inner<Rsp, E>(
-        &mut self,
-        rsp: std::result::Result<Rsp, E>,
-        flags: MsgFlags,
-    ) -> Result<()>
-    where
-        Rsp: Serialize,
-        E: std::error::Error + From<Error> + Serialize,
-    {
+    fn response_meta(&self, flags: MsgFlags) -> MsgMeta {
         // The response uses its connection binding and msgid. Drop the method
         // and regions so the response meta stays minimal (flags + msgid
         // only; absent fields are skipped by the meta encoding).
@@ -310,6 +317,36 @@ impl Context {
         meta.flags
             .remove(MsgFlags::IsReq | MsgFlags::IsFrameworkError);
         meta.flags.insert(MsgFlags::IsRsp | flags);
+        meta
+    }
+
+    /// Unadmitted requests hold no handler slot. Never block the receive
+    /// loop on its own send queue or let these replies create unlimited tasks.
+    pub(super) fn reject(mut self, error: Error) {
+        if let ContextEndpoint::Connected(socket) = &self.endpoint
+            && let Some(channel) = socket.stream_channel()
+        {
+            let meta = self.response_meta(MsgFlags::IsFrameworkError);
+            if let Err(error) = channel.send_or_defer(meta, Err::<(), _>(error), self.deadline)
+                && error.kind == ErrorKind::Overloaded
+            {
+                channel.request_close();
+            }
+        } else {
+            tokio::spawn(async move { self.send_err_rsp(error).await });
+        }
+    }
+
+    async fn send_rsp_inner<Rsp, E>(
+        &mut self,
+        rsp: std::result::Result<Rsp, E>,
+        flags: MsgFlags,
+    ) -> Result<()>
+    where
+        Rsp: Serialize,
+        E: std::error::Error + From<Error> + Serialize,
+    {
+        let mut meta = self.response_meta(flags);
         match &mut self.endpoint {
             #[cfg(target_os = "linux")]
             ContextEndpoint::ManagedCallback(token) => {
@@ -339,7 +376,32 @@ impl Context {
                 )
                 .await
             }
-            ContextEndpoint::Connected(socket) => socket.send(&mut meta, &rsp, &self.state).await,
+            ContextEndpoint::Connected(socket) => {
+                let Some(channel) = socket.stream_channel() else {
+                    return socket.send(&mut meta, &rsp, &self.state).await;
+                };
+                let result = channel.send_response(&meta, &rsp, self.deadline).await;
+                if let Err(error) = &result
+                    && matches!(
+                        error.kind,
+                        ErrorKind::SerializeFailed
+                            | ErrorKind::SerdeJsonError
+                            | ErrorKind::ParseMsgFailed
+                            | ErrorKind::Overloaded
+                    )
+                {
+                    // The original response never entered the queue. Send
+                    // just the error kind so a large payload or diagnostic
+                    // cannot exhaust the same budget a second time.
+                    drop(rsp);
+                    meta.flags.insert(MsgFlags::IsFrameworkError);
+                    let failure = Err::<(), _>(Error::kind(error.kind.clone()));
+                    channel
+                        .send_response(&meta, &failure, self.deadline)
+                        .await?;
+                }
+                result
+            }
             _ => {
                 tracing::error!("invalid argument: send rsp without connected socket");
                 Err(ErrorKind::NotConnected.into())
@@ -379,6 +441,53 @@ impl Context {
 mod tests {
     use super::*;
     use crate::{ErrorKind, Message, msg::frame::FrameDecoder, tcp::TcpSocket};
+
+    #[tokio::test]
+    async fn failed_response_encoding_sends_one_framework_error() {
+        struct Unencodable;
+
+        impl Serialize for Unencodable {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                _: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("cannot serialize response"))
+            }
+        }
+
+        let base = client_context();
+        for format in [MsgFlags::empty(), MsgFlags::UseMessagePack] {
+            let (sender, mut queue) = tokio::sync::mpsc::channel(2);
+            let mut ctx = Context::server_ctx(
+                &base.state,
+                Socket::TCP(TcpSocket::new(sender)),
+                MsgMeta {
+                    msgid: 42,
+                    flags: MsgFlags::IsReq | format,
+                    timeout_ms: 30_000,
+                    ..Default::default()
+                },
+            );
+            let local = ctx
+                .send_rsp_inner(Ok::<_, Error>(Unencodable), MsgFlags::empty())
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                local.kind,
+                ErrorKind::SerializeFailed | ErrorKind::SerdeJsonError
+            ));
+            let response =
+                crate::sockets::test_util::Sent::decode(queue.try_recv().unwrap()).message();
+            assert_eq!(response.meta.msgid, 42);
+            assert_eq!(
+                response.meta.flags,
+                MsgFlags::IsRsp | format | MsgFlags::IsFrameworkError
+            );
+            let result: Result<()> = response.payload.deserialize(&response.meta).unwrap();
+            assert_eq!(result.unwrap_err().kind, local.kind);
+            assert!(queue.try_recv().is_err());
+        }
+    }
 
     #[tokio::test]
     async fn response_flags_preserve_extensions_and_classify_errors_by_origin() {
@@ -450,6 +559,7 @@ mod tests {
         let request_meta = MsgMeta {
             flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
             msgid: 42,
+            timeout_ms: 30_000,
             ..Default::default()
         };
         let mut ctx = Context::server_ctx(

@@ -9,11 +9,12 @@ use bytes::{Bytes, BytesMut};
 use hyper::body::Frame;
 use serde::Serialize;
 use tokio::sync::mpsc;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::{
-    Error, ErrorKind, Message, MsgMeta, Result, State,
-    msg::{SendMsg, frame::encode},
-    sockets::{ChannelConnection, Outbound, OutboundQueue, PoolConnection, Segment},
+    Error, ErrorKind, Message, MsgMeta, Result, Socket, State,
+    msg::SendMsg,
+    sockets::{ChannelConnection, Outbound, OutboundQueue, Segment, lifecycle::DuplexSocket},
 };
 
 #[derive(Clone, Debug)]
@@ -28,57 +29,35 @@ pub struct StreamSocket {
     inner: Arc<ChannelConnection>,
 }
 
-impl StreamSocket {
-    pub(crate) fn new(sender: mpsc::Sender<Outbound>) -> Self {
+impl DuplexSocket for StreamSocket {
+    const NAME: &'static str = "HTTP";
+
+    fn from_sender(sender: mpsc::Sender<Outbound>) -> Self {
         Self {
-            inner: Arc::new(ChannelConnection::new(sender, "HTTP")),
+            inner: Arc::new(ChannelConnection::new(sender, Self::NAME)),
         }
     }
 
+    fn channel(&self) -> &Arc<ChannelConnection> {
+        &self.inner
+    }
+}
+
+impl StreamSocket {
     /// Unique id of the underlying connection.
     pub(crate) fn conn_id(&self) -> u64 {
         self.inner.conn_id()
     }
 
-    /// Whether `other` refers to the same underlying connection.
-    pub(crate) fn same_socket(&self, other: &Self) -> bool {
-        self.conn_id() == other.conn_id()
-    }
-
-    /// Marks the connection closed; returns `true` exactly once.
+    #[cfg(all(test, feature = "rdma"))]
     pub(crate) fn mark_closed(&self) -> bool {
         self.inner.close_once()
     }
-
-    pub(crate) fn is_closed(&self) -> bool {
-        self.inner.is_closed()
-    }
-
-    /// The stream's send queue, which also carries data frames.
-    pub(crate) fn channel(&self) -> &ChannelConnection {
-        &self.inner
-    }
 }
 
-impl PoolConnection for HttpSocket {
-    fn is_closed(&self) -> bool {
-        self.is_closed()
-    }
-
-    fn same_connection(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Stream(left), Self::Stream(right)) => left.same_socket(right),
-            _ => false,
-        }
-    }
-}
-
-impl HttpSocket {
-    pub(crate) fn is_closed(&self) -> bool {
-        match self {
-            Self::ForResponse(_) => false,
-            Self::Stream(socket) => socket.is_closed(),
-        }
+impl From<StreamSocket> for Socket {
+    fn from(stream: StreamSocket) -> Self {
+        Self::HTTP(HttpSocket::Stream(stream))
     }
 }
 
@@ -89,14 +68,18 @@ impl HttpSocket {
 /// a copy.
 pub struct ChannelBody {
     queue: OutboundQueue,
+    /// Socket clones can outlive receive EOF. Register once per stream so
+    /// shutdown wakes an idle body even while a handler retains its sender.
+    closed: Pin<Box<WaitForCancellationFutureOwned>>,
     /// Segments of the frame being sent that have not been yielded yet.
     pending: VecDeque<Segment>,
 }
 
 impl ChannelBody {
-    pub(crate) fn new(rx: mpsc::Receiver<Outbound>) -> Self {
+    pub(super) fn new(rx: mpsc::Receiver<Outbound>, closed: CancellationToken) -> Self {
         Self {
             queue: OutboundQueue::new(rx),
+            closed: Box::pin(closed.cancelled_owned()),
             pending: VecDeque::new(),
         }
     }
@@ -110,12 +93,23 @@ impl hyper::body::Body for ChannelBody {
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        if self.closed.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
         loop {
             if let Some(segment) = self.pending.pop_front() {
                 return Poll::Ready(Some(Ok(Frame::data(segment.into_bytes()))));
             }
             match self.queue.poll_recv(cx) {
-                Poll::Ready(Some(frame)) => self.pending.extend(frame.segments()),
+                Poll::Ready(Some(frame)) => {
+                    // The common case (a message or batch) needs one chunk
+                    // and no staging in the deque.
+                    let mut segments = frame.segments();
+                    if let Some(first) = segments.next() {
+                        self.pending.extend(segments);
+                        return Poll::Ready(Some(Ok(Frame::data(first.into_bytes()))));
+                    }
+                }
                 Poll::Ready(None) => return Poll::Ready(None),
                 Poll::Pending => return Poll::Pending,
             }
@@ -124,40 +118,25 @@ impl hyper::body::Body for ChannelBody {
 }
 
 impl HttpSocket {
-    pub(crate) async fn send<P: Serialize>(
-        &self,
-        meta: &mut MsgMeta,
-        payload: &P,
-        state: &Arc<State>,
+    pub(crate) fn respond(
+        msgid: u64,
+        meta: &MsgMeta,
+        payload: &impl Serialize,
+        state: &State,
     ) -> Result<()> {
-        match self {
-            HttpSocket::ForResponse(msgid) => {
-                let mut bytes = BytesMut::new();
-                let writer = SendMsg::writer(&mut bytes);
-                serde_json::to_writer(writer, payload)?;
-
-                if meta.is_rsp() {
-                    let msg = Message {
-                        meta: meta.clone(),
-                        payload: bytes.into(),
-                    };
-                    state.waiter.post(*msgid, None, msg);
-                    Ok(())
-                } else {
-                    Err(Error::new(
-                        ErrorKind::InvalidArgument,
-                        format!("invalid msg type {:?}", meta),
-                    ))
-                }
-            }
-            HttpSocket::Stream(stream_socket) => {
-                stream_socket
-                    .inner
-                    .send(meta, &state.waiter, |meta| {
-                        encode(meta, payload).map_err(Into::into)
-                    })
-                    .await
-            }
+        if !meta.is_rsp() {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!("invalid msg type {:?}", meta),
+            ));
         }
+        let mut bytes = BytesMut::new();
+        serde_json::to_writer(SendMsg::writer(&mut bytes), payload)?;
+        let msg = Message {
+            meta: meta.clone(),
+            payload: bytes.into(),
+        };
+        state.waiter.post(msgid, None, msg);
+        Ok(())
     }
 }

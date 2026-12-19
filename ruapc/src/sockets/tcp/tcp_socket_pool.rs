@@ -393,7 +393,10 @@ mod tests {
             flags: MsgFlags::IsReq,
             ..Default::default()
         };
-        socket.send(&mut meta, &(), &ctx.state).await.unwrap();
+        Socket::from(&socket)
+            .send(&mut meta, &(), &ctx.state)
+            .await
+            .unwrap();
         let error = tokio::time::timeout(Duration::from_secs(2), response.recv())
             .await
             .expect("teardown must fail the bound waiter before its deadline")

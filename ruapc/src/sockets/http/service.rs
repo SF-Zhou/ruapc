@@ -8,7 +8,7 @@ use std::{
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Either, Full};
-use hyper::{HeaderMap, Request, Response, StatusCode, body::Incoming};
+use hyper::{HeaderMap, Request, Response, StatusCode, Version, body::Incoming};
 
 use super::{
     HttpSocketPool,
@@ -55,6 +55,14 @@ impl HttpService {
             if !self.listen_mode.contains(ListenMode::WS) {
                 return Ok(Self::not_found());
             }
+            // hyper_tungstenite checks the upgrade headers. Match the
+            // dedicated WebSocket listener's request-line checks as well.
+            if req.method() != hyper::Method::GET || req.version() != Version::HTTP_11 {
+                return Ok(Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(Either::Left(Full::new(Bytes::new())))
+                    .unwrap());
+            }
             let ws_config = web_socket_config();
             let (response, websocket) = hyper_tungstenite::upgrade(&mut req, Some(ws_config))
                 .map_err(|e| Error::new(ErrorKind::HttpUpgradeFailed, e.to_string()))?;
@@ -84,6 +92,12 @@ impl HttpService {
 
         // Handle /_rpc: bidirectional streaming for reverse RPC.
         if req.method() == hyper::Method::POST && path == "/_rpc" {
+            if req.version() != Version::HTTP_2 {
+                return Ok(Response::builder()
+                    .status(StatusCode::HTTP_VERSION_NOT_SUPPORTED)
+                    .body(Either::Left(Full::new(Bytes::new())))
+                    .unwrap());
+            }
             return HttpSocketPool::handle_rpc_stream(req, state, addr, &supervisor);
         }
 

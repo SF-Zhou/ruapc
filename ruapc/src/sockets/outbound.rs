@@ -35,12 +35,12 @@ impl OutboundQueue {
             self.ready.reverse();
         }
 
-        // A gathered data frame can also be a single segment. Keep it and
-        // its byte reservation together, outside any message aggregate.
+        // Keep byte reservations with their frames. This excludes both
+        // gathered data and large messages, even with a single segment.
         let mut size = 0;
         let mut count = 0;
         for frame in self.ready.iter().rev() {
-            if !frame.is_message() || frame.head.len() > Self::MAX_BYTES - size {
+            if !frame.can_batch() || frame.head.len() > Self::MAX_BYTES - size {
                 break;
             }
             size += frame.head.len();
@@ -65,14 +65,13 @@ impl OutboundQueue {
 /// vectored write without first being copied into one allocation. The send
 /// loop writes a frame's segments back to back and never interleaves frames.
 ///
-/// A data frame also owns the queued bytes that its connection admitted it
-/// with. Whichever form a carrier takes the frame in keeps them until the
-/// frame's last byte is written, and no longer.
+/// Data frames and large messages carry their byte reservations until the
+/// carrier writes the last segment or drops the frame.
 #[derive(Debug)]
 pub(crate) struct Outbound {
     head: Bytes,
     data: Vec<Bytes>,
-    /// The frame's share of its connection's queued data bytes.
+    /// The frame's share of its connection's queued bytes.
     queued: Option<OwnedSemaphorePermit>,
 }
 
@@ -112,7 +111,7 @@ impl AsRef<[u8]> for Segment {
 }
 
 impl Outbound {
-    fn is_message(&self) -> bool {
+    fn can_batch(&self) -> bool {
         self.queued.is_none() && self.data.is_empty()
     }
 

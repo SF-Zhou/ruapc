@@ -1,5 +1,7 @@
 //! Message and data framing shared by TCP, HTTP/2, WebSocket and RDMA.
 
+use std::io::{self, Write};
+
 use bytes::{Buf, Bytes, BytesMut};
 
 use super::SendMsg;
@@ -41,9 +43,31 @@ pub fn encode_header(body_len: usize) -> CodecResult<[u8; HEADER_LEN]> {
 /// message or an RDMA SEND can carry multiple complete message frames.
 /// WebSocket carries each data frame in its own binary message.
 pub fn encode<P: Serialize>(meta: &MsgMeta, payload: &P) -> CodecResult<Bytes> {
-    let mut frame = StreamFrame(BytesMut::with_capacity(512));
-    meta.serialize_to(payload, &mut frame)?;
-    Ok(frame.0.freeze())
+    encode_with_reservation(meta, payload, MAX_MSG_SIZE, |_| Ok(MAX_MSG_SIZE))
+}
+
+/// Encodes directly into a frame while reserving space as it grows.
+///
+/// The caller covers the first `initial` wire bytes. Before exceeding that
+/// allowance, the writer passes the new total required to `reserve`, which
+/// returns the new total allowance or a transport error. The caller owns any
+/// reservations, including on failure. The exclusive frame limit applies even
+/// when the allowance is larger.
+pub fn encode_with_reservation<E: From<CodecError>>(
+    meta: &MsgMeta,
+    payload: &impl Serialize,
+    initial: usize,
+    reserve: impl FnMut(usize) -> Result<usize, E>,
+) -> Result<Bytes, E> {
+    let mut frame = StreamFrame::new(initial, reserve);
+    let result = meta.serialize_to(payload, &mut frame);
+    // Serde wraps writer errors in codec-specific errors. Preserve the
+    // original cause even if a custom serializer ignored an I/O error.
+    if let Some(error) = frame.error {
+        return Err(error);
+    }
+    result?;
+    Ok(frame.bytes.freeze())
 }
 
 /// Appends a complete message to a bounded aggregate. The prefix before
@@ -112,34 +136,104 @@ pub fn prepend_message(
     Ok(Some(start))
 }
 
-struct StreamFrame(BytesMut);
+struct StreamFrame<F, E> {
+    bytes: BytesMut,
+    allowed: usize,
+    reserve: F,
+    error: Option<E>,
+}
 
-impl SendMsg for StreamFrame {
-    type Error = CodecError;
+impl<F, E> StreamFrame<F, E>
+where
+    F: FnMut(usize) -> Result<usize, E>,
+    E: From<CodecError>,
+{
+    fn new(initial: usize, reserve: F) -> Self {
+        Self {
+            bytes: BytesMut::with_capacity(512),
+            allowed: initial.min(MAX_MSG_SIZE - 1),
+            reserve,
+            error: None,
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, needed: usize) -> Result<(), E> {
+        check_size(needed - HEADER_LEN)?;
+        self.allowed = (self.reserve)(needed)?.min(MAX_MSG_SIZE - 1);
+        if self.allowed < needed {
+            return Err(CodecError::kind(CodecErrorKind::InvalidArgument).into());
+        }
+        Ok(())
+    }
+}
+
+impl<F, E> Write for StreamFrame<F, E>
+where
+    F: FnMut(usize) -> Result<usize, E>,
+    E: From<CodecError>,
+{
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        let needed = self.bytes.len() + buf.len();
+        if needed > self.allowed {
+            if self.error.is_some() {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            if let Err(err) = self.grow(needed) {
+                self.error = Some(err);
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<F, E> SendMsg for StreamFrame<F, E>
+where
+    F: FnMut(usize) -> Result<usize, E>,
+    E: From<CodecError>,
+{
+    type Error = E;
 
     #[inline]
     fn size(&self) -> usize {
-        self.0.len()
+        self.bytes.len()
     }
 
     #[inline]
-    fn prepare(&mut self) -> CodecResult<()> {
-        self.0.clear();
-        self.0.extend_from_slice(&[0; HEADER_LEN]);
+    fn prepare(&mut self) -> Result<(), E> {
+        self.bytes.clear();
+        self.error = None;
+        if self.allowed < HEADER_LEN {
+            self.grow(HEADER_LEN)?;
+        }
+        self.bytes.extend_from_slice(&[0; HEADER_LEN]);
         Ok(())
     }
 
     #[inline]
-    fn finish(&mut self, meta_offset: usize, payload_offset: usize) -> CodecResult<()> {
-        self.0.finish(meta_offset, payload_offset)?;
-        let header = encode_header(self.0.len() - HEADER_LEN)?;
-        self.0[..HEADER_LEN].copy_from_slice(&header);
+    fn finish(&mut self, meta_offset: usize, payload_offset: usize) -> Result<(), E> {
+        self.bytes.finish(meta_offset, payload_offset)?;
+        let header = encode_header(self.bytes.len() - HEADER_LEN)?;
+        self.bytes[..HEADER_LEN].copy_from_slice(&header);
         Ok(())
     }
 
     #[inline]
-    fn writer(&mut self) -> impl std::io::Write {
-        self.0.writer()
+    fn writer(&mut self) -> impl Write {
+        self
     }
 }
 
@@ -568,11 +662,71 @@ mod tests {
     }
 
     #[test]
+    fn frame_growth_checks_limits_before_copying_and_preserves_transport_errors() {
+        let mut frame = StreamFrame::new(HEADER_LEN, |_| -> CodecResult<usize> {
+            panic!("an oversized frame must never reserve storage")
+        });
+        frame.prepare().unwrap();
+        let capacity = frame.bytes.capacity();
+        let err = frame.grow(MAX_MSG_SIZE).unwrap_err();
+        assert_eq!(err.kind, CodecErrorKind::InvalidFrame);
+        assert_eq!(frame.bytes.capacity(), capacity);
+        assert_eq!(frame.bytes.len(), HEADER_LEN);
+
+        for flags in [MsgFlags::empty(), MsgFlags::UseMessagePack] {
+            let meta = MsgMeta {
+                flags,
+                ..Default::default()
+            };
+            let payload = "x".repeat(4096);
+            let expected = encode(&meta, &payload).unwrap();
+            let mut limit = 0;
+            let actual = encode_with_reservation(&meta, &payload, 0, |needed| {
+                assert!(needed > limit);
+                limit = needed.next_multiple_of(64);
+                Ok::<_, CodecError>(limit)
+            })
+            .unwrap();
+            assert_eq!(actual, expected);
+            assert!(limit >= actual.len());
+
+            let error = CodecError::new(CodecErrorKind::InvalidArgument, "refused".into());
+            for initial in [0, HEADER_LEN, 256] {
+                let failed =
+                    encode_with_reservation(&meta, &payload, initial, |_| Err(error.clone()));
+                assert_eq!(failed.unwrap_err(), error);
+            }
+            let short = encode_with_reservation(&meta, &payload, 256, |needed| {
+                Ok::<_, CodecError>(needed - 1)
+            });
+            assert_eq!(short.unwrap_err().kind, CodecErrorKind::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn repeated_writes_after_denial_keep_the_first_error() {
+        let mut attempts = 0;
+        let mut frame = StreamFrame::new(HEADER_LEN, |_| {
+            attempts += 1;
+            Err(CodecError::new(
+                CodecErrorKind::SerializeFailed,
+                attempts.to_string(),
+            ))
+        });
+        frame.prepare().unwrap();
+        assert!(frame.write_all(b"first").is_err());
+        assert!(frame.write_all(b"second").is_err());
+        assert_eq!(frame.error.unwrap().msg, "1");
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
     fn reused_stream_frame_replaces_header_body_and_old_tail() {
         for flags in [MsgFlags::IsReq, MsgFlags::IsReq | MsgFlags::UseMessagePack] {
-            let mut frame = StreamFrame(BytesMut::with_capacity(8192));
-            let pointer = frame.0.as_ptr();
-            let capacity = frame.0.capacity();
+            let mut frame = StreamFrame::new(MAX_MSG_SIZE, |_| Ok::<_, CodecError>(MAX_MSG_SIZE));
+            frame.bytes.reserve(8192);
+            let pointer = frame.bytes.as_ptr();
+            let capacity = frame.bytes.capacity();
             let mut meta = MsgMeta {
                 flags,
                 method: "Echo/first".into(),
@@ -580,19 +734,19 @@ mod tests {
                 ..Default::default()
             };
             meta.serialize_to(&"x".repeat(4096), &mut frame).unwrap();
-            let previous_len = frame.0.len();
+            let previous_len = frame.bytes.len();
 
             meta.method = "Echo/second".into();
             meta.msgid = 2;
             meta.serialize_to(&"new payload", &mut frame).unwrap();
 
-            assert!(frame.0.len() < previous_len);
+            assert!(frame.bytes.len() < previous_len);
             assert_eq!(
-                frame.0.as_ref(),
+                frame.bytes.as_ref(),
                 encode(&meta, &"new payload").unwrap().as_ref()
             );
-            assert_eq!(frame.0.as_ptr(), pointer);
-            assert_eq!(frame.0.capacity(), capacity);
+            assert_eq!(frame.bytes.as_ptr(), pointer);
+            assert_eq!(frame.bytes.capacity(), capacity);
         }
     }
 

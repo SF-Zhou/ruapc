@@ -6,12 +6,10 @@ use std::{
 use tokio_util::sync::DropGuard;
 
 use crate::{
-    BufferPool, Context, Error, Message, RawStream, Result, Router, Socket, SocketPool,
+    BufferPool, Context, Error, ErrorKind, Message, RawStream, Result, Router, Socket, SocketPool,
     SocketPoolConfig, Waiter,
 };
 
-#[cfg(feature = "rdma")]
-use crate::ErrorKind;
 #[cfg(feature = "metrics")]
 use crate::metrics::Metrics;
 #[cfg(feature = "rdma")]
@@ -218,6 +216,15 @@ impl State {
                 return Ok(());
             }
             self.router.dispatch(ctx, msg.payload);
+            // A rejection can exhaust the deferral limit and request closure.
+            // Stop this batch now, before dispatching more buffered requests.
+            // The outer I/O task sees the close signal only on its next poll.
+            if socket
+                .stream_channel()
+                .is_some_and(|channel| channel.is_closed())
+            {
+                return Err(ErrorKind::ConnectionClosed.into());
+            }
         } else if msg.meta.is_rsp() {
             self.waiter.post_response(
                 msg.meta.msgid,

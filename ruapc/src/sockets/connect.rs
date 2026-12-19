@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 
 use super::{ConnectionMap, PoolConnection};
 use crate::{Endpoint, Error, ErrorKind, Result};
@@ -14,7 +14,14 @@ use crate::{Endpoint, Error, ErrorKind, Result};
 /// Entries live for the pool lifetime to avoid removing a lock with waiters.
 #[derive(Debug, Default)]
 pub(super) struct ConnectGroups {
-    groups: dashmap::DashMap<Endpoint, Arc<Mutex<ConnectState>>>,
+    groups: dashmap::DashMap<Endpoint, ConnectGroup>,
+}
+
+#[derive(Debug)]
+struct ConnectGroup {
+    state: Arc<Mutex<ConnectState>>,
+    /// Only callers already waiting for this dial receive its failure.
+    failed: watch::Sender<Option<Error>>,
 }
 
 impl ConnectGroups {
@@ -35,7 +42,20 @@ impl ConnectGroups {
         if let Some(socket) = sockets.get_live(endpoint).await {
             return Ok(socket);
         }
-        group.connect(deadline, dial).await
+        match group.connect(deadline, dial).await {
+            Ok(socket) => Ok(socket),
+            Err(ConnectFailure::Caller(error)) => Err(error),
+            Err(ConnectFailure::Group(error)) => {
+                // Rotate before waking waiters, while still holding the dial
+                // lock. A later caller may immediately try a fresh round.
+                let failed = {
+                    let mut entry = self.groups.get_mut(endpoint).expect("group is permanent");
+                    std::mem::replace(&mut entry.failed, watch::channel(None).0)
+                };
+                let _ = failed.send(Some(error.clone()));
+                Err(error)
+            }
+        }
     }
 
     async fn lock(
@@ -43,18 +63,35 @@ impl ConnectGroups {
         endpoint: &Endpoint,
         deadline: Option<Instant>,
     ) -> Result<OwnedMutexGuard<ConnectState>> {
-        let group = self
-            .groups
-            .entry(endpoint.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(ConnectState::new(endpoint))))
-            .clone();
+        let (state, mut failed) = {
+            let group = self
+                .groups
+                .entry(endpoint.clone())
+                .or_insert_with(|| ConnectGroup {
+                    state: Arc::new(Mutex::new(ConnectState::new(endpoint))),
+                    failed: watch::channel(None).0,
+                });
+            (group.state.clone(), group.failed.subscribe())
+        };
+        let wait = async {
+            let guard = tokio::select! {
+                guard = state.lock_owned() => Some(guard),
+                _ = failed.changed() => None,
+            };
+            // A failed dial may have both published and unlocked before we
+            // were polled. Its result wins even if we also got the lock.
+            if let Some(error) = failed.borrow().as_ref() {
+                return Err(error.clone());
+            }
+            Ok(guard.expect("only a published failure wakes waiters"))
+        };
         match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline.into(), group.lock_owned())
+            Some(deadline) => tokio::time::timeout_at(deadline.into(), wait)
                 .await
                 .map_err(|_| {
                     Error::new(ErrorKind::Timeout, "endpoint connect lock timed out".into())
-                }),
-            None => Ok(group.lock_owned().await),
+                })?,
+            None => wait.await,
         }
     }
 }
@@ -72,6 +109,12 @@ struct AddressState {
 struct ConnectState {
     addresses: Vec<AddressState>,
     cursor: usize,
+}
+
+#[derive(Debug)]
+enum ConnectFailure {
+    Caller(Error),
+    Group(Error),
 }
 
 impl ConnectState {
@@ -94,7 +137,11 @@ impl ConnectState {
     /// its share of the remaining budget, leaving time for other addresses.
     /// Without a caller deadline, each address gets five seconds. Cooldown
     /// ranks candidates but never sleeps a caller when all addresses failed.
-    async fn connect<T, F, Fut>(&mut self, deadline: Option<Instant>, mut dial: F) -> Result<T>
+    async fn connect<T, F, Fut>(
+        &mut self,
+        deadline: Option<Instant>,
+        mut dial: F,
+    ) -> std::result::Result<T, ConnectFailure>
     where
         F: FnMut(SocketAddr) -> Fut,
         Fut: Future<Output = Result<T>>,
@@ -111,16 +158,17 @@ impl ConnectState {
             )
         });
         let mut last_error = None;
+        let mut timed_out = false;
         for (attempt, index) in candidates.into_iter().enumerate() {
             let now = Instant::now();
             let attempt_deadline = match deadline {
                 Some(deadline) => {
                     let remaining = deadline.saturating_duration_since(now);
                     if remaining.is_zero() {
-                        return Err(Error::new(
+                        return Err(ConnectFailure::Caller(Error::new(
                             ErrorKind::Timeout,
                             "connection deadline expired".into(),
-                        ));
+                        )));
                     }
                     let divisor = u32::try_from(len - attempt).unwrap_or(u32::MAX);
                     now + remaining / divisor
@@ -144,6 +192,9 @@ impl ConnectState {
                     return Ok(socket);
                 }
                 Err(error) => {
+                    // A caller with more time may succeed even if a later
+                    // address failed outright after this one timed out.
+                    timed_out |= error.kind == ErrorKind::Timeout;
                     address.failures = address.failures.saturating_add(1);
                     let backoff = Duration::from_millis(
                         (50_u64 << address.failures.saturating_sub(1).min(7)).min(5_000),
@@ -153,7 +204,12 @@ impl ConnectState {
                 }
             }
         }
-        Err(last_error.expect("endpoints have at least one address"))
+        let error = last_error.expect("endpoints have at least one address");
+        Err(if timed_out {
+            ConnectFailure::Caller(error)
+        } else {
+            ConnectFailure::Group(error)
+        })
     }
 }
 
@@ -185,6 +241,75 @@ mod tests {
         let fresh = acquire().now_or_never().unwrap().unwrap();
         assert!(fresh.same_connection(&socket));
         drop(guard);
+        assert!(queued.await.unwrap().same_connection(&socket));
+    }
+
+    #[tokio::test]
+    async fn only_callers_waiting_for_the_same_round_share_its_failure() {
+        let groups = ConnectGroups::default();
+        let sockets = ConnectionMap::<TcpSocket>::default();
+        let endpoint: Endpoint = "tcp://127.0.0.1:10001".parse().unwrap();
+        let release = tokio::sync::Notify::new();
+        let error = Error::new(ErrorKind::TcpConnectFailed, "refused".into());
+        let mut first = std::pin::pin!(groups.acquire(&sockets, &endpoint, None, |_| async {
+            release.notified().await;
+            Err(error.clone())
+        }));
+        let queued = || {
+            groups.acquire(&sockets, &endpoint, None, |_| async {
+                panic!("a queued caller retried the failed dial")
+            })
+        };
+        let mut second = std::pin::pin!(queued());
+        let mut third = std::pin::pin!(queued());
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+        assert!(futures_util::poll!(third.as_mut()).is_pending());
+
+        release.notify_one();
+        assert_eq!(first.await.unwrap_err(), error);
+        // The third caller need not wait for the second to take the lock.
+        assert_eq!(third.now_or_never().unwrap().unwrap_err(), error);
+        assert_eq!(second.await.unwrap_err(), error);
+        let (sender, _queue) = tokio::sync::mpsc::channel(1);
+        let socket = TcpSocket::new(sender);
+        let fresh = groups
+            .acquire(&sockets, &endpoint, None, |_| async {
+                sockets.publish(endpoint.clone(), socket.clone()).await;
+                Ok(socket.clone())
+            })
+            .await
+            .unwrap();
+        assert!(fresh.same_connection(&socket));
+    }
+
+    #[tokio::test]
+    async fn a_short_address_budget_does_not_fail_a_longer_waiter() {
+        let groups = ConnectGroups::default();
+        let sockets = ConnectionMap::<TcpSocket>::default();
+        let endpoint: Endpoint = "tcp://127.0.0.1:10001,127.0.0.1:10002".parse().unwrap();
+        let short = Instant::now() + Duration::from_millis(100);
+        let mut first =
+            std::pin::pin!(
+                groups.acquire(&sockets, &endpoint, Some(short), |addr| async move {
+                    if addr.port() == 10001 {
+                        std::future::pending::<()>().await;
+                    }
+                    Err(ErrorKind::TcpConnectFailed.into())
+                })
+            );
+        let (sender, _queue) = tokio::sync::mpsc::channel(1);
+        let socket = TcpSocket::new(sender);
+        let mut queued = std::pin::pin!(groups.acquire(&sockets, &endpoint, None, |_| async {
+            sockets.publish(endpoint.clone(), socket.clone()).await;
+            Ok(socket.clone())
+        }));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        assert!(futures_util::poll!(queued.as_mut()).is_pending());
+
+        // The last address refused the connection, but the first only
+        // exhausted its share of this caller's budget.
+        assert_eq!(first.await.unwrap_err().kind, ErrorKind::TcpConnectFailed);
         assert!(queued.await.unwrap().same_connection(&socket));
     }
 

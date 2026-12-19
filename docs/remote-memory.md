@@ -104,9 +104,9 @@ leave the queue available for other messages. A frame releases its reservation
 after its last segment is written or the frame is dropped.
 
 A receive loop that cannot queue an acknowledgement immediately hands it to a
-task and continues reading. A connection permits up to 1024 pending tasks
-for these replies and closes if another reply needs deferral. See
-[connection-bound routes](safe-boundaries.md#routes-belong-to-the-requests-connection).
+task and continues reading. These tasks share the
+[per-connection deferral limit](../DESIGN.md#message-ownership-and-framing)
+with request rejections. See [connection-bound routes](safe-boundaries.md#routes-belong-to-the-requests-connection).
 
 The source buffers of a stream `remote_write` return once the connection has
 dropped every frame that shares them, usually as soon as they are written to

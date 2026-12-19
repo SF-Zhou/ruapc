@@ -1,4 +1,11 @@
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 
 use foldhash::fast::RandomState;
 use tokio::sync::{RwLock, mpsc};
@@ -11,15 +18,19 @@ use crate::{Endpoint, Error, ErrorKind, Result, State, TaskSupervisor, task::nex
 #[derive(Debug)]
 pub(crate) struct ConnectionLifecycle {
     conn_id: u64,
-    closed: std::sync::atomic::AtomicBool,
+    state: AtomicU8,
     close_notification: CancellationToken,
 }
 
 impl ConnectionLifecycle {
+    const OPEN: u8 = 0;
+    const CLOSING: u8 = 1;
+    const CLOSED: u8 = 2;
+
     pub(crate) fn new() -> Self {
         Self {
             conn_id: next_conn_id(),
-            closed: std::sync::atomic::AtomicBool::new(false),
+            state: AtomicU8::new(Self::OPEN),
             close_notification: CancellationToken::new(),
         }
     }
@@ -29,11 +40,28 @@ impl ConnectionLifecycle {
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(std::sync::atomic::Ordering::Acquire)
+        self.state.load(Ordering::Acquire) != Self::OPEN
+    }
+
+    /// Stop admission and wake the transport. A transport task still owns
+    /// waiter failure, metrics and eviction, even after several such requests.
+    pub(crate) fn request_close(&self) {
+        if self
+            .state
+            .compare_exchange(
+                Self::OPEN,
+                Self::CLOSING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.close_notification.cancel();
+        }
     }
 
     pub(crate) fn close_once(&self) -> bool {
-        if self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if self.state.swap(Self::CLOSED, Ordering::AcqRel) == Self::CLOSED {
             return false;
         }
         self.close_notification.cancel();
@@ -42,6 +70,10 @@ impl ConnectionLifecycle {
 
     pub(crate) async fn closed(&self) {
         self.close_notification.cancelled().await;
+    }
+
+    pub(super) fn child_token(&self) -> CancellationToken {
+        self.close_notification.child_token()
     }
 }
 
@@ -92,6 +124,7 @@ impl<S: PoolConnection> ConnectionMap<S> {
             .cloned()
     }
 
+    #[cfg(test)]
     pub(crate) async fn publish(&self, endpoint: Endpoint, socket: S) {
         self.inner.write().await.insert(endpoint, socket);
     }
@@ -128,7 +161,12 @@ pub(super) trait DuplexSocket: Clone + Send + Sync + 'static {
     const METRIC_LABEL: &'static str = Self::NAME;
 
     fn from_sender(sender: mpsc::Sender<Outbound>) -> Self;
-    fn channel(&self) -> &ChannelConnection;
+    fn channel(&self) -> &Arc<ChannelConnection>;
+
+    fn open_queue() -> (Self, mpsc::Receiver<Outbound>) {
+        let (tx, rx) = mpsc::channel(1024);
+        (Self::from_sender(tx), rx)
+    }
 }
 
 impl<S: DuplexSocket> PoolConnection for S {
@@ -144,13 +182,30 @@ impl<S: DuplexSocket> PoolConnection for S {
 #[derive(Clone)]
 pub(super) struct DuplexConnection<S> {
     socket: S,
-    sockets: ConnectionMap<S>,
-    endpoint: Option<Endpoint>,
+    registration: Option<(ConnectionMap<S>, Endpoint)>,
     addr: SocketAddr,
     state: Arc<State>,
 }
 
 impl<S: DuplexSocket> DuplexConnection<S> {
+    /// Call after task registration, with no await before spawning the I/O.
+    /// Only outbound connections have an entry in the client pool.
+    pub(super) fn new(
+        socket: S,
+        registration: Option<(ConnectionMap<S>, Endpoint)>,
+        addr: SocketAddr,
+        state: &Arc<State>,
+    ) -> Self {
+        #[cfg(feature = "metrics")]
+        state.metrics.connection_opened(S::METRIC_LABEL);
+        Self {
+            socket,
+            registration,
+            addr,
+            state: state.clone(),
+        }
+    }
+
     pub(super) fn start<Tx, Rx>(
         sockets: &ConnectionMap<S>,
         supervisor: &TaskSupervisor,
@@ -176,21 +231,12 @@ impl<S: DuplexSocket> DuplexConnection<S> {
         };
         let sender = register()?;
         let receiver = register()?;
-        let (tx, rx) = mpsc::channel(1024);
-        let socket = S::from_sender(tx);
-        let writer = Self {
-            socket: socket.clone(),
-            sockets: sockets.clone(),
-            endpoint,
-            addr,
-            state: state.clone(),
-        };
+        let (socket, rx) = S::open_queue();
+        let registration = endpoint.map(|endpoint| (sockets.clone(), endpoint));
+        let writer = Self::new(socket.clone(), registration, addr, state);
         let reader = writer.clone();
         let send = send(rx);
         let receive = receive(socket.clone(), state.clone());
-        #[cfg(feature = "metrics")]
-        state.metrics.connection_opened(S::METRIC_LABEL);
-
         tokio::spawn(async move {
             writer.run("send", sender.stopped(), send).await;
         });
@@ -200,7 +246,7 @@ impl<S: DuplexSocket> DuplexConnection<S> {
         Ok(socket)
     }
 
-    async fn run(
+    pub(super) async fn run(
         self,
         direction: &'static str,
         stopped: impl Future<Output = ()>,
@@ -209,9 +255,10 @@ impl<S: DuplexSocket> DuplexConnection<S> {
         let channel = self.socket.channel();
         let closed =
             |reason: &str| Error::new(ErrorKind::ConnectionClosed, format!("{} {reason}", S::NAME));
-        // Both halves hold the queue sender. Explicitly wake the other half
-        // on EOF or failure even when its own I/O will never make progress.
+        // Wake the other half on EOF or failure even when its own I/O will
+        // never make progress. For HTTP/2 this also wakes the outgoing body.
         let error = tokio::select! {
+            biased;
             () = stopped => closed("pool stopped"),
             () = channel.closed() => closed("connection closed"),
             result = io => result.err().unwrap_or_else(|| Error::new(
@@ -226,14 +273,14 @@ impl<S: DuplexSocket> DuplexConnection<S> {
         }
         #[cfg(feature = "metrics")]
         self.state.metrics.connection_closed(S::METRIC_LABEL);
-        if let Some(endpoint) = &self.endpoint {
-            self.sockets.evict_if_current(endpoint, &self.socket).await;
-        }
         let error = Error::new(
             ErrorKind::ConnectionClosed,
             format!("connection to {addr} closed: {error}"),
         );
         self.state.connection_closed(channel.conn_id(), &error);
+        if let Some((sockets, endpoint)) = &self.registration {
+            sockets.evict_if_current(endpoint, &self.socket).await;
+        }
     }
 }
 
@@ -275,6 +322,45 @@ mod tests {
         assert!(lifecycle.close_once());
         assert!(lifecycle.is_closed());
         assert!(!lifecycle.close_once());
+    }
+
+    #[tokio::test]
+    async fn requested_close_fails_waiters_before_waiting_for_eviction() {
+        use std::{future::pending, time::Duration};
+
+        use crate::{Context, SocketPoolConfig, tcp::TcpSocket};
+        use futures_util::FutureExt;
+
+        let ctx = Context::create(&SocketPoolConfig::stream_only()).unwrap();
+        let map = ConnectionMap::default();
+        let addr = "127.0.0.1:10001".parse().unwrap();
+        let endpoint = Endpoint::tcp([addr]).unwrap();
+        let (socket, _queue) = TcpSocket::open_queue();
+        map.publish(endpoint.clone(), socket.clone()).await;
+        let connection = DuplexConnection::new(
+            socket.clone(),
+            Some((map.clone(), endpoint)),
+            addr,
+            &ctx.state,
+        );
+        let (id, reply) = ctx.state.waiter.alloc(Duration::from_secs(30));
+        ctx.state.waiter.bind_connection(id, socket.conn_id());
+
+        let locked = map.inner.read().await;
+        let mut run = std::pin::pin!(connection.run("receive", pending(), pending()));
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        socket.channel().request_close();
+        socket.channel().request_close();
+        assert!(socket.is_closed());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert_eq!(
+            reply.recv().now_or_never().unwrap().unwrap_err().kind,
+            ErrorKind::ConnectionClosed
+        );
+        assert!(!socket.channel().close_once());
+        drop(locked);
+        run.await;
+        assert!(map.inner.read().await.is_empty());
     }
 
     #[tokio::test]
