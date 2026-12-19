@@ -92,7 +92,89 @@ fn iterations(name: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::{env, process::Command};
+
     use super::*;
+
+    // Only the child sees the overrides, even when tests run in parallel.
+    fn run_options(vars: &[(&str, &str)]) -> Result<String, String> {
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "bench_support::tests::benchmark_options_from_env",
+                "--nocapture",
+            ])
+            .env("RUAPC_TEST_BENCH_OPTIONS", "1")
+            .env_remove("RUAPC_BENCH_TRANSPORT")
+            .env_remove("RUAPC_BENCH_RDMA_DEVICE")
+            .env_remove("RUAPC_BENCH_SERIAL_ITERS")
+            .env_remove("RUAPC_BENCH_WARMUP_ITERS")
+            .envs(
+                vars.iter()
+                    .map(|(name, value)| (format!("RUAPC_BENCH_{name}"), value)),
+            )
+            .output()
+            .unwrap();
+        if output.status.success() {
+            Ok(String::from_utf8(output.stdout).unwrap())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        }
+    }
+
+    #[test]
+    fn benchmark_options_from_env() {
+        if env::var_os("RUAPC_TEST_BENCH_OPTIONS").is_some() {
+            let options = BenchOptions::from_env(7);
+            options.report();
+            println!(
+                "iterations: {} {:?}",
+                options.warmup_iters, options.serial_iters
+            );
+            #[cfg(feature = "rdma")]
+            if options.transport == Some(Transport::RDMA) {
+                let rdma = options.config(1024).rdma.unwrap();
+                assert_eq!(rdma.path.device_filter, ["rxe_0"]);
+            }
+            return;
+        }
+
+        let defaults = run_options(&[]).unwrap();
+        assert!(defaults.contains(&format!("ruapc features: {}", BUILD_FEATURES.join(", "))));
+        assert!(defaults.contains("transport: None; RDMA device: None"));
+        assert!(defaults.contains("iterations: 7 None"));
+
+        let selected = run_options(&[
+            ("TRANSPORT", "tcp"),
+            ("WARMUP_ITERS", "0"),
+            ("SERIAL_ITERS", "13"),
+        ])
+        .unwrap();
+        assert!(selected.contains("transport: Some(TCP)"));
+        assert!(selected.contains("iterations: 0 Some(13)"));
+
+        #[cfg(feature = "rdma")]
+        {
+            let rdma = run_options(&[("TRANSPORT", "RDMA"), ("RDMA_DEVICE", "rxe_0")]).unwrap();
+            assert!(rdma.contains(r#"transport: Some(RDMA); RDMA device: Some("rxe_0")"#));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_benchmark_options() {
+        for (key, value, message) in [
+            ("TRANSPORT", "udp", "invalid RUAPC_BENCH_TRANSPORT"),
+            ("WARMUP_ITERS", "-1", "must be a nonnegative integer"),
+            ("SERIAL_ITERS", "0", "must be positive"),
+            #[cfg(not(feature = "rdma"))]
+            ("TRANSPORT", "rdma", "--features rdma"),
+            #[cfg(not(feature = "rdma"))]
+            ("RDMA_DEVICE", "rxe_0", "--features rdma"),
+        ] {
+            let err = run_options(&[(key, value)]).unwrap_err();
+            assert!(err.contains(message), "{key}={value}: {err}");
+        }
+    }
 
     #[test]
     fn selected_transports_determine_pool_configuration() {
