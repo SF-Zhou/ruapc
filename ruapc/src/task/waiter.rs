@@ -102,6 +102,9 @@ struct WaiterEntry {
     pending: Pending<Message>,
 }
 
+// Reserve zero for MsgMeta::parent_msgid on calls without a parent.
+pub(crate) const FIRST_MSGID: u64 = 1;
+
 /// Response waiter for correlating RPC requests with responses.
 ///
 /// Assigns message IDs and stores one completion route per pending request.
@@ -110,12 +113,22 @@ struct WaiterEntry {
 /// target) are stored alongside the channel sender from the moment its ID
 /// exists. Reverse-RPC handlers can reach them exactly as long as the request
 /// is pending, and only through the request's connection.
-#[derive(Default)]
 pub struct Waiter {
     index: AtomicU64,
     id_map: dashmap::DashMap<u64, WaiterEntry, RandomState>,
     #[cfg(all(feature = "rdma", target_os = "linux"))]
     pub(crate) completions: std::sync::OnceLock<Completions>,
+}
+
+impl Default for Waiter {
+    fn default() -> Self {
+        Self {
+            index: AtomicU64::new(FIRST_MSGID),
+            id_map: Default::default(),
+            #[cfg(all(feature = "rdma", target_os = "linux"))]
+            completions: Default::default(),
+        }
+    }
 }
 
 /// RAII guard for automatic cleanup of waiter entries.
@@ -687,7 +700,7 @@ mod tests {
         let msg_waiter = Arc::new(Waiter::default());
 
         let (msgid, rx) = msg_waiter.alloc(std::time::Duration::from_secs(30));
-        assert_eq!(msgid, 0);
+        assert_eq!(msgid, 1);
 
         let handle = {
             let msg_waiter = Arc::clone(&msg_waiter);

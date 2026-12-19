@@ -4,7 +4,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::client::ReadAttachment;
-use crate::{BufferAvailability, BufferReply, Client, ClientWithBuffers, Context, Error};
+use crate::{
+    BufferAvailability, BufferReply, Client, ClientWithBuffers, Context, Error, MethodName,
+};
 
 /// Uniform request entry point used by generated client methods.
 #[doc(hidden)]
@@ -14,7 +16,7 @@ pub trait RawCall {
         ctx: &Context,
         req: &Req,
         slot: Option<&mut BufferAvailability>,
-        method_name: &str,
+        method_name: impl Into<MethodName> + Send,
     ) -> Result<Rsp, E>
     where
         Req: Serialize + JsonSchema,
@@ -29,15 +31,21 @@ impl RawCall for Client {
         req: &Req,
         // Without attached write buffers the slot stays `NotAttached`.
         _slot: Option<&mut BufferAvailability>,
-        method_name: &str,
+        method_name: impl Into<MethodName> + Send,
     ) -> Result<Rsp, E>
     where
         Req: Serialize + JsonSchema,
         Rsp: for<'c> Deserialize<'c> + JsonSchema,
         E: std::error::Error + From<Error> + for<'c> Deserialize<'c>,
     {
-        self.ruapc_request(ctx, req, ReadAttachment::new(None, None), None, method_name)
-            .await
+        self.ruapc_request(
+            ctx,
+            req,
+            ReadAttachment::new(None, None),
+            None,
+            method_name.into(),
+        )
+        .await
     }
 }
 
@@ -47,14 +55,14 @@ impl RawCall for ClientWithBuffers<'_> {
         ctx: &Context,
         req: &Req,
         slot: Option<&mut BufferAvailability>,
-        method_name: &str,
+        method_name: impl Into<MethodName> + Send,
     ) -> Result<Rsp, E>
     where
         Req: Serialize + JsonSchema,
         Rsp: for<'c> Deserialize<'c> + JsonSchema,
         E: std::error::Error + From<Error> + for<'c> Deserialize<'c>,
     {
-        self.ruapc_request(ctx, req, slot, method_name).await
+        self.ruapc_request(ctx, req, slot, method_name.into()).await
     }
 }
 
@@ -64,7 +72,7 @@ impl RawCall for ClientWithBuffers<'_> {
 /// does not implement `Deserialize`, so these two implementations cannot overlap.
 #[doc(hidden)]
 pub trait ResponseContract: Sized {
-    async fn call<C, Req>(client: &C, ctx: &Context, req: &Req, method_name: &str) -> Self
+    async fn call<C, Req>(client: &C, ctx: &Context, req: &Req, method_name: MethodName) -> Self
     where
         C: RawCall,
         Req: Serialize + JsonSchema;
@@ -75,7 +83,7 @@ where
     T: for<'c> Deserialize<'c> + JsonSchema,
     E: std::error::Error + From<Error> + for<'c> Deserialize<'c>,
 {
-    async fn call<C, Req>(client: &C, ctx: &Context, req: &Req, method_name: &str) -> Self
+    async fn call<C, Req>(client: &C, ctx: &Context, req: &Req, method_name: MethodName) -> Self
     where
         C: RawCall,
         Req: Serialize + JsonSchema,
@@ -89,7 +97,7 @@ where
     T: for<'c> Deserialize<'c> + JsonSchema,
     E: std::error::Error + From<Error> + for<'c> Deserialize<'c>,
 {
-    async fn call<C, Req>(client: &C, ctx: &Context, req: &Req, method_name: &str) -> Self
+    async fn call<C, Req>(client: &C, ctx: &Context, req: &Req, method_name: MethodName) -> Self
     where
         C: RawCall,
         Req: Serialize + JsonSchema,

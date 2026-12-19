@@ -193,13 +193,11 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let socket = Socket::TCP(TcpSocket::new(tx));
         let meta = MsgMeta {
-            parent_msgid: None,
             method: "TestSvc/x".into(),
             flags: MsgFlags::IsReq,
             msgid: 1,
-            read_regions: Default::default(),
-            write_regions: Default::default(),
             timeout_ms,
+            ..Default::default()
         };
         (Context::server_ctx(&base.state, socket, meta), rx)
     }

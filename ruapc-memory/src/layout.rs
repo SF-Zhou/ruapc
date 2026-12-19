@@ -19,7 +19,9 @@ impl SpaceLayout {
     /// Builds a layout from segment lengths. Fails on total-length
     /// overflow or too many segments.
     pub fn from_lens(lens: impl IntoIterator<Item = u64>) -> MemoryResult<Self> {
-        let mut starts = vec![0u64];
+        let lens = lens.into_iter();
+        let mut starts = Vec::with_capacity(lens.size_hint().0.min(MAX_REGIONS) + 1);
+        starts.push(0u64);
         for len in lens {
             let last = *starts.last().unwrap();
             let next = last.checked_add(len).ok_or_else(|| {
@@ -28,13 +30,13 @@ impl SpaceLayout {
                     "logical space length overflows u64".into(),
                 )
             })?;
-            starts.push(next);
-            if starts.len() > MAX_REGIONS + 1 {
+            if starts.len() > MAX_REGIONS {
                 return Err(MemoryError::new(
                     MemoryErrorKind::InvalidCopyOp,
                     format!("logical space exceeds {MAX_REGIONS} segments"),
                 ));
             }
+            starts.push(next);
         }
         Ok(Self { starts })
     }
@@ -169,6 +171,13 @@ mod tests {
     fn test_layout_overflow_rejected() {
         assert!(SpaceLayout::from_lens([u64::MAX, 1]).is_err());
         assert!(SpaceLayout::from_lens(std::iter::repeat_n(1, MAX_REGIONS + 1)).is_err());
+    }
+    #[test]
+    fn layout_reserves_the_prefix_and_bounds_large_size_hints() {
+        let full = layout(&[1; MAX_REGIONS]);
+        assert_eq!(full.total(), MAX_REGIONS as u64);
+        assert_eq!(full.starts.capacity(), MAX_REGIONS + 1);
+        assert!(SpaceLayout::from_lens(std::iter::repeat(0)).is_err());
     }
     #[test]
     fn test_for_each_slice_spans_segments() {

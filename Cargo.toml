@@ -16,6 +16,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 aliasable = "0.1"
 arc-swap = "1.9"
+arcstr = { version = "1.2", default-features = false, features = ["serde"] }
 bindgen = "0.73"
 bitflags = "2.13"
 bytes = "1.12"

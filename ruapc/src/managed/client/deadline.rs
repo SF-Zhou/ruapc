@@ -203,7 +203,7 @@ mod tests {
     #[tokio::test]
     async fn idle_sweep_is_parked_until_the_first_long_budget() {
         let deadlines = Deadlines::default();
-        let calls = Calls::new(0).unwrap();
+        let calls = Calls::new(ID_ALIGN).unwrap();
         let ticket = calls.reserve(|_| unreachable!()).unwrap();
         let short = Instant::now() + Duration::from_millis(15);
         deadlines

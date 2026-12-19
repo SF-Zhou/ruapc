@@ -387,7 +387,7 @@ to check whether the traffic has picked up again.
 
 ### Request identity
 
-Each IPC lane receives its own block of 2³² IDs from the daemon's waiter
+Each IPC lane receives its own block of 2³² nonzero IDs from the daemon's waiter
 during the handshake. The low 12 bits select one of 4096 SDK slots.
 Successive uses of a slot advance by 4096. When any slot enters the last
 sixteenth of the block, the SDK asynchronously requests another block.
@@ -656,7 +656,8 @@ throughput across routes or override the device's physical READ limits.
 ## Reverse calls
 
 For an application RPC issued on an incoming RDMA session, the server sends
-`MsgMeta.parent_msgid` from the original request. A reverse request has its
+the original request's `msgid` as `MsgMeta.parent_msgid`. Top-level calls and
+responses omit this field, which defaults to zero. A reverse request has its
 own independent `msgid`. The daemon checks the exact session, parent waiter
 and deadline, then sends the callback only to that waiter's local client.
 The callback and its nested operations use the earlier of the local parent

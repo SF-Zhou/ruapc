@@ -195,6 +195,8 @@ struct PayloadMetadataSchema {
     #[schemars(default)]
     msgid: u64,
     #[schemars(default)]
+    parent_msgid: u64,
+    #[schemars(default)]
     read_regions: Vec<RemoteBufferInfo>,
     #[schemars(default)]
     write_regions: Vec<RemoteBufferInfo>,
@@ -578,6 +580,15 @@ mod tests {
 mod payload_tests {
     use super::*;
     use crate::{Client, Endpoint, Router, Server, SocketPoolConfig, Transport};
+
+    #[test]
+    fn payload_metadata_schema_matches_method_and_parent_defaults() {
+        let schema = schemars::schema_for!(PayloadMetadataSchema);
+        let fields = &schema.as_value()["properties"];
+        assert_eq!(fields["method"]["type"], "string");
+        assert_eq!(fields["method"]["default"], "");
+        assert_eq!(fields["parent_msgid"]["default"], 0);
+    }
 
     fn offer() -> LargePayloadOffer {
         LargePayloadOffer {

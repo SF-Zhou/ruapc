@@ -138,10 +138,12 @@ impl HttpService {
 
         // Unary HTTP uses the same method registry as framed RPC. Handlers
         // enforce any transport or request-metadata requirements themselves.
-        let method = path.trim_start_matches('/');
-        if req.method() != hyper::Method::POST || !state.router.has_method(method) {
+        if req.method() != hyper::Method::POST {
             return Ok(Self::not_found());
         }
+        let Some((method, handler)) = state.router.resolve(path.trim_start_matches('/')) else {
+            return Ok(Self::not_found());
+        };
         let Some(timeout_ms) = unary_timeout_ms(req.headers()) else {
             return Ok(Response::builder()
                 .status(StatusCode::BAD_REQUEST)
@@ -151,7 +153,6 @@ impl HttpService {
                 .unwrap());
         };
 
-        let method = method.to_owned();
         // Cap the request body at the wire-format message limit; an
         // unauthenticated POST must not be able to buffer unbounded data.
         let limited = http_body_util::Limited::new(req.into_body(), MAX_MSG_SIZE);
@@ -172,18 +173,16 @@ impl HttpService {
             .waiter
             .alloc(Duration::from_millis(u64::from(timeout_ms)));
         let meta = MsgMeta {
-            parent_msgid: None,
             method,
             flags: MsgFlags::IsReq,
             msgid,
-            read_regions: Default::default(),
-            write_regions: Default::default(),
             timeout_ms,
+            ..Default::default()
         };
         let msg = Message::new(meta, bytes.into());
 
         let socket = Socket::HTTP(HttpSocket::ForResponse(msgid));
-        state.handle_recv(&socket, msg)?;
+        state.handle_request(&socket, msg, Some(handler))?;
 
         let msg = match rx.recv().await {
             Ok(msg) => msg,

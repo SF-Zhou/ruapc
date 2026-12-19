@@ -631,6 +631,7 @@ mod tests {
         let (tx, _stream, _socket, mut reader) = test_sender();
         let peer = test_peer(tx);
         let parent = state.waiter.reserve_ids().unwrap();
+        assert_ne!(parent, 0);
         let deadline = Instant::now() + Duration::from_secs(30);
         state
             .waiter
@@ -644,8 +645,8 @@ mod tests {
             let meta = MsgMeta {
                 method: "Reverse/test".into(),
                 flags: MsgFlags::IsReq,
-                msgid: u64::from(timeout_ms),
-                parent_msgid: Some(parent),
+                msgid: u64::from(timeout_ms) + 1,
+                parent_msgid: parent,
                 timeout_ms,
                 ..Default::default()
             };

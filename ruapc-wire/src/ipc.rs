@@ -101,9 +101,9 @@ mod tests {
     }
 
     #[test]
-    fn fragmented_and_concatenated_forwarded_calls_preserve_parent_zero() {
+    fn fragmented_and_concatenated_forwarded_calls_preserve_parent_id() {
         let meta = MsgMeta {
-            parent_msgid: Some(0),
+            parent_msgid: u64::MAX,
             ..Default::default()
         };
         let bytes = [header(&meta, 4).unwrap().as_ref(), b"body"].concat();

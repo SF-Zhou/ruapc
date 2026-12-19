@@ -13,7 +13,7 @@ use tokio_util::sync::DropGuard;
 
 use super::TcpSocket;
 use crate::{
-    Endpoint, Message, Socket, State, TaskSupervisor,
+    Endpoint, Socket, State, TaskSupervisor,
     error::{Error, ErrorKind, Result},
     msg::frame::{self, Frame, Parsed},
     remote_memory::IncomingData,
@@ -106,8 +106,7 @@ impl TcpSocketPool {
         loop {
             match frame::parse_frame(&mut buffer)? {
                 Parsed::Frame(Frame::Message(bytes)) => {
-                    let msg = Message::parse(bytes)?;
-                    state.handle_recv(&socket, msg)?;
+                    state.handle_frame(&socket, bytes)?;
                 }
                 Parsed::Frame(Frame::Data { head, len }) => {
                     let mut incoming = IncomingData::begin(&state, &socket, head, len);

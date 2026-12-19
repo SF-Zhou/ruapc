@@ -11,7 +11,7 @@ use bytes::Bytes;
 use ruapc_wire::frame::decode_frames;
 use tokio::sync::mpsc::error::TryRecvError;
 
-use crate::{Message, Socket, State};
+use crate::{Socket, State};
 
 /// One received buffer awaiting dispatch: the connection's shared state,
 /// the socket it arrived on and the shared `frame.rs` frames.
@@ -209,9 +209,9 @@ impl DispatchScratch {
 
     fn dispatch_item(&mut self, (state, socket, frames): DispatchItem) {
         let result = decode_frames(&frames, |bytes| {
-            state.handle_recv_in_batch(
+            state.handle_frame_in_batch(
                 &socket,
-                Message::parse(bytes)?,
+                bytes,
                 #[cfg(target_os = "linux")]
                 Some(&mut self.replies),
             )
