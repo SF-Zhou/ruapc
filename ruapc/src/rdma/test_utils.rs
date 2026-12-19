@@ -72,15 +72,6 @@ pub(crate) fn make_rdma_devices() -> Arc<[RdmaDevice]> {
     devices.into()
 }
 
-/// Builds an endpoint for a transport loop, using TCP as the RDMA bootstrap.
-pub(crate) fn transport_endpoint(transport: Transport, address: std::net::SocketAddr) -> Endpoint {
-    if transport == Transport::RDMA {
-        Endpoint::rdma(Transport::TCP, [address]).unwrap()
-    } else {
-        Endpoint::new(transport, [address]).unwrap()
-    }
-}
-
 /// A served RDMA connection for tests that need destinations owned by a real
 /// READ plan. Allocate those destinations from `context`'s buffer pool.
 pub(crate) struct RdmaConnection {

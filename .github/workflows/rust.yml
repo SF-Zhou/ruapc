@@ -13,6 +13,24 @@ env:
   RUAPC_PREFER_RXE: "1"
 
 jobs:
+  streams:
+    name: Core without RDMA
+    runs-on: ubuntu-latest
+    env:
+      # Fail if a test or benchmark pulls in the verbs build script.
+      LIBIBVERBS_NO_PKG_CONFIG: "1"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+    - uses: actions/checkout@v6
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - name: Test stream transports and README examples with and without metrics
+      run: |
+        cargo test -p ruapc
+        cargo test -p ruapc --no-default-features
+        cargo clippy -p ruapc --all-targets --no-default-features -- -D warnings
+
   memory:
     name: Standalone memory crate
     runs-on: ubuntu-latest
@@ -57,13 +75,19 @@ jobs:
     - name: Install RDMA build prerequisites
       run: sudo apt-get update && sudo apt-get install -y clang pkg-config libibverbs-dev libclang-dev
 
-    - name: Check library targets at the MSRV
+    - name: Check libraries and default test targets at the MSRV
       run: |
         cargo check --workspace --all-features --lib
         cargo check -p ruapc --no-default-features --lib
+        cargo check --workspace --tests
 
   build:
     name: Build and test (${{ matrix.runner }})
+    env:
+      # Keep the demo, RDMA suites and coverage build within the runner's disk budget.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     strategy:
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
@@ -102,22 +126,31 @@ jobs:
         bash ruapc-rdma/tests/test_queries.sh --native
         CC=clang CFLAGS='-fsanitize=address,undefined' bash ruapc-rdma/tests/test_queries.sh --native
 
-    # Run separately: the core crate's self dev-dependency enables RDMA in
-    # workspace tests, even when --no-default-features is specified.
-    - name: Test without RDMA
-      run: cargo test -p ruapc-demo --no-default-features
-
-    - name: Run tests
+    - name: Test the stream-only demo with both core configurations
       run: |
-        sudo prlimit --pid $$ -l=unlimited && ulimit -a
-        ibv_devinfo -d rxe_0 -v
-        cargo fmt -- --check
-        # --all-features selects the libibverbs GID backend; check the
-        # default ioctl/sysfs backend separately.
+        cargo test -p ruapc-demo --no-default-features
+        cargo test -p ruapc-demo --no-default-features --features ruapc/rdma --test test_endpoint --test test_client_cli
+
+    - name: Check formatting and lint all targets
+      run: |
+        cargo fmt --all -- --check
         cargo clippy -p ruapc-rdma --all-targets --no-default-features -- -D warnings
+        cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+    - name: Test direct RDMA with and without metrics
+      run: |
+        sudo prlimit --pid $$ -l=unlimited
+        ibv_devinfo -d rxe_0 -v
+        # Both core suites include doctests and use the ioctl/sysfs GID backend.
         cargo test -p ruapc-rdma --no-default-features
-        cargo clippy --all-features -- -D warnings
-        cargo test --doc -p ruapc -p ruapc-memory
+        cargo test -p ruapc --features rdma
+        cargo test -p ruapc --no-default-features --features rdma
+        # llvm-cov omits doctests. Exercise them with the extended GID backend too.
+        cargo test --doc -p ruapc -p ruapc-memory --all-features
+
+    - name: Collect coverage with the extended GID backend
+      run: |
+        sudo prlimit --pid $$ -l=unlimited
         cargo llvm-cov --all-features --ignore-filename-regex "ruapc-demo/*|ruapc-macro/*|ruapc/src/bin/*|ruapc-rdma/src/bin/*" --cobertura --output-path cobertura.xml
 
     - name: Upload coverage reports to Codecov

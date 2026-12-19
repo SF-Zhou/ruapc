@@ -1,6 +1,6 @@
 //! A business client and a normal RDMA server use a separate ruapcd process.
 //! The tests exercise the same service and buffer APIs as a direct client.
-#![cfg(all(target_os = "linux", feature = "rdma"))]
+#![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
 use std::{sync::Arc, time::Duration};

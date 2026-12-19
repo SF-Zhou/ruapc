@@ -1,5 +1,5 @@
 //! Per-NIC admission across competing SDKs and independently progressing directions.
-#![cfg(all(target_os = "linux", feature = "rdma", feature = "metrics"))]
+#![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
 use futures_util::future::join_all;

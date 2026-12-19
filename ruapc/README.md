@@ -93,7 +93,7 @@ An `Endpoint` selects the outbound transport. The server's
 `SocketPoolConfig::listen_mode` selects which protocols its listener accepts;
 the default is TCP.
 
-| Endpoint example | Required listener mode | Cargo feature |
+| Endpoint example | Required listener mode | Cargo feature for direct connections |
 |---|---|---|
 | `tcp://127.0.0.1:8000` | `ListenMode::TCP` | None |
 | `ws://127.0.0.1:8000` | `ListenMode::WS` | None |
@@ -179,7 +179,8 @@ This works with the default client build. The manager owns the devices,
 sessions and memory registrations. Losing the established manager connection
 terminates the client process.
 
-For direct RDMA, servers and the `ruapcd` binary, enable the `rdma` feature.
+Enable the `rdma` feature for direct RDMA clients, RDMA servers,
+`ruapcd` and `ruapcctl`.
 
 ```toml
 ruapc = { version = "0.2.0-alpha.9", features = ["rdma"] }
@@ -188,9 +189,10 @@ ruapc = { version = "0.2.0-alpha.9", features = ["rdma"] }
 RDMA builds require a C compiler, `pkg-config`, libclang and libibverbs
 development files. Running requires a usable RDMA device and sufficient
 locked-memory allowance. With the feature enabled,
-`SocketPoolConfig::default()` initializes RDMA resources; set `config.rdma = None`
-to disable them for a server or context. The listener must accept the bootstrap
-transport named by the RDMA endpoint.
+`SocketPoolConfig::default()` enables RDMA initialization. Use
+`SocketPoolConfig::stream_only()` to skip local device discovery and registration
+even if another dependency enables `rdma`. The listener must accept the
+bootstrap transport named by the RDMA endpoint.
 
 The `rdma-ibv-query-gid-ex` feature also enables RDMA and selects libibverbs'
 extended GID query backend. It requires headers and a runtime library from

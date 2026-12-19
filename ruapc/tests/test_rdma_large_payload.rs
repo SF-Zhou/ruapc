@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-#![cfg(feature = "rdma")]
 
 use std::sync::{
     Arc,

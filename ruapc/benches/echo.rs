@@ -1,9 +1,9 @@
 //! End-to-end echo RPC benchmark across transports.
 //!
-//! Run with: `cargo bench -p ruapc --bench echo`
+//! Run `cargo bench -p ruapc --bench echo`. Add `--features rdma` for RDMA.
 //! Optional environment settings: `RUAPC_BENCH_SERIAL_ITERS` (default 5000),
 //! `RUAPC_BENCH_WARMUP_ITERS` (default 1000), and `RUAPC_BENCH_TRANSPORT`
-//! (`TCP`, `WS`, `HTTP`, or `RDMA`; unset measures every transport).
+//! (`TCP`, `WS`, `HTTP`, or `RDMA`; unset measures all compiled transports).
 //! `RUAPC_BENCH_RDMA_DEVICE` restricts both peers to one named RDMA device.
 //!
 //! A single UNIFIED server serves all protocols on one port; each transport
@@ -21,7 +21,9 @@
 
 use std::{str::FromStr, sync::Arc, time::Instant};
 
-use ruapc::{Client, Context, Endpoint, ListenMode, Router, Server, SocketPoolConfig, Transport};
+use ruapc::{Client, Context, Router, Server, bench_support::BenchOptions};
+#[cfg(feature = "rdma")]
+use ruapc::{Endpoint, Transport};
 
 // Measurements pin jemalloc as the process allocator so samples are comparable
 // across hosts; see docs/benchmark.md#allocator.
@@ -35,49 +37,6 @@ const CONCURRENT_TASKS: [usize; 2] = [64, 1024];
 /// Total number of requests per concurrent run, split evenly across tasks
 /// so every concurrency level issues the same amount of work.
 const CONCURRENT_TOTAL_OPS: usize = 256_000;
-
-struct BenchOptions {
-    warmup_iters: usize,
-    serial_iters: usize,
-    transport: Option<Transport>,
-    rdma_device: Option<String>,
-}
-
-impl BenchOptions {
-    fn from_env() -> Self {
-        let serial_iters = env_iters("RUAPC_BENCH_SERIAL_ITERS", SERIAL_ITERS);
-        assert!(serial_iters > 0, "RUAPC_BENCH_SERIAL_ITERS must be nonzero");
-        Self {
-            warmup_iters: env_iters("RUAPC_BENCH_WARMUP_ITERS", WARMUP_ITERS),
-            serial_iters,
-            transport: optional_env("RUAPC_BENCH_TRANSPORT")
-                .map(|value| value.parse().expect("invalid RUAPC_BENCH_TRANSPORT")),
-            rdma_device: optional_env("RUAPC_BENCH_RDMA_DEVICE"),
-        }
-    }
-
-    fn includes(&self, transport: Transport) -> bool {
-        self.transport.is_none_or(|selected| selected == transport)
-    }
-}
-
-fn optional_env(name: &str) -> Option<String> {
-    match std::env::var(name) {
-        Ok(value) => Some(value),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(error) => panic!("invalid {name}: {error}"),
-    }
-}
-
-fn env_iters(name: &str, default: usize) -> usize {
-    match std::env::var(name) {
-        Ok(value) => value
-            .parse()
-            .unwrap_or_else(|_| panic!("{name} must be a nonnegative integer")),
-        Err(std::env::VarError::NotPresent) => default,
-        Err(error) => panic!("invalid {name}: {error}"),
-    }
-}
 
 #[ruapc::service]
 trait EchoService {
@@ -155,29 +114,13 @@ async fn run(options: BenchOptions) {
     let mut router = Router::default();
     echo.ruapc_export(&mut router);
 
-    let config = SocketPoolConfig {
-        listen_mode: ListenMode::UNIFIED,
-        // Leave buffer headroom for the highest-concurrency case.
-        buffer_pool_memory: 1 << 30,
-        ..Default::default()
-    };
-    #[cfg(feature = "rdma")]
-    let config = {
-        let mut config = config;
-        if let Some(device) = &options.rdma_device {
-            config
-                .rdma
-                .get_or_insert_with(Default::default)
-                .path
-                .device_filter = vec![device.clone()];
-        }
-        config
-    };
+    // Leave buffer headroom for the highest-concurrency case.
+    let config = options.config(1 << 30);
     let server = Server::create(router, &config).unwrap();
     let addr = std::net::SocketAddr::from_str("127.0.0.1:0").unwrap();
     let addr = server.listen(addr).await.unwrap();
     #[cfg(feature = "rdma")]
-    let second_addr = if options.includes(Transport::RDMA) {
+    let second_addr = if config.rdma.is_some() {
         Some(server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap())
     } else {
         None
@@ -185,17 +128,7 @@ async fn run(options: BenchOptions) {
 
     let base_ctx = Context::create(&config).unwrap();
 
-    let transports = [
-        (Transport::TCP, "tcp"),
-        (Transport::WS, "ws"),
-        (Transport::HTTP, "http"),
-        #[cfg(feature = "rdma")]
-        (Transport::RDMA, "tcp+rdma"),
-    ];
-    for (transport, scheme) in transports {
-        if !options.includes(transport) {
-            continue;
-        }
+    for (transport, scheme) in options.transports() {
         println!("{transport:?}");
         let ctx = base_ctx.with_endpoint(format!("{scheme}://{addr}").parse().unwrap());
 
@@ -213,7 +146,7 @@ async fn run(options: BenchOptions) {
                 &ctx,
                 payload_size,
                 options.warmup_iters,
-                options.serial_iters,
+                options.serial_iters.unwrap_or(SERIAL_ITERS),
             )
             .await;
         }
@@ -244,12 +177,14 @@ async fn run(options: BenchOptions) {
 }
 
 fn main() {
-    let options = BenchOptions::from_env();
+    let options = BenchOptions::from_env(WARMUP_ITERS);
     println!("ruapc: end-to-end echo RPC benchmark (unified server, one port)");
     println!(
-        "serial iterations: {}; warmup iterations: {}; transport: {:?}; RDMA device: {:?}",
-        options.serial_iters, options.warmup_iters, options.transport, options.rdma_device,
+        "serial iterations: {}; warmup iterations: {}",
+        options.serial_iters.unwrap_or(SERIAL_ITERS),
+        options.warmup_iters,
     );
+    options.report();
     println!();
 
     tokio::runtime::Builder::new_multi_thread()

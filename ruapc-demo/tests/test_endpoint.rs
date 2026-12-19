@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use ruapc::{Client, Context, Endpoint, Error, ErrorKind, SocketPool, SocketPoolConfig, Transport};
+use ruapc::{Client, Context, Endpoint, Error, ErrorKind, Transport};
 use ruapc_demo::test_support::{TEST_TIMEOUT, TestServer, config};
 use ruapc_demo::{EchoService, Request};
 use serde::{Deserialize, Serialize};
@@ -21,17 +21,6 @@ fn restored_caches(config: &ApplicationConfig) -> [ApplicationConfig; 2] {
         serde_json::from_slice(&json).unwrap(),
         rmp_serde::from_slice(&message_pack).unwrap(),
     ]
-}
-
-/// Cargo may enable ruapc/rdma through another workspace package without
-/// enabling this package's feature. Disable the backend when its actual
-/// configuration field exists, without adding an unknown field otherwise.
-fn stream_config() -> SocketPoolConfig {
-    let mut value = serde_json::to_value(config("")).unwrap();
-    if let Some(rdma) = value.get_mut("rdma") {
-        *rdma = serde_json::Value::Null;
-    }
-    serde_json::from_value(value).unwrap()
 }
 
 #[test]
@@ -68,7 +57,7 @@ fn application_endpoint_caches_use_normalized_strings_for_every_transport() {
 #[tokio::test]
 async fn restored_stream_endpoints_can_be_passed_directly_to_rpc_contexts() {
     let server = TestServer::start(env!("CARGO_BIN_EXE_server"), "").await;
-    let base = Context::create(&stream_config()).unwrap();
+    let base = Context::create(&config("")).unwrap();
     let client = Client::default();
     let result = timeout(TEST_TIMEOUT, async {
         for transport in [Transport::TCP, Transport::WS, Transport::HTTP] {
@@ -97,27 +86,13 @@ fn assert_rdma_unavailable(error: Error) {
 
 #[tokio::test]
 async fn cached_rdma_endpoint_reports_backend_unavailable_when_used() {
-    let config = stream_config();
-    let base = Context::create(&config).unwrap();
-    let pool = SocketPool::create(
-        &config,
-        #[cfg(feature = "rdma")]
-        &base.state.rdma_devices,
-        #[cfg(feature = "rdma")]
-        &base.state.buffer_pool,
-    )
-    .unwrap();
+    let base = Context::create(&config("")).unwrap();
     let app = ApplicationConfig {
         endpoint: "http+rdma://127.0.0.1:0,[::1]:0".parse().unwrap(),
     };
 
-    let result = timeout(TEST_TIMEOUT, async {
+    timeout(TEST_TIMEOUT, async {
         for restored in restored_caches(&app) {
-            assert_rdma_unavailable(
-                pool.acquire(&restored.endpoint, &base.state)
-                    .await
-                    .unwrap_err(),
-            );
             let ctx = base.with_endpoint(restored.endpoint);
             for client in [
                 Client::default(),
@@ -136,10 +111,6 @@ async fn cached_rdma_endpoint_reports_backend_unavailable_when_used() {
             }
         }
     })
-    .await;
-    pool.stop();
-    timeout(TEST_TIMEOUT, pool.join())
-        .await
-        .expect("unused pool should stop");
-    result.expect("unavailable RDMA must return an error without connecting");
+    .await
+    .expect("unavailable RDMA must return an error without connecting");
 }

@@ -8,24 +8,49 @@ Read [DESIGN.md](DESIGN.md) for module boundaries and use the
 | Work | Requirements |
 |---|---|
 | Standalone schema tests | Stable Rust; no RDMA libraries or device required |
-| Standalone memory and wire tests or benchmarks | Stable Rust and a C compiler for the jemalloc dev-dependency; no RDMA libraries or device required |
+| Standalone buffer, memory, wire and default core tests or benchmarks | Stable Rust and a C compiler for the jemalloc dev-dependency. No RDMA libraries or device required |
 | Downstream TCP/WS/HTTP application | Stable Rust; RDMA disabled by default |
-| Workspace builds, tests and RPC benchmarks | Stable Rust, C compiler, `pkg-config`, libclang and libibverbs development files (`libibverbs-dev` on Debian/Ubuntu) |
+| Whole workspace, `ruapc-rdma` or direct RDMA builds | Stable Rust, C compiler, `pkg-config`, libclang and libibverbs development files (`libibverbs-dev` on Debian/Ubuntu) |
 | Tests that open RDMA devices | Usable RDMA NIC or Soft-RoCE and sufficient locked-memory allowance |
 
-`--all-features` enables the RDMA crate's optional
+`--workspace --all-features` enables the RDMA crate's optional
 [`ibv-query-gid-ex` backend](ruapc-rdma/README.md#gid-query-backends), which
 requires libibverbs headers and a runtime library from rdma-core v32 or later.
 
-The core crate's self dev-dependency enables RDMA for its tests and benchmarks.
-Selecting a TCP test does not remove that build dependency. Stream-only demo
-tests and allocator, memory, macro, schema and wire tests can run without an
-RDMA device:
+## Choosing features
+
+The root workspace includes `ruapc-rdma` as an independent package. Select
+packages with `-p` to build without verbs. Each of `ruapc` and `ruapc-demo`
+defaults to `metrics` and enables only its own `test-support` through a self
+dev-dependency. For a single package, `--no-default-features` removes
+instrumentation and `--features rdma` adds direct RDMA independently.
+
+| Target | Default | With `--features rdma` |
+|---|---|---|
+| `cargo build -p ruapc` or `cargo doc -p ruapc` | Stream transports | Adds direct RDMA and the manager binaries |
+| `cargo test -p ruapc` | Stream tests, including both README doctests | Adds RDMA cases and the RDMA-only integration targets |
+| `cargo test -p ruapc --doc` | README example uses TCP, WS and HTTP | Also runs the example over TCP-bootstrapped RDMA |
+| [RPC benchmarks](docs/benchmark.md#rpc-harnesses) | Stream cases | Adds RDMA cases |
+
+The demo forwards `metrics` and `rdma` to the core. Cargo can also enable a
+core feature through another dependency without enabling the demo's matching
+feature. Use `SocketPoolConfig::stream_only()` for a stream-only pool in
+either build. To compare the ordinary and development graphs, run
+`cargo tree -p ruapc -e normal,build -f '{p} [{f}]'` and
+`cargo tree -p ruapc -f '{p} [{f}]'`.
+
+When changing a core or demo feature, update the corresponding
+[`--build-features` report](ruapc-demo/README.md#comparing-direct-and-managed-rdma)
+in `ruapc/src/lib.rs` or `ruapc-demo/src/app.rs`.
+
+These commands exercise packages without the RDMA build prerequisites.
 
 ```bash
 cargo test -p ruapc-bufpool -p ruapc-macro -p ruapc-schema
 cargo test -p ruapc-memory
 cargo test -p ruapc-wire
+cargo test -p ruapc
+cargo test -p ruapc --no-default-features
 cargo test -p ruapc-demo --no-default-features
 ```
 
@@ -48,20 +73,25 @@ Branch from `main`, add tests for changed behavior, and run:
 
 ```bash
 cargo build --workspace --all-features
+cargo check --workspace --tests
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo clippy -p ruapc-rdma --all-targets --no-default-features -- -D warnings
 cargo test -p ruapc-rdma --no-default-features
+cargo test -p ruapc --features rdma
+cargo test -p ruapc --no-default-features --features rdma
 cargo test --workspace --all-features
 ```
 
-The separate `ruapc-rdma` checks exercise its default ioctl/sysfs GID backend;
-the all-feature workspace checks exercise the libibverbs backend.
+The two core RDMA suites exercise the default ioctl/sysfs GID backend
+with and without metrics. The all-feature workspace suite exercises the
+extended libibverbs backend. Each `cargo test` command above includes doctests.
 
 Run formatting and Clippy before committing. PRs target `main`, and all CI
-checks must pass before merging. [CI](.github/workflows/rust.yml) runs formatting,
-release Clippy, README doctests and coverage on Linux x86-64 and ARM64 with
-Soft-RoCE, plus standalone memory tests, Clippy and rustdoc without RDMA setup.
+checks must pass before merging. [CI](.github/workflows/rust.yml) runs the
+RDMA suites on Linux x86-64 and ARM64 with Soft-RoCE. It runs all-feature
+doctests separately from coverage. The stream job tests the core with
+and without metrics and blocks libibverbs detection.
 The buffer initialization tests also run under Miri. Run them locally with
 `cargo +nightly miri test -p ruapc-bufpool --lib zero_initialized`.
 
@@ -99,6 +129,10 @@ For public API, feature or rustdoc changes, also check:
 
 ```bash
 cargo check -p ruapc --no-default-features --lib
+cargo clippy -p ruapc --all-targets --no-default-features -- -D warnings
+cargo test -p ruapc --doc
+cargo test -p ruapc --doc --features rdma
+cargo test -p ruapc-demo --no-default-features --features ruapc/rdma --test test_endpoint --test test_client_cli
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps
 RUSTDOCFLAGS='-D warnings' cargo doc -p ruapc --no-default-features --no-deps
 ```
@@ -118,6 +152,10 @@ The default build includes the `metrics` facade. Disabling default features
 removes it from the dependency graph.
 
 ## RDMA tests
+
+Cargo skips targets with unmet `required-features` and reports missing
+features when a target is named explicitly. Of the nine RDMA-only
+integration targets, only `test_managed_scheduler` also requires `metrics`.
 
 For Soft-RoCE, replace `eth0` with an active Ethernet interface on the test host:
 

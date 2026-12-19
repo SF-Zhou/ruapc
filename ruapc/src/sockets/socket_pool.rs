@@ -386,8 +386,23 @@ impl std::fmt::Debug for SocketPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Context;
     #[cfg(feature = "rdma")]
     use crate::rdma::test_utils::make_rdma_devices;
+
+    #[tokio::test]
+    async fn stream_only_pool_rejects_rdma_endpoints() {
+        let ctx = Context::create(&SocketPoolConfig::stream_only()).unwrap();
+        let endpoint = "http+rdma://127.0.0.1:0,[::1]:0".parse().unwrap();
+        let error = ctx
+            .state
+            .socket_pool
+            .acquire(&endpoint, &ctx.state)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        assert!(error.msg.contains("RDMA endpoint requires"), "{error}");
+    }
 
     #[tokio::test]
     async fn composite_pool_lifecycle() {
@@ -417,10 +432,7 @@ mod tests {
         let pool = SocketPool::create(&config, &devices, &buffer_pool).unwrap();
         let info = pool.rdma_peer_advertisement().unwrap();
         assert!(!info.devices.is_empty());
-        let disabled = SocketPoolConfig {
-            rdma: None,
-            ..Default::default()
-        };
+        let disabled = SocketPoolConfig::stream_only();
         let disabled_devices = Arc::from([]);
         let disabled_buffers = ruapc_bufpool::BufferPoolBuilder::new(Vec::new()).build();
         let disabled_pool =

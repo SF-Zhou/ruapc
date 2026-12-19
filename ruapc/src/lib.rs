@@ -15,8 +15,8 @@
 //! setting [`Client::use_msgpack`] to `false` selects JSON.
 //!
 //! The optional `rdma` feature requires libibverbs development files. With
-//! it enabled, the default socket configuration initializes RDMA resources;
-//! set its `rdma` field to `None` for stream-only operation.
+//! it enabled, the default socket configuration initializes RDMA resources.
+//! Use [`SocketPoolConfig::stream_only`] to skip local RDMA initialization in any build.
 //! The default `metrics` feature enables RPC and transport instrumentation.
 //! Applications install a recorder before traffic. See the [metrics guide]
 //! for the instrument names and exporter configuration.
@@ -53,6 +53,22 @@ extern crate self as ruapc;
 
 pub use ruapc_macro::service;
 
+/// Features of the linked core library for CLI and benchmark reports.
+/// A caller's own features can differ after Cargo unifies dependencies.
+#[doc(hidden)]
+pub const BUILD_FEATURES: &[&str] = &[
+    #[cfg(feature = "default")]
+    "default",
+    #[cfg(feature = "metrics")]
+    "metrics",
+    #[cfg(feature = "rdma")]
+    "rdma",
+    #[cfg(feature = "rdma-ibv-query-gid-ex")]
+    "rdma-ibv-query-gid-ex",
+    #[cfg(feature = "test-support")]
+    "test-support",
+];
+
 mod error;
 pub use error::{Error, ErrorKind, RemoteIoError, Result};
 
@@ -85,6 +101,10 @@ pub use metrics::CallStatus;
 #[cfg(not(feature = "metrics"))]
 #[doc(hidden)]
 pub type CallStatus = ();
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod bench_support;
 
 #[cfg(all(feature = "metrics", any(test, feature = "test-support")))]
 #[doc(hidden)]

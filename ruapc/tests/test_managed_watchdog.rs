@@ -1,5 +1,5 @@
 //! Exercise fail-stop behavior in a subprocess. Only the fixture daemon is stopped.
-#![cfg(all(target_os = "linux", feature = "rdma"))]
+#![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
 use std::{

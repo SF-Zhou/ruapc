@@ -18,9 +18,18 @@ apt_packages = ["libibverbs-dev", "libclang-dev", "clang", "pkg-config"]
 [features]
 default = ["metrics"]
 metrics = ["dep:metrics"]
-# Internal recorder fixtures used by the integration tests.
+# Internal fixtures for integration tests.
 test-support = []
-rdma = ["ruapc-rdma", "dep:getrandom", "rustix/thread", "rustix/process"]
+rdma = [
+    "dep:ruapc-rdma",
+    "dep:arc-swap",
+    "dep:getrandom",
+    "dep:ipnet",
+    "dep:libc",
+    "dep:tracing-subscriber",
+    "rustix/thread",
+    "rustix/process",
+]
 # Forward ruapc-rdma's optional libibverbs GID query backend through the core
 # crate. Enabling it also enables RDMA.
 rdma-ibv-query-gid-ex = ["rdma", "ruapc-rdma/ibv-query-gid-ex"]
@@ -35,7 +44,7 @@ ruapc-rdma = { workspace = true, optional = true }
 ruapc-schema.workspace = true
 ruapc-wire.workspace = true
 
-arc-swap.workspace = true
+arc-swap = { workspace = true, optional = true }
 bitflags.workspace = true
 bytes.workspace = true
 clap.workspace = true
@@ -47,7 +56,7 @@ humantime-serde.workspace = true
 hyper.workspace = true
 hyper-tungstenite.workspace = true
 hyper-util.workspace = true
-ipnet.workspace = true
+ipnet = { workspace = true, optional = true }
 metrics = { workspace = true, optional = true }
 openapiv3.workspace = true
 rmp-serde.workspace = true
@@ -59,24 +68,61 @@ thin-vec.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
-libc.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"
 
 [dev-dependencies]
-# Self dev-dependency: enables RDMA and test fixtures for unit and integration
-# tests and benchmarks without forcing them on downstream users.
+# Expose fixtures to integration tests without selecting a transport or metrics.
 # Keep this path-only: a registry version requirement would make packaging
 # resolve `ruapc` from the registry before this release is uploaded.
-ruapc = { path = ".", default-features = false, features = ["rdma", "test-support"] }
+ruapc = { path = ".", default-features = false, features = ["test-support"] }
 
 # Installed as the process allocator by every benchmark harness.
 tikv-jemallocator.workspace = true
 reqwest.workspace = true
+tracing-subscriber.workspace = true
+
+# Skip RDMA-only targets during stream tests. Naming one explicitly gives
+# a Cargo diagnostic if the required features are missing.
+[[test]]
+name = "test_managed"
+required-features = ["rdma"]
+
+[[test]]
+name = "test_managed_admin"
+required-features = ["rdma"]
+
+[[test]]
+name = "test_managed_memory"
+required-features = ["rdma"]
+
+[[test]]
+name = "test_managed_scheduler"
+required-features = ["rdma", "metrics"]
+
+[[test]]
+name = "test_managed_watchdog"
+required-features = ["rdma"]
+
+[[test]]
+name = "test_rdma_bootstrap"
+required-features = ["rdma"]
+
+[[test]]
+name = "test_rdma_large_payload"
+required-features = ["rdma"]
+
+[[test]]
+name = "test_rdma_path"
+required-features = ["rdma"]
+
+[[test]]
+name = "test_rdma_preconnect"
+required-features = ["rdma"]
 
 [[bench]]
 name = "echo"
@@ -92,6 +138,7 @@ path = "src/bin/ruapcd.rs"
 required-features = ["rdma"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["time", "net", "rand"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

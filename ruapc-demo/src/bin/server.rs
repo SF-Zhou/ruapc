@@ -94,6 +94,9 @@ impl MemBenchService for DemoImpl {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.runtime.print_build_features_if_requested() {
+        return Ok(());
+    }
     init_tracing();
     args.runtime.build()?.block_on(run(args))
 }

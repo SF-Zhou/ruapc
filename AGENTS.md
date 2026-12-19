@@ -118,8 +118,9 @@ server-instance ID or automatic group merging establishes equivalence.
 ## Build and review
 
 Follow [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, workspace checks,
-feature/rustdoc checks and Soft-RoCE setup. Core tests and RPC benchmarks enable
-RDMA through a self dev-dependency even though downstream RDMA is opt-in.
+feature/rustdoc checks and Soft-RoCE setup. Core tests, doctests and RPC
+benchmarks opt into direct RDMA with `--features rdma`. The core self
+dev-dependency enables only `test-support`.
 Always run formatting and Clippy before committing. PRs target `main`; all CI
 checks must pass before merging. Release order is bufpool, memory, macro,
 schema, RDMA, wire, core.

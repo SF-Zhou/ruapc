@@ -80,6 +80,23 @@ pub struct SocketPoolConfig {
 
 impl Default for SocketPoolConfig {
     fn default() -> Self {
+        let config = Self::stream_only();
+        #[cfg(feature = "rdma")]
+        let config = Self {
+            rdma: Some(RdmaSocketPoolConfig::default()),
+            ..config
+        };
+        config
+    }
+}
+
+impl SocketPoolConfig {
+    /// Returns the default configuration with direct RDMA disabled.
+    ///
+    /// This skips local device discovery and registration even when another
+    /// dependency enables RuaPC's `rdma` feature. The listener defaults to TCP.
+    #[must_use]
+    pub fn stream_only() -> Self {
         Self {
             listen_mode: ListenMode::TCP,
             buffer_pool_memory: DEFAULT_BUFFER_POOL_MEMORY,
@@ -98,12 +115,10 @@ impl Default for SocketPoolConfig {
             max_inflight_requests: 0,
             http_base_path: String::new(),
             #[cfg(feature = "rdma")]
-            rdma: Some(RdmaSocketPoolConfig::default()),
+            rdma: None,
         }
     }
-}
 
-impl SocketPoolConfig {
     pub(crate) fn validate(&self) -> Result<()> {
         if self.listen_mode.is_empty() || !ListenMode::UNIFIED.contains(self.listen_mode) {
             return Err(Error::new(

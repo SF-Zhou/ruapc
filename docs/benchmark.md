@@ -43,13 +43,14 @@ cargo bench -p ruapc --bench remote_memory
 ```
 
 Both harnesses run a UNIFIED server and client in one process, measuring
-TCP, WebSocket, HTTP and RDMA with MessagePack payloads. They require the
-[libibverbs build prerequisites](../CONTRIBUTING.md) because `ruapc`'s self
-dev-dependency enables RDMA. RDMA measurements additionally need a usable device
-and sufficient locked-memory allowance.
+TCP, WebSocket and HTTP with MessagePack payloads by default. Add
+`--features rdma` to either command to include RDMA. This requires the
+[libibverbs build prerequisites](../CONTRIBUTING.md#prerequisites), a usable
+device and sufficient locked-memory allowance.
 
-Pass `--no-default-features` to build the harnesses with RPC instrumentation
-compiled out. Record the `metrics` feature and recorder settings for each run.
+Pass `--no-default-features` to compile out RPC instrumentation in either
+mode. Both harnesses print the enabled core features before timing. Keep
+that output and any recorder settings with the results.
 
 | Harness | Workload | Defaults |
 |---|---|---|
@@ -72,12 +73,13 @@ The harnesses read these controls before timing:
 
 | Environment variable | Effect |
 |---|---|
-| `RUAPC_BENCH_TRANSPORT` | Select `TCP`, `WS`, `HTTP` or `RDMA`; unset measures all. |
-| `RUAPC_BENCH_RDMA_DEVICE` | Set both peers' `rdma.path.device_filter` to one local device; unset uses automatic selection. |
+| `RUAPC_BENCH_TRANSPORT` | Select `TCP`, `WS`, `HTTP` or `RDMA`. Unset measures all compiled transports. Selecting one stream transport disables local RDMA initialization. |
+| `RUAPC_BENCH_RDMA_DEVICE` | Set both peers' `rdma.path.device_filter` to one local device. Unset uses automatic selection. |
 | `RUAPC_BENCH_SERIAL_ITERS` | Positive measured count for every serial case; does not change concurrent echo cases. |
 | `RUAPC_BENCH_WARMUP_ITERS` | Warmup count for serial cases; echo permits zero, remote memory requires a positive count. |
 
-For example:
+Requesting `RDMA` or setting `RUAPC_BENCH_RDMA_DEVICE` without the
+`rdma` feature fails before any workload runs.
 
 ```bash
 RUAPC_BENCH_TRANSPORT=HTTP RUAPC_BENCH_WARMUP_ITERS=5000 \
@@ -420,9 +422,9 @@ lscpu -e=CPU,NODE,CORE
 
 # Example only: mlx5_0 is on node 0, with distinct physical cores at CPU IDs 0-7.
 RUAPC_BENCH_TRANSPORT=RDMA RUAPC_BENCH_RDMA_DEVICE=mlx5_0 \
-  numactl --physcpubind=0-7 --membind=0 cargo bench -p ruapc --bench echo
+  numactl --physcpubind=0-7 --membind=0 cargo bench -p ruapc --features rdma --bench echo
 RUAPC_BENCH_TRANSPORT=RDMA RUAPC_BENCH_RDMA_DEVICE=mlx5_0 \
-  numactl --physcpubind=0-7 --membind=0 cargo bench -p ruapc --bench remote_memory
+  numactl --physcpubind=0-7 --membind=0 cargo bench -p ruapc --features rdma --bench remote_memory
 ```
 
 ## Comparing results
