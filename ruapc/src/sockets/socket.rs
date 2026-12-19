@@ -151,31 +151,38 @@ impl Socket {
         #[cfg(feature = "rdma")] binding: RdmaBinding,
         #[cfg(feature = "rdma")] reservations: &mut SendReservations,
     ) -> Result<()> {
-        match self {
-            Socket::TCP(tcp_socket) => tcp_socket.send(meta, payload, state).await,
-            Socket::WS(web_socket) => web_socket.send(meta, payload, state).await,
-            Socket::HTTP(http_socket) => http_socket.send(meta, payload, state).await,
+        let channel = match self {
+            Socket::TCP(socket) => socket.channel(),
+            Socket::WS(socket) => socket.channel(),
+            Socket::HTTP(HttpSocket::Stream(socket)) => socket.channel(),
+            Socket::HTTP(HttpSocket::ForResponse(msgid)) => {
+                return HttpSocket::respond(*msgid, meta, payload, state);
+            }
             #[cfg(feature = "rdma")]
             Socket::RDMA(rdma_socket) => {
                 if meta.is_req() {
                     RdmaSocket::validate_request_binding(&meta.method, binding)?;
                 }
-                rdma_socket
+                return rdma_socket
                     .send_on_path(binding, meta, payload, state, None, reservations)
-                    .await
+                    .await;
             }
-        }
+        };
+        channel
+            .send(meta, &state.waiter, |meta| {
+                channel.encode_message(meta, payload)
+            })
+            .await
     }
 
-    /// The send queue of a connection that carries data frames: raw bytes for
-    /// a pending request's write space, outside any message. `None` for a
+    /// Send queue shared by framed messages and data frames. `None` for a
     /// unary HTTP exchange, which carries JSON bodies only, and for RDMA,
     /// which moves bulk bytes with READs instead.
     ///
     /// Frames reach a pending request only on the connection that carries it:
     /// this channel's [`conn_id`](ChannelConnection::conn_id) is the only
     /// identity a data frame may be routed by.
-    pub(crate) fn data_channel(&self) -> Option<&ChannelConnection> {
+    pub(crate) fn stream_channel(&self) -> Option<&Arc<ChannelConnection>> {
         match self {
             Self::TCP(socket) => Some(socket.channel()),
             Self::WS(socket) => Some(socket.channel()),

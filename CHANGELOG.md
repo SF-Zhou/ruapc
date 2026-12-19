@@ -19,6 +19,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   Applications can keep using `ruapc::rdma::RdmaSubnetPolicy`.
 
 ### Changed
+- TCP, WebSocket and HTTP/2 wake all callers waiting for the same
+  [endpoint](docs/endpoints.md#acquisition-and-retries) after connection
+  setup. Disconnected single-address entries are removed from the cache.
+- A stream with 1024 blocked replies rejects new generated calls. Up to 1024
+  additional handlers already running can wait before replies are replaced
+  with `Overloaded`. Acknowledgements and errors have a separate limit.
+- Stream replies reuse their queue slot on encoding failure. Small messages
+  start with a smaller buffer, and servers with no handler limit skip the
+  shared admission counter while keeping per-method metrics.
+- TCP, WebSocket and HTTP/2 [bound queued message bytes and deferred replies](DESIGN.md#message-ownership-and-framing).
+  A large request or response can return `Overloaded` when its connection's
+  budget runs out. The server may already have executed the method when
+  its response encounters this limit.
+- [Stream connection setup](docs/endpoints.md) shares failures among concurrent
+  callers. Typed `POST /_rpc` requires HTTP/2, and shared listeners enforce
+  the same WebSocket request line as dedicated listeners.
+- **Breaking** WebSocket can now carry a [batch of message frames](DESIGN.md#message-ownership-and-framing)
+  in one binary message. Upgrade both peers together. Older receivers reject
+  batches and close the connection. HTTP/2 also groups queued messages into
+  body chunks without changing its wire format.
 - The Linux [diagnostics client](docs/rdma-manager.md#read-only-diagnostics)
   `ruapcctl` now builds without the `rdma` feature or libibverbs. The daemon
   `ruapcd` still requires `rdma`.
@@ -91,6 +111,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Attachment reads reuse descriptors on the same remote registration domain
   and admitted port. Path selection, fresh keys, bandwidth admission and DMA
   completion share the [READ budget](docs/rdma-capacity.md#read-admission-and-failure).
+
+### Fixed
+- Unary HTTP returns 500 immediately if a reply cannot be encoded as JSON.
+  Stream readers skip new requests after closure, including buffered input.
+  Generated handlers release decoded requests before waiting to send.
+- Ending either side of an HTTP/2 RPC stream wakes the other side and fails
+  pending calls. Cancelling a connection attempt stops its HTTP/2 driver.
+- Generated handlers skip requests that expire during scheduling or decoding.
+  Stream response queue waits respect the request deadline.
 
 ## [0.2.0-alpha.9] - 2026-12-10
 

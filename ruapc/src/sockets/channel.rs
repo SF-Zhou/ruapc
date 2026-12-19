@@ -2,11 +2,13 @@
 
 use std::{future::Future, sync::Arc, time::Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
+use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
+use tokio_util::sync::CancellationToken;
 
-use super::{ConnectionLifecycle, Outbound, SendRequest, reserve_send};
-use crate::{Error, ErrorKind, MsgMeta, Result, Waiter};
+use super::{ConnectionLifecycle, Outbound, SendRequest, reserve_send, send_queue::wait_for_slot};
+use crate::{Error, ErrorKind, MsgFlags, MsgMeta, Result, Waiter, msg::frame};
 
 /// Wire-byte budget shared by producers preparing payloads, queued frames,
 /// and the carrier writing them. A frame can own 1 MiB of gathered bytes:
@@ -14,15 +16,21 @@ use crate::{Error, ErrorKind, MsgMeta, Result, Waiter};
 /// allocating a full frame while waiting for queue capacity.
 const MAX_QUEUED_DATA_BYTES: usize = 8 << 20;
 
-/// Most responses of one connection that may wait in tasks of their own for
-/// send-queue capacity.
-///
-/// A receive loop answers the last data frame of a transfer without waiting
-/// for its own send queue, so an answer that finds the queue full is handed
-/// to a task. A peer that reads its socket empties the queue faster than it
-/// can ask for answers; one that does not could otherwise make this side
-/// spawn a task per frame, without bound.
-pub(crate) const MAX_DEFERRED_RESPONSES: usize = 1024;
+/// An occupied queue entry covers a small message. Only messages that
+/// outgrow it need a second reservation. Leave enough room for one legal
+/// maximum-size frame, independently of the data-frame budget.
+const SMALL_MESSAGE_BYTES: usize = 16 << 10;
+const MAX_QUEUED_MESSAGE_BYTES: usize = frame::MAX_MSG_SIZE;
+
+/// Stop admitting new handlers at one queue of blocked replies. Allow a
+/// further queue of results from calls already running when that happens.
+/// This is independent of the allowance for rejections and acknowledgements.
+pub(super) const STREAM_QUEUE_CAPACITY: usize = 1024;
+const MAX_WAITING_REPLIES: usize = 2 * STREAM_QUEUE_CAPACITY;
+
+/// A receiver must keep reading when its send queue is full. Limit tasks
+/// holding a deferred rejection or data acknowledgement per connection.
+pub(crate) const MAX_DEFERRED_RESPONSES: usize = STREAM_QUEUE_CAPACITY;
 
 #[derive(Debug)]
 pub(crate) struct ChannelConnection {
@@ -35,6 +43,8 @@ pub(crate) struct ChannelConnection {
     /// free and those released next, so no later frame, however small, is
     /// admitted before it. A frame that fits at once does not wait.
     data_bytes: Arc<Semaphore>,
+    message_bytes: Arc<Semaphore>,
+    waiting_replies: Semaphore,
     /// Responses that may still be handed to a task; see
     /// [`MAX_DEFERRED_RESPONSES`].
     deferred_responses: Arc<Semaphore>,
@@ -47,6 +57,8 @@ impl ChannelConnection {
             lifecycle: ConnectionLifecycle::new(),
             transport,
             data_bytes: Arc::new(Semaphore::new(MAX_QUEUED_DATA_BYTES)),
+            message_bytes: Arc::new(Semaphore::new(MAX_QUEUED_MESSAGE_BYTES)),
+            waiting_replies: Semaphore::new(MAX_WAITING_REPLIES),
             deferred_responses: Arc::new(Semaphore::new(MAX_DEFERRED_RESPONSES)),
         }
     }
@@ -55,12 +67,22 @@ impl ChannelConnection {
         self.lifecycle.conn_id()
     }
 
+    pub(crate) fn request_close(&self) {
+        self.lifecycle.request_close();
+    }
+
     pub(crate) fn close_once(&self) -> bool {
         self.lifecycle.close_once()
     }
 
+    /// While dispatching a batch, only an explicit shutdown signal needs
+    /// to interrupt the reader. The carrier watches for queue teardown.
+    pub(crate) fn close_requested(&self) -> bool {
+        self.lifecycle.is_closed()
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
-        self.lifecycle.is_closed() || self.sender.is_closed()
+        self.close_requested() || self.sender.is_closed()
     }
 
     /// Completes once teardown marked this connection closed.
@@ -74,13 +96,138 @@ impl ChannelConnection {
         self.lifecycle.closed().await
     }
 
+    /// A carrier can own the shutdown signal without retaining a sender.
+    pub(super) fn child_token(&self) -> CancellationToken {
+        self.lifecycle.child_token()
+    }
+
+    /// Charge large frames incrementally, before the encoder grows its
+    /// buffer. Never block with a partially serialized frame or a queue slot
+    /// held. Small replies, including overload errors, need no byte permits.
+    pub(super) fn encode_message(
+        &self,
+        meta: &MsgMeta,
+        payload: &impl Serialize,
+    ) -> Result<Outbound> {
+        let mut queued: Option<OwnedSemaphorePermit> = None;
+        let bytes = frame::encode_with_reservation(meta, payload, SMALL_MESSAGE_BYTES, |needed| {
+            let total = needed.next_multiple_of(SMALL_MESSAGE_BYTES);
+            let held = queued.as_ref().map_or(0, OwnedSemaphorePermit::num_permits);
+            let extra = self
+                .message_bytes
+                .clone()
+                .try_acquire_many_owned((total - held) as u32)
+                .map_err(|_| {
+                    Error::new(
+                        ErrorKind::Overloaded,
+                        "stream message byte budget exhausted".into(),
+                    )
+                })?;
+            match &mut queued {
+                Some(permits) => permits.merge(extra),
+                None => queued = Some(extra),
+            }
+            Ok::<_, Error>(total)
+        })?;
+        let frame = Outbound::from(bytes);
+        Ok(match queued {
+            Some(permits) => frame.admitted(permits),
+            None => frame,
+        })
+    }
+
+    /// A hint for dispatch. A handler that was already running must
+    /// separately acquire a permit if its reply needs to wait.
+    pub(crate) fn replies_saturated(&self) -> bool {
+        self.waiting_replies.available_permits() <= MAX_WAITING_REPLIES - STREAM_QUEUE_CAPACITY
+    }
+
+    fn try_response(&self, deadline: Option<Instant>) -> Result<Option<ResponseSlot<'_>>> {
+        if deadline.is_some_and(|end| end <= Instant::now()) {
+            return Err(ErrorKind::Timeout.into());
+        }
+        match self.sender.try_reserve() {
+            Ok(permit) => {
+                self.check_open()?;
+                Ok(Some(ResponseSlot {
+                    channel: self,
+                    permit,
+                    deadline,
+                }))
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => Err(ErrorKind::ConnectionClosed.into()),
+            Err(mpsc::error::TrySendError::Full(())) => Ok(None),
+        }
+    }
+
+    /// Only the cold path needs the timer, close notification and wait guard.
+    pub(crate) async fn reserve_response(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<ResponseSlot<'_>> {
+        if let Some(slot) = self.try_response(deadline)? {
+            return Ok(slot);
+        }
+        Box::pin(self.wait_for_reply_slot(deadline)).await
+    }
+
+    #[cold]
+    async fn wait_for_reply_slot(&self, deadline: Option<Instant>) -> Result<ResponseSlot<'_>> {
+        self.check_open()?;
+        let _waiting = self
+            .waiting_replies
+            .try_acquire()
+            .map_err(|_| ErrorKind::Overloaded)?;
+        let permit = wait_for_slot(&self.sender, deadline, self.closed()).await?;
+        self.check_open()?;
+        Ok(ResponseSlot {
+            channel: self,
+            permit,
+            deadline,
+        })
+    }
+
+    /// Receive loops must keep reading while their own send queue is full.
+    /// Share one deferral limit between rejections and data acknowledgements.
+    /// The caller must end this connection if deferral is exhausted.
+    pub(crate) fn send_or_defer(
+        self: &Arc<Self>,
+        meta: MsgMeta,
+        payload: Result<()>,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        if let Some(slot) = self.try_response(deadline)? {
+            return slot.send(&meta, &payload);
+        }
+        self.check_open()?;
+        let slot = self.try_defer_response().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Overloaded,
+                "too many pending stream responses".into(),
+            )
+        })?;
+        let channel = self.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            if let Ok(permit) = wait_for_slot(&channel.sender, deadline, channel.closed()).await {
+                let response = ResponseSlot {
+                    channel: &channel,
+                    permit,
+                    deadline,
+                };
+                let _ = response.send(&meta, &payload);
+            }
+        });
+        Ok(())
+    }
+
     /// Reserves capacity within the request's budget, then encodes and commits
     /// without yielding. Responses have no local response waiter or deadline.
     pub(crate) async fn send(
         &self,
         meta: &mut MsgMeta,
         waiter: &Waiter,
-        encode: impl FnOnce(&MsgMeta) -> Result<Bytes>,
+        encode: impl FnOnce(&MsgMeta) -> Result<Outbound>,
     ) -> Result<()> {
         // Bind before checking closure: a concurrent teardown must see this
         // request, or this check must reject it. Reversing the order loses
@@ -102,12 +249,12 @@ impl ChannelConnection {
                 permit
             }
         };
-        let bytes = encode(meta)?;
+        let frame = encode(meta)?;
         // Serialization can take time or run application code. Recheck both
         // conditions before synchronous submission, even on the fast path.
         self.check_open()?;
         request.check()?;
-        permit.send(bytes.into());
+        permit.send(frame);
         Ok(())
     }
 
@@ -178,6 +325,49 @@ impl ChannelConnection {
     }
 }
 
+/// A queue slot for exactly one response. Encoding and commit do not yield.
+pub(crate) struct ResponseSlot<'a> {
+    channel: &'a ChannelConnection,
+    permit: mpsc::Permit<'a, Outbound>,
+    deadline: Option<Instant>,
+}
+
+impl ResponseSlot<'_> {
+    pub(crate) fn reply(self, meta: MsgMeta, payload: &impl Serialize) -> Result<()> {
+        debug_assert!(meta.is_rsp());
+        match self.channel.encode_message(&meta, payload) {
+            Ok(frame) => self.commit(frame),
+            Err(error) => self.encoding_failed(meta, error),
+        }
+    }
+
+    // An encoding failure has not consumed the slot. Reuse it for one
+    // bounded framework error and report the original failure to metrics.
+    #[cold]
+    fn encoding_failed(self, mut meta: MsgMeta, error: Error) -> Result<()> {
+        meta.flags.insert(MsgFlags::IsFrameworkError);
+        self.send(&meta, &Err::<(), _>(Error::kind(error.kind.clone())))?;
+        Err(error)
+    }
+
+    fn send(self, meta: &MsgMeta, payload: &impl Serialize) -> Result<()> {
+        debug_assert!(meta.is_rsp());
+        let frame = self.channel.encode_message(meta, payload)?;
+        self.commit(frame)
+    }
+
+    fn commit(self, frame: Outbound) -> Result<()> {
+        // Serialization can run application code, close the connection or
+        // consume the remaining budget.
+        self.channel.check_open()?;
+        if self.deadline.is_some_and(|end| end <= Instant::now()) {
+            return Err(ErrorKind::Timeout.into());
+        }
+        self.permit.send(frame);
+        Ok(())
+    }
+}
+
 /// Holds byte capacity through frame preparation, queueing, and carrier I/O.
 pub(crate) struct DataReservation<'a> {
     channel: &'a ChannelConnection,
@@ -223,10 +413,13 @@ impl DataReservation<'_> {
 mod tests {
     use std::{cell::Cell, time::Duration};
 
+    use bytes::Bytes;
+
     use super::*;
     use crate::{
-        Message, MsgFlags,
-        msg::frame::{encode, parse_message},
+        Context, Message, MsgFlags, Socket, SocketPoolConfig,
+        msg::frame::parse_message,
+        sockets::{tcp::TcpSocket, test_util::Sent},
     };
 
     impl ChannelConnection {
@@ -236,6 +429,105 @@ mod tests {
                 .send(frame)
                 .await
         }
+    }
+
+    #[tokio::test]
+    async fn large_messages_keep_their_budget_until_written_and_leave_small_replies_room() {
+        let (sender, mut rx) = mpsc::channel(3);
+        let mut channel = ChannelConnection::new(sender, "test");
+        let capacity = SMALL_MESSAGE_BYTES * 2;
+        channel.message_bytes = Arc::new(Semaphore::new(capacity));
+        let meta = MsgMeta {
+            flags: MsgFlags::IsRsp | MsgFlags::UseMessagePack,
+            ..Default::default()
+        };
+        let slot = async || channel.reserve_response(None).await.unwrap();
+        let large = "x".repeat(SMALL_MESSAGE_BYTES);
+        slot().await.send(&meta, &large).unwrap();
+        assert_eq!(channel.message_bytes.available_permits(), 0);
+        let frame = rx.try_recv().unwrap().into_bytes();
+        assert_eq!(frame, frame::encode(&meta, &large).unwrap());
+        assert_eq!(
+            slot().await.send(&meta, &large).unwrap_err().kind,
+            ErrorKind::Overloaded
+        );
+        assert_eq!(channel.sender.capacity(), 3);
+
+        slot().await.send(&meta, &()).unwrap();
+        assert_eq!(queued(&mut rx).unwrap(), frame::encode(&meta, &()).unwrap());
+        assert_eq!(channel.message_bytes.available_permits(), 0);
+        assert_eq!(
+            channel.data_bytes.available_permits(),
+            MAX_QUEUED_DATA_BYTES
+        );
+        drop(frame);
+        assert_eq!(channel.message_bytes.available_permits(), capacity);
+        slot().await.send(&meta, &large).unwrap();
+        drop(rx);
+        assert_eq!(channel.message_bytes.available_permits(), capacity);
+    }
+
+    #[tokio::test]
+    async fn overloaded_response_reuses_its_slot_ahead_of_waiting_senders() {
+        let base = Context::create(&SocketPoolConfig::stream_only()).unwrap();
+        let (sender, mut rx) = mpsc::channel(1);
+        let socket = Socket::TCP(TcpSocket::new(sender));
+        let channel = socket.stream_channel().unwrap();
+        let _held = channel
+            .message_bytes
+            .try_acquire_many(MAX_QUEUED_MESSAGE_BYTES as u32)
+            .unwrap();
+        for format in [MsgFlags::UseMessagePack, MsgFlags::empty()] {
+            let mut meta = request_meta(42);
+            meta.flags |= format;
+            let mut ctx = Context::server_ctx(&base.state, &socket, meta);
+            // Occupy the queue and line up a competing sender after the reply.
+            // Releasing the reply slot to reacquire it would let that sender
+            // take the slot and leave the error response blocked.
+            channel.sender.try_send(occupied()).unwrap();
+            let reply = ctx.send_rsp(Ok::<_, Error>("x".repeat(SMALL_MESSAGE_BYTES)));
+            let next = channel.sender.reserve();
+            tokio::pin!(reply, next);
+            assert!(futures_util::poll!(&mut reply).is_pending());
+            assert!(futures_util::poll!(&mut next).is_pending());
+            rx.try_recv().unwrap();
+            assert!(futures_util::poll!(&mut reply).is_ready());
+            assert!(futures_util::poll!(&mut next).is_pending());
+            let reply = Sent::decode(rx.try_recv().unwrap()).message();
+            assert_eq!(reply.meta.msgid, 42);
+            assert_eq!(
+                reply.meta.flags,
+                MsgFlags::IsRsp | MsgFlags::IsFrameworkError | format
+            );
+            let result: Result<String> = reply.payload.deserialize(&reply.meta).unwrap();
+            assert_eq!(result.unwrap_err().kind, ErrorKind::Overloaded);
+            assert!(rx.try_recv().is_err());
+            assert!(!channel.is_closed());
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_growth_releases_partial_message_reservations_and_slot() {
+        let (sender, mut rx) = mpsc::channel(1);
+        let mut channel = ChannelConnection::new(sender, "test");
+        let capacity = SMALL_MESSAGE_BYTES * 3;
+        channel.message_bytes = Arc::new(Semaphore::new(capacity));
+        let waiter = Waiter::default();
+        let (msgid, _response) = waiter.alloc(Duration::from_secs(10));
+        let mut meta = request_meta(msgid);
+        let part = "x".repeat(SMALL_MESSAGE_BYTES);
+        let payload = [&part, &part, &part];
+        let error = channel
+            .send(&mut meta, &waiter, |meta| {
+                channel.encode_message(meta, &payload)
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Overloaded);
+        assert_eq!(channel.message_bytes.available_permits(), capacity);
+        assert_eq!(channel.sender.capacity(), 1);
+        assert!(queued(&mut rx).is_none());
+        assert!(waiter.contains_message_id(msgid));
     }
 
     #[tokio::test]
@@ -528,6 +820,103 @@ mod tests {
         assert!(queued(&mut receiver).is_none());
     }
 
+    #[tokio::test]
+    async fn only_blocked_handler_replies_charge_the_wait_limit() {
+        let (channel, mut queue) = full_queue();
+        let _other = channel
+            .waiting_replies
+            .try_acquire_many(MAX_WAITING_REPLIES as u32 - 1)
+            .unwrap();
+        let mut waiting = Box::pin(channel.reserve_response(None));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(channel.replies_saturated());
+        assert!(
+            matches!(channel.reserve_response(None).await, Err(err) if err.kind == ErrorKind::Overloaded)
+        );
+        drop(waiting);
+        assert_eq!(channel.waiting_replies.available_permits(), 1);
+
+        let deadline = Instant::now() + Duration::from_millis(20);
+        assert!(
+            matches!(channel.reserve_response(Some(deadline)).await, Err(err) if err.kind == ErrorKind::Timeout)
+        );
+        assert_eq!(channel.waiting_replies.available_permits(), 1);
+        queue.try_recv().unwrap();
+        let slot = channel.reserve_response(None).await.unwrap();
+        assert_eq!(channel.waiting_replies.available_permits(), 1);
+        slot.send(
+            &MsgMeta {
+                flags: MsgFlags::IsRsp,
+                ..Default::default()
+            },
+            &(),
+        )
+        .unwrap();
+
+        let mut waiting = Box::pin(channel.reserve_response(None));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        channel.request_close();
+        assert!(matches!(waiting.await, Err(err) if err.kind == ErrorKind::ConnectionClosed));
+        assert_eq!(channel.waiting_replies.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn saturated_replies_shed_new_calls_and_defer_only_small_errors() {
+        let base = Context::create(&SocketPoolConfig::stream_only()).unwrap();
+        let (tx, mut queue) = mpsc::channel(1);
+        tx.try_send(occupied()).unwrap();
+        let socket = Socket::TCP(TcpSocket::new(tx));
+        let channel = socket.stream_channel().unwrap();
+        let backlog = channel
+            .waiting_replies
+            .try_acquire_many(STREAM_QUEUE_CAPACITY as u32)
+            .unwrap();
+        assert!(channel.replies_saturated());
+
+        // Exhausting the handler allowance cannot prevent control replies.
+        let ctx = Context::server_ctx(&base.state, &socket, request_meta(1));
+        let state = ctx.state.clone();
+        crate::spawn_handler(ctx, "Test/saturated", crate::Payload::Empty, |_, _| async {
+            panic!("a new handler ran on a saturated connection")
+        });
+        // A handler that started before saturation can still wait.
+        let mut running = Box::pin(channel.reserve_response(None));
+        assert!(futures_util::poll!(&mut running).is_pending());
+        drop(running);
+        // At the hard limit even a previously admitted call gets an error.
+        let burst = channel
+            .waiting_replies
+            .try_acquire_many(STREAM_QUEUE_CAPACITY as u32)
+            .unwrap();
+        let mut raced = Context::server_ctx(&state, &socket, request_meta(2));
+        raced.send_rsp(Ok::<_, Error>("large".repeat(8192))).await;
+        assert_eq!(
+            channel.deferred_responses.available_permits(),
+            MAX_DEFERRED_RESPONSES - 2
+        );
+        queue.try_recv().unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let response = tokio::time::timeout(Duration::from_secs(2), queue.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(response.byte_len() < 1024);
+            let msg = Sent::decode(response).message();
+            assert!(msg.meta.flags.contains(MsgFlags::IsFrameworkError));
+            let result: Result<()> = msg.payload.deserialize(&msg.meta).unwrap();
+            let error = result.unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Overloaded);
+            assert_eq!(error.msg.contains("may have executed"), msg.meta.msgid == 2);
+            ids.push(msg.meta.msgid);
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2]);
+        assert!(!channel.is_closed());
+        drop((backlog, burst));
+        assert!(!channel.replies_saturated());
+    }
+
     /// Only so many responses may wait in tasks of their own; each slot
     /// comes back when its task ends.
     #[test]
@@ -642,7 +1031,7 @@ mod tests {
         {
             let sending = connection.send(&mut meta, &waiter, |meta| {
                 serializations.set(serializations.get() + 1);
-                encode(meta, &"payload").map_err(Into::into)
+                connection.encode_message(meta, &"payload")
             });
             tokio::pin!(sending);
             assert!(futures_util::poll!(sending.as_mut()).is_pending());
@@ -680,7 +1069,7 @@ mod tests {
         let (connection, mut receiver) = full_queue();
         {
             let sending = connection.send(&mut meta, &waiter, |meta| {
-                encode(meta, &()).map_err(Into::into)
+                connection.encode_message(meta, &())
             });
             tokio::pin!(sending);
             assert!(futures_util::poll!(sending.as_mut()).is_pending());
@@ -704,7 +1093,7 @@ mod tests {
         let error = connection
             .send(&mut meta, &waiter, |_| {
                 std::thread::sleep(Duration::from_millis(30));
-                Ok(Bytes::from_static(b"expired"))
+                Ok(Bytes::from_static(b"expired").into())
             })
             .await
             .unwrap_err();
@@ -724,7 +1113,7 @@ mod tests {
         let error = connection
             .send(&mut meta, &waiter, |_| {
                 drop(response);
-                Ok(Bytes::from_static(b"cancelled"))
+                Ok(Bytes::from_static(b"cancelled").into())
             })
             .await
             .unwrap_err();
@@ -746,7 +1135,7 @@ mod tests {
         let error = connection
             .send(&mut meta, &waiter, |_| {
                 assert!(connection.close_once());
-                Ok(Bytes::from_static(b"closed"))
+                Ok(Bytes::from_static(b"closed").into())
             })
             .await
             .unwrap_err();

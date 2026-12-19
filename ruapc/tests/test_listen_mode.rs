@@ -124,6 +124,18 @@ async fn all_listener_combinations_gate_protocols_and_http_routes() {
             let response = response.unwrap().error_for_status().unwrap();
             assert_eq!(response.json::<Result<u64>>().await.unwrap().unwrap(), 43);
             expected_calls += 1;
+
+            // HTTP/1.1 can serve unary JSON, but cannot open a typed RPC stream.
+            let response = http
+                .post(format!("http://{addr}/api/_rpc"))
+                .version(reqwest::Version::HTTP_11)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::HTTP_VERSION_NOT_SUPPORTED
+            );
         } else {
             assert_http_rejected(response, listen_mode, "unary RPC");
         }
@@ -146,7 +158,7 @@ async fn all_listener_combinations_gate_protocols_and_http_routes() {
         }
         assert_eq!(service.calls.load(Ordering::SeqCst), expected_calls);
 
-        if listen_mode.contains(ListenMode::WS) && !listen_mode.contains(ListenMode::HTTP) {
+        if listen_mode.contains(ListenMode::WS) {
             // A POST with otherwise valid upgrade headers is not a WebSocket
             // handshake, and must not dispatch the HTTP method either.
             let response = http

@@ -177,8 +177,8 @@ impl Router {
     /// Generated callbacks schedule handler execution with admission control,
     /// deadline checks and panic containment. Custom callbacks supply their own
     /// policies; their returned errors are discarded here. An unknown method
-    /// spawns a task to send an [`ErrorKind::InvalidArgument`] response.
-    pub(crate) fn dispatch(&self, mut ctx: Context, payload: Payload) {
+    /// receives a best-effort [`ErrorKind::InvalidArgument`] response.
+    pub(crate) fn dispatch(&self, ctx: Context, payload: Payload) {
         if let Some(method) = self.methods.get(&ctx.msg_meta.method) {
             let _ = (method.func)(ctx, payload);
         } else {
@@ -191,12 +191,10 @@ impl Router {
                     CallStatus::MethodNotFound,
                 );
             }
-            tokio::spawn(async move {
-                let m = format!("method not found: {}", ctx.msg_meta.method);
-                tracing::error!("{}", m);
-                ctx.send_err_rsp(Error::new(ErrorKind::InvalidArgument, m))
-                    .await;
-            });
+            // Keep a deferred error small even for a very long method name.
+            let message = format!("method not found: {:.256}", ctx.msg_meta.method);
+            tracing::debug!("{message}");
+            ctx.reject(Error::new(ErrorKind::InvalidArgument, message));
         }
     }
 }
@@ -438,20 +436,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_dispatch_method_not_found_spawns_error_response() {
-        use crate::{Endpoint, SocketPoolConfig};
+    async fn unknown_method_replies_immediately_on_a_writable_stream() {
+        use crate::{
+            MsgFlags, MsgMeta, Socket, SocketPoolConfig, sockets::test_util::Sent, tcp::TcpSocket,
+        };
         let router = Router::default();
 
-        let ctx = Context::create(&SocketPoolConfig::default()).unwrap();
-        let mut ctx =
-            ctx.with_endpoint(Endpoint::tcp(["127.0.0.1:9999".parse().unwrap()]).unwrap());
-        ctx.msg_meta.method = "UnknownSvc/missing".to_string();
-
-        // dispatch() spawns a tokio task that tries to send an error response for unknown
-        // methods. The task will fail silently since there is no connected socket endpoint.
-        // We just verify dispatch() can be called without panicking.
+        let base = Context::create(&SocketPoolConfig::stream_only()).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let ctx = Context::server_ctx(
+            &base.state,
+            Socket::TCP(TcpSocket::new(tx)),
+            MsgMeta {
+                method: "UnknownSvc/missing".into(),
+                flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
+                msgid: 42,
+                timeout_ms: 30_000,
+                ..Default::default()
+            },
+        );
         router.dispatch(ctx, Payload::Empty);
-        // Yield to give the runtime a chance to poll the spawned task.
-        tokio::task::yield_now().await;
+        let msg = Sent::decode(rx.try_recv().unwrap()).message();
+        assert_eq!(msg.meta.msgid, 42);
+        assert_eq!(
+            msg.meta.flags,
+            MsgFlags::IsRsp | MsgFlags::UseMessagePack | MsgFlags::IsFrameworkError
+        );
+        let result: Result<()> = msg.payload.deserialize(&msg.meta).unwrap();
+        assert_eq!(result.unwrap_err().kind, ErrorKind::InvalidArgument);
     }
 }

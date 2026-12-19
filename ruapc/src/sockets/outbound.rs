@@ -1,7 +1,62 @@
 //! Frames queued for a stream connection's send loop.
 
+use std::task::{Context, Poll, ready};
+
 use bytes::{Bytes, BytesMut};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
+
+/// WS and HTTP/2 can put several already queued message frames into one
+/// contiguous write. A single frame may be larger than the aggregate limit.
+pub(crate) struct OutboundQueue {
+    rx: mpsc::Receiver<Outbound>,
+    ready: Vec<Outbound>,
+}
+
+impl OutboundQueue {
+    pub(crate) const MAX_FRAMES: usize = 64;
+    pub(crate) const MAX_BYTES: usize = 64 << 10;
+
+    pub(crate) fn new(rx: mpsc::Receiver<Outbound>) -> Self {
+        Self {
+            rx,
+            ready: Vec::new(),
+        }
+    }
+
+    pub(crate) fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<Outbound>> {
+        if self.ready.is_empty() {
+            // Take only what's ready now. Never wait to fill a batch.
+            ready!(
+                self.rx
+                    .poll_recv_many(cx, &mut self.ready, Self::MAX_FRAMES)
+            );
+            // Pop from the end in wire order even when a data frame or
+            // the byte limit splits this burst into several writes.
+            self.ready.reverse();
+        }
+
+        // Keep byte reservations with their frames. This excludes both
+        // gathered data and large messages, even with a single segment.
+        let mut size = 0;
+        let mut count = 0;
+        for frame in self.ready.iter().rev() {
+            if !frame.can_batch() || frame.head.len() > Self::MAX_BYTES - size {
+                break;
+            }
+            size += frame.head.len();
+            count += 1;
+        }
+        if count < 2 {
+            // Forward a lone frame unchanged, or report a drained channel.
+            return Poll::Ready(self.ready.pop());
+        }
+        let mut bytes = BytesMut::with_capacity(size);
+        for frame in self.ready.drain(self.ready.len() - count..).rev() {
+            bytes.extend_from_slice(&frame.head);
+        }
+        Poll::Ready(Some(bytes.freeze().into()))
+    }
+}
 
 /// One frame in a stream connection's send queue.
 ///
@@ -10,14 +65,13 @@ use tokio::sync::OwnedSemaphorePermit;
 /// vectored write without first being copied into one allocation. The send
 /// loop writes a frame's segments back to back and never interleaves frames.
 ///
-/// A data frame also owns the queued bytes that its connection admitted it
-/// with. Whichever form a carrier takes the frame in keeps them until the
-/// frame's last byte is written, and no longer.
+/// Data frames and large messages carry their byte reservations until the
+/// carrier writes the last segment or drops the frame.
 #[derive(Debug)]
 pub(crate) struct Outbound {
     head: Bytes,
     data: Vec<Bytes>,
-    /// The frame's share of its connection's queued data bytes.
+    /// The frame's share of its connection's queued bytes.
     queued: Option<OwnedSemaphorePermit>,
 }
 
@@ -42,34 +96,25 @@ impl Segment {
     /// The segment as `Bytes` that still own what the segment owns, for
     /// carriers whose sink takes nothing else.
     pub(crate) fn into_bytes(self) -> Bytes {
-        holding(self.bytes, self.queued)
+        if self.queued.is_some() {
+            Bytes::from_owner(self)
+        } else {
+            self.bytes
+        }
     }
 }
 
-/// `bytes` that keep `queued` until they are dropped.
-fn holding(bytes: Bytes, queued: Option<OwnedSemaphorePermit>) -> Bytes {
-    match queued {
-        Some(queued) => Bytes::from_owner(Held {
-            bytes,
-            _queued: queued,
-        }),
-        None => bytes,
-    }
-}
-
-/// Bytes together with the queued-byte share of the frame they end.
-struct Held {
-    bytes: Bytes,
-    _queued: OwnedSemaphorePermit,
-}
-
-impl AsRef<[u8]> for Held {
+impl AsRef<[u8]> for Segment {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }
 }
 
 impl Outbound {
+    fn can_batch(&self) -> bool {
+        self.queued.is_none() && self.data.is_empty()
+    }
+
     /// A frame whose encoded `head` is followed by `data`, in order.
     pub(crate) fn with_data(head: Bytes, data: Vec<Bytes>) -> Self {
         Self {
@@ -109,26 +154,38 @@ impl Outbound {
         })
     }
 
-    /// The frame as one contiguous allocation that owns the frame's queued
-    /// bytes, for carriers that send a frame as a single unit. Only a frame
-    /// with several segments is copied.
-    pub(crate) fn into_bytes(self) -> Bytes {
+    /// Join a segmented frame for carriers that need contiguous bytes.
+    /// Keep the reservation separate so it can outlive a buffering sink's
+    /// copy of the bytes.
+    pub(crate) fn into_segment(self) -> Segment {
         if self.data.is_empty() {
-            return holding(self.head, self.queued);
+            return Segment {
+                bytes: self.head,
+                queued: self.queued,
+            };
         }
         let mut frame = BytesMut::with_capacity(self.byte_len());
         frame.extend_from_slice(&self.head);
         for segment in &self.data {
             frame.extend_from_slice(segment);
         }
-        holding(frame.freeze(), self.queued)
+        Segment {
+            bytes: frame.freeze(),
+            queued: self.queued,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_bytes(self) -> Bytes {
+        self.into_segment().into_bytes()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{future::poll_fn, sync::Arc};
 
+    use futures_util::FutureExt;
     use tokio::sync::Semaphore;
 
     use super::*;
@@ -138,6 +195,80 @@ mod tests {
         let budget = Arc::new(Semaphore::new(permits as usize));
         let queued = budget.clone().try_acquire_many_owned(permits).unwrap();
         (frame.admitted(queued), budget)
+    }
+
+    #[tokio::test]
+    async fn one_ready_message_is_immediate_and_keeps_its_storage() {
+        let (tx, rx) = mpsc::channel(1);
+        let mut queue = OutboundQueue::new(rx);
+        let message = Bytes::from_static(b"one");
+        tx.try_send(message.clone().into()).unwrap();
+        let first = poll_fn(|cx| queue.poll_recv(cx))
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.into_bytes().as_ptr(), message.as_ptr());
+        assert!(poll_fn(|cx| queue.poll_recv(cx)).now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn aggregates_stop_at_the_frame_and_byte_limits() {
+        let (tx, rx) = mpsc::channel(128);
+        let mut queue = OutboundQueue::new(rx);
+        let count = OutboundQueue::MAX_FRAMES;
+        let size = OutboundQueue::MAX_BYTES;
+        let sequence: Vec<_> = (0..count as u8).collect();
+        for &value in &sequence {
+            tx.try_send(Bytes::from(vec![value]).into()).unwrap();
+        }
+        let big = Bytes::from(vec![4; size + 1]);
+        for bytes in [
+            Bytes::from(vec![1; size - 1]),
+            Bytes::from_static(&[2]),
+            Bytes::from_static(&[3]),
+            big.clone(),
+            Bytes::from_static(&[5]),
+            Bytes::from_static(&[6]),
+        ] {
+            tx.try_send(bytes.into()).unwrap();
+        }
+        drop(tx);
+        let mut chunks = Vec::new();
+        while let Some(frame) = poll_fn(|cx| queue.poll_recv(cx)).await {
+            chunks.push(frame.into_bytes());
+        }
+        assert_eq!(chunks.len(), 5);
+        assert_eq!(chunks[0], sequence);
+        assert_eq!(chunks[1].len(), size);
+        assert_eq!(chunks[1][size - 1], 2);
+        assert_eq!(chunks[2], [3][..]);
+        assert_eq!(chunks[3].as_ptr(), big.as_ptr());
+        assert_eq!(chunks[4], [5, 6][..]);
+    }
+
+    #[tokio::test]
+    async fn gathered_data_alone_owns_its_budget_between_batches() {
+        let (tx, rx) = mpsc::channel(5);
+        let mut queue = OutboundQueue::new(rx);
+        let (data, budget) = admitted(Bytes::from_static(b"data").into(), 4);
+        let message = || Outbound::from(Bytes::from_static(b"x"));
+        for frame in [message(), message(), data, message(), message()] {
+            tx.try_send(frame).unwrap();
+        }
+        let mut next = || {
+            poll_fn(|cx| queue.poll_recv(cx))
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+                .into_bytes()
+        };
+        assert_eq!(next(), b"xx"[..]);
+        let bytes = next();
+        assert_eq!(bytes, b"data"[..]);
+        assert_eq!(budget.available_permits(), 0);
+        drop(bytes);
+        assert_eq!(budget.available_permits(), 4);
+        assert_eq!(next(), b"xx"[..]);
     }
 
     #[test]

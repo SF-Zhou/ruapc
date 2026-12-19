@@ -1,14 +1,8 @@
 use std::sync::Arc;
 
-use serde::Serialize;
 use tokio::sync::mpsc;
 
-use crate::{
-    State,
-    error::Result,
-    msg::{MsgMeta, frame::encode},
-    sockets::{ChannelConnection, Outbound, lifecycle::DuplexSocket},
-};
+use crate::sockets::{ChannelConnection, Outbound, lifecycle::DuplexSocket};
 
 #[derive(Debug, Clone)]
 pub struct TcpSocket {
@@ -40,23 +34,8 @@ impl DuplexSocket for TcpSocket {
         Self::new(sender)
     }
 
-    fn channel(&self) -> &ChannelConnection {
+    fn channel(&self) -> &Arc<ChannelConnection> {
         &self.inner
-    }
-}
-
-impl TcpSocket {
-    pub(crate) async fn send<P: Serialize>(
-        &self,
-        meta: &mut MsgMeta,
-        payload: &P,
-        state: &Arc<State>,
-    ) -> Result<()> {
-        self.inner
-            .send(meta, &state.waiter, |meta| {
-                encode(meta, payload).map_err(Into::into)
-            })
-            .await
     }
 }
 
@@ -65,7 +44,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{Context, ErrorKind, MsgFlags, SocketPoolConfig};
+    use crate::{Context, ErrorKind, MsgFlags, MsgMeta, Socket, SocketPoolConfig};
 
     #[tokio::test]
     async fn closed_socket_rejects_request_after_binding_waiter() {
@@ -80,7 +59,10 @@ mod tests {
             ..Default::default()
         };
 
-        let err = socket.send(&mut meta, &(), &ctx.state).await.unwrap_err();
+        let err = Socket::TCP(socket)
+            .send(&mut meta, &(), &ctx.state)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind, ErrorKind::ConnectionClosed);
     }
 }

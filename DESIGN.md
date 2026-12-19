@@ -83,9 +83,11 @@ metadata. Its `remote_*` methods live in `remote_memory/context.rs`.
 An endpoint selects one transport and a complete group of equivalent server
 addresses. An RDMA endpoint also names the stream transport that carries
 bootstrap RPCs. Transport pools own address fallback and group connection
-caching. TCP, WebSocket and HTTP/2 share `sockets/connect.rs` to coalesce
-connection attempts for each complete endpoint and divide the deadline
-among its addresses.
+caching. TCP, WebSocket and HTTP/2 share `sockets/connect.rs`. Each complete
+endpoint has one cache entry containing a stream and address history or
+a subscription to the current dial. The elected caller owns address history
+while dividing its deadline among addresses. No cache guard spans network
+I/O. Publishing the stream wakes all subscribers.
 See [endpoint identity](docs/endpoints.md) for normalization and caller obligations.
 
 An RDMA application context holds its session and an ingress QP hint for
@@ -125,25 +127,41 @@ request hot path selects directly from published paths. See
    automatic retries.
 6. Server dispatch reserves capacity atomically from the shared
    `max_inflight_requests` cap for built-in and application methods, and drops
-   expired requests before execution. Generated handlers contain panics.
-   Running handlers are not cancelled by deadline expiry; they can poll
-   `Context::is_expired()`.
+   expired requests before execution. Generated handlers check again when
+   scheduled and after decoding. They release the decoded request before
+   waiting for a reply slot. They contain panics and let running methods
+   finish even if their deadline expires. Handlers can poll
+   `Context::is_expired()` to stop cooperatively. Stream replies wait for a
+   queue entry only until the handler's deadline.
 7. A network response removes the waiter matching both its message ID and
    the receiving connection's binding. Closure, cancellation or expiry also
    remove waiters. Response expiry uses a shared 50 ms sweep, subject to
    scheduler delay. Unary HTTP allocates an unbound waiter after receiving its
-   complete request body and completes it locally.
+   complete request body and completes it locally. A unary response encoding
+   failure completes that waiter with an error and returns HTTP 500.
 
 Connection closure is idempotent and eagerly fails its waiters. Eviction checks
 connection identity so an old connection cannot remove its replacement.
-TCP and WebSocket share task startup and teardown in `sockets/lifecycle.rs`.
-Each transport supplies its own send and receive loops. RDMA
-shutdown additionally follows the [poller and DMA cleanup rules](docs/qp-registry.md#closing-a-connection).
+TCP, WebSocket and HTTP/2 share queue setup and teardown in
+`sockets/lifecycle.rs`. Losing either direction ends the RPC stream.
+A close request stops admission and wakes I/O. One task fails the waiters
+before evicting the connection. Dropping an outgoing HTTP/2 body signals
+closure synchronously so a reader dispatching buffered requests observes
+the reset without waiting for another I/O poll.
+Each client connection drives one RPC stream, so cancelling a dial or ending
+that stream also stops its driver. On the server, Hyper runs each HTTP/2
+request and its response body in a separate task. The RPC receive task holds
+a cancellation guard for that task so teardown also stops a flow-controlled
+write that has stopped polling the body. Other streams on the connection
+stay open. RDMA shutdown additionally follows the
+[poller and DMA cleanup rules](docs/qp-registry.md#closing-a-connection).
 
 The default `metrics` feature enables [RPC instrumentation](docs/metrics.md).
 Applications install a recorder before traffic. `State` caches handles, and
-guards record completed calls with an outcome and duration. Server admission
-tracks in-flight handlers independently of the feature.
+guards record completed calls with an outcome and duration. With a nonzero
+`max_inflight_requests`, server admission tracks occupied slots independently
+of the feature. An unlimited server skips the local count. Its per-method
+gauges still track running handlers when metrics are enabled.
 
 ## Message ownership and framing
 
@@ -172,7 +190,7 @@ the payload view without copying.
 | TCP, HTTP/2 stream, RDMA | `[RUA!: 4B][body_len: 4B][meta_len: 4B][meta][payload]` |
 | TCP, HTTP/2 stream data | `[RUAD: 4B][body_len: 4B][head_len: 4B][head][raw bytes]` |
 | [Local manager ring](docs/rdma-manager.md#data-flow-and-resource-sizing) | 16–64 byte descriptor with optional memory extension and inline bytes, or `[control_len: 4B][inline_len: 4B][named MessagePack control][inline bytes]` |
-| WebSocket binary message | one shared frame of either kind per binary message |
+| WebSocket binary message | one or more complete `RUA!` frames or a single complete `RUAD` frame |
 | Unary HTTP | JSON bodies; routing comes from the URL |
 
 Lengths are big-endian `u32`s. `body_len` counts everything after it.
@@ -182,24 +200,60 @@ reader's local copy plan. An explicit write frame supplies destination ranges
 as `[offset, len]` pairs and may request an acknowledgement. The raw byte count
 is `body_len - 4 - head_len`. See the [wire crate](ruapc-wire/README.md).
 
-Stream send queues hold one frame per entry. Producers reserve wire bytes
-before preparing a payload. TCP and HTTP/2 can share source buffers through
-a bounded list of `Bytes` segments. WebSocket writes a contiguous frame.
-TCP can receive data with nonblocking vectored reads under the write target's
-mutex. HTTP/2 and WebSocket copy from incoming chunks. See
+Stream send queues hold 1024 frames. Each entry covers a message of up to
+16 KiB. Larger messages reserve their full encoded length in 16 KiB increments
+from a separate 64 MiB budget per connection. The encoder reserves before
+growing and releases the reservation on failure. A successful reservation
+travels with the frame through queueing and carrier writes. Exhaustion returns
+`Overloaded` before submission. If a handler's reply cannot be encoded or
+admitted for lack of bytes, the server reuses the same queue slot for one
+small framework error. It checks closure and the deadline again before
+committing either frame. The method may already have executed. These limits
+count wire bytes and exclude application values, allocator overhead and
+transport buffers.
+
+After 1024 completed handlers on one connection are waiting for a full
+send queue, new generated calls receive `Overloaded`. Up to 1024 more
+handlers already running may wait for their results to be queued. Beyond
+this limit the server discards the result and sends a small framework
+error. An `Overloaded` response can therefore follow method execution.
+These counts exclude application heap sizes and do not limit running
+handlers. The per-`State` handler cap remains independent.
+
+Overload errors, unknown-method replies and data acknowledgements never block
+a receive loop. When the queue is full, they share a limit of 1024 deferred
+responses per connection. If another response needs deferral, the connection
+closes and the receiver stops processing the current batch.
+
+WebSocket and HTTP/2 combine up to 64 consecutive small message frames in
+queue order without waiting for more work. A batch of two or more frames must
+fit in 64 KiB, including all RuaPC frame headers. Larger messages travel
+individually and must stay below `MAX_MSG_SIZE` (64 MiB).
+
+Each WebSocket binary message carries one such batch or one data frame
+with exactly the raw bytes its head describes. The receiver enforces these
+boundaries and limits. The HTTP/2 sender yields a batch as one body
+chunk. The receiver reads a byte stream whose chunk boundaries can fall
+anywhere in a frame.
+
+Producers reserve wire bytes before preparing a data frame's payload.
+TCP and HTTP/2 can share source buffers through a bounded list of `Bytes`
+segments. WebSocket writes each data frame contiguously. TCP can receive
+data with nonblocking vectored reads under the write target's mutex.
+HTTP/2 and WebSocket copy from incoming chunks. See
 [stream data frames](docs/remote-memory.md#stream-transports-data-frames).
 
-TCP, HTTP/2, WebSocket and RDMA share header validation and size limits in
-[`ruapc-wire/src/frame.rs`](ruapc-wire/src/frame.rs); a WebSocket binary message
-carries exactly one stream frame, so every stream carrier rejects oversized
-messages before sending. Message metadata and MessagePack payloads
-are decoded with the shared `MAX_DECODE_DEPTH` nesting limit; JSON
-payloads are bounded internally by `serde_json` at the same depth.
+TCP, HTTP/2, WebSocket and RDMA share header validation and per-frame size
+limits in [`ruapc-wire/src/frame.rs`](ruapc-wire/src/frame.rs).
+Every stream carrier rejects oversized messages before sending.
+Message metadata and MessagePack payloads share the `MAX_DECODE_DEPTH`
+nesting limit. `serde_json` bounds JSON payloads at the same depth.
 HTTP/2 decodes complete frames directly from incoming byte chunks; only frames
 that span chunks need a lazily allocated assembly buffer. TCP keeps its
 incremental receive buffer. Both paths split complete bodies without copying.
 HTTP routing and unary JSON responses live in `sockets/http/service.rs`, while
-`http_socket_pool.rs` owns HTTP/2 handshakes and streaming lifecycles.
+`http_socket_pool.rs` owns HTTP/2 handshakes and connects Hyper bodies to
+the shared stream lifecycle.
 RDMA dispatch workers decode complete, concatenated frames outside the poll
 loop using the same `frame` module. The whole SEND consumes one receive credit.
 Large payloads use the [offer and finish RPCs](docs/builtin-services.md#payload-transfer),

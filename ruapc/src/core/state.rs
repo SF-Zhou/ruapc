@@ -1,17 +1,15 @@
 use std::{
     net::SocketAddr,
-    sync::{Arc, atomic::AtomicI64},
+    sync::{Arc, atomic::AtomicUsize},
 };
 
 use tokio_util::sync::DropGuard;
 
 use crate::{
-    BufferPool, Context, Error, Message, RawStream, Result, Router, Socket, SocketPool,
+    BufferPool, Context, Error, ErrorKind, Message, RawStream, Result, Router, Socket, SocketPool,
     SocketPoolConfig, Waiter,
 };
 
-#[cfg(feature = "rdma")]
-use crate::ErrorKind;
 #[cfg(feature = "metrics")]
 use crate::metrics::Metrics;
 #[cfg(feature = "rdma")]
@@ -49,8 +47,8 @@ pub struct State {
     /// storage/export belongs to the user-installed [`metrics::Recorder`].
     #[cfg(feature = "metrics")]
     pub(crate) metrics: Metrics,
-    /// Requests currently holding a server admission slot across all methods.
-    pub(crate) server_inflight: AtomicI64,
+    /// Admission slots held across all methods. Unused when the cap is zero.
+    pub(crate) server_inflight: AtomicUsize,
     /// Shared server-side request cap for all methods (0 = unlimited).
     /// Excess requests, including built-in payload-transfer RPCs,
     /// are rejected with [`ErrorKind::Overloaded`](crate::ErrorKind).
@@ -142,7 +140,7 @@ impl State {
             rdma_devices,
             #[cfg(feature = "metrics")]
             metrics: Metrics::default(),
-            server_inflight: AtomicI64::new(0),
+            server_inflight: AtomicUsize::new(0),
             max_inflight_requests: config.max_inflight_requests,
         };
         let state = Arc::new(state);
@@ -203,6 +201,11 @@ impl State {
             path.validate_received_binding(&msg.meta)?;
         }
         if msg.meta.is_req() {
+            // The stream can close while a ready chunk is being decoded.
+            let channel = socket.stream_channel();
+            if channel.is_some_and(|ch| ch.close_requested()) {
+                return Err(ErrorKind::ConnectionClosed.into());
+            }
             let ctx = Context::server_ctx(self, socket, msg.meta);
             #[cfg(all(feature = "rdma", target_os = "linux"))]
             if let Some(parent) = ctx.msg_meta.parent_msgid
@@ -218,6 +221,12 @@ impl State {
                 return Ok(());
             }
             self.router.dispatch(ctx, msg.payload);
+            // A rejection can exhaust the deferral limit and request closure.
+            // Stop this batch now, before dispatching more buffered requests.
+            // The outer I/O task sees the close signal only on its next poll.
+            if channel.is_some_and(|ch| ch.close_requested()) {
+                return Err(ErrorKind::ConnectionClosed.into());
+            }
         } else if msg.meta.is_rsp() {
             self.waiter.post_response(
                 msg.meta.msgid,

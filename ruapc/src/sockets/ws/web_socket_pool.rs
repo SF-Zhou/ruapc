@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{future::poll_fn, net::SocketAddr, sync::Arc};
 
 use bytes::Bytes;
 use futures_util::{
@@ -16,16 +16,14 @@ use tokio_util::sync::DropGuard;
 
 use super::WebSocket;
 use crate::{
-    ConnectionMap, Endpoint, Message, RawStream, Socket, State, TaskSupervisor,
+    Endpoint, Message, RawStream, Socket, State, TaskSupervisor,
     error::{Error, ErrorKind, Result},
-    msg::frame::{Frame, FrameDecoder, MAX_MSG_SIZE},
+    msg::frame::{Frame, FrameDecoder, MAX_MSG_SIZE, decode_frames},
     remote_memory::IncomingData,
-    sockets::{Outbound, connect::ConnectGroups, lifecycle::DuplexConnection, tcp},
+    sockets::{Outbound, OutboundQueue, connect::ConnectionMap, lifecycle::DuplexConnection, tcp},
 };
 
-/// WebSocket protocol limits aligned with the shared stream frame limit: one
-/// binary message carries exactly one stream frame, so both the message and its
-/// frame may reach [`MAX_MSG_SIZE`](crate::msg::frame::MAX_MSG_SIZE).
+/// Keep room for a single large stream frame. Aggregates have a smaller limit.
 pub(crate) fn web_socket_config() -> tungstenite::protocol::WebSocketConfig {
     tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(MAX_MSG_SIZE))
@@ -34,7 +32,6 @@ pub(crate) fn web_socket_config() -> tungstenite::protocol::WebSocketConfig {
 
 pub struct WebSocketPool {
     socket_map: ConnectionMap<WebSocket>,
-    connect_groups: ConnectGroups,
     task_supervisor: TaskSupervisor,
 }
 
@@ -42,7 +39,6 @@ impl WebSocketPool {
     pub(crate) fn new() -> Self {
         Self {
             socket_map: ConnectionMap::default(),
-            connect_groups: Default::default(),
             task_supervisor: TaskSupervisor::create(),
         }
     }
@@ -81,8 +77,8 @@ impl WebSocketPool {
         deadline: Option<std::time::Instant>,
         state: &Arc<State>,
     ) -> Result<Socket> {
-        self.connect_groups
-            .acquire(&self.socket_map, endpoint, deadline, |addr| {
+        self.socket_map
+            .acquire(endpoint, deadline, |addr| {
                 self.connect_address(endpoint, addr, state)
             })
             .await
@@ -109,19 +105,15 @@ impl WebSocketPool {
         .await
         .map_err(|e| Error::new(ErrorKind::WebSocketConnectFailed, e.to_string()))?;
 
-        self.socket_map
-            .try_publish_with(endpoint.clone(), || {
-                self.add_socket(Some(endpoint.clone()), addr, stream, state)
-            })
-            .await
+        self.add_socket(Some(endpoint.clone()), addr, stream, state)
     }
 
     pub(crate) fn try_acquire(&self, endpoint: &Endpoint) -> Option<Socket> {
         self.socket_map.try_get_live(endpoint).map(Into::into)
     }
 
-    pub(crate) async fn acquire_existing(&self, endpoint: &Endpoint) -> Option<Socket> {
-        self.socket_map.get_live(endpoint).await.map(Into::into)
+    pub(crate) fn acquire_existing(&self, endpoint: &Endpoint) -> Option<Socket> {
+        self.socket_map.get_live(endpoint).map(Into::into)
     }
 
     pub fn add_socket<S>(
@@ -168,10 +160,11 @@ impl WebSocketPool {
         Ok(())
     }
 
-    /// Handles one binary message, which carries exactly one stream frame:
-    /// a message frame, or a data frame together with all of its raw bytes.
-    /// Complete frames are decoded without copying.
+    /// A binary message carries complete message frames or one data frame
+    /// with exactly its raw bytes. No frame spans two binary messages.
+    /// As on TCP, a malformed suffix can follow already dispatched messages.
     fn handle_binary(mut input: Bytes, socket: &Socket, state: &Arc<State>) -> Result<()> {
+        let size = input.len();
         let frame = FrameDecoder::default()
             .decode_frame(&mut input)?
             .ok_or_else(|| {
@@ -182,14 +175,24 @@ impl WebSocketPool {
             })?;
         match frame {
             Frame::Message(body) => {
-                if !input.is_empty() {
+                if !input.is_empty() && size > OutboundQueue::MAX_BYTES {
                     return Err(Error::new(
                         ErrorKind::ParseMsgFailed,
-                        "trailing bytes after WebSocket frame".into(),
+                        "WebSocket message batch too large".into(),
                     ));
                 }
-                let msg = Message::parse(body)?;
-                state.handle_recv(socket, msg)
+                state.handle_recv(socket, Message::parse(body)?)?;
+                let mut count = 1;
+                decode_frames(&input, |body| {
+                    count += 1;
+                    if count > OutboundQueue::MAX_FRAMES {
+                        return Err(Error::new(
+                            ErrorKind::ParseMsgFailed,
+                            "too many frames in WebSocket message".into(),
+                        ));
+                    }
+                    state.handle_recv(socket, Message::parse(body)?)
+                })
             }
             // The rest of the message is the frame's raw bytes, copied from
             // it into their destination.
@@ -212,16 +215,18 @@ impl WebSocketPool {
 
     async fn start_send_loop<S>(
         mut send_stream: SplitSink<WebSocketStream<S>, tungstenite::Message>,
-        mut receiver: mpsc::Receiver<Outbound>,
+        receiver: mpsc::Receiver<Outbound>,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        while let Some(frame) = receiver.recv().await {
-            // A binary message is one contiguous allocation, so a data frame
-            // that shares its sender's buffers is copied together here.
+        let mut queue = OutboundQueue::new(receiver);
+        while let Some(frame) = poll_fn(|cx| queue.poll_recv(cx)).await {
+            // Tungstenite can drop the bytes before flushing its own buffer.
+            // Leave the byte reservation in the segment until send completes.
+            let segment = frame.into_segment();
             send_stream
-                .send(tungstenite::Message::Binary(frame.into_bytes()))
+                .send(tungstenite::Message::Binary(segment.bytes))
                 .await
                 .map_err(|e| Error::new(ErrorKind::WebSocketSendFailed, e.to_string()))?;
         }
@@ -239,20 +244,135 @@ impl std::fmt::Debug for WebSocketPool {
 mod tests {
     use std::time::Duration;
 
+    use futures_util::FutureExt;
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncReadExt, AsyncWriteExt, duplex},
         net::{TcpListener, TcpStream},
+        sync::Semaphore,
     };
 
     use super::*;
-    use crate::sockets::PoolConnection;
+    use crate::msg::frame::encode;
+    use crate::sockets::{MAX_DEFERRED_RESPONSES, lifecycle::DuplexSocket};
     use crate::{Context, ListenMode, MsgFlags, MsgMeta, RawStream, SocketPoolConfig};
     use tokio_tungstenite::tungstenite::protocol::Role;
 
-    /// One binary message is exactly one frame: a data frame's message
-    /// carries its head and precisely the bytes that the head describes.
     #[tokio::test]
-    async fn binary_messages_carry_exactly_one_frame() {
+    async fn ready_replies_share_a_binary_message_and_reach_their_waiters() {
+        let state = Context::create(&SocketPoolConfig::stream_only())
+            .unwrap()
+            .state;
+        let (tx, rx) = mpsc::channel(OutboundQueue::MAX_FRAMES);
+        let socket = Socket::WS(WebSocket::new(tx));
+        let mut replies = Vec::new();
+        for value in 0..OutboundQueue::MAX_FRAMES {
+            let (msgid, reply) = state.waiter.alloc(Duration::from_secs(10));
+            state
+                .waiter
+                .bind_connection(msgid, socket.conn_id().unwrap());
+            let mut meta = MsgMeta {
+                msgid,
+                flags: MsgFlags::IsRsp,
+                ..Default::default()
+            };
+            socket.send(&mut meta, &value, &state).await.unwrap();
+            replies.push(reply);
+        }
+
+        let (local, peer) = duplex(OutboundQueue::MAX_BYTES);
+        let stream = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        let mut send = Box::pin(WebSocketPool::start_send_loop(stream.split().0, rx));
+        assert!(send.as_mut().now_or_never().is_none());
+        let msg = peer.next().now_or_never().unwrap().unwrap().unwrap();
+        WebSocketPool::handle_binary(msg.into_data(), &socket, &state).unwrap();
+        for (value, reply) in replies.into_iter().enumerate() {
+            let msg = reply.recv().now_or_never().unwrap().unwrap();
+            assert_eq!(msg.payload.deserialize::<usize>(&msg.meta).unwrap(), value);
+        }
+        assert!(peer.next().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn exhausted_deferrals_stop_the_current_batch_before_the_next_reply() {
+        let state = Context::create(&SocketPoolConfig::stream_only())
+            .unwrap()
+            .state;
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(Bytes::from_static(b"occupied").into()).unwrap();
+        let socket = Socket::WS(WebSocket::new(tx));
+        let channel = socket.stream_channel().unwrap();
+        let _held: Vec<_> = (0..MAX_DEFERRED_RESPONSES)
+            .map(|_| channel.try_defer_response().unwrap())
+            .collect();
+        let (msgid, _reply) = state.waiter.alloc(Duration::from_secs(30));
+        state.waiter.bind_connection(msgid, channel.conn_id());
+        let unknown = MsgMeta {
+            flags: MsgFlags::IsReq,
+            method: "Unknown/method".into(),
+            timeout_ms: 30_000,
+            ..Default::default()
+        };
+        let response = MsgMeta {
+            flags: MsgFlags::IsRsp,
+            msgid,
+            ..Default::default()
+        };
+        let batch = [
+            encode(&unknown, &()).unwrap(),
+            encode(&response, &()).unwrap(),
+        ]
+        .concat();
+        let err = WebSocketPool::handle_binary(batch.into(), &socket, &state).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ConnectionClosed);
+        assert!(channel.is_closed());
+        assert!(state.waiter.contains_message_id(msgid));
+    }
+
+    #[tokio::test]
+    async fn blocked_flush_keeps_data_budget_until_cancelled() {
+        let (local, _peer) = duplex(1);
+        let stream = WebSocketStream::from_raw_socket(local, Role::Server, None).await;
+        let (tx, rx) = mpsc::channel(1);
+        let budget = Arc::new(Semaphore::new(4));
+        let permit = budget.clone().try_acquire_many_owned(4).unwrap();
+        tx.try_send(Outbound::from(Bytes::from_static(b"data")).admitted(permit))
+            .unwrap();
+        let mut send = Box::pin(WebSocketPool::start_send_loop(stream.split().0, rx));
+        assert!(send.as_mut().now_or_never().is_none());
+        assert_eq!(tx.capacity(), 1);
+        assert_eq!(budget.available_permits(), 0);
+        drop(send);
+        assert_eq!(budget.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn binary_message_limits_only_apply_to_aggregates() {
+        let state = Context::create(&SocketPoolConfig::stream_only())
+            .unwrap()
+            .state;
+        let (sender, _queue) = mpsc::channel(1);
+        let socket = Socket::WS(WebSocket::new(sender));
+        let meta = MsgMeta {
+            flags: MsgFlags::IsRsp,
+            ..Default::default()
+        };
+        let small = encode(&meta, &"x").unwrap();
+        let big = encode(&meta, &"x".repeat(OutboundQueue::MAX_BYTES)).unwrap();
+        WebSocketPool::handle_binary(big.clone(), &socket, &state).unwrap();
+        for invalid in [
+            small.repeat(OutboundQueue::MAX_FRAMES + 1),
+            [small.as_ref(), big.as_ref()].concat(),
+            [small.as_ref(), &small[..small.len() - 1]].concat(),
+        ] {
+            let err = WebSocketPool::handle_binary(invalid.into(), &socket, &state).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::ParseMsgFailed);
+        }
+    }
+
+    /// A data frame must be alone with exactly the bytes its head describes.
+    #[tokio::test]
+    async fn data_frames_require_a_dedicated_binary_message() {
         use crate::sockets::test_util::{data_frame, pending_write_space};
 
         let config = SocketPoolConfig {
@@ -276,13 +396,15 @@ mod tests {
         longer.extend_from_slice(b"!");
         let mut doubled = bytes::BytesMut::from(&frame[..]);
         doubled.extend_from_slice(&frame);
-        let message = crate::msg::frame::encode(&MsgMeta::default(), &"x").unwrap();
+        let message = encode(&MsgMeta::default(), &"x").unwrap();
         let mut trailed = bytes::BytesMut::from(&message[..]);
         trailed.extend_from_slice(b"!");
         for invalid in [
             frame.slice(..frame.len() - 1),
             longer.freeze(),
             doubled.freeze(),
+            [message.as_ref(), frame.as_ref()].concat().into(),
+            [frame.as_ref(), message.as_ref()].concat().into(),
             frame.slice(..frame.len() - 5),
             frame.slice(..3),
             Bytes::new(),
@@ -401,7 +523,10 @@ mod tests {
             flags: MsgFlags::IsReq,
             ..Default::default()
         };
-        socket.send(&mut meta, &(), &ctx.state).await.unwrap();
+        Socket::from(&socket)
+            .send(&mut meta, &(), &ctx.state)
+            .await
+            .unwrap();
         let error = tokio::time::timeout(Duration::from_secs(2), response.recv())
             .await
             .expect("teardown must fail the bound waiter before its deadline")

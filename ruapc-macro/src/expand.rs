@@ -120,13 +120,20 @@ fn registration(method: &Method, krate: &TokenStream) -> TokenStream {
             router.add_method::<#request, #response>(#wire_name, ::std::boxed::Box::new(move |ctx, payload| {
                 let this = this.clone();
                 #krate::spawn_handler_with_status(ctx, #wire_name, payload, move |mut ctx, payload| async move {
-                    match payload.deserialize(&ctx.msg_meta) {
-                        Ok(req) => {
-                            match #krate::catch_handler_panic(async { this.#ident(&ctx, &req).await }).await {
-                                Ok(result) => ctx.send_rsp_for_dispatch(result).await,
-                                Err(err) => ctx.send_err_rsp_for_dispatch(err).await,
-                            }
-                        }
+                    if let Some(status) = ctx.expired_dispatch_status() {
+                        return status;
+                    }
+                    let request = payload.deserialize(&ctx.msg_meta);
+                    ::core::mem::drop(payload);
+                    if let Some(status) = ctx.expired_dispatch_status() {
+                        return status;
+                    }
+                    let outcome = match request {
+                        Ok(req) => #krate::catch_handler_panic(async { this.#ident(&ctx, &req).await }).await,
+                        Err(err) => Err(err),
+                    };
+                    match outcome {
+                        Ok(result) => ctx.send_rsp_for_dispatch(result).await,
                         Err(err) => ctx.send_err_rsp_for_dispatch(err).await,
                     }
                 });

@@ -258,7 +258,6 @@ pub(super) async fn acquire_for_attempt(
         state
             .socket_pool
             .acquire_existing(&endpoint, options)
-            .await
             .ok_or_else(AttemptFailure::acquire_deadline)?
             .map_err(AttemptFailure::acquire)
     }

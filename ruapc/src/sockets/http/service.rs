@@ -8,7 +8,7 @@ use std::{
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Either, Full};
-use hyper::{HeaderMap, Request, Response, StatusCode, body::Incoming};
+use hyper::{HeaderMap, Request, Response, StatusCode, Version, body::Incoming};
 
 use super::{
     HttpSocketPool,
@@ -55,6 +55,14 @@ impl HttpService {
             if !self.listen_mode.contains(ListenMode::WS) {
                 return Ok(Self::not_found());
             }
+            // hyper_tungstenite checks the upgrade headers. Match the
+            // dedicated WebSocket listener's request-line checks as well.
+            if req.method() != hyper::Method::GET || req.version() != Version::HTTP_11 {
+                return Ok(Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(Either::Left(Full::new(Bytes::new())))
+                    .unwrap());
+            }
             let ws_config = web_socket_config();
             let (response, websocket) = hyper_tungstenite::upgrade(&mut req, Some(ws_config))
                 .map_err(|e| Error::new(ErrorKind::HttpUpgradeFailed, e.to_string()))?;
@@ -84,6 +92,12 @@ impl HttpService {
 
         // Handle /_rpc: bidirectional streaming for reverse RPC.
         if req.method() == hyper::Method::POST && path == "/_rpc" {
+            if req.version() != Version::HTTP_2 {
+                return Ok(Response::builder()
+                    .status(StatusCode::HTTP_VERSION_NOT_SUPPORTED)
+                    .body(Either::Left(Full::new(Bytes::new())))
+                    .unwrap());
+            }
             return HttpSocketPool::handle_rpc_stream(req, state, addr, &supervisor);
         }
 
@@ -149,14 +163,7 @@ impl HttpService {
                     .body(Either::Left(Full::new(Bytes::from("Payload Too Large"))))
                     .unwrap());
             }
-            Err(_) => {
-                return Ok(Response::builder()
-                    .status(500)
-                    .body(Either::Left(Full::new(Bytes::from(
-                        "Internal Server Error",
-                    ))))
-                    .unwrap());
-            }
+            Err(_) => return Ok(Self::internal_error()),
         };
         // A unary request starts its response budget when its complete body
         // arrives, just like framed TCP, WebSocket and HTTP/2 messages. Pending
@@ -178,10 +185,11 @@ impl HttpService {
         let socket = Socket::HTTP(HttpSocket::ForResponse(msgid));
         state.handle_recv(&socket, msg)?;
 
-        let msg = rx
-            .recv()
-            .await
-            .map_err(|e| Error::new(ErrorKind::HttpWaitRspFailed, e.to_string()))?;
+        let msg = match rx.recv().await {
+            Ok(msg) => msg,
+            Err(e) if e.kind == ErrorKind::SerdeJsonError => return Ok(Self::internal_error()),
+            Err(e) => return Err(Error::new(ErrorKind::HttpWaitRspFailed, e.to_string())),
+        };
 
         Ok(Response::builder()
             .header("Content-Type", "application/json")
@@ -202,6 +210,15 @@ impl HttpService {
         } else {
             None
         }
+    }
+
+    fn internal_error() -> Response<Either<Full<Bytes>, ChannelBody>> {
+        Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Either::Left(Full::new(Bytes::from_static(
+                b"Internal Server Error",
+            ))))
+            .unwrap()
     }
 
     fn not_found() -> Response<Either<Full<Bytes>, ChannelBody>> {
@@ -230,7 +247,7 @@ fn unary_timeout_ms(headers: &HeaderMap) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::{collections::BTreeMap, time::Instant};
 
     use super::*;
     use crate::{ListenMode, Router, Server, SocketPoolConfig};
@@ -252,6 +269,37 @@ mod tests {
         let server = Server::create(router, &config).unwrap();
         let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
         (server, addr)
+    }
+
+    #[tokio::test]
+    async fn unary_encoding_failure_returns_500_without_waiting_for_expiry() {
+        let mut router = Router::default();
+        router.add_method::<(), ()>(
+            "Broken/encode",
+            Box::new(|mut ctx, _| {
+                tokio::spawn(async move {
+                    // Object keys in JSON cannot be tuples.
+                    let invalid = BTreeMap::from([((1, 2), 3)]);
+                    let _ = ctx.send_rsp_for_dispatch(Ok::<_, Error>(invalid)).await;
+                });
+                Ok(())
+            }),
+        );
+        let (server, addr) = listen_unary(router).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(
+            b"POST /Broken/encode HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+        ).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(IO_TIMEOUT, stream.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 500 "));
+        assert!(response.ends_with(b"\r\n\r\nInternal Server Error"));
+        assert_eq!(server.state().waiter.pending_count(), 0);
+        server.stop();
+        server.join().await;
     }
 
     #[tokio::test]

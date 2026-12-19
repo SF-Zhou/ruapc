@@ -51,7 +51,7 @@ error text.
 | `cancelled` | A call was dropped before completion |
 | `application_error` | An error returned by a service in its declared error type |
 | `timeout` | An RPC or transfer deadline expired |
-| `overloaded` | Server admission rejected the request or RDMA bandwidth admission reached its wait limit |
+| `overloaded` | Handler admission, stream reply backlog, message byte budget or RDMA bandwidth wait limit reached |
 | `handler_panic` | A service handler panicked |
 | `method_not_found` | The server received an unregistered framed method |
 | `invalid_argument` | The framework rejected an invalid argument, call context, or copy operation |

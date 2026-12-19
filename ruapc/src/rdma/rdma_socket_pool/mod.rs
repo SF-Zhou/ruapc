@@ -915,9 +915,14 @@ mod session_tests {
 
     #[tokio::test]
     async fn hard_failure_moves_a_queued_reply_without_reexecuting_the_handler() {
-        let mut fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
+        // Use the admission count as a barrier for reply submission below.
+        let mut config = manual_stalls();
+        config.max_inflight_requests = usize::MAX;
+        let mut fixture = Fixture::with_config(config, Router::default()).await;
         let paths = fixture.connect(&fixture.endpoint).await;
         let (call, gate) = fixture.start(13).await;
+        let inflight = &fixture.server.state().server_inflight;
+        assert!(inflight.load(Ordering::Relaxed) > 0);
         let peer = fixture
             .context
             .state
@@ -932,13 +937,7 @@ mod session_tests {
         gate.resume.send(()).unwrap();
         // Dispatch finishes only after the reply has been accepted.
         timeout(WAIT, async {
-            while fixture
-                .server
-                .state()
-                .server_inflight
-                .load(Ordering::Relaxed)
-                != 0
-            {
+            while inflight.load(Ordering::Relaxed) != 0 {
                 tokio::task::yield_now().await;
             }
         })
