@@ -7,6 +7,7 @@
 
 use std::{
     future::Future,
+    pin::Pin,
     sync::{Arc, Mutex, Weak},
     time::Instant,
 };
@@ -451,7 +452,7 @@ impl ReadSourceService<'_> {
     /// Awaits `future`, answering source requests if the attempt has a source.
     pub(crate) async fn drive_optional<F: Future>(
         service: Option<&mut Self>,
-        future: F,
+        future: Pin<&mut F>,
     ) -> F::Output {
         match service {
             Some(service) => service.drive(future).await,

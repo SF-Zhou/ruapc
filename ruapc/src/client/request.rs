@@ -7,11 +7,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "rdma")]
 use std::num::NonZeroU64;
-use std::sync::Arc;
+use std::{pin::pin, sync::Arc};
 
+#[cfg(any(feature = "rdma", target_os = "linux"))]
+use crate::core::ContextEndpoint;
 use crate::{
     Buffer, Context, Message, MethodName, Receiver,
-    core::ContextEndpoint,
     error::{Error, ErrorKind},
     msg::{MsgFlags, MsgMeta},
     remote_memory::{ReadSource, ReadSourceService, WriteTarget},
@@ -25,8 +26,8 @@ use crate::{Socket, rdma::RdmaSocket};
 use ruapc_wire::RdmaBinding;
 
 use super::attempt::{
-    AttemptCycle, AttemptEndpoint, AttemptFailure, AttemptOptions, acquire_for_attempt,
-    capped_deadline, wire_timeout_ms,
+    AttemptCycle, AttemptFailure, AttemptOptions, acquire_for_attempt, capped_deadline,
+    wire_timeout_ms,
 };
 
 use super::Client;
@@ -183,24 +184,6 @@ impl Client {
             self.connect_timeout,
             ctx.deadline,
         );
-        let endpoint = match &ctx.endpoint {
-            #[cfg(feature = "rdma")]
-            ContextEndpoint::RdmaSession(ingress, _) => {
-                AttemptEndpoint::Session(ingress.session.clone())
-            }
-            #[cfg(feature = "rdma")]
-            ContextEndpoint::RdmaControl(path) => AttemptEndpoint::Control(path.clone()),
-            ContextEndpoint::Connected(socket) => AttemptEndpoint::Connected(socket.clone()),
-            ContextEndpoint::Endpoint(endpoint) => AttemptEndpoint::Endpoint(endpoint.clone()),
-            #[cfg(target_os = "linux")]
-            ContextEndpoint::ManagedCallback(_) => return Err(ErrorKind::NotConnected.into()),
-            ContextEndpoint::Invalid => {
-                return Err(Error::new(
-                    ErrorKind::InvalidArgument,
-                    "client context without endpoint".into(),
-                ));
-            }
-        };
         let mut cycle = AttemptCycle::new(u64::from(self.max_retries) + 1);
         if let Some(failure) = body.previous_failure()
             && !cycle.note_failure(&failure)
@@ -217,7 +200,6 @@ impl Client {
                     write_target,
                     method_name,
                     AttemptOptions {
-                        endpoint: endpoint.clone(),
                         connect_deadline,
                         reroute_deadline: cycle.reroute_deadline,
                         remaining_acquire_attempts: cycle.remaining_attempts(),
@@ -260,7 +242,6 @@ impl Client {
         attempt: AttemptOptions<'_>,
     ) -> Result<SentRequest<'a, 's, B::Response>, AttemptFailure> {
         let AttemptOptions {
-            endpoint,
             connect_deadline,
             reroute_deadline,
             remaining_acquire_attempts,
@@ -271,14 +252,13 @@ impl Client {
         // A connected physical path is reserved for control operations such
         // as health probes, including the probe's own reverse validation.
         #[cfg(feature = "rdma")]
-        let binding = if matches!(endpoint, AttemptEndpoint::Control(_)) {
+        let binding = if matches!(ctx.endpoint, ContextEndpoint::RdmaControl(_)) {
             RdmaBinding::Path
         } else {
             RdmaSocket::application_binding(method_name)
         };
         let socket = acquire_for_attempt(
-            &ctx.state,
-            endpoint,
+            ctx,
             reroute_deadline.map_or(connect_deadline, |d| d.min(connect_deadline)),
             remaining_acquire_attempts,
             avoided_remote_nics,
@@ -397,7 +377,9 @@ impl Client {
         };
         // Publication can precede send completion. Serve reverse requests while
         // sending as well as while waiting for the business response.
-        let sending = body.send(path, &mut meta);
+        // Keep a single send future in this frame. The optional source
+        // driver only needs a pinned borrow while polling it.
+        let sending = pin!(body.send(path, &mut meta));
         if let Err(err) = ReadSourceService::drive_optional(source.as_mut(), sending).await {
             // Closure and expiry can race while waiting for capacity. An
             // exhausted response budget must not start another send attempt.
@@ -484,7 +466,7 @@ impl<T> SentRequest<'_, '_, T> {
             mut source,
             ..
         } = self;
-        ReadSourceService::drive_optional(source.as_mut(), receiver.recv()).await
+        ReadSourceService::drive_optional(source.as_mut(), pin!(receiver.recv())).await
     }
 }
 
