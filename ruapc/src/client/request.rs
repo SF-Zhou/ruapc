@@ -5,10 +5,12 @@ mod body;
 use body::{Direct, Prepared, RequestBody, SendPath};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "rdma")]
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use crate::{
-    Buffer, Context, Message, Receiver,
+    Buffer, Context, Message, MethodName, Receiver,
     core::ContextEndpoint,
     error::{Error, ErrorKind},
     msg::{MsgFlags, MsgMeta},
@@ -64,7 +66,7 @@ impl Client {
         req: &Req,
         read_attachment: ReadAttachment<'_>,
         write_target: Option<&Arc<WriteTarget>>,
-        method_name: &str,
+        method_name: MethodName,
     ) -> std::result::Result<Rsp, E>
     where
         Req: Serialize + JsonSchema,
@@ -76,11 +78,11 @@ impl Client {
             let start = std::time::Instant::now();
             ctx.state
                 .metrics
-                .client_method(method_name)
+                .client_method(&method_name)
                 .start_at(ctx.metric_transport(), start)
         };
         let response = self
-            .request_response(ctx, req, read_attachment, write_target, method_name)
+            .request_response(ctx, req, read_attachment, write_target, &method_name)
             .await;
         decode_response(
             response,
@@ -95,7 +97,7 @@ impl Client {
         req: &Req,
         read_attachment: ReadAttachment<'_>,
         write_target: Option<&Arc<WriteTarget>>,
-        method_name: &str,
+        method_name: &MethodName,
     ) -> Result<Message, Error>
     where
         Req: Serialize + JsonSchema,
@@ -141,7 +143,7 @@ impl Client {
     pub(crate) async fn forward(
         &self,
         ctx: &Context,
-        method: &str,
+        method: &MethodName,
         forward: &crate::managed::Forward,
         slot: &mut Option<crate::managed::Permit>,
     ) -> crate::Result<Option<crate::managed::Completion>> {
@@ -174,7 +176,7 @@ impl Client {
         ctx: &'a Context,
         body: &'s B,
         write_target: Option<&Arc<WriteTarget>>,
-        method_name: &str,
+        method_name: &MethodName,
     ) -> Result<SentRequest<'a, 's, B::Response>, Error> {
         let connect_deadline = capped_deadline(
             std::time::Instant::now(),
@@ -254,7 +256,7 @@ impl Client {
         ctx: &'a Context,
         body: &'s B,
         write_target: Option<&Arc<WriteTarget>>,
-        method_name: &str,
+        method_name: &MethodName,
         attempt: AttemptOptions<'_>,
     ) -> Result<SentRequest<'a, 's, B::Response>, AttemptFailure> {
         let AttemptOptions {
@@ -379,12 +381,12 @@ impl Client {
             flags |= MsgFlags::UseMessagePack;
         }
         let mut meta = MsgMeta {
-            method: method_name.into(),
+            method: method_name.clone(),
             flags,
             msgid,
             parent_msgid: match &ctx.endpoint {
                 #[cfg(feature = "rdma")]
-                ContextEndpoint::RdmaSession(_, id) => Some(*id),
+                ContextEndpoint::RdmaSession(_, id) => NonZeroU64::new(*id),
                 _ => None,
             },
             read_regions,
@@ -491,7 +493,7 @@ mod tests {
     use super::*;
     #[cfg(feature = "metrics")]
     use crate::test_utils::{DebugValue, TestRecorder};
-    use crate::{Socket, SocketPoolConfig, tcp::TcpSocket};
+    use crate::{Socket, SocketPoolConfig, task::waiter::FIRST_MSGID, tcp::TcpSocket};
     use ruapc_bufpool::BufferPool;
     use ruapc_memory::RangeCursor;
     use std::{
@@ -561,13 +563,13 @@ mod tests {
                 &(),
                 ReadAttachment::new(Some(&source), None),
                 None,
-                "Test/forgotten",
+                "Test/forgotten".into(),
             ));
             assert!(futures_util::poll!(request.as_mut()).is_pending());
             let (route, _) = ctx
                 .state
                 .waiter
-                .read_source(0, ctx.conn_id().unwrap())
+                .read_source(FIRST_MSGID, ctx.conn_id().unwrap())
                 .unwrap();
             std::mem::forget(request);
             route
@@ -575,7 +577,7 @@ mod tests {
         // The forgotten future leaves its waiter and mailbox alive, but no
         // borrow prevents reuse and no background task may access these bytes.
         buffer.copy_from_slice(b"next");
-        assert!(ctx.state.waiter.contains_message_id(0));
+        assert!(ctx.state.waiter.contains_message_id(FIRST_MSGID));
         assert!(!route.is_closed());
         assert_eq!(
             route
@@ -623,13 +625,13 @@ mod tests {
                 &(),
                 ReadAttachment::new(Some(&source), None),
                 None,
-                "Test/blocked_send",
+                "Test/blocked_send".into(),
             ));
             assert!(futures_util::poll!(request.as_mut()).is_pending());
             let (route, deadline) = ctx
                 .state
                 .waiter
-                .read_source(0, ctx.conn_id().unwrap())
+                .read_source(FIRST_MSGID, ctx.conn_id().unwrap())
                 .unwrap();
             let ranges = RangeCursor::new(vec![(1, 2)], route.source_len()).unwrap();
             let mut copying = Box::pin(route.gather(ranges, bytes::BytesMut::new(), deadline));
@@ -657,6 +659,11 @@ mod tests {
         assert_eq!(buffer.as_slice(), [0; 4]);
     }
 
+    fn send_attempts(ctx: &Context) -> u64 {
+        let (next_id, _receiver) = ctx.state.waiter.alloc(Duration::from_secs(1));
+        next_id - FIRST_MSGID
+    }
+
     #[tokio::test]
     async fn rejected_send_retries_are_bounded_and_release_read_sources() {
         let (sender, queue) = tokio::sync::mpsc::channel(1);
@@ -677,15 +684,18 @@ mod tests {
                 &(),
                 ReadAttachment::new(Some(&source), None),
                 None,
-                "Test/rejected",
+                "Test/rejected".into(),
             )
             .await
             .unwrap_err();
 
         assert_eq!(error.kind, ErrorKind::ConnectionClosed);
         assert_eq!(ctx.state.waiter.pending_count(), 0);
-        let (next_id, _receiver) = ctx.state.waiter.alloc(Duration::from_secs(1));
-        assert_eq!(next_id, 3, "two retries permit exactly three send attempts");
+        assert_eq!(
+            send_attempts(&ctx),
+            3,
+            "two retries permit exactly three send attempts"
+        );
         assert_eq!(&source.buffers()[0][..], b"read");
     }
 
@@ -710,7 +720,7 @@ mod tests {
                 &(),
                 ReadAttachment::new(None, None),
                 None,
-                "Test/queue_timeout",
+                "Test/queue_timeout".into(),
             ),
         )
         .await
@@ -722,9 +732,9 @@ mod tests {
             queue.try_recv().is_err(),
             "expired request was never accepted"
         );
-        let (next_id, _receiver) = ctx.state.waiter.alloc(Duration::from_secs(1));
         assert_eq!(
-            next_id, 1,
+            send_attempts(&ctx),
+            1,
             "queue timeout must be terminal, despite max_retries"
         );
     }
@@ -758,7 +768,7 @@ mod tests {
             let deadline = ctx
                 .state
                 .waiter
-                .deadline_on_connection(0, socket.conn_id())
+                .deadline_on_connection(FIRST_MSGID, socket.conn_id())
                 .expect("serialization runs with a bound response waiter");
             socket.mark_closed();
             std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
@@ -777,7 +787,7 @@ mod tests {
                 &payload,
                 ReadAttachment::new(None, None),
                 None,
-                "Test/close_at_deadline",
+                "Test/close_at_deadline".into(),
             )
             .await
             .unwrap_err();
@@ -789,9 +799,9 @@ mod tests {
             queue.try_recv().is_err(),
             "expired request was never accepted"
         );
-        let (next_id, _receiver) = ctx.state.waiter.alloc(Duration::from_secs(1));
         assert_eq!(
-            next_id, 1,
+            send_attempts(&ctx),
+            1,
             "closure must not restart an exhausted response budget"
         );
     }
@@ -809,7 +819,7 @@ mod tests {
             &(),
             ReadAttachment::new(None, None),
             None,
-            "Test/accepted",
+            "Test/accepted".into(),
         ));
         assert!(
             request
@@ -832,9 +842,9 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::ConnectionClosed);
         assert_eq!(ctx.state.waiter.pending_count(), 0);
         assert!(queue.try_recv().is_err());
-        let (next_id, _receiver) = ctx.state.waiter.alloc(Duration::from_secs(1));
         assert_eq!(
-            next_id, 1,
+            send_attempts(&ctx),
+            1,
             "accepted requests must never enter the retry path"
         );
     }
@@ -853,7 +863,7 @@ mod tests {
             &(),
             ReadAttachment::new(None, None),
             None,
-            "Test/cancel_admission",
+            "Test/cancel_admission".into(),
         ));
         assert!(
             request
@@ -889,7 +899,7 @@ mod tests {
             &(),
             ReadAttachment::new(None, None),
             None,
-            "Test/pending",
+            "Test/pending".into(),
         ));
         metrics::with_local_recorder(&recorder, || {
             assert!(

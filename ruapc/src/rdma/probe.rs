@@ -114,6 +114,7 @@ mod tests {
         router.wrap_method("RdmaService/probe", move |original| {
             Box::new(move |mut ctx, payload| {
                 assert!(ctx.rdma_control_path().is_some());
+                assert!(crate::MethodName::is_static(&ctx.msg_meta.method));
                 ctx.msg_meta
                     .set_rdma_binding(ruapc_wire::RdmaBinding::Session);
                 if !forge.load(Ordering::Acquire) {
@@ -169,9 +170,10 @@ mod tests {
         let mut source = context.state.buffer_pool.allocate(PROBE_BYTES).unwrap();
         source.set_len(PROBE_BYTES);
         source.copy_from_slice(&42u64.to_le_bytes());
+        let method = format!("{}/probe", <Client as RdmaService>::NAME);
         let reply = client
             .with_read_buffer(&source)
-            .ruapc_raw_call::<_, ProbeReply, Error>(&context, &23u64, None, "RdmaService/probe")
+            .ruapc_raw_call::<_, ProbeReply, Error>(&context, &23u64, None, method.as_str())
             .await
             .unwrap();
         assert_eq!((reply.rpc_nonce, reply.read_nonce), (23, 42));

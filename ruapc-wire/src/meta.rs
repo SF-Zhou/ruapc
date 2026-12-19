@@ -1,10 +1,10 @@
 //! Routing metadata and payload-format selection.
 
-use crate::{CodecResult, MAX_DECODE_DEPTH};
+use crate::{CodecResult, MAX_DECODE_DEPTH, MethodName};
 use bitflags::bitflags;
 use ruapc_bufpool::RemoteBufferInfo;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::{io::Write, num::NonZeroU64, ops::Deref};
 use thin_vec::ThinVec;
 
 /// Request/response markers and payload-format selection.
@@ -47,36 +47,39 @@ pub enum RdmaBinding {
 ///
 /// Always encoded as named-field MessagePack. [`MsgFlags::UseMessagePack`]
 /// selects only the payload format: metadata must be decodable before reading
-/// that flag. New fields use `#[serde(default)]` for missing values and
-/// `skip_serializing_if` where appropriate; unknown fields are ignored.
+/// that flag. Missing fields use their defaults and unknown fields are ignored.
+/// [`crate::parse_body_with`] can reuse a registered [`MethodName`] when decoding.
+pub type MsgMeta = Metadata<MethodName>;
+
+/// The wire fields shared by owned [`MsgMeta`] and metadata with a borrowed
+/// method name. Use [`MsgMeta`] for messages retained after decoding.
 #[derive(Deserialize, Serialize, Debug, Default, PartialEq, Eq, Clone)]
-pub struct MsgMeta {
+#[serde(default, rename = "MsgMeta")]
+pub struct Metadata<M: Deref<Target = str>> {
     /// The fully qualified method name (e.g., "ServiceName/method_name").
-    /// Empty for responses, which transports route by binding and `msgid`.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub method: String,
+    /// Responses omit the name and use the transport binding and `msgid` for routing.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub method: M,
     /// Message flags controlling behavior and format.
-    #[serde(default)]
     pub flags: MsgFlags,
-    /// Message ID for correlating requests and responses.
-    #[serde(default)]
+    /// Message ID for correlating requests and responses. Allocated IDs start at one.
     pub msgid: u64,
     /// Request on the same session that caused this reverse RPC.
-    /// Zero is a valid parent. Absent on top-level calls and responses.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_msgid: Option<u64>,
+    /// Top-level calls and responses omit this field. A parent ID must be nonzero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_msgid: Option<NonZeroU64>,
     /// Regions of the sender's registered memory the receiver may *read*
     /// (RDMA READ or reverse-RPC copy). In order, they form one logical
     /// contiguous space. Attached by `Client::with_read_buffers`; also
     /// used by the reverse `MemoryService/read_into_target` request to advertise the
     /// server's source buffers.
-    #[serde(default, skip_serializing_if = "ThinVec::is_empty")]
+    #[serde(skip_serializing_if = "ThinVec::is_empty")]
     pub read_regions: ThinVec<RemoteBufferInfo>,
     /// Regions of the sender's registered memory the receiver may *write*
     /// (through the internal remote-memory protocol). In order, they form one logical
     /// contiguous space. Attached by `Client::with_write_buffers`; active RDMA
     /// retains the destination even if the request has already resolved.
-    #[serde(default, skip_serializing_if = "ThinVec::is_empty")]
+    #[serde(skip_serializing_if = "ThinVec::is_empty")]
     pub write_regions: ThinVec<RemoteBufferInfo>,
     /// Remaining time budget of the request in milliseconds, set by the
     /// client. The server derives a deadline from it on arrival (relative
@@ -84,12 +87,25 @@ pub struct MsgMeta {
     /// request if it expires before execution, and shrinks the budget of
     /// nested RPCs issued while handling it. Zero means the request is
     /// already expired; messages without timeout semantics also use zero.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(skip_serializing_if = "is_zero")]
     pub timeout_ms: u32,
 }
 
 fn is_zero(value: &u32) -> bool {
     *value == 0
+}
+
+impl<M: Deref<Target = str>> Metadata<M> {
+    // Unknown fields are walked and ignored, so bound their nesting depth.
+    #[inline]
+    pub(super) fn decode<'de>(buf: &'de [u8]) -> CodecResult<Self>
+    where
+        Self: Deserialize<'de>,
+    {
+        let mut deserializer = rmp_serde::Deserializer::from_read_ref(buf);
+        deserializer.set_max_depth(MAX_DECODE_DEPTH);
+        Ok(Self::deserialize(&mut deserializer)?)
+    }
 }
 
 impl MsgMeta {
@@ -115,17 +131,6 @@ impl MsgMeta {
     pub(super) fn encode_to<W: Write>(&self, mut w: W) -> CodecResult<()> {
         rmp_serde::encode::write_named(&mut w, self)?;
         Ok(())
-    }
-
-    /// Decodes metadata encoded by [`encode_to`](Self::encode_to).
-    ///
-    /// Unknown fields are walked and ignored, so decoding enforces
-    /// [`MAX_DECODE_DEPTH`] before recursion can exhaust the stack.
-    #[inline]
-    pub(super) fn decode(buf: &[u8]) -> CodecResult<Self> {
-        let mut deserializer = rmp_serde::Deserializer::from_read_ref(buf);
-        deserializer.set_max_depth(MAX_DECODE_DEPTH);
-        Ok(Self::deserialize(&mut deserializer)?)
     }
 
     /// Checks if this message is a request.
@@ -164,6 +169,21 @@ impl MsgMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_method_serializes_as_an_ordinary_utf8_string() {
+        let meta = MsgMeta {
+            method: crate::__method_name!("回声服务/调用"),
+            flags: MsgFlags::IsReq,
+            msgid: 1,
+            ..Default::default()
+        };
+        assert!(MethodName::is_static(&meta.method));
+        let bytes = rmp_serde::to_vec_named(&meta).unwrap();
+        let decoded = Metadata::<&str>::decode(&bytes).unwrap();
+        assert_eq!(decoded.method, "回声服务/调用");
+        assert_eq!(MsgMeta::decode(&bytes).unwrap(), meta);
+    }
 
     #[test]
     fn rdma_binding_preserves_other_flags_across_wire_round_trip() {

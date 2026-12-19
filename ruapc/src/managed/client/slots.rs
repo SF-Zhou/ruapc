@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn only_the_latest_waker_is_notified_and_drops_are_outside_the_lock() {
-        let calls = Arc::new(Calls::new(0).unwrap());
+        let calls = Arc::new(Calls::new(ID_ALIGN).unwrap());
         let ticket = calls.reserve(|_| unreachable!()).unwrap();
         ticket.insert(pending());
         let first = Arc::new(AtomicUsize::new(0));
@@ -328,7 +328,7 @@ mod tests {
 
     #[test]
     fn cancellation_drops_the_waiter_and_late_replies_cannot_wake_it() {
-        let calls = Arc::new(Calls::new(0).unwrap());
+        let calls = Arc::new(Calls::new(ID_ALIGN).unwrap());
         let wakes = Arc::new(AtomicUsize::new(0));
         for explicit in [true, false] {
             let ticket = calls.reserve(|_| unreachable!()).unwrap();
@@ -347,7 +347,7 @@ mod tests {
 
     #[test]
     fn unread_completion_is_released_on_drop_and_forgotten_tickets_stay_reserved() {
-        let calls = Calls::new(0).unwrap();
+        let calls = Calls::new(ID_ALIGN).unwrap();
         let ticket = calls.reserve(|_| unreachable!()).unwrap();
         let id = ticket.id();
         ticket.insert(pending());
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn cancelled_and_unread_rx_replies_return_their_storage() {
-        let calls = Calls::new(0).unwrap();
+        let calls = Calls::new(ID_ALIGN).unwrap();
         for cancel in [true, false] {
             let ticket = calls.reserve(|_| unreachable!()).unwrap();
             ticket.insert(pending());
@@ -456,12 +456,13 @@ mod tests {
 
     #[test]
     fn tickets_keep_their_ids_while_renewing_across_several_ranges() {
+        assert!(Calls::new(0).is_err());
         assert!(Calls::new(1).is_err());
         assert!(Calls::new(u64::MAX - ID_COUNT + 1).is_err());
-        let calls = Calls::new(0).unwrap();
+        let mut start = ID_ALIGN;
+        let calls = Calls::new(start).unwrap();
         let pinned = calls.reserve(|_| unreachable!()).unwrap();
         let original = pinned.id();
-        let mut start = 0;
         for _ in 0..3 {
             let next = start + ID_COUNT + ID_ALIGN;
             assert!(calls.install(next).is_err());
@@ -498,34 +499,35 @@ mod tests {
 
     #[test]
     fn exhausted_slots_pause_until_the_next_lease_and_never_wrap() {
-        let calls = Calls::new(0).unwrap();
-        for (index, slot) in calls.slots.iter().enumerate() {
-            slot.id
-                .store(ID_COUNT - ID_ALIGN + index as u64, Ordering::Relaxed);
-        }
+        let first = ID_ALIGN;
+        let calls = Calls::new(first).unwrap();
+        let use_last_stride = |start| {
+            let base = start + ID_COUNT - ID_ALIGN;
+            for (index, slot) in calls.slots.iter().enumerate() {
+                slot.id.store(base + index as u64, Ordering::Relaxed);
+            }
+        };
+        use_last_stride(first);
         let mut renewals = Vec::new();
         for _ in 0..MAX_CALLS {
             drop(calls.reserve(|start| renewals.push(start)).unwrap());
         }
-        assert_eq!(renewals, [0]);
+        assert_eq!(renewals, [first]);
         assert!(calls.reserve(|_| unreachable!()).is_err());
         let last = u64::MAX - ID_COUNT - ID_ALIGN + 1;
         calls.install(last).unwrap();
-        for (index, slot) in calls.slots.iter().enumerate() {
-            slot.id
-                .store(last + ID_COUNT - ID_ALIGN + index as u64, Ordering::Relaxed);
-        }
+        use_last_stride(last);
         for _ in 0..MAX_CALLS {
             let ticket = calls.reserve(|start| renewals.push(start)).unwrap();
             assert!((last..last + ID_COUNT).contains(&ticket.id()));
         }
-        assert_eq!(renewals, [0, last]);
+        assert_eq!(renewals, [first, last]);
         assert!(calls.reserve(|_| unreachable!()).is_err());
     }
 
     #[test]
     fn cold_lane_slots_enter_the_right_lease_on_first_use() {
-        for start in [0, ID_ALIGN, ID_COUNT * 10] {
+        for start in [ID_ALIGN, ID_COUNT * 10] {
             let calls = Calls::new(start).unwrap();
             assert!(LazyLock::get(&calls.slots).is_none());
             let tickets: Vec<_> = (0..MAX_CALLS)
@@ -539,9 +541,9 @@ mod tests {
 
     #[test]
     fn concurrent_reservations_issue_unique_ids() {
-        let calls = Calls::new(0).unwrap();
+        let calls = Calls::new(ID_ALIGN).unwrap();
         for slot in calls.slots.iter() {
-            slot.id.fetch_add(RENEW_AT, Ordering::Relaxed);
+            slot.id.fetch_add(ID_ALIGN + RENEW_AT, Ordering::Relaxed);
         }
         let renewals = AtomicUsize::new(0);
         let ids = thread::scope(|scope| {
@@ -552,9 +554,9 @@ mod tests {
                             .map(|_| {
                                 let ticket = calls
                                     .reserve(|start| {
-                                        assert_eq!(start, 0);
+                                        assert_eq!(start, ID_ALIGN);
                                         renewals.fetch_add(1, Ordering::Relaxed);
-                                        calls.install(ID_COUNT).unwrap();
+                                        calls.install(start + ID_COUNT).unwrap();
                                     })
                                     .unwrap();
                                 ticket.insert(pending());
@@ -571,6 +573,6 @@ mod tests {
         });
         assert_eq!(ids.len(), 8 * 1024);
         assert_eq!(renewals.load(Ordering::Relaxed), 1);
-        assert!(ids.iter().any(|&id| id >= ID_COUNT));
+        assert!(ids.iter().any(|&id| id >= ID_ALIGN + ID_COUNT));
     }
 }

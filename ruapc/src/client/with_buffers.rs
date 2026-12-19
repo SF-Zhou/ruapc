@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Buffer, BufferAvailability, Context, Error,
+    Buffer, BufferAvailability, Context, Error, MethodName,
     remote_memory::{ReadSource, WriteTarget, WriteTargetOwner},
 };
 
@@ -294,7 +294,7 @@ impl<'a> ClientWithBuffers<'a> {
         ctx: &Context,
         req: &Req,
         reply_slot: Option<&mut BufferAvailability>,
-        method_name: &str,
+        method_name: MethodName,
     ) -> std::result::Result<Rsp, E>
     where
         Req: Serialize + JsonSchema,
@@ -341,7 +341,7 @@ impl<'a> ClientWithBuffers<'a> {
         ctx: &Context,
         req: &Req,
         target: Option<&Arc<WriteTarget>>,
-        method_name: &str,
+        method_name: MethodName,
     ) -> std::result::Result<Rsp, E>
     where
         Req: Serialize + JsonSchema,
@@ -477,7 +477,7 @@ mod tests {
                 &ctx,
                 &(),
                 buffered.then_some(&mut destinations),
-                "Test/recover",
+                "Test/recover".into(),
             );
             let (result, retained) = tokio::join!(call, peer);
             assert_eq!(result.is_ok(), outcome == 0);

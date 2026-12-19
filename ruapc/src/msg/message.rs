@@ -1,7 +1,7 @@
 //! Decoding a message body without copying its payload.
 
 use super::MsgMeta;
-use crate::{Payload, Result};
+use crate::{MethodName, Payload, Result};
 
 /// RPC message containing metadata and payload.
 ///
@@ -66,8 +66,14 @@ impl Message {
     /// let msg = Message::parse(raw_bytes).unwrap();
     /// ```
     pub fn parse(payload: impl Into<Payload>) -> Result<Self> {
-        let mut payload: Payload = payload.into();
-        let (meta, offset) = ruapc_wire::parse_body(payload.as_slice())?;
+        Self::parse_with(payload.into(), |name| name.into())
+    }
+
+    pub(crate) fn parse_with(
+        mut payload: Payload,
+        resolve: impl FnOnce(&str) -> MethodName,
+    ) -> Result<Self> {
+        let (meta, offset) = ruapc_wire::parse_body_with(payload.as_slice(), resolve)?;
         payload.advance(offset);
         Ok(Message { meta, payload })
     }

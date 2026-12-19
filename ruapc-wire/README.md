@@ -29,6 +29,13 @@ metadata bytes to validate their contents.
 `parse_body` borrows a message body and returns its metadata and payload offset;
 `deserialize_payload` decodes a borrowed payload slice. The caller retains
 ownership of the storage.
+
+`MsgMeta.method` is a `MethodName` handle. The wire representation remains
+a UTF-8 string. `parse_body_with` borrows a nonempty name from the frame
+after validating the metadata. Its resolver can return an existing shared
+handle or copy an unknown name with `name.into()`. Empty and omitted names
+skip the resolver. Standalone `parse_body` owns each nonempty name.
+
 The `frame` module supports TCP incremental buffers, HTTP/2 byte chunks,
 WebSocket binary messages and complete RDMA SEND aggregates. Every carrier
 uses `[RUA!: 4B][body_len: 4B][meta_len: 4B][meta][payload]` and the same

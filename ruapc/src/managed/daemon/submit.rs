@@ -167,7 +167,7 @@ impl Prepared {
             flags |= MsgFlags::UseMessagePack;
         }
         let mut meta = MsgMeta {
-            method: spec.method.to_string(),
+            method: spec.method.clone(),
             flags,
             ..Default::default()
         };
@@ -714,9 +714,9 @@ mod tests {
         let foreign = peer_with_arenas(tx, ArenaServer::new(vec![], 0));
         assert!(spec.direct_frame(&foreign, first, SLOT_BYTES).is_none());
         assert!(spec.direct_frame(&peer, first, SHARE_AT).is_none());
-        spec.meta.method = "x".repeat(HEADROOM);
+        spec.meta.method = "x".repeat(HEADROOM).into();
         assert!(spec.direct_frame(&peer, first, SLOT_BYTES).is_none());
-        spec.meta.method = spec.spec.method.to_string();
+        spec.meta.method = spec.spec.method.clone();
 
         let waiter = &base.state.waiter;
         let start = waiter.reserve_ids().unwrap();

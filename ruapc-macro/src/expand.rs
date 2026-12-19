@@ -100,8 +100,9 @@ fn client_method(method: &Method, krate: &TokenStream) -> TokenStream {
         #(#attrs)*
         #signature {
             async move {
-                <#response as #krate::ResponseContract>::call(self, #ctx, #req, #wire_name)
-                    .await
+                <#response as #krate::ResponseContract>::call(
+                    self, #ctx, #req, #krate::__method_name!(#wire_name),
+                ).await
             }
         }
     }
@@ -113,11 +114,12 @@ fn registration(method: &Method, krate: &TokenStream) -> TokenStream {
     let request = &method.request;
     let response = &method.response;
     let wire_name = &method.wire_name;
+    let name = quote!(#krate::__method_name!(#wire_name));
     quote! {
         #(#conditions)*
         {
             let this = self.clone();
-            router.add_method::<#request, #response>(#wire_name, ::std::boxed::Box::new(move |ctx, payload| {
+            router.add_method::<#request, #response>(#name, ::std::boxed::Box::new(move |ctx, payload| {
                 let this = this.clone();
                 #krate::spawn_handler_with_status(ctx, #wire_name, payload, move |mut ctx, payload| async move {
                     if let Some(status) = ctx.expired_dispatch_status() {
