@@ -1,7 +1,9 @@
 # Benchmarks
 
-This guide describes workload definitions, measurement controls and comparison
-methods. For a separately running server and client, use the
+See the [two-host benchmark results](benchmark-results.md) for measured echo
+latency, RPC rates and verified remote-memory throughput on physical hardware.
+This guide describes workloads, measurement controls and comparisons.
+For a separately running server and client, use the
 [demo load commands](../ruapc-demo/README.md#load-testing). The
 [paired manager benchmark](../ruapc-demo/README.md#comparing-direct-and-managed-rdma)
 compares direct and shared RDMA with verified calls in separate processes.
@@ -10,12 +12,13 @@ compares direct and shared RDMA with verified calls in separate processes.
 
 ## Process allocator
 
-Every benchmark target installs
+Every Cargo benchmark target installs
 [`tikv-jemallocator`](https://crates.io/crates/tikv-jemallocator) as the process
 global allocator; the published crates never select one. The harnesses are
 separate binaries, but they link one allocator build with the same default
-configuration, so their allocation costs rest on one baseline. Absolute numbers
-are not comparable with runs that used the system allocator.
+configuration, so their allocation costs rest on one baseline. The
+[demo measurements](#demo-measurements) use the system allocator.
+Keep allocator choice fixed when comparing builds.
 
 With the default features the crate prefixes jemalloc's symbols with `_rjem_`,
 so runtime options come from `_RJEM_MALLOC_CONF` rather than `MALLOC_CONF`; for
@@ -405,10 +408,11 @@ The demo also constructs its borrowed read attachment on each call. The
 `remote_memory` harness reuses that wrapper and its cached layout, so it
 excludes attachment construction from the timed read loop.
 
-Concurrent echo and demo loads are closed-loop: each worker waits for a response
-before sending another request. They measure fixed-concurrency behavior, not
-latency under an independent arrival rate. Use equivalent payloads, encoding,
-concurrency and runtime settings when comparing workloads.
+Concurrent echo and the default demo load use a closed loop. Each worker waits
+for a response before sending another request. For an independent arrival
+schedule, see the demo's [`--offered-rps` mode](../ruapc-demo/README.md#load-testing).
+Use equivalent payloads, encoding, concurrency and runtime settings when
+comparing workloads.
 
 ## CPU and NUMA placement
 
@@ -443,5 +447,6 @@ verify the final change with end-to-end RPC measurements as well.
 
 Record the source revision, toolchain, build profile, dependency lock, hardware,
 thread placement, workload settings and raw output outside `docs/`. Report
-variation across repeated runs with any comparison. Historical machine-specific
-samples are available in Git history; they are not current performance claims.
+variation across repeated runs with any comparison. The
+[two-host results](benchmark-results.md) summarize one hardware configuration
+at a specific revision. Use Git history for earlier reports.

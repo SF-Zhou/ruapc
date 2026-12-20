@@ -34,6 +34,10 @@ first stable release.**
 - **Typed RPC around the data path.** MessagePack or JSON payloads, propagated
   deadlines, handler admission, OpenAPI/RapiDoc and [RPC metrics](docs/metrics.md).
 
+The [two-host benchmark results](docs/benchmark-results.md) compare 16 B echo
+latency, concurrent RPC throughput and verified 1 MiB reads and writes across
+TCP, WebSocket, HTTP/2 and RDMA, including `ruapcd`.
+
 See the [website](https://sf-zhou.github.io/ruapc/) and [API reference](https://docs.rs/ruapc).
 
 ## Example
@@ -259,7 +263,7 @@ API documentation, remote-memory workloads and load testing.
 - [Documentation index](docs/README.md): guides, crate APIs and design contracts.
 - [Architecture](DESIGN.md): workspace responsibilities and request lifecycle.
 - [Contributing](CONTRIBUTING.md): environment setup and validation commands.
-- [Benchmarks](docs/benchmark.md): workloads, controls and comparison method.
+- [Benchmark guide](docs/benchmark.md) for running workloads and comparing builds.
 - [Changelog](CHANGELOG.md): released changes and migrations.
 
 ## License
