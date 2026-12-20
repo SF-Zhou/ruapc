@@ -14,28 +14,16 @@ use ruapc_wire::RdmaBinding;
 use thin_vec::ThinVec;
 
 #[cfg(feature = "rdma")]
-use crate::rdma::{RdmaSession, RdmaSocket, SendReservations};
+use crate::rdma::SendReservations;
 use crate::{
-    Buffer, Endpoint, Socket, State,
+    Buffer, Context, Socket,
+    core::ContextEndpoint,
     error::{Error, ErrorKind},
     remote_memory::WriteTarget,
     sockets::AcquireOptions,
 };
 
-/// Destination of one attempt: an already-connected socket (server-side
-/// reverse RPC) or an endpoint to acquire a connection for.
-#[derive(Clone)]
-pub(super) enum AttemptEndpoint {
-    Connected(Socket),
-    #[cfg(feature = "rdma")]
-    Session(Arc<RdmaSession>),
-    #[cfg(feature = "rdma")]
-    Control(Arc<RdmaSocket>),
-    Endpoint(Endpoint),
-}
-
 pub(super) struct AttemptOptions<'a> {
-    pub(super) endpoint: AttemptEndpoint,
     pub(super) connect_deadline: std::time::Instant,
     pub(super) reroute_deadline: Option<Instant>,
     pub(super) remaining_acquire_attempts: u64,
@@ -204,31 +192,43 @@ impl AttemptCycle {
 /// Reuses a connected socket, or asks the pool to acquire a connection for
 /// the complete endpoint. Address selection belongs to the connection pool.
 pub(super) async fn acquire_for_attempt(
-    state: &Arc<State>,
-    attempt_endpoint: AttemptEndpoint,
+    ctx: &Context,
     connect_deadline: std::time::Instant,
     remaining_acquire_attempts: u64,
     avoided_remote_nics: Option<&HashSet<String>>,
 ) -> std::result::Result<Socket, AttemptFailure> {
-    let endpoint = match attempt_endpoint {
-        AttemptEndpoint::Connected(socket) => return Ok(socket),
+    let state = &ctx.state;
+    let endpoint = match &ctx.endpoint {
+        ContextEndpoint::Connected(socket) => return Ok(socket.clone()),
         #[cfg(feature = "rdma")]
-        AttemptEndpoint::Control(path) => return Ok(Socket::RDMA(path)),
+        ContextEndpoint::RdmaControl(path) => return Ok(Socket::RDMA(path.clone())),
         #[cfg(feature = "rdma")]
-        AttemptEndpoint::Session(session) => {
-            return session
+        ContextEndpoint::RdmaSession(ingress, _) => {
+            return ingress
+                .session
                 .acquire(Some(connect_deadline))
                 .await
                 .map(Socket::RDMA)
                 .map_err(AttemptFailure::acquire);
         }
-        AttemptEndpoint::Endpoint(endpoint) => endpoint,
+        ContextEndpoint::Endpoint(endpoint) => endpoint,
+        #[cfg(target_os = "linux")]
+        ContextEndpoint::ManagedCallback(_) => {
+            return Err(Error::from(ErrorKind::NotConnected).into());
+        }
+        ContextEndpoint::Invalid => {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "client context without endpoint".into(),
+            )
+            .into());
+        }
     };
     let mut options = AcquireOptions {
         avoided_remote_nics,
         deadline: None,
     };
-    if let Some(result) = state.socket_pool.try_acquire(&endpoint, options) {
+    if let Some(result) = state.socket_pool.try_acquire(endpoint, options) {
         return result.map_err(AttemptFailure::acquire);
     }
     if let Some(acquire_deadline) = split_connection_deadline(
@@ -241,7 +241,7 @@ pub(super) async fn acquire_for_attempt(
             tokio::time::Instant::from_std(acquire_deadline),
             state
                 .socket_pool
-                .acquire_with_options(&endpoint, options, state),
+                .acquire_with_options(endpoint, options, state),
         )
         .await
         {
@@ -257,7 +257,7 @@ pub(super) async fn acquire_for_attempt(
         // this attempt without consuming a fresh connection budget.
         state
             .socket_pool
-            .acquire_existing(&endpoint, options)
+            .acquire_existing(endpoint, options)
             .ok_or_else(AttemptFailure::acquire_deadline)?
             .map_err(AttemptFailure::acquire)
     }

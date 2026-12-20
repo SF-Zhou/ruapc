@@ -25,6 +25,22 @@ fn decoded_message_owns_the_original_storage_after_input_is_dropped() {
 }
 
 #[test]
+fn single_receive_transfers_unique_storage_to_the_callback() {
+    let input = Bytes::copy_from_slice(b"RUA!\0\0\0\x04body");
+    let expected = input[frame::HEADER_LEN..].as_ptr();
+    let mut called = false;
+    frame::decode_owned_frames::<CodecError>(input, |body| {
+        assert!(body.is_unique());
+        assert_eq!(body.as_ptr(), expected);
+        assert_eq!(&body[..], b"body");
+        called = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(called);
+}
+
+#[test]
 fn aggregate_decoder_accepts_stream_encoder_output_without_copying() {
     let mut expected = Vec::new();
     let mut input = BytesMut::new();

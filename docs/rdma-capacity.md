@@ -280,6 +280,12 @@ windows may exceed the sustained rate. A reservation requiring more than
 unless a tighter deadline applies. A zero wait limit allows immediate
 reservations only.
 
+For a wait shorter than 1 ms, one task per port and direction may repeatedly
+yield to Tokio until its reservation is due. This reduces timer delays at the
+cost of extra CPU near saturation. Other short waits can take over as soon as
+that task finishes waiting. Each retains its own timer so a suspended caller
+cannot stall the port. Longer waits use a timer alone.
+
 ### Deadlines and settlement
 
 `rdma.remote_memory.read_timeout_ms` defaults to 10000. Its budget starts

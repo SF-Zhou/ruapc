@@ -1,4 +1,4 @@
-//! Lock-free GCRA rate limiter used for per-NIC RDMA bandwidth shaping.
+//! Per-port RDMA bandwidth shaping with lock-free GCRA reservations.
 
 use std::{
     sync::Arc,
@@ -13,10 +13,8 @@ const NANOS_PER_SEC: u64 = 1_000_000_000;
 // sentinel. Zero means the operator explicitly disabled shaping.
 const RATE_UNAVAILABLE: u64 = u64::MAX;
 
-/// Tokio timers round sleeps up to whole milliseconds, so a shorter wait
-/// cannot be expressed: with a zero burst, two overlapping transfers would
-/// make the later one sleep a full millisecond for microseconds of debt.
-/// Tolerating this much burst keeps the long-run rate exact.
+/// Absorb small bursts without a timer or repeated yields on each admission.
+/// The theoretical arrival time still accounts for every reserved byte.
 pub(crate) const MIN_BURST: Duration = Duration::from_millis(1);
 
 /// A continuously refilling token bucket represented by one atomic
@@ -25,6 +23,7 @@ pub(crate) const MIN_BURST: Duration = Duration::from_millis(1);
 pub(crate) struct GcraRateLimiter {
     start: Instant,
     tat_nanos: AtomicU64,
+    active_waiter: tokio::sync::Mutex<()>,
 }
 
 /// Per-port bandwidth policy and independent SEND/RECV budgets.
@@ -118,11 +117,32 @@ impl Default for GcraRateLimiter {
         Self {
             start: Instant::now(),
             tat_nanos: AtomicU64::new(0),
+            active_waiter: tokio::sync::Mutex::new(()),
         }
     }
 }
 
 impl GcraRateLimiter {
+    /// A Tokio timer can turn a few microseconds of debt into a full tick.
+    /// Allow one short waiter per port and direction to yield until due.
+    /// Keep each waiter's timer as a fallback even if the active request
+    /// stops being polled. Acquiring the lock never grants bandwidth.
+    async fn wait_until(&self, ready: Instant) {
+        let remaining = ready.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _guard = self.active_waiter.lock(), if remaining < Duration::from_millis(1) => {
+                while Instant::now() < ready {
+                    tokio::task::yield_now().await;
+                }
+            }
+            () = tokio::time::sleep_until(ready.into()) => {}
+        }
+    }
+
     /// Atomically reserves `bytes` and returns the required delay. If that
     /// delay exceeds `max_wait`, no reservation is made.
     ///
@@ -267,6 +287,14 @@ impl RdmaBandwidthLimiter {
                 > duration_nanos(self.burst)
     }
 
+    pub(crate) async fn wait_send_until(&self, ready: Instant) {
+        self.send.wait_until(ready).await;
+    }
+
+    pub(super) async fn wait_recv_until(&self, ready: Instant) {
+        self.recv.wait_until(ready).await;
+    }
+
     pub(crate) async fn reserve_send(
         &self,
         bytes: u64,
@@ -301,7 +329,7 @@ impl RdmaBandwidthLimiter {
     ) -> Result<()> {
         let wait = self.reserve_delay(limiter, direction, bytes, request_deadline)?;
         if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
+            limiter.wait_until(Instant::now() + wait).await;
         }
         if request_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(Error::new(
@@ -376,6 +404,29 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[tokio::test]
+    async fn bandwidth_waits_for_the_grant_even_when_the_active_waiter_stalls() {
+        let limiter = GcraRateLimiter::default();
+        for delay in [
+            Duration::ZERO,
+            Duration::from_micros(100),
+            Duration::from_millis(3),
+        ] {
+            let ready = Instant::now() + delay;
+            limiter.wait_until(ready).await;
+            assert!(Instant::now() >= ready);
+        }
+
+        // An unpolled future may hold the slot indefinitely. A different
+        // reservation must still make progress on its own timer.
+        let _held = limiter.active_waiter.lock().await;
+        let ready = Instant::now() + Duration::from_micros(400);
+        tokio::time::timeout(Duration::from_secs(1), limiter.wait_until(ready))
+            .await
+            .expect("a stalled waiter blocked another request");
+        assert!(Instant::now() >= ready);
+    }
 
     #[test]
     fn a_reserialized_larger_payload_charges_only_the_additional_bytes() {

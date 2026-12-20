@@ -107,13 +107,13 @@ that walk the frames and dispatch messages. The flush threshold is 256 receive
 buffers; a CQ drain also flushes its remaining batch before returning.
 
 Each worker has an unbounded Tokio mpsc queue shared by the pollers. Each
-poller clone gets a home worker in round-robin order and returns there after
-a spill. A batch goes to the first worker below 16 outstanding batches, scanning
-from home; otherwise it goes to the least loaded worker below 32. If all are
-at that threshold, a one-shot Tokio task handles the batch. These are routing
-thresholds, not hard queue limits: concurrent pollers may observe the same
-backlog before enqueueing. A stopped worker causes its queued-send attempt
-to fail and the batch to be dropped.
+poller clone gets a home worker in round-robin order. Every batch goes to
+the first idle worker in a circular scan from home. A worker stays busy until
+it finishes its current batch. If all workers are busy, the poller uses the
+first worker with the fewest unfinished batches. If all have at least 32,
+a one-shot Tokio task handles the batch. Concurrent pollers may observe the
+same backlog before enqueueing, so queues can grow beyond 32. A failed send
+to a stopped worker drops the batch.
 
 With a continuously ready queue a worker yields to Tokio after eight
 batches. Nonblocking receives can otherwise keep the runtime thread busy

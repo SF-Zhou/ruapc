@@ -340,7 +340,7 @@ impl RdmaSocket {
                 () = self.send_closed(admission.binding) => {
                     return Err(read_closed_error());
                 }
-                () = tokio::time::sleep_until(ready.into()) => {}
+                () = self.bandwidth_limiter.wait_recv_until(ready) => {}
             }
         }
         ReadDeadline::check(admission.deadline)?;

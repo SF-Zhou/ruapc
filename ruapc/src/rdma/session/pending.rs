@@ -9,7 +9,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{FutureExt, Stream, StreamExt, stream};
-use ruapc_wire::{EncodedPayload, RdmaBinding, frame::decode_frames};
+use ruapc_wire::{EncodedPayload, RdmaBinding, frame::decode_owned_frames};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use super::RdmaSession;
@@ -133,7 +133,7 @@ fn recovery_buffers(
 
 fn session_messages(buffer: RecoveryBuffer) -> Vec<Message> {
     let mut messages = Vec::new();
-    let result: Result<()> = decode_frames(&Bytes::from_owner(buffer), |bytes| {
+    let result: Result<()> = decode_owned_frames(Bytes::from_owner(buffer), |bytes| {
         let message = Message::parse(bytes)?;
         let meta = &message.meta;
         if meta.rdma_binding() != RdmaBinding::Session {

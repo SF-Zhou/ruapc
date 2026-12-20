@@ -379,8 +379,7 @@ pub struct RdmaRemoteMemoryConfig {
     /// bandwidth, independently per direction. Defaults to 0.95. Zero
     /// disables bandwidth shaping and keeps the READ concurrency limit.
     pub bandwidth_limit_ratio: f64,
-    /// Bandwidth burst tolerance in milliseconds. Values below 1 ms are
-    /// raised to 1 ms, the timer resolution of bandwidth waits.
+    /// Bandwidth burst tolerance in milliseconds. The minimum is 1 ms.
     pub bandwidth_limit_burst_ms: u64,
     /// Maximum bandwidth-budget wait. Zero rejects immediately.
     pub bandwidth_limit_max_wait_ms: u64,
