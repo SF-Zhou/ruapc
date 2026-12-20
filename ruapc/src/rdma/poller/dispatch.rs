@@ -8,7 +8,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use ruapc_wire::frame::decode_frames;
+use ruapc_wire::frame::decode_owned_frames;
 use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::{Socket, State};
@@ -208,7 +208,7 @@ impl DispatchScratch {
     }
 
     fn dispatch_item(&mut self, (state, socket, frames): DispatchItem) {
-        let result = decode_frames(&frames, |bytes| {
+        let result = decode_owned_frames(frames, |bytes| {
             state.handle_frame_in_batch(
                 &socket,
                 bytes,
@@ -227,7 +227,7 @@ impl DispatchScratch {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_frames;
+    use super::decode_owned_frames;
     use crate::{Error, ErrorKind};
     use bytes::Bytes;
 
@@ -262,7 +262,7 @@ mod tests {
         let expected_message_pointer = failure.as_ref().unwrap().msg.as_ptr();
         let mut calls = 0;
 
-        let error = decode_frames(&frames, |message| {
+        let error = decode_owned_frames(frames, |message| {
             calls += 1;
             assert_eq!(message.as_ref(), b"a");
             Err(failure.take().expect("callback runs only once"))

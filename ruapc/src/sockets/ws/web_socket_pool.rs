@@ -18,7 +18,7 @@ use super::WebSocket;
 use crate::{
     Endpoint, RawStream, Socket, State, TaskSupervisor,
     error::{Error, ErrorKind, Result},
-    msg::frame::{Frame, FrameDecoder, MAX_MSG_SIZE, decode_frames},
+    msg::frame::{Frame, FrameDecoder, MAX_MSG_SIZE, decode_owned_frames},
     remote_memory::IncomingData,
     sockets::{Outbound, OutboundQueue, connect::ConnectionMap, lifecycle::DuplexConnection, tcp},
 };
@@ -183,7 +183,7 @@ impl WebSocketPool {
                 }
                 state.handle_frame(socket, body)?;
                 let mut count = 1;
-                decode_frames(&input, |body| {
+                decode_owned_frames(input, |body| {
                     count += 1;
                     if count > OutboundQueue::MAX_FRAMES {
                         return Err(Error::new(

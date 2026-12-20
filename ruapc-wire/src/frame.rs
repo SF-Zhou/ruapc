@@ -430,28 +430,41 @@ fn reserve_missing(buffer: &mut BytesMut, missing: usize, received: usize) {
 #[inline]
 pub fn decode_frames<E: From<CodecError>>(
     frames: &Bytes,
+    f: impl FnMut(Bytes) -> Result<(), E>,
+) -> Result<(), E> {
+    decode_owned_frames(frames.clone(), f)
+}
+
+/// Decodes message frames as in [`decode_frames`], taking ownership of the
+/// input. The last body inherits the input handle, so a single-frame SEND
+/// needs no shared reference count for its copied receive buffer.
+#[inline]
+pub fn decode_owned_frames<E: From<CodecError>>(
+    mut frames: Bytes,
     mut f: impl FnMut(Bytes) -> Result<(), E>,
 ) -> Result<(), E> {
-    let mut offset = 0;
-    while offset < frames.len() {
-        let body_len = parse_header(&frames[offset..])?.ok_or_else(|| {
+    let total = frames.len();
+    while !frames.is_empty() {
+        let offset = total - frames.len();
+        let body_len = parse_header(&frames)?.ok_or_else(|| {
             CodecError::new(
                 CodecErrorKind::InvalidFrame,
                 format!("truncated frame header at {offset}"),
             )
         })?;
-        let body_start = offset + HEADER_LEN;
-        let end = body_start
-            .checked_add(body_len)
-            .filter(|&end| end <= frames.len())
-            .ok_or_else(|| {
-                CodecError::new(
-                    CodecErrorKind::InvalidFrame,
-                    format!("truncated frame body ({body_len}B) at {body_start}"),
-                )
-            })?;
-        f(frames.slice(body_start..end))?;
-        offset = end;
+        frames.advance(HEADER_LEN);
+        if body_len > frames.len() {
+            return Err(CodecError::new(
+                CodecErrorKind::InvalidFrame,
+                format!(
+                    "truncated frame body ({body_len}B) at {}",
+                    offset + HEADER_LEN
+                ),
+            )
+            .into());
+        }
+        // split_to transfers the allocation when taking the whole remainder.
+        f(frames.split_to(body_len))?;
     }
     Ok(())
 }
