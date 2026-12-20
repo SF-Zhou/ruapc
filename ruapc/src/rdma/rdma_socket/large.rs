@@ -229,7 +229,7 @@ impl RdmaSocket {
                 meta: meta.clone(),
             };
             let mut offer_meta = MsgMeta {
-                method: "RdmaService/offer".into(),
+                method: crate::__method_name!("RdmaService/offer"),
                 flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
                 msgid,
                 timeout_ms: remaining_ms(cleanup_deadline),
@@ -531,7 +531,7 @@ impl RdmaSocket {
         self.check_large_connection()?;
         let (msgid, receiver) = state.waiter.alloc(TRANSFER_TIMEOUT);
         let mut meta = MsgMeta {
-            method: "RdmaService/finish".into(),
+            method: crate::__method_name!("RdmaService/finish"),
             flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
             msgid,
             timeout_ms: TRANSFER_TIMEOUT.as_millis() as u32,

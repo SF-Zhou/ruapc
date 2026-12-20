@@ -14,7 +14,7 @@ use crate::CallStatus;
 #[cfg(feature = "rdma")]
 use crate::rdma::RdmaService;
 use crate::{
-    Context, Payload,
+    Context, MethodName, Payload,
     error::{Error, ErrorKind, Result},
     remote_memory::MemoryService,
 };
@@ -23,7 +23,7 @@ use crate::{
 type Func = Box<dyn Fn(Context, Payload) -> Result<()> + Send + Sync>;
 
 /// Internal method representation containing metadata and handler.
-struct Method {
+pub(crate) struct Method {
     /// Method schema information.
     schema: MethodSchema,
     /// The actual handler function for this method.
@@ -52,8 +52,8 @@ struct Method {
 /// ```
 pub struct Router {
     schemas: SchemaRegistry,
-    /// Registered methods mapped by name (e.g., "ServiceName/method_name").
-    methods: HashMap<String, Method, RandomState>,
+    /// The keys also supply the owned names carried by incoming contexts.
+    methods: HashMap<MethodName, Method, RandomState>,
     /// OpenAPI specification populated by [`build_open_api`](Self::build_open_api),
     /// which server and context creation call automatically.
     pub openapi: OpenAPI,
@@ -94,11 +94,12 @@ impl Router {
     ///
     /// Panics if the wire name is already registered or is not `Service/method`
     /// with two nonempty components and no surrounding whitespace.
-    pub fn add_method<Req, Rsp>(&mut self, name: &str, func: Func)
+    pub fn add_method<Req, Rsp>(&mut self, name: impl Into<MethodName>, func: Func)
     where
         Req: JsonSchema,
         Rsp: JsonSchema,
     {
+        let name = name.into();
         let valid_name = name.split_once('/').is_some_and(|(service, method)| {
             !service.is_empty()
                 && !method.is_empty()
@@ -111,12 +112,12 @@ impl Router {
             "RPC method `{name}` must have the form `Service/method`"
         );
         assert!(
-            !self.methods.contains_key(name),
+            !self.methods.contains_key(&name),
             "RPC method `{name}` is already registered"
         );
 
         self.methods.insert(
-            name.to_string(),
+            name,
             Method {
                 schema: self.schemas.register::<Req, Rsp>(),
                 func,
@@ -157,12 +158,32 @@ impl Router {
     /// }
     /// ```
     pub fn method_names(&self) -> impl Iterator<Item = &str> {
-        self.methods.keys().map(String::as_str)
+        self.methods.keys().map(MethodName::as_str)
     }
 
     /// Returns whether `name` identifies a registered method.
     pub fn has_method(&self, name: &str) -> bool {
         self.methods.contains_key(name)
+    }
+
+    /// Borrow the input only for this lookup. The returned name remains
+    /// valid after the frame, the handler and even this router are dropped.
+    pub(crate) fn resolve(&self, name: &str) -> Option<(MethodName, &Method)> {
+        self.methods
+            .get_key_value(name)
+            .map(|(key, method)| (key.clone(), method))
+    }
+
+    // Nested metadata (large RDMA payloads and managed callbacks) has
+    // already been deserialized by the enclosing message's decoder.
+    #[cfg(any(feature = "rdma", target_os = "linux", test))]
+    pub(super) fn resolve_owned(&self, name: &mut MethodName) -> Option<&Method> {
+        if name.is_empty() {
+            return None;
+        }
+        let (key, handler) = self.resolve(name)?;
+        *name = key;
+        Some(handler)
     }
 
     /// Returns the schemas of all registered methods.
@@ -178,8 +199,14 @@ impl Router {
     /// deadline checks and panic containment. Custom callbacks supply their own
     /// policies; their returned errors are discarded here. An unknown method
     /// receives a best-effort [`ErrorKind::InvalidArgument`] response.
-    pub(crate) fn dispatch(&self, ctx: Context, payload: Payload) {
-        if let Some(method) = self.methods.get(&ctx.msg_meta.method) {
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn dispatch(&self, mut ctx: Context, payload: Payload) {
+        let method = self.resolve_owned(&mut ctx.msg_meta.method);
+        Self::dispatch_resolved(method, ctx, payload);
+    }
+
+    pub(super) fn dispatch_resolved(method: Option<&Method>, ctx: Context, payload: Payload) {
+        if let Some(method) = method {
             let _ = (method.func)(ctx, payload);
         } else {
             #[cfg(feature = "metrics")]
@@ -263,6 +290,7 @@ mod tests {
         assert_eq!(router.openapi.paths.paths.len(), expected.len());
         for name in expected {
             assert!(router.has_method(name));
+            assert!(MethodName::is_static(&router.resolve(name).unwrap().0));
             assert!(router.openapi.paths.paths.contains_key(&format!("/{name}")));
         }
 
@@ -429,7 +457,7 @@ mod tests {
         let ctx = Context::create(&SocketPoolConfig::default()).unwrap();
         let mut ctx =
             ctx.with_endpoint(Endpoint::tcp(["127.0.0.1:9999".parse().unwrap()]).unwrap());
-        ctx.msg_meta.method = "TestSvc/noop".to_string();
+        ctx.msg_meta.method = "TestSvc/noop".into();
 
         // dispatch() calls the func synchronously when the method is found.
         router.dispatch(ctx, Payload::Empty);
@@ -440,22 +468,20 @@ mod tests {
         use crate::{
             MsgFlags, MsgMeta, Socket, SocketPoolConfig, sockets::test_util::Sent, tcp::TcpSocket,
         };
-        let router = Router::default();
-
+        use ruapc_wire::frame::{HEADER_LEN, encode};
         let base = Context::create(&SocketPoolConfig::stream_only()).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let ctx = Context::server_ctx(
-            &base.state,
-            Socket::TCP(TcpSocket::new(tx)),
-            MsgMeta {
-                method: "UnknownSvc/missing".into(),
-                flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-                msgid: 42,
-                timeout_ms: 30_000,
-                ..Default::default()
-            },
-        );
-        router.dispatch(ctx, Payload::Empty);
+        let socket = Socket::TCP(TcpSocket::new(tx));
+        let meta = MsgMeta {
+            method: "UnknownSvc/missing".into(),
+            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
+            msgid: 42,
+            timeout_ms: 30_000,
+            ..Default::default()
+        };
+        let body = encode(&meta, &()).unwrap().slice(HEADER_LEN..);
+        base.state.handle_frame(&socket, body).unwrap();
+        assert!(!base.state.router.has_method(&meta.method));
         let msg = Sent::decode(rx.try_recv().unwrap()).message();
         assert_eq!(msg.meta.msgid, 42);
         assert_eq!(

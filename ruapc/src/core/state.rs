@@ -3,8 +3,10 @@ use std::{
     sync::{Arc, atomic::AtomicUsize},
 };
 
+use bytes::Bytes;
 use tokio_util::sync::DropGuard;
 
+use super::router::Method;
 use crate::{
     BufferPool, Context, Error, ErrorKind, Message, RawStream, Result, Router, Socket, SocketPool,
     SocketPoolConfig, Waiter,
@@ -177,21 +179,63 @@ impl State {
         devices.into()
     }
 
-    /// Dispatches requests with an incoming deadline, or delivers responses to
-    /// their waiter. Messages with neither flag are logged and ignored.
-    pub(crate) fn handle_recv(self: &Arc<Self>, socket: &Socket, msg: Message) -> Result<()> {
-        self.handle_recv_in_batch(
+    pub(crate) fn handle_frame(self: &Arc<Self>, socket: &Socket, body: Bytes) -> Result<()> {
+        self.handle_frame_in_batch(
             socket,
-            msg,
+            body,
             #[cfg(all(feature = "rdma", target_os = "linux"))]
             None,
         )
     }
 
-    pub(crate) fn handle_recv_in_batch(
+    pub(crate) fn handle_frame_in_batch(
+        self: &Arc<Self>,
+        socket: &Socket,
+        body: Bytes,
+        #[cfg(all(feature = "rdma", target_os = "linux"))] batch: Option<
+            &mut crate::managed::ReplyBatch,
+        >,
+    ) -> Result<()> {
+        // One lookup supplies both the owned name and the synchronous dispatch
+        // target. Neither the context nor the method table retains the frame.
+        let mut method = None;
+        let msg = Message::parse_with(body.into(), |name| {
+            if let Some((key, handler)) = self.router.resolve(name) {
+                method = Some(handler);
+                key
+            } else {
+                name.into()
+            }
+        })?;
+        self.handle_resolved(
+            socket,
+            msg,
+            method,
+            #[cfg(all(feature = "rdma", target_os = "linux"))]
+            batch,
+        )
+    }
+
+    /// Dispatch an already decoded message, including a completed large payload.
+    #[cfg(any(feature = "rdma", test))]
+    pub(crate) fn handle_recv(self: &Arc<Self>, socket: &Socket, mut msg: Message) -> Result<()> {
+        let method = self.router.resolve_owned(&mut msg.meta.method);
+        self.handle_resolved(
+            socket,
+            msg,
+            method,
+            #[cfg(all(feature = "rdma", target_os = "linux"))]
+            None,
+        )
+    }
+
+    /// Dispatches requests with an incoming deadline, or delivers responses to
+    /// their waiter. Messages with neither flag are logged and ignored.
+    fn handle_resolved(
         self: &Arc<Self>,
         socket: &Socket,
         msg: Message,
+        method: Option<&Method>,
         #[cfg(all(feature = "rdma", target_os = "linux"))] batch: Option<
             &mut crate::managed::ReplyBatch,
         >,
@@ -201,32 +245,7 @@ impl State {
             path.validate_received_binding(&msg.meta)?;
         }
         if msg.meta.is_req() {
-            // The stream can close while a ready chunk is being decoded.
-            let channel = socket.stream_channel();
-            if channel.is_some_and(|ch| ch.close_requested()) {
-                return Err(ErrorKind::ConnectionClosed.into());
-            }
-            let ctx = Context::server_ctx(self, socket, msg.meta);
-            #[cfg(all(feature = "rdma", target_os = "linux"))]
-            if let Some(parent) = ctx.msg_meta.parent_msgid
-                && !self.router.has_method(&ctx.msg_meta.method)
-                && let Some(conn_id) = ctx.conn_id()
-                && let Some((route, deadline)) = self.waiter.managed_route(parent, conn_id)
-            {
-                // The relative wire budget starts at arrival and may extend
-                // past the original request while the callback is in transit.
-                let mut ctx = ctx;
-                ctx.deadline = Some(ctx.deadline.map_or(deadline, |d| d.min(deadline)));
-                route.callback(ctx, msg.payload);
-                return Ok(());
-            }
-            self.router.dispatch(ctx, msg.payload);
-            // A rejection can exhaust the deferral limit and request closure.
-            // Stop this batch now, before dispatching more buffered requests.
-            // The outer I/O task sees the close signal only on its next poll.
-            if channel.is_some_and(|ch| ch.close_requested()) {
-                return Err(ErrorKind::ConnectionClosed.into());
-            }
+            self.handle_request(socket, msg, method)?;
         } else if msg.meta.is_rsp() {
             self.waiter.post_response(
                 msg.meta.msgid,
@@ -237,6 +256,44 @@ impl State {
             );
         } else {
             tracing::warn!("invalid msg type {:?}", msg.meta);
+        }
+        Ok(())
+    }
+
+    /// The frame decoder or unary HTTP path has already looked up the
+    /// handler. A miss may still identify a managed reverse call.
+    pub(crate) fn handle_request(
+        self: &Arc<Self>,
+        socket: &Socket,
+        msg: Message,
+        method: Option<&Method>,
+    ) -> Result<()> {
+        debug_assert!(msg.meta.is_req());
+        // The stream can close while a ready chunk is being decoded.
+        let channel = socket.stream_channel();
+        if channel.is_some_and(|ch| ch.close_requested()) {
+            return Err(ErrorKind::ConnectionClosed.into());
+        }
+        let ctx = Context::server_ctx(self, socket, msg.meta);
+        #[cfg(all(feature = "rdma", target_os = "linux"))]
+        if let Some(parent) = ctx.msg_meta.parent_msgid
+            && method.is_none()
+            && let Some(conn_id) = ctx.conn_id()
+            && let Some((route, deadline)) = self.waiter.managed_route(parent.get(), conn_id)
+        {
+            // The relative wire budget starts at arrival and may extend
+            // past the original request while the callback is in transit.
+            let mut ctx = ctx;
+            ctx.deadline = Some(ctx.deadline.map_or(deadline, |d| d.min(deadline)));
+            route.callback(ctx, msg.payload);
+            return Ok(());
+        }
+        Router::dispatch_resolved(method, ctx, msg.payload);
+        // A rejection can exhaust the deferral limit and request closure.
+        // Stop this batch now, before dispatching more buffered requests.
+        // The outer I/O task sees the close signal only on its next poll.
+        if channel.is_some_and(|ch| ch.close_requested()) {
+            return Err(ErrorKind::ConnectionClosed.into());
         }
         Ok(())
     }
@@ -399,6 +456,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn frames_reuse_the_receiving_routers_own_method_name() {
+        use crate::MethodName;
+        use ruapc_wire::frame::{HEADER_LEN, encode};
+
+        let name = "DynamicService/long_method";
+        let meta = MsgMeta {
+            method: name.into(),
+            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
+            msgid: 1,
+            timeout_ms: 1000,
+            ..Default::default()
+        };
+        let body = encode(&meta, &()).unwrap().slice(HEADER_LEN..);
+        let mut names = Vec::new();
+        for _ in 0..2 {
+            let mut router = Router::default();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            router.add_method::<(), ()>(
+                name.to_owned(),
+                Box::new(move |ctx, _| {
+                    tx.send(ctx.msg_meta.method).unwrap();
+                    Ok(())
+                }),
+            );
+            let (state, _guard) = State::create(router, &SocketPoolConfig::stream_only()).unwrap();
+            let socket = Socket::TCP(TcpSocket::new(tokio::sync::mpsc::channel(1).0));
+            let (registered, _) = state.router.resolve(name).unwrap();
+            for _ in 0..2 {
+                state.handle_frame(&socket, body.clone()).unwrap();
+                let received = rx.try_recv().unwrap();
+                assert!(MethodName::ptr_eq(&received, &registered));
+                assert!(!MethodName::ptr_eq(&received, &meta.method));
+                names.push(received);
+            }
+        }
+        drop(body);
+        assert!(!MethodName::ptr_eq(&names[0], &names[2]));
+        assert!(names.iter().all(|method| method == name));
+    }
+
+    #[tokio::test]
     async fn responses_complete_only_waiters_bound_to_the_receiving_connection() {
         let config = SocketPoolConfig {
             #[cfg(feature = "rdma")]
@@ -446,13 +544,9 @@ mod tests {
         // A message with flags = 0 is neither IsReq nor IsRsp → triggers the warn! branch.
         let msg = Message {
             meta: MsgMeta {
-                parent_msgid: None,
                 method: "any/method".into(),
                 flags: MsgFlags::empty(),
-                msgid: 0,
-                read_regions: Default::default(),
-                write_regions: Default::default(),
-                timeout_ms: 0,
+                ..Default::default()
             },
             payload: Payload::Empty,
         };

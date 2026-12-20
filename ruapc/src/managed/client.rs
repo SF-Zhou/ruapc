@@ -13,8 +13,8 @@ use super::{
     watchdog::{Monitor, manager_lost},
 };
 use crate::{
-    Buffer, BufferPool, Client, Context, ErrorKind, Message, MsgFlags, MsgMeta, RemoteIoError,
-    Result, State,
+    Buffer, BufferPool, Client, Context, ErrorKind, Message, MethodName, MsgFlags, MsgMeta,
+    RemoteIoError, Result, State,
     client::ReadAttachment,
     core::ContextEndpoint,
     remote_memory::{
@@ -351,25 +351,23 @@ impl Manager {
         req: &impl Serialize,
         attachment: ReadAttachment<'_>,
         write_target: Option<&Arc<WriteTarget>>,
-        method: &str,
+        method: &MethodName,
     ) -> Result<Message> {
         let connect = Instant::now() + client.connect_timeout;
         let end = connect + client.timeout;
         let end = ctx.deadline.map_or(end, |d| d.min(end));
         let link = self.choose(&ctx.endpoint);
         let pool = &ctx.state.buffer_pool;
-        let read: Vec<_> = attachment
-            .buffers()
-            .iter()
-            .map(|b| {
-                if !b.belongs_to(pool) {
-                    return Err(invalid(
-                        "managed sources must come from this context's buffer pool",
-                    ));
-                }
-                b.managed_region().map_err(invalid)
-            })
-            .collect::<Result<_>>()?;
+        let buffers = attachment.buffers();
+        let mut read = Vec::with_capacity(buffers.len());
+        for buffer in buffers {
+            if !buffer.belongs_to(pool) {
+                return Err(invalid(
+                    "managed sources must come from this context's buffer pool",
+                ));
+            }
+            read.push(buffer.managed_region().map_err(invalid)?);
+        }
         let ticket = link.reserve()?;
         let id = ticket.id();
         let write = if let Some(target) = write_target {
@@ -435,7 +433,7 @@ impl Manager {
                     timeout: client.timeout,
                     max_retries: client.max_retries,
                     use_msgpack: client.use_msgpack,
-                    method: method.into(),
+                    method: method.clone(),
                 })
             };
             link.exchange(&ticket, source, control, data).await
@@ -662,7 +660,7 @@ mod tests {
 
     #[tokio::test]
     async fn late_and_unread_rx_replies_both_return_their_storage() {
-        use crate::managed::stream::test_sender;
+        use crate::managed::{ids::ID_ALIGN, stream::test_sender};
         use ruapc_bufpool::managed::ArenaBudget;
         let (a, b) = UnixStream::pair().unwrap();
         let reader = std::thread::spawn(move || rx::Reader::accept(&b).unwrap());
@@ -678,7 +676,7 @@ mod tests {
             #[cfg(all(feature = "rdma", feature = "test-support"))]
             shared_replies: Default::default(),
             tx,
-            calls: slots::Calls::new(0).unwrap(),
+            calls: slots::Calls::new(ID_ALIGN).unwrap(),
             deadlines: Default::default(),
         });
         for cancel_first in [true, false] {

@@ -107,14 +107,19 @@ impl Socket {
                 })
                 .collect()),
             #[cfg(feature = "rdma")]
-            Socket::RDMA(socket) => buffers
-                .iter()
-                .map(|buffer| {
-                    buffer
-                        .remote_buffer_info(socket.queue_pair.device_index)
-                        .map_err(|error| Error::new(ErrorKind::InvalidArgument, error.to_string()))
-                })
-                .collect(),
+            Socket::RDMA(socket) => {
+                let device = socket.queue_pair.device_index;
+                // Collecting through Result loses the exact size hint, so even
+                // a single region would grow the ThinVec to four slots.
+                let mut regions = ThinVec::with_capacity(buffers.len());
+                for buffer in buffers {
+                    let region = buffer.remote_buffer_info(device).map_err(|error| {
+                        Error::new(ErrorKind::InvalidArgument, error.to_string())
+                    })?;
+                    regions.push(region);
+                }
+                Ok(regions)
+            }
         }
     }
 
@@ -241,5 +246,32 @@ impl From<Arc<RdmaSocket>> for Socket {
 impl From<&Arc<RdmaSocket>> for Socket {
     fn from(value: &Arc<RdmaSocket>) -> Self {
         Socket::RDMA(value.clone())
+    }
+}
+
+#[cfg(all(test, feature = "rdma"))]
+mod tests {
+    use super::*;
+    use crate::rdma::test_utils::RdmaConnection;
+
+    #[tokio::test]
+    async fn rdma_exports_one_slot_per_buffer_in_order() {
+        let connection = RdmaConnection::establish().await;
+        let socket = Socket::from(&connection.socket);
+        let pool = &connection.context.state.buffer_pool;
+        let device = connection.socket.queue_pair.device_index;
+        let buffers = [pool.allocate(8).unwrap(), pool.allocate(16).unwrap()];
+        let expected = buffers
+            .each_ref()
+            .map(|b| b.remote_buffer_info(device).unwrap());
+        for count in 0..=buffers.len() {
+            let regions = socket.export_regions(&buffers[..count]).unwrap();
+            assert_eq!(regions.capacity(), count);
+            assert_eq!(regions.as_slice(), &expected[..count]);
+        }
+        let error = socket.export_regions(&[Buffer::empty(pool)]).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        drop(socket);
+        connection.shutdown().await;
     }
 }

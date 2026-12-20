@@ -54,6 +54,13 @@ application services use the same dispatch and metrics; see
 [built-in services](docs/builtin-services.md#discovery-and-dispatch) for their
 wire names, HTTP discovery and handler prerequisites.
 
+Generated clients and registrations store the full wire name in static
+storage. Each router's method directory also owns its dynamic names.
+Framed requests borrow the name during decoding and look up both the handler
+and the shared name in that directory. The context owns a handle independent
+of the frame. An unknown name stays local to the message, including when
+the manager forwards a reverse call.
+
 The Linux SDK communicates with the manager over local rings. On the daemon,
 `managed/daemon/handshake.rs` sets up SDK lanes and arena growth,
 `submit.rs` plans incoming requests and `forward.rs` runs forwarded RPCs and

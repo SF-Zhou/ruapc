@@ -472,7 +472,7 @@ mod tests {
             meta.msgid = u64::MAX;
             assert!(attempt(meta.clone()).buffer.is_imported());
             let mut long = meta.clone();
-            long.method = "m".repeat(HEADROOM + 1);
+            long.method = "m".repeat(HEADROOM + 1).into();
             assert!(!attempt(long).buffer.is_imported());
             if size == 65533 {
                 // The original 16 KiB plus 64 KiB chunked path still fits.

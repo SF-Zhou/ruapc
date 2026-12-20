@@ -1,6 +1,6 @@
 //! Metadata decoding from a borrowed message body.
 
-use crate::{CodecError, CodecErrorKind, CodecResult, MsgMeta};
+use crate::{CodecError, CodecErrorKind, CodecResult, Metadata, MethodName, MsgMeta};
 
 /// Decodes metadata and returns the start of the payload in `body`.
 ///
@@ -15,6 +15,46 @@ use crate::{CodecError, CodecErrorKind, CodecResult, MsgMeta};
 /// metadata, or invalid MessagePack metadata.
 #[inline]
 pub fn parse_body(body: &[u8]) -> CodecResult<(MsgMeta, usize)> {
+    parse_body_with(body, |name| name.into())
+}
+
+/// Decodes a body as in [`parse_body`], resolving the method name before
+/// allocating storage for it.
+///
+/// After decoding succeeds, a nonempty name is borrowed directly from
+/// `body` and passed once to `resolve`. Return a shared handle to a matching
+/// method, or `name.into()` on a miss. Empty and omitted names skip lookup.
+/// The returned metadata owns its name independently of the frame.
+///
+/// # Errors
+///
+/// Returns the same framing and metadata errors as [`parse_body`].
+#[inline]
+pub fn parse_body_with(
+    body: &[u8],
+    resolve: impl FnOnce(&str) -> MethodName,
+) -> CodecResult<(MsgMeta, usize)> {
+    let (bytes, offset) = metadata_bytes(body)?;
+    let meta = Metadata::<&str>::decode(bytes)?;
+    let method = if meta.method.is_empty() {
+        MethodName::default()
+    } else {
+        resolve(meta.method)
+    };
+    let meta = MsgMeta {
+        method,
+        flags: meta.flags,
+        msgid: meta.msgid,
+        parent_msgid: meta.parent_msgid,
+        read_regions: meta.read_regions,
+        write_regions: meta.write_regions,
+        timeout_ms: meta.timeout_ms,
+    };
+    Ok((meta, offset))
+}
+
+#[inline]
+fn metadata_bytes(body: &[u8]) -> CodecResult<(&[u8], usize)> {
     const S: usize = std::mem::size_of::<u32>();
     let len = body.len();
     let meta_len = if let Some(bytes) = body.get(..S).and_then(|bytes| bytes.try_into().ok()) {
@@ -41,8 +81,7 @@ pub fn parse_body(body: &[u8]) -> CodecResult<(MsgMeta, usize)> {
     }
 
     let offset = S + meta_len;
-    let meta = MsgMeta::decode(&body[S..offset])?;
-    Ok((meta, offset))
+    Ok((&body[S..offset], offset))
 }
 
 #[cfg(test)]
@@ -53,6 +92,7 @@ mod tests {
     use bytes::BytesMut;
     use ruapc_bufpool::BufferPoolBuilder;
     use serde::Serialize;
+    use std::num::NonZeroU64;
 
     fn make_meta(method: &str, use_msgpack: bool) -> MsgMeta {
         let mut flags = MsgFlags::IsReq;
@@ -60,13 +100,10 @@ mod tests {
             flags |= MsgFlags::UseMessagePack;
         }
         MsgMeta {
-            parent_msgid: None,
-            method: method.to_string(),
+            method: method.into(),
             flags,
             msgid: 42,
-            read_regions: Default::default(),
-            write_regions: Default::default(),
-            timeout_ms: 0,
+            ..Default::default()
         }
     }
 
@@ -103,7 +140,7 @@ mod tests {
             len: 1 << 40,
         };
         let meta = MsgMeta {
-            parent_msgid: None,
+            parent_msgid: Some(NonZeroU64::MIN),
             method: "MemoryService/read_into_target".into(),
             flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
             msgid: u64::MAX - 1,
@@ -112,8 +149,58 @@ mod tests {
             timeout_ms: 1500,
         };
         let buf = serialize_to_bytes(&meta, &serde_json::json!({"x": 1}));
-        let (decoded, _) = parse_body(&buf).unwrap();
+        let (decoded, offset) = parse_body(&buf).unwrap();
         assert_eq!(decoded, meta);
+        let registered = MethodName::from(meta.method.as_str());
+        let resolved = parse_body_with(&buf, |name| {
+            assert!(buf.as_ptr_range().contains(&name.as_ptr()));
+            assert_eq!(name, registered.as_str());
+            registered.clone()
+        })
+        .unwrap();
+        drop(buf);
+        assert!(MethodName::ptr_eq(&resolved.0.method, &registered));
+        assert_eq!(resolved, (decoded, offset));
+    }
+
+    #[test]
+    fn resolving_a_method_can_reuse_a_literal_or_own_an_unknown_name() {
+        let registered = crate::__method_name!("回声服务/调用");
+        for name in ["回声服务/调用", "OtherService/method"] {
+            let meta = make_meta(name, true);
+            let buf = serialize_to_bytes(&meta, &());
+            let (decoded, _) = parse_body_with(&buf, |name| {
+                if name == registered.as_str() {
+                    registered.clone()
+                } else {
+                    name.into()
+                }
+            })
+            .unwrap();
+            drop(buf);
+            assert_eq!(decoded, meta);
+            assert_eq!(
+                MethodName::ptr_eq(&decoded.method, &registered),
+                name == registered.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn resolver_skips_empty_names_and_invalid_metadata() {
+        let parse = |body: &[u8]| parse_body_with(body, |_| panic!("unexpected lookup"));
+        for body in [&b"\0\0\0\x01\x80"[..], &b"\0\0\0\x09\x81\xa6method\xa0"[..]] {
+            assert_eq!(parse(body).unwrap(), (MsgMeta::default(), body.len()));
+        }
+        for body in [
+            &b"\0\0\0\x0a\x81\xa6method\xa1\xff"[..], // Invalid UTF-8.
+            &b"\0\0\0\x0a\x82\xa6method\xa1x"[..],    // Missing second field.
+        ] {
+            assert_eq!(
+                parse(body).unwrap_err().kind,
+                parse_body(body).unwrap_err().kind
+            );
+        }
     }
 
     #[test]
@@ -127,34 +214,47 @@ mod tests {
     }
 
     #[test]
-    fn test_meta_decode_defaults_missing_timeout_to_zero() {
+    fn test_meta_omits_absent_parent_and_zero_timeout() {
         #[derive(Serialize)]
-        struct MetaWithoutTimeout {
+        struct MinimalRequest {
             method: String,
             flags: MsgFlags,
             msgid: u64,
         }
 
-        let encoded = rmp_serde::to_vec_named(&MetaWithoutTimeout {
+        let encoded = rmp_serde::to_vec_named(&MinimalRequest {
             method: "Svc/m".into(),
             flags: MsgFlags::IsReq,
             msgid: 1,
         })
         .unwrap();
-        assert_eq!(MsgMeta::decode(&encoded).unwrap().timeout_ms, 0);
+        let meta = MsgMeta::decode(&encoded).unwrap();
+        assert_eq!(meta.parent_msgid, None);
+        assert_eq!(meta.timeout_ms, 0);
+        let mut bytes = Vec::new();
+        meta.encode_to(&mut bytes).unwrap();
+        assert_eq!(bytes, encoded);
+    }
+
+    #[test]
+    fn explicit_zero_parent_is_invalid_for_owned_and_borrowed_metadata() {
+        let bytes = rmp_serde::to_vec_named(&serde_json::json!({"parent_msgid": 0})).unwrap();
+        assert_eq!(
+            MsgMeta::decode(&bytes).unwrap_err().kind,
+            CodecErrorKind::DeserializeFailed
+        );
+        assert_eq!(
+            Metadata::<&str>::decode(&bytes).unwrap_err().kind,
+            CodecErrorKind::DeserializeFailed
+        );
     }
 
     #[test]
     fn test_minimal_response_meta_roundtrip() {
-        // Response metas use zero, so timeout_ms is omitted on the wire.
         let meta = MsgMeta {
-            parent_msgid: None,
-            method: String::new(),
             flags: MsgFlags::IsRsp,
             msgid: 42,
-            read_regions: Default::default(),
-            write_regions: Default::default(),
-            timeout_ms: 0,
+            ..Default::default()
         };
         let buf = serialize_to_bytes(&meta, &serde_json::json!({"ok": true}));
         let (decoded, _) = parse_body(&buf).unwrap();
@@ -262,6 +362,7 @@ mod tests {
     #[test]
     fn test_msgmeta_default() {
         let meta = MsgMeta::default();
+        assert_eq!(MsgMeta::decode(&[0x80]).unwrap(), meta); // Empty MessagePack map.
         assert!(meta.method.is_empty());
         assert_eq!(meta.flags, MsgFlags::default());
         assert_eq!(meta.msgid, 0);

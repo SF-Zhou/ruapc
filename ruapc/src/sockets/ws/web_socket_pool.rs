@@ -16,7 +16,7 @@ use tokio_util::sync::DropGuard;
 
 use super::WebSocket;
 use crate::{
-    Endpoint, Message, RawStream, Socket, State, TaskSupervisor,
+    Endpoint, RawStream, Socket, State, TaskSupervisor,
     error::{Error, ErrorKind, Result},
     msg::frame::{Frame, FrameDecoder, MAX_MSG_SIZE, decode_frames},
     remote_memory::IncomingData,
@@ -181,7 +181,7 @@ impl WebSocketPool {
                         "WebSocket message batch too large".into(),
                     ));
                 }
-                state.handle_recv(socket, Message::parse(body)?)?;
+                state.handle_frame(socket, body)?;
                 let mut count = 1;
                 decode_frames(&input, |body| {
                     count += 1;
@@ -191,7 +191,7 @@ impl WebSocketPool {
                             "too many frames in WebSocket message".into(),
                         ));
                     }
-                    state.handle_recv(socket, Message::parse(body)?)
+                    state.handle_frame(socket, body)
                 })
             }
             // The rest of the message is the frame's raw bytes, copied from

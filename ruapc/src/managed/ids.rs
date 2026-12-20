@@ -11,10 +11,10 @@ pub(super) fn slot(id: u64) -> usize {
     (id % ID_ALIGN) as usize
 }
 
-// Keep the exclusive end representable. Alignment then also leaves room
-// to advance the last ID in any slot by one stride without wrapping.
+// Zero denotes an absent parent. Keeping the exclusive end representable
+// and aligned lets each slot advance its last ID by one stride without wrapping.
 pub(super) fn validate_start(start: u64) -> Result<()> {
-    if !start.is_multiple_of(ID_ALIGN) || start.checked_add(ID_COUNT).is_none() {
+    if start == 0 || !start.is_multiple_of(ID_ALIGN) || start.checked_add(ID_COUNT).is_none() {
         return Err(invalid("invalid request ID lease"));
     }
     Ok(())
@@ -120,6 +120,7 @@ mod tests {
     fn admissions_are_ordered_per_slot_and_scoped_to_the_issued_range() {
         let start = ID_ALIGN;
         let mut issued = Issued::new(start);
+        assert!(issued.accept(0).is_err());
         assert!(issued.accept(start - 1).is_err());
         assert!(issued.accept(start + ID_COUNT).is_err());
         issued.accept(start + 4 * ID_ALIGN).unwrap();
@@ -131,47 +132,45 @@ mod tests {
         issued.accept(last).unwrap();
         assert!(issued.accept(last).is_err());
         assert!(issued.accept(last - ID_ALIGN).is_err());
-        Issued::new(0).accept(0).unwrap();
     }
 
     #[test]
     fn gaps_are_rejected_but_unpublished_tickets_survive_multiple_renewals() {
-        let mut issued = Issued::new(0);
-        let second = 2 * ID_COUNT + ID_ALIGN;
+        let first = ID_ALIGN;
+        let mut issued = Issued::new(first);
+        let second = first + 2 * ID_COUNT;
         let third = second + ID_COUNT;
-        assert_eq!(issued.renew(0, || Ok(second)).unwrap(), second);
-        assert!(issued.renew(0, || panic!("stale renewal")).is_err());
+        assert_eq!(issued.renew(first, || Ok(second)).unwrap(), second);
+        assert!(issued.renew(first, || panic!("stale renewal")).is_err());
         assert!(issued.renew(second, || Ok(second + ID_ALIGN)).is_err());
         assert!(issued.renew(second, || Ok(third + 1)).is_err());
         assert_eq!(issued.renew(second, || Ok(third)).unwrap(), third);
-        assert!(issued.accept(ID_COUNT).is_err());
+        assert!(issued.accept(first + ID_COUNT).is_err());
         assert!(issued.accept(second - 1).is_err());
         issued.accept(third).unwrap();
         issued.accept(second + 1).unwrap();
-        issued.accept(2).unwrap();
+        issued.accept(first + 2).unwrap();
         assert!(issued.accept(second).is_err());
-        assert!(issued.accept(1).is_err());
+        assert!(issued.accept(first + 1).is_err());
         issued.accept(third + 1).unwrap();
     }
 
     #[test]
     fn renewal_at_capacity_requires_every_slot_to_pass_the_oldest_range() {
-        let mut issued = Issued::new(0);
-        for n in 0..MAX_PREVIOUS as u64 {
-            issued
-                .renew(n * ID_COUNT, || Ok((n + 1) * ID_COUNT))
-                .unwrap();
+        let mut current = ID_ALIGN;
+        let mut issued = Issued::new(current);
+        for _ in 0..MAX_PREVIOUS {
+            current = issued.renew(current, || Ok(current + ID_COUNT)).unwrap();
         }
-        let current = MAX_PREVIOUS as u64 * ID_COUNT;
         for i in 1..ID_ALIGN {
             issued.accept(current + i).unwrap();
         }
         assert!(issued.renew(current, || panic!("over capacity")).is_err());
-        issued.accept(0).unwrap();
+        issued.accept(ID_ALIGN).unwrap();
         issued.accept(current).unwrap();
         issued.renew(current, || Ok(current + ID_COUNT)).unwrap();
         assert_eq!(issued.previous, [current]);
-        assert!(issued.accept(ID_COUNT).is_err());
+        assert!(issued.accept(ID_ALIGN + ID_COUNT).is_err());
         issued.accept(current + ID_ALIGN).unwrap();
     }
 }

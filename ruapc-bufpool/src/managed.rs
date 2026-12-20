@@ -291,26 +291,25 @@ impl ArenaServer {
     /// device. Checks arena membership and range bounds without reading bytes.
     /// The original borrowing future still authorizes publication and refresh.
     pub fn regions(&self, regions: &[Region], device: usize) -> Result<Vec<RemoteBufferInfo>> {
+        let mut info = Vec::with_capacity(regions.len());
         let arenas = self.arenas.read().unwrap();
-        regions
-            .iter()
-            .map(|region| {
-                let arena = region.arena(&arenas)?;
-                let block = &arena.block;
-                let registration = block
-                    .registrations
-                    .get(device)
-                    .ok_or_else(|| invalid("unknown arena device"))?;
-                if arena.staging {
-                    self.staging_exported.store(true, Ordering::Relaxed);
-                }
-                Ok(RemoteBufferInfo {
-                    addr: block.memory.as_ptr() as u64 + region.offset,
-                    len: region.len,
-                    key: registration.memory_key(),
-                })
-            })
-            .collect()
+        for region in regions {
+            let arena = region.arena(&arenas)?;
+            let block = &arena.block;
+            let registration = block
+                .registrations
+                .get(device)
+                .ok_or_else(|| invalid("unknown arena device"))?;
+            if arena.staging {
+                self.staging_exported.store(true, Ordering::Relaxed);
+            }
+            info.push(RemoteBufferInfo {
+                addr: block.memory.as_ptr() as u64 + region.offset,
+                len: region.len,
+                key: registration.memory_key(),
+            });
+        }
+        Ok(info)
     }
 }
 
@@ -762,6 +761,7 @@ mod tests {
         assert!(server.claim(&regions).is_err());
         assert!(server.regions(&regions, 2).is_err());
         let expected = server.regions(&regions, 1).unwrap();
+        assert_eq!(expected.capacity(), regions.len());
         assert_eq!(expected[0].key.lkey, 5);
         assert_ne!(expected[0].addr, small.as_ptr() as u64);
         assert_eq!(server.regions(&regions, 0).unwrap()[1].key.rkey, 17);

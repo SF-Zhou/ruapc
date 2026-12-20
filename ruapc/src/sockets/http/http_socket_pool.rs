@@ -17,7 +17,7 @@ use super::{
     service::HttpService,
 };
 use crate::{
-    Endpoint, Error, ErrorKind, Message, Result, Socket, SocketPoolConfig, State, TaskSupervisor,
+    Endpoint, Error, ErrorKind, Result, Socket, SocketPoolConfig, State, TaskSupervisor,
     TaskSupervisorHandle,
     msg::frame::{Frame, FrameDecoder},
     remote_memory::IncomingData,
@@ -267,8 +267,7 @@ impl HttpSocketPool {
                 }
                 match decoder.decode_frame(&mut data)? {
                     Some(Frame::Message(bytes)) => {
-                        let msg = Message::parse(bytes)?;
-                        state.handle_recv(socket, msg)?;
+                        state.handle_frame(socket, bytes)?;
                     }
                     Some(Frame::Data { head, len }) => {
                         receiving = Some(IncomingData::begin(state, socket, head, len));

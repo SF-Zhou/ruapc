@@ -83,6 +83,7 @@ fn take_payload(input: &mut BytesMut, head: usize, payload: usize) -> Bytes {
 mod tests {
     use super::*;
     use crate::MsgMeta;
+    use std::num::NonZeroU64;
 
     #[test]
     fn nested_unknown_fields_respect_the_shared_depth_limit() {
@@ -101,9 +102,9 @@ mod tests {
     }
 
     #[test]
-    fn fragmented_and_concatenated_forwarded_calls_preserve_parent_zero() {
+    fn fragmented_and_concatenated_forwarded_calls_preserve_parent_id() {
         let meta = MsgMeta {
-            parent_msgid: Some(0),
+            parent_msgid: Some(NonZeroU64::MAX),
             ..Default::default()
         };
         let bytes = [header(&meta, 4).unwrap().as_ref(), b"body"].concat();

@@ -8,7 +8,7 @@ pub(super) use Control::Op;
 use bytes::Bytes;
 use ruapc_bufpool::managed::Region;
 pub(super) use ruapc_wire::ipc::{Descriptor, Submission};
-use ruapc_wire::{EncodePayload, MsgFlags};
+use ruapc_wire::{EncodePayload, MethodName, MsgFlags};
 use serde::{Deserialize, Serialize};
 
 pub(super) const HELLO: &[u8; 8] = b"RUAIPC12";
@@ -92,7 +92,7 @@ pub(super) const TEMPLATES: usize = 256;
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Template {
     pub endpoint: Endpoint,
-    pub method: std::sync::Arc<str>,
+    pub method: MethodName,
     pub timeout: Duration,
     pub max_retries: u32,
     pub use_msgpack: bool,
@@ -114,7 +114,7 @@ pub(super) enum Route {
 pub(super) struct Call {
     pub request: Submission,
     pub route: Route,
-    pub method: std::sync::Arc<str>,
+    pub method: MethodName,
     pub timeout: Duration,
     pub max_retries: u32,
     pub use_msgpack: bool,

@@ -34,10 +34,14 @@ mod error;
 pub use error::{CodecError, CodecErrorKind, CodecResult};
 
 mod message;
-pub use message::parse_body;
+pub use message::{parse_body, parse_body_with};
 
 mod meta;
-pub use meta::{MsgFlags, MsgMeta, RdmaBinding};
+/// Shared method name, backed by a static literal or an owned string.
+pub use arcstr::ArcStr as MethodName;
+#[doc(hidden)]
+pub use arcstr::literal as __method_name;
+pub use meta::{Metadata, MsgFlags, MsgMeta, RdmaBinding};
 
 mod payload;
 pub use payload::deserialize_payload;

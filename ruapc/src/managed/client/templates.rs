@@ -7,7 +7,7 @@ use tokio::sync::OnceCell;
 
 use super::Sender;
 use crate::{
-    Client, Endpoint, Result,
+    Client, Endpoint, MethodName, Result,
     managed::protocol::{Control, TEMPLATES, Template},
 };
 
@@ -30,7 +30,7 @@ impl Templates {
         &self,
         sender: &Sender,
         endpoint: &Endpoint,
-        method: &str,
+        method: &MethodName,
         client: &Client,
     ) -> Result<Option<u16>> {
         if !Template::fits(endpoint, method) {
@@ -49,7 +49,7 @@ impl Templates {
             .get_or_try_init(|| async {
                 let spec = Template {
                     endpoint: endpoint.clone(),
-                    method: method.into(),
+                    method: method.clone(),
                     timeout: client.timeout,
                     max_retries: client.max_retries,
                     use_msgpack: client.use_msgpack,
@@ -69,7 +69,7 @@ impl Templates {
         Ok((key
             == (
                 &spec.endpoint,
-                spec.method.as_ref(),
+                &spec.method,
                 spec.timeout,
                 spec.max_retries,
                 spec.use_msgpack,
@@ -124,7 +124,7 @@ mod tests {
             jobs.spawn(async move {
                 barrier.wait().await;
                 let template = templates
-                    .get(&sender, &endpoint, "echo", &client)
+                    .get(&sender, &endpoint, &crate::__method_name!("echo"), &client)
                     .await
                     .unwrap()
                     .unwrap();
@@ -153,8 +153,10 @@ mod tests {
         let [Control::Define { template, spec }, submissions @ ..] = frames.as_slice() else {
             panic!("first frame must define the template");
         };
+        let cached = templates.slots[*template as usize].get().unwrap();
+        assert!(MethodName::is_static(&cached.method));
         assert_eq!(spec.endpoint, endpoint);
-        assert_eq!(spec.method.as_ref(), "echo");
+        assert_eq!(spec.method.as_str(), "echo");
         assert_eq!(spec.timeout, client.timeout);
         assert_eq!(spec.max_retries, client.max_retries);
         assert_eq!(spec.use_msgpack, client.use_msgpack);
@@ -174,7 +176,7 @@ mod tests {
         let other: Endpoint = "tcp+rdma://127.0.0.1:80,127.0.0.1:81".parse().unwrap();
         let client = Client::default();
         let original = templates
-            .get(&sender, &endpoint, "echo", &client)
+            .get(&sender, &endpoint, &crate::__method_name!("echo"), &client)
             .await
             .unwrap()
             .unwrap();
@@ -198,7 +200,7 @@ mod tests {
         ] {
             assert_eq!(
                 templates
-                    .get(&sender, peer, method, settings)
+                    .get(&sender, peer, &method.into(), settings)
                     .await
                     .unwrap(),
                 None
@@ -211,7 +213,12 @@ mod tests {
         };
         assert_eq!(
             templates
-                .get(&sender, &endpoint, "echo", &settings)
+                .get(
+                    &sender,
+                    &endpoint,
+                    &crate::__method_name!("echo"),
+                    &settings
+                )
                 .await
                 .unwrap(),
             Some(original)
@@ -231,7 +238,7 @@ mod tests {
             Endpoint::rdma(crate::Transport::TCP, addrs).unwrap()
         };
         let endpoint = peer(16);
-        let method = "x".repeat(256);
+        let method = MethodName::from("x".repeat(256));
         assert_eq!(
             templates
                 .get(&sender, &peer(17), &method, &client)
@@ -241,7 +248,7 @@ mod tests {
         );
         assert_eq!(
             templates
-                .get(&sender, &endpoint, &"x".repeat(257), &client)
+                .get(&sender, &endpoint, &"x".repeat(257).into(), &client)
                 .await
                 .unwrap(),
             None

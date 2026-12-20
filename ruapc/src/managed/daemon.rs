@@ -851,10 +851,12 @@ mod tests {
         let slots = waiter.completions.get_or_init(Completions::default);
         let mut batch = ReplyBatch::default();
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut ids = Vec::new();
         for n in 0..10 {
             let peer = &peers[n % 2];
             // Identical SDK slot numbers in different leases.
             let id = waiter.reserve_ids().unwrap() + 7;
+            ids.push(id);
             let permit = peer.slots.acquire(1).unwrap();
             slots.prepare(id, 7, deadline, peer).unwrap().commit(permit);
             let response = Message::new(MsgMeta::default(), Bytes::from(vec![n as u8]).into());
@@ -871,9 +873,7 @@ mod tests {
                 let (control, body) = ruapc_wire::ipc::decode_frame::<Control>(&mut buf)
                     .unwrap()
                     .unwrap();
-                assert!(
-                    matches!(control,Op(Descriptor::Reply{id,..}) if id == n as u64 * crate::managed::ID_COUNT + 7)
-                );
+                assert!(matches!(control, Op(Descriptor::Reply { id, .. }) if id == ids[n]));
                 assert_eq!(body.as_ref(), [n as u8]);
             }
             assert!(buf.is_empty());

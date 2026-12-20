@@ -56,6 +56,8 @@ impl Origin for OriginService {
         Ok(())
     }
     async fn roundtrip(&self, ctx: &Context, req: &u64) -> Result<u64> {
+        assert_eq!(ctx.msg_meta.parent_msgid, None);
+        assert_ne!(ctx.msg_meta.msgid, 0);
         // The stored ingress ID determines the parent even on a private
         // Context clone whose public metadata the application has edited.
         let mut cloned = ctx.clone();
@@ -67,7 +69,7 @@ impl Origin for OriginService {
         client().identify(&cloned, &nested).await
     }
     async fn finish(&self, ctx: &Context, req: &Nested) -> Result<u64> {
-        assert_eq!(ctx.msg_meta.parent_msgid, Some(req.parent));
+        assert_eq!(ctx.msg_meta.parent_msgid.unwrap().get(), req.parent);
         Ok(req.value + 1)
     }
     async fn echo(&self, _ctx: &Context, req: &Body) -> Result<Body> {
@@ -88,7 +90,8 @@ impl Origin for OriginService {
 struct Local(u64);
 impl Reverse for Local {
     async fn identify(&self, ctx: &Context, req: &Nested) -> Result<u64> {
-        assert_eq!(ctx.msg_meta.parent_msgid, Some(req.parent));
+        assert_eq!(ctx.msg_meta.parent_msgid.unwrap().get(), req.parent);
+        assert_ne!(ctx.msg_meta.msgid, 0);
         assert!(ctx.deadline().is_some());
         let nested = Nested {
             parent: ctx.msg_meta.msgid,
@@ -97,7 +100,7 @@ impl Reverse for Local {
         client().finish(ctx, &nested).await
     }
     async fn revise(&self, ctx: &Context, parent: &u64) -> Result<()> {
-        assert_eq!(ctx.msg_meta.parent_msgid, Some(*parent));
+        assert_eq!(ctx.msg_meta.parent_msgid.unwrap().get(), *parent);
         for region in ctx
             .msg_meta
             .read_regions

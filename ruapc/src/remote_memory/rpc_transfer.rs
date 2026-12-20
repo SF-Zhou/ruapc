@@ -200,7 +200,7 @@ pub(crate) async fn read(
             &request,
             ReadAttachment::new(None, None),
             Some(&target),
-            READ_INLINE,
+            crate::__method_name!(READ_INLINE),
         )
         .await;
     // A stream connection never lends the set to a READ: sealing returns it.

@@ -415,16 +415,15 @@ impl ReadSourceService<'_> {
             #[cfg(target_os = "linux")]
             Source::Managed(route) => return Ok(RegionExport::Forward(route.clone())),
         };
-        source
-            .buffers()
-            .iter()
-            .map(|buffer| {
-                buffer
-                    .remote_buffer_info(device)
-                    .map_err(|error| Error::new(ErrorKind::InvalidArgument, error.to_string()))
-            })
-            .collect::<Result<_>>()
-            .map(RegionExport::Ready)
+        let buffers = source.buffers();
+        let mut regions = Vec::with_capacity(buffers.len());
+        for buffer in buffers {
+            let region = buffer
+                .remote_buffer_info(device)
+                .map_err(|error| Error::new(ErrorKind::InvalidArgument, error.to_string()))?;
+            regions.push(region);
+        }
+        Ok(RegionExport::Ready(regions))
     }
 
     /// Drives both the business operation and source requests without allowing
