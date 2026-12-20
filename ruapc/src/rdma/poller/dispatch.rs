@@ -23,9 +23,6 @@ pub(super) type DispatchBatch = Vec<DispatchItem>;
 /// Flush threshold for a dispatch batch (bounds latency and memory).
 pub(super) const MAX_DISPATCH_BATCH: usize = 256;
 
-/// Prefer the home worker below this backlog; spill to share heavier loads.
-const SPILL_BACKLOG: usize = 16;
-
 /// Fall back to spawning when every worker reaches this backlog. This is a
 /// routing threshold, not a hard limit: pollers can enqueue concurrently.
 const MAX_WORKER_BACKLOG: usize = 32;
@@ -36,19 +33,17 @@ const BATCHES_PER_TURN: usize = 8;
 /// One worker's mpsc queue and unfinished-batch count, shared by the pollers.
 struct DispatchWorker {
     tx: tokio::sync::mpsc::UnboundedSender<DispatchBatch>,
-    /// Incremented by the sender before each send, decremented by the
-    /// worker *after* processing a batch — `0` therefore means "drained
-    /// and done", i.e. sending now cannot queue behind anything.
+    /// Counts queued batches and the one currently being dispatched.
+    /// Concurrent pollers can observe the same idle worker.
     backlog: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Hands received buffers to a fixed pool of Tokio tasks for parsing and
 /// dispatch, keeping that work off the CQ poll threads.
 ///
-/// Try the home worker first, then scan for a worker below [`SPILL_BACKLOG`].
-/// If none qualifies, use the least loaded below [`MAX_WORKER_BACKLOG`], or
-/// spawn a one-shot task when all are saturated. Queue sends never wait;
-/// sending to a stopped worker drops that batch.
+/// Prefer an idle worker, starting with the poller's home worker. At
+/// saturation use the least loaded worker below [`MAX_WORKER_BACKLOG`]
+/// or spawn a one-shot task. Queue sends never block.
 pub(crate) struct Dispatcher {
     workers: Arc<[DispatchWorker]>,
     /// First worker tried for every batch; spilling does not change it.
@@ -107,46 +102,34 @@ impl Dispatcher {
         let capacity = batch.len().next_power_of_two().min(MAX_DISPATCH_BATCH);
         let batch = std::mem::replace(batch, Vec::with_capacity(capacity));
 
-        // Stay with the home worker while it is not too far behind;
-        // otherwise spill — for this batch only — to the next worker
-        // below the spill threshold.
-        let n = self.workers.len();
-        for i in 0..n {
-            let idx = (self.home + i) % n;
-            if self.workers[idx].backlog.load(Ordering::Acquire) < SPILL_BACKLOG {
-                self.send(idx, batch);
-                return;
-            }
-        }
-
-        // Every worker is backlogged: try the least loaded below the threshold.
-        let (idx, backlog) = self
-            .workers
-            .iter()
-            .enumerate()
-            .map(|(idx, worker)| (idx, worker.backlog.load(Ordering::Acquire)))
-            .min_by_key(|(_, backlog)| *backlog)
-            .expect("at least one dispatch worker");
-        if backlog < MAX_WORKER_BACKLOG {
-            self.send(idx, batch);
+        let Some(worker) = self.next_worker() else {
+            tokio::spawn(async move { DispatchScratch::default().run(batch) });
             return;
-        }
-
-        // Workers saturated beyond the backlog threshold: fall back to a
-        // one-shot task doing the same work rather than blocking.
-        tokio::spawn(async move { DispatchScratch::default().run(batch) });
-    }
-
-    /// Sends one batch to the chosen worker, keeping its backlog counter
-    /// consistent. Send failures only happen when the runtime is shutting
-    /// down (the worker task is gone); the messages are dropped.
-    fn send(&self, idx: usize, batch: DispatchBatch) {
-        let worker = &self.workers[idx];
+        };
         worker.backlog.fetch_add(1, Ordering::AcqRel);
         if let Err(e) = worker.tx.send(batch) {
             worker.backlog.fetch_sub(1, Ordering::AcqRel);
             tracing::debug!("dispatch worker gone; dropping {} buffer(s)", e.0.len());
         }
+    }
+
+    // A batch may contain many RPCs. Avoid queuing behind it when a
+    // worker is free. Keep the best fallback in the same pass.
+    fn next_worker(&self) -> Option<&DispatchWorker> {
+        let (before, from_home) = self.workers.split_at(self.home);
+        let mut best = None;
+        let mut lowest = MAX_WORKER_BACKLOG;
+        for worker in from_home.iter().chain(before) {
+            let pending = worker.backlog.load(Ordering::Acquire);
+            if pending == 0 {
+                return Some(worker);
+            }
+            if pending < lowest {
+                lowest = pending;
+                best = Some(worker);
+            }
+        }
+        best
     }
 }
 
@@ -230,6 +213,33 @@ mod tests {
     use super::decode_owned_frames;
     use crate::{Error, ErrorKind};
     use bytes::Bytes;
+
+    #[tokio::test]
+    async fn dispatch_prefers_idle_workers_then_the_shortest_queue_from_home() {
+        use super::{Dispatcher, Duration, MAX_WORKER_BACKLOG, Ordering};
+
+        let dispatcher = Dispatcher::start(3, Duration::ZERO).clone();
+        assert_eq!(dispatcher.home, 1);
+        let choose = |counts: [usize; 3]| {
+            for (worker, count) in dispatcher.workers.iter().zip(counts) {
+                worker.backlog.store(count, Ordering::Release);
+            }
+            dispatcher.next_worker().map(|chosen| {
+                dispatcher
+                    .workers
+                    .iter()
+                    .position(|w| std::ptr::eq(w, chosen))
+                    .unwrap()
+            })
+        };
+        assert_eq!(choose([0, 0, 0]), Some(1));
+        assert_eq!(choose([0, 1, 0]), Some(2));
+        assert_eq!(choose([0, 1, 1]), Some(0));
+        assert_eq!(choose([2, 3, 2]), Some(2));
+        assert_eq!(choose([1, 3, 2]), Some(0));
+        assert_eq!(choose([MAX_WORKER_BACKLOG - 1; 3]), Some(1));
+        assert_eq!(choose([MAX_WORKER_BACKLOG; 3]), None);
+    }
 
     #[tokio::test]
     async fn hot_dispatch_yields_with_ready_batches_still_queued() {
