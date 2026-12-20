@@ -20,7 +20,8 @@ run `cargo doc -p ruapc --no-deps --open`.
 | Generate schemas and OpenAPI documents without the RPC runtime | [Schema crate](../ruapc-schema/README.md) |
 | Encode and decode RPC messages without the RPC runtime | [Wire crate](../ruapc-wire/README.md) |
 | Set up a development or test environment | [Contributing](../CONTRIBUTING.md) |
-| Measure and compare performance | [Benchmarks](benchmark.md) |
+| Compare RPC latency and remote-memory throughput on two physical hosts | [Benchmark results](benchmark-results.md) |
+| Run benchmark harnesses and compare builds | [Measurement guide](benchmark.md) |
 | Monitor RPC throughput, latency and failures | [RPC metrics](metrics.md) |
 | Upgrade between releases | [Changelog](../CHANGELOG.md) |
 
@@ -56,5 +57,6 @@ configuration tables, protocol proofs or validation commands between these layer
 
 Document current behavior in English, matching code names and units. Keep
 historical changes in the changelog and raw benchmark samples, build logs and
-rejected experiments outside `docs/`. Preserve useful section anchors and check
-links and examples when moving content.
+rejected experiments outside `docs/`. Refresh the [two-host results](benchmark-results.md)
+in place, keeping the source revision, setup and measurements together.
+Preserve useful section anchors and check links and examples when moving content.

@@ -186,6 +186,8 @@ For a fair comparison give the direct client the combined client-side CPU
 set. Include the daemon in CPU and memory measurements. Twelve lanes
 map 3 MiB plus 6 KiB of shared ring storage per client. The two processes
 map the same pages. Private slot tables and buffers consume additional memory.
+The [two-host benchmarks](benchmark-results.md) use this CPU split to compare
+one client process with and without `ruapcd` for both echo and remote memory.
 
 The daemon chooses the number of lanes per client. Set `rdma_manager_lanes`
 to 1–16 to override it. With zero or an omitted field, one QP uses one lane.

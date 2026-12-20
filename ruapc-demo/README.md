@@ -191,7 +191,8 @@ Echo uses `--value` for individual calls and stress, and a generated string of
 Load workers verify echo contents or CRC32C on every call; the default one-shot
 echo/greet command only prints responses. Read/write MiB/s counts successful
 logical payload bytes. See the [measurement guide](../docs/benchmark.md#demo-measurements)
-for timing boundaries, fixed-concurrency interpretation and comparisons.
+for timing boundaries and the [two-host results](../docs/benchmark-results.md)
+for measured latency and throughput across all four transports and `ruapcd`.
 
 ## Configuration and RDMA
 

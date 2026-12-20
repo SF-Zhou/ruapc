@@ -205,6 +205,7 @@ and [RDMA configuration](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-co
 - [API reference](https://docs.rs/ruapc)
 - [Guides and contracts](https://github.com/SF-Zhou/ruapc/blob/main/docs/README.md)
 - [Runnable demos](https://github.com/SF-Zhou/ruapc/blob/main/ruapc-demo/README.md)
+- [Two-host benchmark results](https://github.com/SF-Zhou/ruapc/blob/main/docs/benchmark-results.md)
 - [Changelog](https://github.com/SF-Zhou/ruapc/blob/main/CHANGELOG.md)
 
 ## License
