@@ -853,6 +853,16 @@ pre {
   width: min(100%, 535px);
 }
 
+.board-stage {
+  position: relative;
+  transform: rotate(-1.3deg);
+  transition: transform 350ms cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+.board-stage:hover {
+  transform: rotate(0deg) translateY(-3px);
+}
+
 .board {
   position: relative;
   z-index: 2;
@@ -861,12 +871,6 @@ pre {
   border-radius: 20px;
   background: var(--cream-bright);
   box-shadow: 10px 10px 0 var(--ink);
-  transform: rotate(-1.3deg);
-  transition: transform 350ms cubic-bezier(0.2, 0.7, 0.2, 1);
-}
-
-.board:hover {
-  transform: rotate(0deg) translateY(-3px);
 }
 
 .board-head {
@@ -1235,7 +1239,7 @@ pre {
   letter-spacing: 0.04em;
   line-height: 1.35;
   text-transform: uppercase;
-  transform: rotate(-5deg);
+  transform: rotate(-3.7deg);
 }
 
 .sticker--note::before {
@@ -1262,7 +1266,7 @@ pre {
   background: var(--blue);
   box-shadow: 3px 3px 0 var(--ink);
   color: var(--sun);
-  transform: rotate(11deg);
+  transform: rotate(12.3deg);
 }
 
 .sticker--star .icon {
@@ -1464,6 +1468,80 @@ pre {
   background: rgba(43, 89, 255, 0.09);
   color: var(--blue-deep);
   font-size: 0.87em;
+}
+
+/* Two-host benchmark summary --------------------------------------------- */
+
+.proof {
+  margin-top: clamp(34px, 4vw, 52px);
+  padding: 21px 24px 19px;
+  border: 1.5px solid var(--ink);
+  border-radius: 15px;
+  background: var(--cream-bright);
+  box-shadow: 3px 3px 0 var(--ink);
+}
+
+.proof-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 18px;
+}
+
+.proof-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 17px 0 0;
+  padding: 17px 0 0;
+  border-top: 1px solid var(--line);
+}
+
+.proof-stat {
+  padding: 0 22px;
+  border-left: 1px solid var(--line);
+}
+
+.proof-stat:first-child {
+  padding-left: 0;
+  border-left: 0;
+}
+
+.proof-stat dt {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 500;
+  letter-spacing: 0.05em;
+  line-height: 1.5;
+}
+
+.proof-stat dd {
+  margin: 8px 0 0;
+  color: var(--blue);
+  font-family: var(--font-display);
+  font-size: clamp(1.7rem, 2.5vw, 2.3rem);
+  font-weight: 780;
+  letter-spacing: -0.045em;
+  line-height: 1;
+}
+
+.proof-stat dd span {
+  margin-left: 4px;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.36em;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+
+.proof-note {
+  margin: 15px 0 0;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: 0.02em;
+  line-height: 1.7;
 }
 
 /* --------------------------------------------------------------------------
@@ -1952,6 +2030,14 @@ pre {
   color: var(--cream-muted);
   font-size: 0.88rem;
   line-height: 1.55;
+}
+
+.unified-strip p code {
+  padding: 0.1em 0.32em;
+  border-radius: 4px;
+  background: rgba(255, 212, 59, 0.12);
+  color: var(--sun);
+  font-size: 0.87em;
 }
 
 .unified-strip > code {
@@ -3146,6 +3232,25 @@ pre {
     grid-template-columns: 1fr;
     gap: 40px;
   }
+
+  .proof-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px 0;
+  }
+
+  .proof-stat {
+    padding: 0 16px;
+  }
+
+  .proof-stat:nth-child(odd) {
+    padding-left: 0;
+    border-left: 0;
+  }
+
+  .proof-stat:nth-child(n + 3) {
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+  }
 }
 
 @media (max-width: 760px) {
@@ -3265,6 +3370,10 @@ pre {
 
   .principles {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .proof {
+    padding: 18px 18px 16px;
   }
 
   .principle,
@@ -3423,6 +3532,23 @@ pre {
 }
 
 @media (max-width: 520px) {
+  .proof-stats {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+
+  .proof-stats .proof-stat,
+  .proof-stats .proof-stat:nth-child(n + 3) {
+    padding: 14px 0 0;
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+
+  .proof-stats .proof-stat:first-child {
+    padding-top: 0;
+    border-top: 0;
+  }
+
   .board-tag {
     display: none;
   }
@@ -3683,8 +3809,8 @@ pre {
     animation: none;
   }
 
-  .board,
-  .board:hover,
+  .board-stage,
+  .board-stage:hover,
   .mem-card,
   .mem-card:hover {
     transform: none;
