@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.2.0-alpha.10] - 2026-12-21
+
+Upgrade both ends of WebSocket and RDMA connections together. Older WebSocket
+receivers reject batches, and RDMA bootstrap moves from v4 to v5. For managed
+RDMA, deploy matching versions of the Linux SDK, `ruapcd` and the server.
+
+If you collect RuaPC metrics, upgrade your recorder to support `metrics` 0.25.
+For Prometheus, use [`metrics-exporter-prometheus` 0.19](docs/metrics.md#prometheus).
+
 ### Security
 - **Breaking** `ruapc-rdma` now limits one-sided remote access to RDMA READ
   in `ActiveDevice::register` and `QueuePair::connect`. Explicit access flags
@@ -14,11 +23,60 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   [client-side READ](docs/safe-boundaries.md#remote_write-and-transport-payloads).
 
 ### Added
+- The [Linux client manager](docs/rdma-manager.md) lets mutually trusted
+  applications share RDMA sessions and registered memory through `ruapcd`.
+  Set `SocketPoolConfig::rdma_manager_sock` to opt in. The SDK and the
+  [read-only diagnostics client](docs/rdma-manager.md#read-only-diagnostics)
+  `ruapcctl` work without libibverbs. The daemon and server need `rdma`.
+  Use `ruapcctl connections` to see current and cumulative QP stalls in
+  the `STALLED` and `STALLS` columns.
+- The SDK and daemon check local protocol `RUAIPC12` during setup. Losing an
+  established manager stream or missing the [watchdog](docs/rdma-manager.md#worker-watchdog)
+  heartbeat for the full timeout (default 30 seconds) makes a process with
+  live managed state exit with code 70. Stop clients before the daemon.
+  Remote connection failures still return RPC errors.
+- The daemon leases request IDs per lane, batches small calls and returns
+  replies to their original lanes. The SDK activates up to 16 lanes on
+  demand. Their ring pairs occupy less than 4 MiB per SDK state.
+  Shared buffers support direct SEND and READ. A separate RX pool allocates
+  replies by actual size. Idle pools can release registrations while the
+  SDK stays connected.
+- The manager [limits SDK connections and handshakes](docs/rdma-manager.md#sdk-connection-limits),
+  schedules processes with equal weights and reserves capacity for nested
+  calls and less busy clients. It charges bulk work by estimated bytes and
+  adapts admission windows per device and direction. It can separate small
+  RPCs, reads and writes within a NIC pair and registration domain.
+  Managed callbacks inherit the original deadline. Aborting a lane
+  releases completion slots. Temporary socket resource failures during
+  setup leave established clients connected.
+- [Manager and device metrics](docs/metrics.md#linux-rdma-manager) expose
+  READ pressure. The [demo benchmark](ruapc-demo/README.md#comparing-direct-and-managed-rdma)
+  accepts `--offered-rps` to measure scheduled arrivals, skipped requests
+  and dispatch delay. In `manifest.json`, per-binary `features` from
+  `--build-features` replace the fixed `profile` string.
+- [Two-host measurements](docs/benchmark-results.md) cover verified echo,
+  remote reads and writes over TCP, WebSocket, HTTP/2, direct RDMA and
+  managed RDMA.
 - [`ruapc-rdma-policy`](ruapc-rdma-policy/README.md) evaluates RDMA path selection,
   per-NIC coverage and rebalancing without the RPC runtime or libibverbs.
   Applications can keep using `ruapc::rdma::RdmaSubnetPolicy`.
+- `ruapc_rdma::QueuePair::send_with_status` reports whether a SEND
+  requested a completion. `send_with_signal_if` lets the sender force a
+  completion in posting order. Use the CQ to confirm completion.
 
 ### Changed
+- **Breaking** `MsgMeta::method` now uses `MethodName` so generated calls and
+  decoded requests can reuse registered names. Convert strings with `.into()`.
+  Set the new `parent_msgid: Option<NonZeroU64>` to `None` for top-level calls
+  and responses. The encoder omits absent parents and the decoder rejects
+  an explicit zero. Remove the second explicit type argument from
+  `MsgMeta::serialize_to` and let the compiler infer the payload type.
+- **Breaking** Update Rust config literals for the Linux `SocketPoolConfig`
+  fields prefixed with `rdma_manager_`, `RdmaPollingConfig::numa_affinity`
+  and `RdmaProbeConfig::stall_timeout_ms`, or use `..Default::default()`.
+  Exhaustive matches must handle `StripePhase::Prepared`, the new
+  `RdmaPathEntry` fields (`session_id`, `suspect`, `stalled`, `stall_count`)
+  and the READ usage and limit fields on `RdmaDeviceLoad`.
 - TCP, WebSocket and HTTP/2 wake all callers waiting for the same
   [endpoint](docs/endpoints.md#acquisition-and-retries) after connection
   setup. Disconnected single-address entries are removed from the cache.
@@ -31,34 +89,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - TCP, WebSocket and HTTP/2 [bound queued message bytes and deferred replies](DESIGN.md#message-ownership-and-framing).
   A large request or response can return `Overloaded` when its connection's
   budget runs out. The server may already have executed the method when
-  its response encounters this limit.
+  its response encounters this limit. Do not automatically retry an
+  ambiguous request.
 - [Stream connection setup](docs/endpoints.md) shares failures among concurrent
-  callers. Typed `POST /_rpc` requires HTTP/2, and shared listeners enforce
-  the same WebSocket request line as dedicated listeners.
+  callers. Typed `POST /_rpc` requires HTTP/2. Unary JSON calls still support
+  HTTP/1.1. Shared listeners enforce the same WebSocket request line as
+  dedicated listeners.
 - **Breaking** WebSocket can now carry a [batch of message frames](DESIGN.md#message-ownership-and-framing)
-  in one binary message. Upgrade both peers together. Older receivers reject
-  batches and close the connection. HTTP/2 also groups queued messages into
+  in one binary message. HTTP/2 also groups queued messages into
   body chunks without changing its wire format.
-- The Linux [diagnostics client](docs/rdma-manager.md#read-only-diagnostics)
-  `ruapcctl` now builds without the `rdma` feature or libibverbs. The daemon
-  `ruapcd` still requires `rdma`.
 - Core tests, README doctests and [RPC benchmarks](docs/benchmark.md#rpc-harnesses)
   now follow the selected transport features. Add `--features rdma` to
   include direct RDMA. Use `SocketPoolConfig::stream_only()` for stream
   transports even when another dependency enables RDMA.
-- **Breaking** RuaPC now emits through `metrics` 0.25. Upgrade your
-  recorder too, for example to [`metrics-exporter-prometheus` 0.19](docs/metrics.md#prometheus).
-  Recorders using `metrics` 0.24 will miss RuaPC metrics. Metric names and
-  labels are unchanged.
+- **Breaking** Recorders using `metrics` 0.24 cannot receive events emitted
+  through 0.25. Metric names and labels are unchanged.
 - Cargo benchmarks now use `tikv-jemallocator` 0.8. Keep the
   [allocator version](docs/benchmark.md#process-allocator) fixed when
   comparing results. The demo still uses the system allocator.
 - **Breaking** The implicit `ruapc-rdma` feature on `ruapc` has been removed.
   Enable `rdma` for the direct transport or depend on the `ruapc-rdma` crate
   directly for low-level verbs access.
-- The [manager benchmark](ruapc-demo/README.md#comparing-direct-and-managed-rdma)
-  replaces the fixed `profile` string in `manifest.json` with per-binary
-  `features` reported by `client`, `server` and `ruapcd` via `--build-features`.
+- **Breaking** RDMA bootstrap v5 groups multiple QPs into a logical session.
+  Business RPCs bind to the session and path control RPCs bind to one QP.
+  A per-endpoint controller owns connection attempts and repairs independently
+  of waiting callers. Migration verifies the replacement QP before switching
+  and bounds both ends' drain time. [Path reports](docs/rdma-connection.md#path-policy-and-maintenance)
+  include phase, session ID and suspect status.
 - On hard QP failure, RDMA sessions can [move unposted requests](docs/rdma-connection.md#unposted-requests-on-a-failed-qp)
   to a surviving member with their original message IDs and deadlines.
   Queued inline replies can move when a sibling has capacity.
@@ -67,59 +124,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   files default to a 3 ms stall threshold even with periodic probes disabled.
   Set both `rdma.probe.stall_timeout_ms` and `rdma.probe.interval_ms` to zero
   to disable both checks.
-- **Breaking** Rust struct literals and exhaustive patterns must account for
-  `RdmaProbeConfig::stall_timeout_ms` and the new `RdmaPathEntry` fields
-  `stalled` and `stall_count`. Probe settings can use `..Default::default()`.
-  The `ruapcctl connections` text report adds `STALLED` and `STALLS` before
-  `PEER`.
+- RDMA receive batches prefer idle dispatch workers. Short bandwidth waits
+  can yield until the grant is due to reduce timer jitter. On Linux, CQ
+  pollers prefer CPUs local to the NIC when the allowed CPU set has room.
 - Share [READ credits](docs/rdma-capacity.md#nic-limits) on each registered
   RDMA device. Report credit use and payload rate limits, update existing
   QPs on link speed changes and charge sub-nanosecond transfers. Defaults
   remain 32 outstanding READ WRs per NIC and 95% of link speed per port.
-- **Breaking** The [Linux manager](docs/rdma-manager.md) and SDK now use
-  local protocol `RUAIPC12`. Upgrade them together. A configurable
-  [worker watchdog](docs/rdma-manager.md#worker-watchdog) detects stalls
-  even if the application runtime is blocked. The daemon leases
-  request IDs per lane. Up to 16 ring pairs share less than 4 MiB per SDK
-  state. The SDK scales the number of active lanes with demand.
-  The daemon groups small calls into registered SEND buffers and publishes
-  replies in batches to their original lanes. Shared buffers support direct
-  SEND and READ. The daemon places replies in a separate RX pool using the
-  actual response size. Idle request and reply pools can return registrations
-  while the SDK remains connected.
-  Memory submissions reuse templates. During mixed workloads the manager
-  can separate traffic classes within each NIC pair and registration
-  domain. Upgrade the server too
-  for ingress-aware responses and reverse calls. The daemon schedules
-  bulk requests per device and direction through adaptive windows.
-- Bound managed callbacks by the original request deadline and release
-  completion slots when an IPC lane aborts. Protect admission capacity for
-  less busy clients and nested work under contention.
-- Limit [SDK connections and handshakes](docs/rdma-manager.md#sdk-connection-limits)
-  on `ruapcd`. Retry temporary socket resource failures without disconnecting
-  established clients.
-- Schedule competing processes with equal weights and charge queued bulk work
-  by estimated bytes. Place Linux CQ pollers near their NICs by default
-  when the allowed CPU set has room. The standalone manager reserves CPU
-  headroom when choosing its runtime worker count.
-- Add optional [read-only manager diagnostics](docs/rdma-manager.md#read-only-diagnostics)
-  through `ruapcctl` and a separate local socket. Expose
-  [manager and per-device READ metrics](docs/metrics.md#linux-rdma-manager) and add
-  `--offered-rps` to the [demo benchmark](ruapc-demo/README.md) for measuring
-  scheduled arrivals, skipped requests and dispatch delay.
-- Prevent both RDMA peers from exhausting their standalone ACK credits
-  while waiting for data acknowledgements on small receive queues.
-- **Breaking** RDMA bootstrap protocol v5 introduces typed session and
-  physical-path RPC bindings. A per-endpoint controller owns connection
-  attempts and repairs independently of waiting callers. Migration verifies
-  the replacement QP before switching and bounds both ends' drain time.
-  Applications can query path phase, session ID and suspect status in
-  [path reports](docs/rdma-connection.md#path-policy-and-maintenance).
 - Attachment reads reuse descriptors on the same remote registration domain
   and admitted port. Path selection, fresh keys, bandwidth admission and DMA
   completion share the [READ budget](docs/rdma-capacity.md#read-admission-and-failure).
 
 ### Fixed
+- Prevent both RDMA peers from exhausting their standalone ACK credits
+  while waiting for data acknowledgements on small receive queues.
 - Unary HTTP returns 500 immediately if a reply cannot be encoded as JSON.
   Stream readers skip new requests after closure, including buffered input.
   Generated handlers release decoded requests before waiting to send.
