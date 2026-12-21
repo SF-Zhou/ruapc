@@ -68,12 +68,14 @@ The [measured duration](benchmark.md#demo-measurements) also includes the
 time to finish outstanding calls.
 
 All 60 clients exited successfully and reported **97,399,225 measured
-calls with zero RPC failures**. The server logged four activated queue
-pairs per RDMA sample. It later logged a send retry limit warning
-(`IBV_WC_RETRY_EXC_ERR`) for each of those 96 queue pairs and one flow
-stall warning. We matched queue pair numbers across logs. All warnings
-occurred 13–18 seconds after the corresponding client reported its results.
-Some overlapped later samples on the same server.
+calls with zero RPC failures**.
+
+The server logged a send retry warning (`IBV_WC_RETRY_EXC_ERR`) for each
+of 96 queue pairs (QPs), four per RDMA sample. This is expected when the
+server checks a QP after the direct client or `ruapcd` exits. The server
+also logged one flow stall warning. Matching QP numbers showed all warnings
+occurred 13–18 seconds after the corresponding client reported results,
+sometimes during later samples.
 
 ## Test setup
 
@@ -142,8 +144,8 @@ Once the server is listening, run the script below on the client host
 from the directory containing the binaries and JSON file. It starts a new
 client for each sample and a new daemon for every managed sample. It
 reverses transport order in round two and writes logs to a private
-directory. Leave the server running for another 20 seconds to capture
-delayed warnings, then stop it with Ctrl-C.
+directory. Wait 20 seconds for [delayed warnings](#measurement-checks),
+then stop the server with Ctrl-C.
 
 <details>
 <summary>Client script for all 60 samples (about seven minutes)</summary>
