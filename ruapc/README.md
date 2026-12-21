@@ -20,7 +20,7 @@ HTTP are available without feature flags or RDMA libraries.
 
 ```toml
 [dependencies]
-ruapc = "0.2.0-alpha.9"
+ruapc = "0.2.0-alpha.10"
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -143,9 +143,9 @@ handlers can check `Context::is_expired()`.
 Set `Client::use_msgpack` to `false` to use JSON payloads. Set
 `SocketPoolConfig::max_inflight_requests` to limit concurrent server handlers;
 excess requests receive an overload error. The `metrics` feature is enabled by
-default. Install a [`metrics` recorder](https://docs.rs/metrics/) before traffic
-to collect metrics. Set `default-features = false` on the `ruapc` dependency to
-build without instrumentation.
+default. Install a recorder compatible with [`metrics` 0.25](https://docs.rs/metrics/0.25/metrics/)
+before traffic. Set `default-features = false` on the `ruapc` dependency
+to build without instrumentation.
 See the [RPC metrics guide](https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md)
 for throughput, latency and failure queries.
 See the API documentation for
@@ -183,7 +183,7 @@ Enable the `rdma` feature for direct RDMA clients, RDMA servers and
 `ruapcd`. The Linux diagnostics client `ruapcctl` builds without this feature.
 
 ```toml
-ruapc = { version = "0.2.0-alpha.9", features = ["rdma"] }
+ruapc = { version = "0.2.0-alpha.10", features = ["rdma"] }
 ```
 
 RDMA builds require a C compiler, `pkg-config`, libclang and libibverbs

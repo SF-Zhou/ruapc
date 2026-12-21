@@ -187,9 +187,18 @@ create one. With physical RDMA hardware, omit that environment variable.
 - Documentation changes belong in the [owning guide](docs/README.md#maintaining-the-docs).
   Keep examples, links and public API descriptions consistent with the code.
 
+## Releases
+
 Release tags publish bufpool, memory, macro, schema, RDMA policy, RDMA, wire
 and core in dependency order through [the release workflow](.github/workflows/release.yml).
-The demo is not published.
+Run `cargo publish --dry-run --workspace --exclude ruapc-demo` from a clean
+checkout to package and verify the release without uploading it.
+
+For a new crate, [crates.io Trusted Publishing](https://crates.io/docs/trusted-publishing)
+requires an initial publication using an API token. Choose a version earlier
+than the upcoming tag so the workflow can publish the tagged version. Before
+pushing the tag, configure the new crate to trust `SF-Zhou/ruapc`, workflow
+`release.yml`, environment `release`. A dry run cannot verify these permissions.
 
 <a id="license"></a>
 
