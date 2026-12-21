@@ -89,6 +89,7 @@
     <symbol id="i-reverse" viewBox="0 0 24 24"><path d="M4 8h15M15 4l4 4-4 4M20 16H5M9 12l-4 4 4 4"/></symbol>
     <symbol id="i-network" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.4"/><circle cx="18" cy="6" r="2.4"/><circle cx="12" cy="18" r="2.4"/><path d="M8.4 6h7.2M7.3 8.3l3.5 7.4M16.7 8.3l-3.5 7.4"/></symbol>
     <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01M11 7.5h5M11 16.5h5"/></symbol>
+    <symbol id="i-share" viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.6"/><circle cx="18" cy="6" r="2.6"/><circle cx="18" cy="18" r="2.6"/><path d="M8.3 10.8 15.8 7.2M8.3 13.2l7.5 3.6"/></symbol>
     <symbol id="i-cable" viewBox="0 0 24 24"><path d="M8 3v5M16 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/></symbol>
     <symbol id="i-wave" viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 16 0M7 12a5 5 0 0 1 10 0M10 12a2 2 0 0 1 4 0"/><circle cx="12" cy="17.5" r="1.4"/></symbol>
     <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3.2 3.3 3.2 14.7 0 18M12 3c-3.2 3.3-3.2 14.7 0 18"/></symbol>
@@ -195,61 +196,63 @@
         </div>
 
         <div class="hero-visual" data-rise style="--d: 220ms">
-          <figure class="board" data-board>
-            <div class="board-head">
-              <span class="board-title"><span class="live-dot" aria-hidden="true"></span> Wire room</span>
-              <span class="board-tag">connected</span>
-            </div>
-
-            <div class="service-node">
-              <div class="service-copy">
-                <span class="micro-label">Service</span>
-                <strong>TransformService</strong>
-                <code>#[ruapc::service]</code>
+          <div class="board-stage">
+            <figure class="board" data-board>
+              <div class="board-head">
+                <span class="board-title"><span class="live-dot" aria-hidden="true"></span> Wire room</span>
+                <span class="board-tag">connected</span>
               </div>
-              <span class="node-badge">typed</span>
-            </div>
 
-            <div class="board-wires" role="group" aria-label="Preview a transport endpoint">
-              <button class="wire" type="button" data-transport="tcp" aria-pressed="true">
-                <span class="wire-index">01</span>
-                <span class="wire-main"><strong>TCP</strong><em>persistent stream</em></span>
-                <span class="wire-state">default</span>
-              </button>
-              <button class="wire" type="button" data-transport="ws" aria-pressed="false">
-                <span class="wire-index">02</span>
-                <span class="wire-main"><strong>WebSocket</strong><em>HTTP upgrade</em></span>
-                <span class="wire-state">same port</span>
-              </button>
-              <button class="wire" type="button" data-transport="http" aria-pressed="false">
-                <span class="wire-index">03</span>
-                <span class="wire-main"><strong>HTTP/2</strong><em>streams + JSON</em></span>
-                <span class="wire-state">same port</span>
-              </button>
-              <button class="wire" type="button" data-transport="rdma" aria-pressed="false">
-                <span class="wire-index">04</span>
-                <span class="wire-main"><strong>RDMA</strong><em>zero-copy READ</em></span>
-                <span class="wire-state">feature</span>
-              </button>
-            </div>
-
-            <div class="client-node">
-              <div class="client-head">
-                <span class="micro-label">Client</span>
-                <span class="client-ready"><span class="live-dot live-dot--small" aria-hidden="true"></span> ready</span>
+              <div class="service-node">
+                <div class="service-copy">
+                  <span class="micro-label">Service</span>
+                  <strong>TransformService</strong>
+                  <code>#[ruapc::service]</code>
+                </div>
+                <span class="node-badge">typed</span>
               </div>
-              <code class="board-endpoint"><span data-scheme>tcp</span><span class="endpoint-rest">://127.0.0.1:8000</span><span class="caret" aria-hidden="true"></span></code>
-              <span class="client-sub">client.with_read_buffer(&amp;src).uppercase(…)</span>
-            </div>
 
-            <div class="board-foot">
-              <span>Same buffers. Every wire.</span>
-              <span class="rua-stamp">RUA!</span>
-            </div>
-            <span class="sr-only" role="status" aria-live="polite" data-board-status></span>
-          </figure>
-          <span class="sticker sticker--note" aria-hidden="true">the transport is a detail</span>
-          <span class="sticker sticker--star" aria-hidden="true"><svg class="icon icon--fill"><use href="#i-spark"/></svg></span>
+              <div class="board-wires" role="group" aria-label="Preview a transport endpoint">
+                <button class="wire" type="button" data-transport="tcp" aria-pressed="true">
+                  <span class="wire-index">01</span>
+                  <span class="wire-main"><strong>TCP</strong><em>persistent stream</em></span>
+                  <span class="wire-state">default</span>
+                </button>
+                <button class="wire" type="button" data-transport="ws" aria-pressed="false">
+                  <span class="wire-index">02</span>
+                  <span class="wire-main"><strong>WebSocket</strong><em>HTTP upgrade</em></span>
+                  <span class="wire-state">same port</span>
+                </button>
+                <button class="wire" type="button" data-transport="http" aria-pressed="false">
+                  <span class="wire-index">03</span>
+                  <span class="wire-main"><strong>HTTP/2</strong><em>streams + JSON</em></span>
+                  <span class="wire-state">same port</span>
+                </button>
+                <button class="wire" type="button" data-transport="rdma" aria-pressed="false">
+                  <span class="wire-index">04</span>
+                  <span class="wire-main"><strong>RDMA</strong><em>zero-copy READ</em></span>
+                  <span class="wire-state">feature</span>
+                </button>
+              </div>
+
+              <div class="client-node">
+                <div class="client-head">
+                  <span class="micro-label">Client</span>
+                  <span class="client-ready"><span class="live-dot live-dot--small" aria-hidden="true"></span> ready</span>
+                </div>
+                <code class="board-endpoint"><span data-scheme>tcp</span><span class="endpoint-rest">://127.0.0.1:8000</span><span class="caret" aria-hidden="true"></span></code>
+                <span class="client-sub">client.with_read_buffer(&amp;src).uppercase(…)</span>
+              </div>
+
+              <div class="board-foot">
+                <span>Same buffers. Every wire.</span>
+                <span class="rua-stamp">RUA!</span>
+              </div>
+              <span class="sr-only" role="status" aria-live="polite" data-board-status></span>
+            </figure>
+            <span class="sticker sticker--note" aria-hidden="true">the transport is a detail</span>
+            <span class="sticker sticker--star" aria-hidden="true"><svg class="icon icon--fill"><use href="#i-spark"/></svg></span>
+          </div>
         </div>
       </div>
     </section>
@@ -257,10 +260,10 @@
     <div class="marquee" aria-hidden="true">
       <div class="marquee-track">
         <div class="marquee-group">
-          <span>TCP</span><span class="spark">✦</span><span>WebSocket</span><span class="spark">✦</span><span>HTTP/2</span><span class="spark">✦</span><span>RDMA</span><span class="spark">✦</span><span>Remote memory</span><span class="spark">✦</span><span>Reverse RPC</span><span class="spark">✦</span><span>OpenAPI</span><span class="spark">✦</span><span>MessagePack</span><span class="spark">✦</span>
+          <span>TCP</span><span class="spark">✦</span><span>WebSocket</span><span class="spark">✦</span><span>HTTP/2</span><span class="spark">✦</span><span>RDMA</span><span class="spark">✦</span><span>Managed RDMA</span><span class="spark">✦</span><span>Remote memory</span><span class="spark">✦</span><span>Reverse RPC</span><span class="spark">✦</span><span>OpenAPI</span><span class="spark">✦</span><span>MessagePack</span><span class="spark">✦</span>
         </div>
         <div class="marquee-group">
-          <span>TCP</span><span class="spark">✦</span><span>WebSocket</span><span class="spark">✦</span><span>HTTP/2</span><span class="spark">✦</span><span>RDMA</span><span class="spark">✦</span><span>Remote memory</span><span class="spark">✦</span><span>Reverse RPC</span><span class="spark">✦</span><span>OpenAPI</span><span class="spark">✦</span><span>MessagePack</span><span class="spark">✦</span>
+          <span>TCP</span><span class="spark">✦</span><span>WebSocket</span><span class="spark">✦</span><span>HTTP/2</span><span class="spark">✦</span><span>RDMA</span><span class="spark">✦</span><span>Managed RDMA</span><span class="spark">✦</span><span>Remote memory</span><span class="spark">✦</span><span>Reverse RPC</span><span class="spark">✦</span><span>OpenAPI</span><span class="spark">✦</span><span>MessagePack</span><span class="spark">✦</span>
         </div>
       </div>
     </div>
@@ -294,6 +297,32 @@
             <h3>One endpoint contract.</h3>
             <p>A scheme plus one or more equivalent addresses. Persistent transports add reverse RPC; RDMA moves bulk bytes zero-copy. Pools cache and coalesce by the complete group.</p>
           </article>
+        </div>
+
+        <div class="proof reveal">
+          <div class="proof-head">
+            <span class="micro-label">Measured on two hosts</span>
+            <a class="text-link" href="https://github.com/SF-Zhou/ruapc/blob/main/docs/benchmark-results.md" target="_blank" rel="noopener">Two-host benchmark results <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>
+          </div>
+          <dl class="proof-stats">
+            <div class="proof-stat">
+              <dt>16 B echo, p50 · direct RDMA</dt>
+              <dd>21.6 <span>µs</span></dd>
+            </div>
+            <div class="proof-stat">
+              <dt>256 concurrent calls · direct RDMA</dt>
+              <dd>2.68 <span>M RPC/s</span></dd>
+            </div>
+            <div class="proof-stat">
+              <dt>256 concurrent calls · via ruapcd</dt>
+              <dd>2.33 <span>M RPC/s</span></dd>
+            </div>
+            <div class="proof-stat">
+              <dt>verified 1 MiB reads and writes</dt>
+              <dd>~190 <span>Gb/s</span></dd>
+            </div>
+          </dl>
+          <p class="proof-note">One client and one server over 200 Gb/s Ethernet; each value is the median of three runs. Serial echo uses one call at a time; throughput uses 256 concurrent calls. Direct and managed RDMA both approached the default port limit.</p>
         </div>
       </div>
     </section>
@@ -353,7 +382,7 @@
 <span class="tok-k">impl</span> <span class="tok-t">TransformService</span> <span class="tok-k">for</span> <span class="tok-t">Transform</span> {
     <span class="tok-k">async fn</span> uppercase(<span class="tok-k">&amp;self</span>, ctx: <span class="tok-k">&amp;</span><span class="tok-t">Context</span>, req: <span class="tok-k">&amp;</span><span class="tok-t">Request</span>)
         -&gt; <span class="tok-t">Result</span>&lt;<span class="tok-t">BufferReply</span>&lt;<span class="tok-t">u64</span>&gt;&gt; {
-        <span class="tok-k">let</span> len = req.len <span class="tok-k">as</span> <span class="tok-t">usize</span>;
+        <span class="tok-k">let</span> len = <span class="tok-t">usize</span>::try_from(req.len)?;
         <span class="tok-k">let mut</span> local = ctx.state.buffer_pool.allocate(len)?;
         local.set_len(len);
 
@@ -567,7 +596,7 @@
               <svg class="icon" aria-hidden="true"><use href="#i-chip"/></svg>
             </div>
             <h3>RDMA</h3>
-            <p class="t-desc">Optional zero-copy transport. RDMA READ moves registered buffers directly in both directions; bootstrap runs over TCP, WebSocket, HTTP or a unified listener.</p>
+            <p class="t-desc">Optional zero-copy transport. RDMA READ moves registered buffers directly in both directions. Sessions repair failed paths and can move unposted work to a surviving QP; TCP, WebSocket or HTTP carries bootstrap.</p>
             <code class="t-endpoint">tcp+rdma://host:8000</code>
             <ul class="t-tags">
               <li>optional</li><li>zero-copy</li><li>RDMA READ</li>
@@ -585,7 +614,16 @@
           <code>ListenMode::UNIFIED</code>
         </div>
 
-        <p class="section-note reveal">Typed HTTP/2 streams support reverse RPC and remote memory. Ordinary unary HTTP POST calls are JSON and unary. <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/endpoints.md" target="_blank" rel="noopener">Read the transport contracts <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a></p>
+        <div class="unified-strip unified-strip--managed reveal">
+          <svg class="icon icon--large" aria-hidden="true"><use href="#i-share"/></svg>
+          <div>
+            <strong>Shared client pool on Linux</strong>
+            <p>One <code>ruapcd</code> shares RDMA sessions and registered memory across mutually trusted applications on a host. Clients opt in with a socket path and need no RDMA feature, libibverbs or device; <code>ruapcctl</code> reads live diagnostics.</p>
+          </div>
+          <code>rdma_manager_sock</code>
+        </div>
+
+        <p class="section-note reveal">Typed HTTP/2 streams support reverse RPC and remote memory. Ordinary HTTP POST calls are plain JSON and cannot attach buffers. Read the <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/endpoints.md" target="_blank" rel="noopener">transport contracts <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a> and the Linux <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-manager.md" target="_blank" rel="noopener">client manager guide <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>.</p>
       </div>
     </section>
 
@@ -595,7 +633,7 @@
           <p class="kicker reveal"><span class="kicker-num">05</span> The toolkit</p>
           <div class="section-head-main">
             <h2 class="reveal">Batteries,<br><span class="serif-accent">not boilerplate.</span></h2>
-            <p class="section-lede reveal">The pieces you would otherwise wire together ship with the library: buffer ownership, schemas, docs, codecs, deadlines and metrics.</p>
+            <p class="section-lede reveal">The pieces you would otherwise wire together ship with the library: buffer ownership, schemas, docs, codecs, deadlines, metrics and a shared RDMA manager.</p>
           </div>
         </div>
 
@@ -646,17 +684,17 @@
               <span class="kit-num">05</span>
             </div>
             <h3>Bring your own metrics.</h3>
-            <p>Emit through the metrics facade. Per-method handles are cached per state; accounting settles on completion, cancellation or panic.</p>
-            <span class="kit-tag">metrics facade</span>
+            <p>Emit through the metrics facade; it is enabled by default. Per-method handles are cached per state, and accounting settles on completion, cancellation or panic.</p>
+            <span class="kit-tag">metrics facade · default</span>
           </article>
 
           <article class="kit-card kit-card--ink reveal">
             <div class="kit-top">
               <div class="icon-box" aria-hidden="true"><svg class="icon"><use href="#i-shield"/></svg></div>
-              <span class="kit-num">06</span>
+            <span class="kit-num">06</span>
             </div>
             <h3>Safe at the core.</h3>
-            <p><code>ruapc</code> forbids unsafe. Buffer ownership, allocation, registration and verbs stay behind safe APIs in <code>ruapc-bufpool</code> and <code>ruapc-rdma</code>.</p>
+            <p><code>ruapc</code> forbids unsafe, as do the memory, wire, schema and policy crates. Allocation, registration and verbs stay behind safe APIs in <code>ruapc-bufpool</code> and <code>ruapc-rdma</code>.</p>
             <span class="kit-tag">#![forbid(unsafe_code)]</span>
           </article>
 
@@ -694,7 +732,7 @@
               <a class="btn btn--ghost-light" href="https://github.com/SF-Zhou/ruapc/blob/main/ruapc-demo/README.md" target="_blank" rel="noopener">Run the demos <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>
               <a class="btn btn--ghost-light" href="https://docs.rs/ruapc" target="_blank" rel="noopener">API reference <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>
             </div>
-            <p class="cta-note">Stable Rust <span>·</span> MIT OR Apache-2.0 <span>·</span> currently in alpha</p>
+            <p class="cta-note">Rust 1.100+ <span>·</span> MIT OR Apache-2.0 <span>·</span> currently in alpha</p>
           </div>
 
           <div class="cta-art" aria-hidden="true">
@@ -746,6 +784,7 @@
             <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/README.md" target="_blank" rel="noopener">Documentation index</a>
             <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/endpoints.md" target="_blank" rel="noopener">Server endpoints</a>
             <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/remote-memory.md" target="_blank" rel="noopener">Remote memory</a>
+            <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-manager.md" target="_blank" rel="noopener">Client manager</a>
             <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/safe-boundaries.md" target="_blank" rel="noopener">Safety boundaries</a>
             <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/benchmark-results.md" target="_blank" rel="noopener">Benchmark results</a>
             <a href="https://github.com/SF-Zhou/ruapc/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>

@@ -56,6 +56,12 @@ README and the checker, then uploads it as the Pages artifact.
   free of release version numbers.
 - The hero headline, social card, title/description and structured data carry
   the current positioning. Update them together when the core story changes.
+- The "Measured on two hosts" panel under Why summarizes
+  [`docs/benchmark-results.md`](../docs/benchmark-results.md). Refresh its
+  values and labels together when a new two-host run replaces those results.
+- The "Shared client pool on Linux" strip summarizes
+  [`docs/rdma-manager.md`](../docs/rdma-manager.md). Keep its capabilities and
+  names aligned with that guide.
 - The canonical URL, Open Graph metadata, sitemap and `robots.txt` use
   `https://sf-zhou.github.io/ruapc/`. Update all of them (and the root README
   link) together if the site moves to a custom domain.
