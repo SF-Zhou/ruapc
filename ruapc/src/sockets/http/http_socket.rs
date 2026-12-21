@@ -1,8 +1,7 @@
 use std::{
-    collections::VecDeque,
     pin::Pin,
     sync::{Arc, Weak},
-    task::{Context as TaskContext, Poll},
+    task::{Context as TaskContext, Poll, ready},
 };
 
 use bytes::{Bytes, BytesMut};
@@ -14,7 +13,7 @@ use tokio_util::sync::WaitForCancellationFutureOwned;
 use crate::{
     Error, ErrorKind, Message, MsgMeta, Result, Socket, State,
     msg::SendMsg,
-    sockets::{ChannelConnection, Outbound, OutboundQueue, Segment, lifecycle::DuplexSocket},
+    sockets::{ChannelConnection, Outbound, OutboundQueue, lifecycle::DuplexSocket},
 };
 
 #[derive(Clone, Debug)]
@@ -63,9 +62,8 @@ impl From<StreamSocket> for Socket {
 
 /// Request and response body for a bidirectional HTTP/2 RPC stream.
 ///
-/// Adjacent small messages can share a body chunk. Each segment of a data
-/// frame gets its own chunk so shared buffers reach the connection without
-/// a copy.
+/// Adjacent small messages can share a body chunk. Each data frame owns
+/// one chunk that holds its byte reservation.
 pub struct ChannelBody {
     queue: OutboundQueue,
     /// Notify the reader on drop without keeping our own sender alive.
@@ -73,8 +71,6 @@ pub struct ChannelBody {
     /// Socket clones can outlive receive EOF. Register once per stream so
     /// shutdown wakes an idle body even while a handler retains its sender.
     closed: Pin<Box<WaitForCancellationFutureOwned>>,
-    /// Segments of the frame being sent that have not been yielded yet.
-    pending: VecDeque<Segment>,
 }
 
 impl ChannelBody {
@@ -83,7 +79,6 @@ impl ChannelBody {
             queue: OutboundQueue::new(rx),
             channel: Arc::downgrade(stream.channel()),
             closed: Box::pin(stream.channel().child_token().cancelled_owned()),
-            pending: VecDeque::new(),
         }
     }
 }
@@ -109,24 +104,12 @@ impl hyper::body::Body for ChannelBody {
         if self.closed.as_mut().poll(cx).is_ready() {
             return Poll::Ready(None);
         }
-        loop {
-            if let Some(segment) = self.pending.pop_front() {
-                return Poll::Ready(Some(Ok(Frame::data(segment.into_bytes()))));
-            }
-            match self.queue.poll_recv(cx) {
-                Poll::Ready(Some(frame)) => {
-                    // The common case (a message or batch) needs one chunk
-                    // and no staging in the deque.
-                    let mut segments = frame.segments();
-                    if let Some(first) = segments.next() {
-                        self.pending.extend(segments);
-                        return Poll::Ready(Some(Ok(Frame::data(first.into_bytes()))));
-                    }
-                }
-                Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Pending => return Poll::Pending,
+        while let Some(frame) = ready!(self.queue.poll_recv(cx)) {
+            if !frame.bytes.is_empty() {
+                return Poll::Ready(Some(Ok(Frame::data(frame.into_bytes()))));
             }
         }
+        Poll::Ready(None)
     }
 }
 

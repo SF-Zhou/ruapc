@@ -125,7 +125,7 @@ fn registration(method: &Method, krate: &TokenStream) -> TokenStream {
                     if let Some(status) = ctx.expired_dispatch_status() {
                         return status;
                     }
-                    let request = payload.deserialize(&ctx.msg_meta);
+                    let request = payload.deserialize(ctx.msg_meta());
                     ::core::mem::drop(payload);
                     if let Some(status) = ctx.expired_dispatch_status() {
                         return status;

@@ -45,9 +45,8 @@ impl ManagedMemory for Service {
         let ops = [CopyOp::new(5, 0, 7), CopyOp::new(0, 7, 5)];
         let local = vec![filled(ctx, &[0; 4]), filled(ctx, &[0; 8])];
         let local = ctx.remote_read(&ops, local).await?;
-        let mut first = ctx.remote_write(&[CopyOp::new(0, 1, 7)], local).await?;
-        let local = first.take_sources().into_available().unwrap();
-        let second = ctx.remote_write(&[CopyOp::new(7, 8, 5)], local).await?;
+        ctx.remote_write(&[CopyOp::new(0, 1, 7)], &local).await?;
+        let second = ctx.remote_write(&[CopyOp::new(7, 8, 5)], &local).await?;
         if *fail {
             return Err(ErrorKind::InvalidArgument.into());
         }
@@ -55,7 +54,7 @@ impl ManagedMemory for Service {
     }
 
     async fn echo(&self, ctx: &Context, _req: &()) -> Result<()> {
-        ctx.remote_write_all(ctx.remote_read_all().await?).await?;
+        ctx.remote_write_all(&ctx.remote_read_all().await?).await?;
         Ok(())
     }
 
@@ -66,7 +65,7 @@ impl ManagedMemory for Service {
             ctx.remote_read(&[CopyOp::new(end, 0, 1)], local).await?;
         } else {
             let end = ctx.remote_write_space()?.total_len();
-            ctx.remote_write(&[CopyOp::new(0, end, 1)], local).await?;
+            ctx.remote_write(&[CopyOp::new(0, end, 1)], &local).await?;
         }
         Ok(())
     }
@@ -85,10 +84,9 @@ impl ManagedMemory for Service {
         let result = if *read {
             ctx.remote_read_all().await.map(drop)
         } else {
-            ctx.remote_write_all(vec![filled(ctx, b"late")])
+            ctx.remote_write_all(&[filled(ctx, b"late")])
                 .await
-                .map(drop)
-                .map_err(Error::from)
+                .map(|_| ())
         };
         self.result.send(result).unwrap();
         Ok(())

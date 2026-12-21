@@ -44,7 +44,7 @@ impl Foo for FooImpl {
             .validate_read_source(
                 ctx,
                 &ValidateSourceRequest {
-                    request_id: ctx.msg_meta.msgid,
+                    request_id: ctx.msg_meta().msgid,
                 },
             )
             .await;

@@ -105,9 +105,9 @@ destinations. It includes full-pattern verification and per-call
 destination buffer. The additional `remote_write/32` stream case copies 32 equal-sized
 source buffers into one destination using 32 consecutive, disjoint operations.
 Compare it with the single-buffer write at the same size and transport to
-measure the cost of fragmentation, including the carrier's choice to share
-slices or gather them into one frame. The standalone memory benchmarks isolate
-copy and planning costs.
+measure the cost of fragmentation. Both cases copy the borrowed source
+bytes into [owned data frames](remote-memory.md#stream-transports-data-frames).
+The standalone memory benchmarks isolate copy and planning costs.
 
 ## Wire codecs
 
@@ -407,6 +407,11 @@ sources in the `remote_memory` harness.
 The demo also constructs its borrowed read attachment on each call. The
 `remote_memory` harness reuses that wrapper and its cached layout, so it
 excludes attachment construction from the timed read loop.
+
+For stream writes, compare server CPU time per MiB alongside throughput and
+tail latency. Divide the server process's user and system CPU time by the
+successful payload MiB over the same interval, excluding warmup. This includes
+pattern generation and CRC calculation as well as copying into owned frames.
 
 Concurrent echo and the default demo load use a closed loop. Each worker waits
 for a response before sending another request. For an independent arrival

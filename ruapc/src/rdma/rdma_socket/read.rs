@@ -539,7 +539,7 @@ impl RdmaSocket {
             client.timeout = at.saturating_duration_since(Instant::now());
         }
         let request = ReadRegionsRequest {
-            request_id: ctx.msg_meta.msgid,
+            request_id: ctx.msg_meta().msgid,
             read_timeout_limited: deadline.is_some_and(|d| d.reason == ReadFailure::Timeout),
         };
         let refresh = client.read_regions(&path_ctx, &request);
@@ -657,9 +657,8 @@ impl ReadRoute<'_> {
 
     pub(crate) async fn read_remote(
         self,
-        prepared: PreparedRead<'_, '_>,
+        transfer: PreparedRead<'_, '_>,
     ) -> std::result::Result<Vec<Buffer>, RemoteIoError> {
-        let transfer = prepared.into_parts();
         let ctx = transfer.ctx;
         let mut local = transfer.local;
         let mut admission = self.admission(ctx);
@@ -701,7 +700,7 @@ impl ReadRoute<'_> {
             }
         };
         let request = ValidateSourceRequest {
-            request_id: ctx.msg_meta.msgid,
+            request_id: ctx.msg_meta().msgid,
         };
         match Client::default().validate_read_source(ctx, &request).await {
             Ok(()) => Ok(local),
@@ -850,14 +849,14 @@ mod timeout_tests {
             source.set_len(64);
             source.fill(0x5a);
             let error = ctx
-                .remote_write(&[CopyOp::new(0, 0, 64)], vec![source])
+                .remote_write(&[CopyOp::new(0, 0, 64)], std::slice::from_ref(&source))
                 .await
                 .expect_err("the client cannot admit the reverse READ before its deadline");
-            let (error, recovered) = error.into_parts();
+            assert_eq!(source.as_slice(), &[0x5a; 64]);
             self.completed
                 .send(Completion {
                     kind: error.kind.clone(),
-                    recovered,
+                    recovered: None,
                 })
                 .unwrap();
             Err(error)
@@ -989,7 +988,7 @@ mod timeout_tests {
         let target_observer = observed_target.clone();
         router.wrap_method("MemoryService/read_into_target", move |original| {
             Box::new(move |ctx, payload| {
-                let request: ReadIntoTargetRequest = payload.deserialize(&ctx.msg_meta)?;
+                let request: ReadIntoTargetRequest = payload.deserialize(ctx.msg_meta())?;
                 let target = ctx
                     .state
                     .waiter
@@ -1087,7 +1086,7 @@ mod timeout_tests {
 mod borrowed_source_tests {
     use std::{sync::Arc, time::Duration};
 
-    use tokio::sync::{Notify, mpsc};
+    use tokio::sync::{Barrier, Notify, mpsc};
 
     use crate::{
         Buffer, Client, Context, CopyOp, Endpoint, ErrorKind, RemoteIoError, Result, Router,
@@ -1098,9 +1097,17 @@ mod borrowed_source_tests {
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
     const CONTENTS: &[u8] = b"borrowed RDMA source";
 
+    #[derive(Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    struct ReadByte {
+        session: u64,
+        request_id: u64,
+        byte: u8,
+    }
+
     #[crate::service]
     trait BorrowedReadRpc {
         async fn ping(&self, ctx: &Context, req: &()) -> Result<()>;
+        async fn read_byte(&self, ctx: &Context, req: &()) -> Result<ReadByte>;
         async fn read_and_report(&self, ctx: &Context, req: &()) -> Result<()>;
     }
 
@@ -1110,12 +1117,25 @@ mod borrowed_source_tests {
     }
 
     struct ReadService {
+        both_ready: Barrier,
         completed: mpsc::UnboundedSender<CompletedRead>,
     }
 
     impl BorrowedReadRpc for ReadService {
         async fn ping(&self, _ctx: &Context, _req: &()) -> Result<()> {
             Ok(())
+        }
+
+        async fn read_byte(&self, ctx: &Context, _req: &()) -> Result<ReadByte> {
+            let cloned = ctx.clone();
+            // Both sources must be live before either handler starts its READ.
+            self.both_ready.wait().await;
+            let bytes = cloned.remote_read_all().await?;
+            Ok(ReadByte {
+                session: ctx.rdma_session().unwrap().conn_id,
+                request_id: ctx.msg_meta().msgid,
+                byte: bytes[0][0],
+            })
         }
 
         async fn read_and_report(&self, ctx: &Context, _req: &()) -> Result<()> {
@@ -1139,19 +1159,70 @@ mod borrowed_source_tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn forgotten_borrowed_call_cannot_validate_a_completed_rdma_read() {
+    async fn setup(
+        client_router: Router,
+    ) -> (Server, Context, mpsc::UnboundedReceiver<CompletedRead>) {
         let mut config = small_rdma_config();
         let rdma = config.rdma.as_mut().unwrap();
         rdma.remote_memory.bandwidth_limit_ratio = 0.0;
         rdma.peers.connections_per_peer = 1;
         rdma.peers.preconnect_max_per_peer = 1;
-        let (completed, mut completion) = mpsc::unbounded_channel();
+        let (completed, completion) = mpsc::unbounded_channel();
         let mut router = Router::default();
-        Arc::new(ReadService { completed }).ruapc_export(&mut router);
+        Arc::new(ReadService {
+            both_ready: Barrier::new(2),
+            completed,
+        })
+        .ruapc_export(&mut router);
         let server = Server::create(router, &config).unwrap();
         let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let context = Context::create_with_router(client_router, &config)
+            .unwrap()
+            .with_endpoint(Endpoint::rdma(Transport::TCP, [address]).unwrap());
+        Client::default().ping(&context, &()).await.unwrap();
+        (server, context, completion)
+    }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_reads_validate_their_own_sources_on_one_session() {
+        let (validated, mut probes) = mpsc::unbounded_channel();
+        let mut router = Router::default();
+        router.wrap_method("MemoryService/validate_read_source", move |original| {
+            Box::new(move |ctx, payload| {
+                let request: ValidateSourceRequest = payload.deserialize(ctx.msg_meta())?;
+                let parent = ctx.msg_meta().parent_msgid.unwrap().get();
+                validated.send((parent, request.request_id)).unwrap();
+                original(ctx, payload)
+            })
+        });
+        let (server, context, _) = setup(router).await;
+        let client = Client {
+            timeout: TEST_TIMEOUT,
+            ..Default::default()
+        };
+        let sources = [1, 2].map(|byte| {
+            let mut source = context.state.buffer_pool.allocate(1).unwrap();
+            source.set_len(1);
+            source[0] = byte;
+            source
+        });
+        let a = client.with_read_buffer(&sources[0]);
+        let b = client.with_read_buffer(&sources[1]);
+        let (first, second) =
+            tokio::try_join!(a.read_byte(&context, &()), b.read_byte(&context, &())).unwrap();
+        assert_eq!(first.session, second.session);
+        assert_ne!(first.request_id, second.request_id);
+        assert_eq!((first.byte, second.byte), (1, 2));
+        let probes = [probes.try_recv().unwrap(), probes.try_recv().unwrap()];
+        for id in [first.request_id, second.request_id] {
+            assert!(probes.contains(&(id, id)));
+        }
+        server.stop();
+        server.join().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forgotten_borrowed_call_cannot_validate_a_completed_rdma_read() {
         let (arrived, mut arrival) = mpsc::unbounded_channel();
         let (released, mut release) = mpsc::unbounded_channel();
         let resume = Arc::new(Notify::new());
@@ -1160,7 +1231,7 @@ mod borrowed_source_tests {
         router.wrap_method("MemoryService/validate_read_source", move |original| {
             let original = Arc::new(original);
             Box::new(move |ctx, payload| {
-                let request: ValidateSourceRequest = payload.deserialize(&ctx.msg_meta)?;
+                let request: ValidateSourceRequest = payload.deserialize(ctx.msg_meta())?;
                 assert!(ctx.rdma_ingress().is_some());
                 let conn_id = ctx.conn_id().unwrap();
                 arrived.send(request.request_id).unwrap();
@@ -1184,10 +1255,7 @@ mod borrowed_source_tests {
                 Ok(())
             })
         });
-        let context = Context::create_with_router(router, &config)
-            .unwrap()
-            .with_endpoint(Endpoint::rdma(Transport::TCP, [address]).unwrap());
-        Client::default().ping(&context, &()).await.unwrap();
+        let (server, context, mut completion) = setup(router).await;
         let client = Client {
             timeout: Duration::from_secs(3),
             max_retries: 0,
@@ -1291,19 +1359,16 @@ mod recoverable_write_tests {
             let mut first = ctx.state.buffer_pool.allocate(CONTENTS.len()).unwrap();
             first.set_len(CONTENTS.len());
             first.fill(0xa5);
-            ctx.remote_write_all(vec![first]).await?;
+            ctx.remote_write_all(&[first]).await?;
 
-            let source = [&CONTENTS[..5], &CONTENTS[5..]]
-                .into_iter()
-                .map(|bytes| {
-                    let mut buffer = ctx.state.buffer_pool.allocate(bytes.len()).unwrap();
-                    buffer.set_len(bytes.len());
-                    buffer.copy_from_slice(bytes);
-                    buffer
-                })
-                .collect();
+            let source = [&CONTENTS[..5], &CONTENTS[5..]].map(|bytes| {
+                let mut buffer = ctx.state.buffer_pool.allocate(bytes.len()).unwrap();
+                buffer.set_len(bytes.len());
+                buffer.copy_from_slice(bytes);
+                buffer
+            });
             let receipt = ctx
-                .remote_write(&[CopyOp::new(0, 0, CONTENTS.len() as u64)], source)
+                .remote_write(&[CopyOp::new(0, 0, CONTENTS.len() as u64)], &source)
                 .await?;
             Ok(receipt.into_reply(connection(ctx)))
         }

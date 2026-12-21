@@ -48,10 +48,14 @@ impl PackedCopy for PackedCopyService {
     async fn exchange(&self, ctx: &Context, _: &()) -> ResultBufferReply<Vec<u8>> {
         #[cfg(feature = "rdma")]
         assert!(ctx.state.rdma_devices.is_empty());
-        for (regions, lengths) in [
-            (&ctx.msg_meta.read_regions, [2, 0, 3, 3]),
-            (&ctx.msg_meta.write_regions, [0, 5, 2, 5]),
+        let meta = ctx.msg_meta();
+        for (space, regions, lengths) in [
+            (ctx.remote_read_space()?, &meta.read_regions, [2, 0, 3, 3]),
+            (ctx.remote_write_space()?, &meta.write_regions, [0, 5, 2, 5]),
         ] {
+            assert_eq!(space.regions().as_ptr(), regions.as_ptr());
+            assert_eq!(space.region_count(), lengths.len());
+            assert_eq!(space.total_len(), lengths.iter().sum::<u64>());
             assert_eq!(
                 regions.iter().map(|region| region.len).collect::<Vec<_>>(),
                 lengths
@@ -65,7 +69,7 @@ impl PackedCopy for PackedCopyService {
         let destination = buffers(&ctx.state.buffer_pool, b"............", &[3, 0, 4, 5]);
         let read = ctx.remote_read(&OPS, destination).await?;
         let source = buffers(&ctx.state.buffer_pool, b"ABCDEFGH", &[1, 0, 4, 3]);
-        let sent = ctx.remote_write(&OPS, source).await?;
+        let sent = ctx.remote_write(&OPS, &source).await?;
         Ok(sent.into_reply(flatten(&read)))
     }
 }
@@ -153,7 +157,7 @@ impl LargeCopy for LargeCopyService {
     async fn copy_back(&self, ctx: &Context, ops: &[CopyOp; 2]) -> ResultBufferReply<u64> {
         let read = ctx.remote_read_all().await?;
         let total: u64 = read.iter().map(|buffer| buffer.len() as u64).sum();
-        let sent = ctx.remote_write(ops, read).await?;
+        let sent = ctx.remote_write(ops, &read).await?;
         Ok(sent.into_reply(total))
     }
 }

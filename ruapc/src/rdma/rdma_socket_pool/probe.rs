@@ -443,7 +443,11 @@ mod tests {
                 Box::new(move |ctx, payload| {
                     let qp = socket(&ctx).queue_pair.qp_num();
                     assert_eq!(
-                        ctx.msg_meta.read_regions.iter().map(|r| r.len).sum::<u64>(),
+                        ctx.msg_meta()
+                            .read_regions
+                            .iter()
+                            .map(|r| r.len)
+                            .sum::<u64>(),
                         8,
                         "each probe must advertise its READ challenge"
                     );
@@ -485,7 +489,7 @@ mod tests {
                             // This reverse RPC is sent only after the real READ
                             // completed. Observe the mailbox without borrowing bytes.
                             let request: ValidateSourceRequest =
-                                payload.deserialize(&ctx.msg_meta)?;
+                                payload.deserialize(ctx.msg_meta())?;
                             observations.source = ctx
                                 .state
                                 .waiter

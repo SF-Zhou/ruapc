@@ -602,7 +602,7 @@ mod session_tests {
             let (resume, wait) = oneshot::channel();
             self.started
                 .send(Gate {
-                    request: ctx.msg_meta.clone(),
+                    request: ctx.msg_meta().clone(),
                     inbound,
                     resume,
                 })
@@ -624,7 +624,7 @@ mod session_tests {
         ) -> ResultBufferReply<String> {
             self.wait_for_fault(ctx).await;
             let data = ctx.remote_read_all().await?;
-            let receipt = ctx.remote_write_all(data).await?;
+            let receipt = ctx.remote_write_all(&data).await?;
             Ok(receipt.into_reply(req.tag.clone()))
         }
     }
@@ -1825,7 +1825,7 @@ mod session_tests {
         let (processed, mut notices) = mpsc::unbounded_channel();
         router.wrap_method("RdmaService/drain_path", move |_| {
             Box::new(move |ctx, payload| {
-                let notice: DrainPathRequest = payload.deserialize(&ctx.msg_meta)?;
+                let notice: DrainPathRequest = payload.deserialize(ctx.msg_meta())?;
                 assert!(matches!(
                     ctx.endpoint,
                     ContextEndpoint::Connected(Socket::TCP(_))
@@ -1994,7 +1994,7 @@ mod session_tests {
             result = &mut admit => panic!("published before activation: {result:?}"),
             request = requests.recv() => request.unwrap(),
         };
-        let id = request.msg_meta.msgid;
+        let id = request.msg_meta().msgid;
         ().activate_path(&request, &()).await.unwrap();
         request.send_rsp::<(), crate::Error>(Ok(())).await;
         // Pause the migration after its successful ACK has reached the local

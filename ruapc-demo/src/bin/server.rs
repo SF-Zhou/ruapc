@@ -86,8 +86,9 @@ impl MemBenchService for DemoImpl {
         let seed = self.sequence.fetch_add(1, Ordering::Relaxed);
         fill_pattern(&mut buf[..request.len], seed);
         buf.set_len(request.len);
-        let crc = crc32c_of([&buf]);
-        let sent = ctx.remote_write_all(vec![buf]).await?;
+        let source = [buf];
+        let crc = crc32c_of(&source);
+        let sent = ctx.remote_write_all(&source).await?;
         Ok(sent.into_reply(crc))
     }
 }

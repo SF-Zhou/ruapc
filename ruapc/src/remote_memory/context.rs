@@ -1,6 +1,6 @@
 //! Request-attached memory spaces and transfer validation.
 
-use super::{BufferAvailability, WriteReceipt, transfer};
+use super::{ReadSource, WriteReceipt, transfer};
 use crate::{Buffer, Context, CopyOp, Error, ErrorKind, RemoteIoError, RemoteSpace, Result};
 
 impl Context {
@@ -14,7 +14,7 @@ impl Context {
     /// Returns [`ErrorKind::MissingBufferInfo`](crate::ErrorKind::MissingBufferInfo)
     /// if the request carries no read regions.
     pub fn remote_read_space(&self) -> Result<RemoteSpace<'_>> {
-        if self.msg_meta.read_regions.is_empty() {
+        if self.msg_meta().read_regions.is_empty() {
             return Err(Error::new(
                 ErrorKind::MissingBufferInfo,
                 "request carries no read regions; client must attach buffers \
@@ -22,7 +22,7 @@ impl Context {
                     .into(),
             ));
         }
-        Ok(RemoteSpace::new(&self.msg_meta.read_regions)?)
+        Ok(RemoteSpace::new(&self.msg_meta().read_regions)?)
     }
 
     /// Returns the *write space* the client attached to the current request
@@ -35,7 +35,7 @@ impl Context {
     /// Returns [`ErrorKind::MissingBufferInfo`](crate::ErrorKind::MissingBufferInfo)
     /// if the request carries no write regions.
     pub fn remote_write_space(&self) -> Result<RemoteSpace<'_>> {
-        if self.msg_meta.write_regions.is_empty() {
+        if self.msg_meta().write_regions.is_empty() {
             return Err(Error::new(
                 ErrorKind::MissingBufferInfo,
                 "request carries no write regions; client must attach buffers \
@@ -43,7 +43,7 @@ impl Context {
                     .into(),
             ));
         }
-        Ok(RemoteSpace::new(&self.msg_meta.write_regions)?)
+        Ok(RemoteSpace::new(&self.msg_meta().write_regions)?)
     }
 
     /// Executes a batch of reads from the client's read space into `local`.
@@ -98,59 +98,37 @@ impl Context {
         transfer::read_all(self).await
     }
 
-    /// Executes a batch of writes from `local` into the client's write
-    /// space and returns a [`WriteReceipt`](crate::WriteReceipt) witness of
-    /// the completed transfer.
+    /// Copies ranges from borrowed buffers into the client's
+    /// [write space](Self::remote_write_space).
     ///
-    /// Both sides are logical contiguous spaces: the concatenation of the
-    /// `local` buffers' logical lengths (source) and the client's pinned
-    /// write buffers (destination, see
-    /// [`remote_write_space`](Self::remote_write_space)). Each [`CopyOp`]
-    /// copies `len` bytes from `src_offset` (local space) to `dst_offset`
-    /// (client space).
+    /// Each [`CopyOp`] addresses the concatenated logical lengths of `local`
+    /// and the client's destinations. Multiple requests can borrow the same
+    /// source concurrently. Coordinate writes to the same destination across
+    /// separate calls.
     ///
-    /// All transfers validate the connection, attached space, bounds, overflow, operation count, and
-    /// destination overlap within the batch. Callers coordinate writes across
-    /// separate calls. RDMA uses a reverse RPC: the client READs `local` into
-    /// owned destinations and replies after completion. The source is retained
-    /// while awaiting that response; this path does not use the pending probe
-    /// described in [`remote_read`](Self::remote_read). Failure or cancellation
-    /// can still recover the source before remote DMA finishes. TCP/WS/HTTP
-    /// instead push the bytes into the original request's write space as data
-    /// frames and wait for the acknowledgement of the last one.
+    /// The whole batch is checked for bounds, overflow, operation limits and
+    /// destination overlap before I/O. An empty or zero-byte batch still
+    /// validates the connection and both spaces.
     ///
-    /// The transfer happens *here*, inside the handler, so its latency and
-    /// errors are directly observable. Pair the witness with a response
-    /// value afterwards:
+    /// On RDMA the client READs the borrowed source and replies after completion.
+    /// Failure or cancellation can end the borrow while remote DMA is still in
+    /// flight. Stream transports copy each frame into owned storage and wait
+    /// for the client's acknowledgement of the last frame.
     ///
-    /// ```rust,ignore
-    /// let t0 = std::time::Instant::now();
-    /// let sent = ctx.remote_write_all(bufs).await?;
-    /// Ok(sent.into_reply(Stats { push_micros: t0.elapsed().as_micros() as u64 }))
-    /// ```
-    ///
-    /// An empty or zero-byte batch returns a receipt after validation without I/O.
-    /// A successful receipt records completion even if its source buffers cannot
-    /// currently be recovered. Failures return recoverable local buffers in
-    /// [`RemoteIoError`].
-    pub async fn remote_write(
-        &self,
-        ops: &[CopyOp],
-        local: Vec<Buffer>,
-    ) -> std::result::Result<WriteReceipt, RemoteIoError> {
-        transfer::write(self, ops, local).await
+    /// Pair the returned [`WriteReceipt`] with the application response using
+    /// [`WriteReceipt::into_reply`].
+    pub async fn remote_write(&self, ops: &[CopyOp], local: &[Buffer]) -> Result<WriteReceipt> {
+        transfer::write(self, ops, ReadSource::new(local)).await
     }
 
-    /// Writes the entire logical content of `local` to the beginning of
-    /// the client's write space (a single 1:1 [`CopyOp`]).
+    /// Writes all of `local` to the beginning of the client's write space.
     ///
-    /// Zero total length (including an empty `local`) skips I/O after validating
-    /// the connection and both memory spaces.
-    pub async fn remote_write_all(
-        &self,
-        local: Vec<Buffer>,
-    ) -> std::result::Result<WriteReceipt, RemoteIoError> {
-        transfer::write_all(self, local).await
+    /// Equivalent to [`remote_write`](Self::remote_write) with one full-span
+    /// copy. The caller keeps the source buffers on both success and failure.
+    pub async fn remote_write_all(&self, local: &[Buffer]) -> Result<WriteReceipt> {
+        let source = ReadSource::new(local);
+        let ops = [CopyOp::new(0, 0, source.layout().total())];
+        transfer::write(self, &ops, source).await
     }
 
     /// Produces an empty [`WriteReceipt`](crate::WriteReceipt) witness for
@@ -158,7 +136,7 @@ impl Context {
     /// `Result<BufferReply<T>, E>` contract without touching the network.
     #[must_use]
     pub fn sent_nothing(&self) -> WriteReceipt {
-        WriteReceipt::new(BufferAvailability::Available(Vec::new()))
+        WriteReceipt::new()
     }
 }
 
@@ -238,8 +216,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_remote_read_invalid_endpoint_returns_err() {
-        let mut ctx = Context::create(&SocketPoolConfig::default()).unwrap();
-        ctx.msg_meta.read_regions = [region(8)].into();
+        let ctx = Context::create(&SocketPoolConfig::stream_only()).unwrap();
         let mut local = ctx.state.buffer_pool.allocate(1024 * 1024).unwrap();
         local.set_len(8);
         let result = ctx.remote_read(&[CopyOp::new(0, 0, 8)], vec![local]).await;
@@ -250,6 +227,25 @@ mod tests {
             .take_recovered_buffers()
             .expect("buffers should be recovered");
         assert_eq!(recovered[0].capacity(), 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn overflowing_read_region_is_rejected_before_io() {
+        let (ctx, mut queue) = connected_context(MsgMeta {
+            read_regions: [RemoteBufferInfo {
+                addr: u64::MAX,
+                ..region(1)
+            }]
+            .into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            ctx.remote_read_space().unwrap_err().kind,
+            ErrorKind::InvalidCopyOp
+        );
+        let error = ctx.remote_read_all().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidCopyOp);
+        assert!(queue.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -285,38 +281,34 @@ mod tests {
             vec![CopyOp::new(u64::MAX, u64::MAX, 0)],
             vec![CopyOp::new(0, 0, 4)],
         ] {
-            for write in [false, true] {
-                let buffers: Vec<_> = (0..=crate::MAX_REGIONS)
-                    .map(|_| {
-                        if ops.is_empty() {
-                            return Buffer::empty(&ctx.state.buffer_pool);
-                        }
-                        let mut buffer = ctx.state.buffer_pool.allocate(4).unwrap();
-                        buffer.set_len(4);
-                        buffer.copy_from_slice(b"keep");
-                        buffer
-                    })
-                    .collect();
-                let pointers: Vec<_> = buffers.iter().map(Buffer::as_ptr).collect();
-                let error = if write {
-                    ctx.remote_write(&ops, buffers).await.unwrap_err()
-                } else {
-                    ctx.remote_read(&ops, buffers).await.unwrap_err()
-                };
-                let (error, recovered) = error.into_parts();
-                assert_eq!(error.kind, ErrorKind::InvalidCopyOp);
-                let recovered = recovered.unwrap();
-                assert_eq!(
-                    recovered.iter().map(Buffer::as_ptr).collect::<Vec<_>>(),
-                    pointers
-                );
-                let expected = if ops.is_empty() {
-                    &b""[..]
-                } else {
-                    &b"keep"[..]
-                };
-                assert!(recovered.iter().all(|buffer| buffer.as_slice() == expected));
-            }
+            let buffers: Vec<_> = (0..=crate::MAX_REGIONS)
+                .map(|_| {
+                    if ops.is_empty() {
+                        return Buffer::empty(&ctx.state.buffer_pool);
+                    }
+                    let mut buffer = ctx.state.buffer_pool.allocate(4).unwrap();
+                    buffer.set_len(4);
+                    buffer.copy_from_slice(b"keep");
+                    buffer
+                })
+                .collect();
+            let pointers: Vec<_> = buffers.iter().map(Buffer::as_ptr).collect();
+            let error = ctx.remote_write(&ops, &buffers).await.unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidCopyOp);
+            let error = ctx.remote_read(&ops, buffers).await.unwrap_err();
+            let (error, recovered) = error.into_parts();
+            assert_eq!(error.kind, ErrorKind::InvalidCopyOp);
+            let recovered = recovered.unwrap();
+            assert_eq!(
+                recovered.iter().map(Buffer::as_ptr).collect::<Vec<_>>(),
+                pointers
+            );
+            let expected = if ops.is_empty() {
+                &b""[..]
+            } else {
+                &b"keep"[..]
+            };
+            assert!(recovered.iter().all(|buffer| buffer.as_slice() == expected));
         }
         assert!(
             queue.try_recv().is_err(),
@@ -347,11 +339,7 @@ mod tests {
                     expected
                 );
                 assert_eq!(
-                    ctx.remote_write(&ops, Vec::new())
-                        .await
-                        .unwrap_err()
-                        .error
-                        .kind,
+                    ctx.remote_write(&ops, &[]).await.unwrap_err().kind,
                     expected
                 );
             }
@@ -362,57 +350,37 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
-            assert!(
-                connected
-                    .remote_write(&ops, Vec::new())
-                    .await
-                    .unwrap()
-                    .source_buffers()
-                    .available()
-                    .unwrap()
-                    .is_empty()
-            );
+            connected.remote_write(&ops, &[]).await.unwrap();
         }
         let ops = vec![CopyOp::new(0, 0, 0); MAX_COPY_OPS + 1];
-        for write in [false, true] {
-            let mut buffer = connected.state.buffer_pool.allocate(4).unwrap();
-            buffer.set_len(4);
-            buffer.copy_from_slice(b"keep");
-            let pointer = buffer.as_ptr();
-            let mut error = if write {
-                connected
-                    .remote_write(&ops, vec![buffer])
-                    .await
-                    .unwrap_err()
-            } else {
-                connected.remote_read(&ops, vec![buffer]).await.unwrap_err()
-            };
-            assert_eq!(error.error.kind, ErrorKind::InvalidCopyOp);
-            let recovered = error.take_recovered_buffers().unwrap();
-            assert_eq!(recovered[0].as_ptr(), pointer);
-            assert_eq!(recovered[0].as_slice(), b"keep");
-        }
+        let mut buffer = connected.state.buffer_pool.allocate(4).unwrap();
+        buffer.set_len(4);
+        buffer.copy_from_slice(b"keep");
+        let pointer = buffer.as_ptr();
+        let buffers = vec![buffer];
+        let error = connected.remote_write(&ops, &buffers).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidCopyOp);
+        let mut error = connected.remote_read(&ops, buffers).await.unwrap_err();
+        assert_eq!(error.error.kind, ErrorKind::InvalidCopyOp);
+        let recovered = error.take_recovered_buffers().unwrap();
+        assert_eq!(recovered[0].as_ptr(), pointer);
+        assert_eq!(recovered[0].as_slice(), b"keep");
         assert!(queue.try_recv().is_err());
         assert!(missing_queue.try_recv().is_err());
     }
 
     #[tokio::test]
     async fn test_remote_write_invalid_endpoint_returns_err() {
-        let mut ctx = Context::create(&SocketPoolConfig::default()).unwrap();
-        ctx.msg_meta.write_regions = [region(1024)].into();
-        let mut local = ctx.state.buffer_pool.allocate(1024 * 1024).unwrap();
+        let ctx = Context::create(&SocketPoolConfig::stream_only()).unwrap();
+        let mut local = ctx.state.buffer_pool.allocate(1024).unwrap();
         local.set_len(1024);
-        let result = ctx
-            .remote_write(&[CopyOp::new(0, 0, 1024)], vec![local])
-            .await;
-        let mut err = result.unwrap_err();
-        assert_eq!(err.error.kind, ErrorKind::NotConnected);
-        assert!(err.take_recovered_buffers().is_some());
-        // Once taken, the buffers are gone.
-        assert!(err.take_recovered_buffers().is_none());
-        // Converting to Error drops any remaining buffers and keeps the kind.
-        let plain: Error = err.into();
-        assert_eq!(plain.kind, ErrorKind::NotConnected);
+        local.fill(42);
+        let error = ctx
+            .remote_write(&[CopyOp::new(0, 0, 1024)], std::slice::from_ref(&local))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotConnected);
+        assert_eq!(&*local, &[42; 1024]);
     }
 
     #[tokio::test]
@@ -421,9 +389,8 @@ mod tests {
             write_regions: [region(0)].into(),
             ..Default::default()
         });
-        let sent = ctx.remote_write_all(vec![]).await.unwrap();
+        let sent = ctx.remote_write_all(&[]).await.unwrap();
         assert!(queue.try_recv().is_err());
-        assert!(sent.source_buffers().available().unwrap().is_empty());
         let _rsp: BufferReply<u32> = sent.into_reply(7);
         // The explicit no-op witness works the same way.
         let _rsp: BufferReply<u32> = ctx.sent_nothing().into_reply(7);
@@ -802,9 +769,8 @@ mod timeout_tests {
     #[cfg(feature = "rdma")]
     use crate::rdma::test_utils::small_rdma_config;
     use crate::{
-        Buffer, Client, Context, Endpoint, Error, ErrorKind, ListenMode, Result, Router, Server,
-        Socket, SocketPoolConfig, State, Transport, core::ContextEndpoint, http::HttpSocket,
-        service,
+        Buffer, Client, Context, Endpoint, ErrorKind, ListenMode, Result, Router, Server, Socket,
+        SocketPoolConfig, State, Transport, core::ContextEndpoint, http::HttpSocket, service,
     };
 
     const BYTES: usize = 64;
@@ -853,10 +819,9 @@ mod timeout_tests {
             let result = match operation {
                 Operation::Read => ctx.remote_read_all().await.map(|_| ()),
                 Operation::Write => ctx
-                    .remote_write_all(vec![buffer(&ctx.state)])
+                    .remote_write_all(&[buffer(&ctx.state)])
                     .await
-                    .map(|_| ())
-                    .map_err(Error::from),
+                    .map(|_| ()),
             };
             self.reports
                 .send(Report {
@@ -928,7 +893,7 @@ mod timeout_tests {
                 let dropped = dropped_tx.clone();
                 router.wrap_method(method, move |_| {
                     Box::new(move |ctx, _| {
-                        dropped.send((method, ctx.msg_meta.timeout_ms)).unwrap();
+                        dropped.send((method, ctx.msg_meta().timeout_ms)).unwrap();
                         Ok(())
                     })
                 });

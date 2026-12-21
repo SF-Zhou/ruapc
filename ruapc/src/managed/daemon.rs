@@ -290,7 +290,7 @@ async fn serve_lane(peer: Arc<Peer>, base: Context, stream: Stream, start: u64) 
                 request: Submission { id, .. },
                 ..
             })
-            | Control::Transfer { id, .. } = &control
+            | Control::Read { id, .. } = &control
             {
                 ids.accept(*id)?;
             }
@@ -384,22 +384,20 @@ impl Peer {
                     )?;
                 }
             }
-            Control::Transfer {
+            Control::Read {
                 id,
                 token,
                 regions,
                 ops,
-                direction,
             } if data.is_empty() => {
                 if let Some(slot) = self.admit(id, 0, true) {
                     self.forward(
                         base,
                         id,
-                        Operation::Transfer {
+                        Operation::Read {
                             token,
                             regions,
                             ops,
-                            direction,
                         },
                         slot,
                     )?;
@@ -745,7 +743,7 @@ mod tests {
         router.add_method::<(), ()>(
             "Worker/hold",
             Box::new(move |ctx, _| {
-                announced.send(ctx.msg_meta.msgid).unwrap();
+                announced.send(ctx.msg_meta().msgid).unwrap();
                 Ok(())
             }),
         );

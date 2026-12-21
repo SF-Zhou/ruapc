@@ -60,7 +60,7 @@ impl Bulk for Gate {
         Ok(bytes[0][0])
     }
     async fn store(&self, ctx: &Context, _: &()) -> Result<()> {
-        ctx.remote_write_all(vec![buffer(ctx, 0x6c)]).await?;
+        ctx.remote_write_all(&[buffer(ctx, 0x6c)]).await?;
         Ok(())
     }
     async fn ping(&self, _: &Context, _: &()) -> Result<()> {

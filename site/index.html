@@ -280,7 +280,7 @@
             <div class="icon-box" aria-hidden="true"><svg class="icon"><use href="#i-shield"/></svg></div>
             <span class="micro-label">A / Ownership</span>
             <h3>Borrow in. Lend out.</h3>
-            <p>Read attachments borrow immutable buffers. Write destinations are owned or lent through <code>&amp;mut</code> slots, and posted memory stays held until completion evidence allows recovery.</p>
+            <p>Clients and handlers borrow immutable sources. Clients can lend destination buffers through <code>&amp;mut</code> slots or transfer ownership to the call.</p>
           </article>
           <article class="principle reveal">
             <div class="icon-box" aria-hidden="true"><svg class="icon"><use href="#i-code"/></svg></div>
@@ -304,7 +304,7 @@
           <p class="kicker reveal"><span class="kicker-num">02</span> The API</p>
           <div class="section-head-main">
             <h2 class="reveal">From trait to buffers<br><span class="serif-accent">in three moves.</span></h2>
-            <p class="section-lede reveal">The macro does the glue. You keep ordinary async Rust: a trait, a buffer transformation, and a call.</p>
+            <p class="section-lede reveal">Define a service, transform a buffer in place and call it from async Rust. These examples use the <a href="https://github.com/SF-Zhou/ruapc/blob/main/README.md#example" target="_blank" rel="noopener">development version</a> of RuaPC.</p>
           </div>
         </div>
 
@@ -364,8 +364,8 @@
             buffer.make_ascii_uppercase();
         }
 
-        <span class="tok-c">// The same buffers go to the write; the receipt builds the reply.</span>
-        <span class="tok-k">let</span> written = ctx.remote_write(<span class="tok-k">&amp;</span>ops, data).<span class="tok-k">await</span>?;
+        <span class="tok-c">// Borrow the transformed buffers for the write.</span>
+        <span class="tok-k">let</span> written = ctx.remote_write(<span class="tok-k">&amp;</span>ops, <span class="tok-k">&amp;</span>data).<span class="tok-k">await</span>?;
         <span class="tok-t">Ok</span>(written.into_reply(req.len))
     }
 }</code></pre>
@@ -425,7 +425,7 @@
               <ul>
                 <li><code>remote_read</code> fills local buffers from the pool.</li>
                 <li>The handler transforms them in place, with no serialization.</li>
-                <li><code>remote_write</code> returns a receipt for the reply.</li>
+                <li><code>remote_write</code> borrows the buffers and returns a receipt.</li>
               </ul>
               <a class="text-link" href="https://github.com/SF-Zhou/ruapc/blob/main/docs/remote-memory.md" target="_blank" rel="noopener">Remote memory guide <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>
             </div>
@@ -449,10 +449,10 @@
         <div class="memory-copy">
           <p class="kicker reveal"><span class="kicker-num">03</span> Remote memory</p>
           <h2 class="reveal">Move bytes.<br><span class="serif-accent">Keep ownership.</span></h2>
-          <p class="section-lede reveal">Attach owned buffers to a call and address them as one flat <code>CopyOp</code> space. RuaPC fragments the ranges, validates bounds and overlap, and picks the path: RDMA READ or validated reverse-RPC copies. Ownership and completion evidence decide when memory can be reused.</p>
+          <p class="section-lede reveal">Several handlers can serve the same cached buffers concurrently. Use <code>CopyOp</code> to select ranges across buffers. RuaPC checks bounds and overlap before moving data.</p>
           <ul class="checklist reveal">
-            <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> Borrow immutable read sources; lend or transfer write destinations.</li>
-            <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> Read-then-validate results; posted memory waits for completion evidence.</li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> Borrow sources and lend or transfer destinations.</li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> The runtime holds destinations until RDMA work settles.</li>
             <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> The same buffer API over TCP, WebSocket, typed HTTP/2 and RDMA.</li>
           </ul>
           <div class="link-row reveal">
@@ -465,7 +465,7 @@
           <div class="mem-card" role="img" aria-label="Client read buffers form one logical copy space. A handler reads them into local buffers and writes results back to client destination buffers.">
             <div class="mem-card-head">
               <span>Logical copy space</span>
-              <span class="mem-owned"><svg class="icon icon--tiny" aria-hidden="true"><use href="#i-shield"/></svg> owned</span>
+              <span class="mem-owned"><svg class="icon icon--tiny" aria-hidden="true"><use href="#i-shield"/></svg> borrowed</span>
             </div>
             <div class="mem-space">
               <div class="mem-column">
@@ -497,11 +497,11 @@
           </div>
 
           <div class="mem-snippet">
-            <div class="mem-snippet-bar"><span>handler.rs</span><span>owned →</span></div>
+            <div class="mem-snippet-bar"><span>handler.rs</span><span>borrowed source</span></div>
 <pre><code><span class="tok-k">let</span> data = ctx.remote_read_all().<span class="tok-k">await</span>?;
 <span class="tok-k">let</span> total = data.iter()
     .map(|b| b.len() <span class="tok-k">as</span> <span class="tok-t">u64</span>).sum();
-<span class="tok-k">let</span> sent = ctx.remote_write_all(data).<span class="tok-k">await</span>?;
+<span class="tok-k">let</span> sent = ctx.remote_write_all(<span class="tok-k">&amp;</span>data).<span class="tok-k">await</span>?;
 <span class="tok-t">Ok</span>(sent.into_reply(total))</code></pre>
           </div>
         </div>

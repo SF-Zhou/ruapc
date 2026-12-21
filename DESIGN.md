@@ -64,7 +64,7 @@ the manager forwards a reverse call.
 The Linux SDK communicates with the manager over local rings. On the daemon,
 `managed/daemon/handshake.rs` sets up SDK lanes and arena growth,
 `submit.rs` plans incoming requests and `forward.rs` runs forwarded RPCs and
-reverse transfers. The daemon's `slots.rs` matches completions to the
+callback READs. The daemon's `slots.rs` matches completions to the
 original SDK requests. See [virtual queues](docs/rdma-manager.md#virtual-queues).
 
 The service macro implements each declared service trait for `Client` and
@@ -243,11 +243,10 @@ boundaries and limits. The HTTP/2 sender yields a batch as one body
 chunk. The receiver reads a byte stream whose chunk boundaries can fall
 anywhere in a frame.
 
-Producers reserve wire bytes before preparing a data frame's payload.
-TCP and HTTP/2 can share source buffers through a bounded list of `Bytes`
-segments. WebSocket writes each data frame contiguously. TCP can receive
-data with nonblocking vectored reads under the write target's mutex.
-HTTP/2 and WebSocket copy from incoming chunks. See
+Stream producers reserve each data frame's wire bytes, copy the borrowed
+source ranges into the frame, then take a queue entry. The queue owns the
+frame. TCP can receive data with nonblocking vectored reads under the write
+target's mutex. HTTP/2 and WebSocket copy from incoming chunks. See
 [stream data frames](docs/remote-memory.md#stream-transports-data-frames).
 
 TCP, HTTP/2, WebSocket and RDMA share header validation and per-frame size
@@ -296,7 +295,7 @@ posting.
 |---|---|
 | `ruapc-memory` | Space validation and planning, CPU gather/scatter and immutable borrowed sources with cached layouts |
 | `context.rs` | Public transfer APIs |
-| `transfer.rs` | Owned preparation, convenience allocation and centralized enum dispatch |
+| `transfer.rs` | Transfer validation, convenience allocation and transport dispatch |
 | `rpc_transfer.rs` | Reverse-RPC protocol and handlers (inline reads, RDMA `read_into_target` and source validation) |
 | `data.rs` | Stream data frames: pending-request routing, destination checks, frame pushes and acknowledgements |
 | `write_target.rs` | Exclusive destination checkout for CPU copies or owned RDMA READ plans, their recovery, and final sealing |
@@ -305,12 +304,11 @@ posting.
 | `rdma/rdma_socket/read/credits.rs` | SQ/NIC admission, closure and completion credits |
 | `rdma/rdma_socket/read/pending.rs` | Weak READ tracking, deadline policy and failure notification |
 
-Public `Context` methods prepare each transfer once. Preparation binds the
-request context, remote space, checked batch and owned local buffers with their
-layout through private read/write objects. The executor selects the transport through the
-`Socket` enum, which also dispatches message sends. Incoming reverse RPCs validate
-their own peer inputs. Empty batches follow the same preparation checks and then
-skip target checkout and I/O.
+Public `Context` methods bind each transfer to the request's connection,
+remote space and checked copy batch. A read owns its local destinations.
+A write borrows its local source buffers. Incoming reverse RPCs validate
+their own peer inputs. Empty batches follow the same preparation checks
+and then skip target checkout and I/O.
 
 Write-target checkout and `WriteReceipt` construction remain private to the
 core runtime. A receipt creates a `BufferReply<T>`, the return type shared by
@@ -324,9 +322,10 @@ region limits are checked before publication or copying. The memory crate
 supplies these synchronous operations without its own request registry or
 completion authority.
 
-RDMA transfers use READ in both directions: `remote_write` asks the client to
-read the server's source. Application reads ask the original borrowing future to validate after
-READ completion; large serialized messages use a separate finish protocol.
+RDMA transfers use READ in both directions. After READ completion,
+`remote_read` asks the original borrowing future to validate the source.
+For `remote_write`, the client completes its READs before replying to
+`read_into_target`. Large serialized messages use a separate finish protocol.
 See the [API guide](docs/remote-memory.md) for use and recovery, and
 [safety boundaries](docs/safe-boundaries.md) for success assumptions and failure behavior.
 

@@ -155,10 +155,11 @@ for defaults and configuration details.
 
 ## Remote memory
 
-`Client::with_read_buffers` borrows immutable sources. `with_write_buffers`
-attaches owned destinations; `with_write_buffers_mut` lends caller-owned buffer
-slots. Handlers use `Context::remote_read` and `remote_write` with logical
-`CopyOp` ranges through the same API on every bidirectional transport.
+`Client::with_read_buffers` borrows immutable sources. Clients attach owned
+destinations with `with_write_buffers` or lend slots with `with_write_buffers_mut`.
+Handlers use `CopyOp` ranges for `Context::remote_read` and `remote_write` on
+every bidirectional transport. In the [development version](https://github.com/SF-Zhou/ruapc#example),
+`remote_write` also borrows its sources, so concurrent handlers can share them.
 
 Handlers and clients share `Result<BufferReply<T>>` for responses with write
 destinations. On the client, `reply.response()` accesses the application value

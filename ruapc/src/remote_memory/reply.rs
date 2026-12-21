@@ -46,33 +46,17 @@ impl BufferAvailability {
 
 /// Receipt for a completed remote write, or an explicit no-transfer result.
 ///
-/// Transfer success is separate from recovery of the server's source buffers.
-/// This receipt does not prove how much of the destination was filled, nor
+/// This receipt does not prove how much of the destination was filled or
 /// associate the completed write with a particular application response.
 #[derive(Debug)]
-pub struct WriteReceipt {
-    sources: BufferAvailability,
-}
+pub struct WriteReceipt(());
 
 impl WriteReceipt {
-    pub(crate) fn new(sources: BufferAvailability) -> Self {
-        Self { sources }
+    pub(super) fn new() -> Self {
+        Self(())
     }
 
-    /// Local source ownership after the completed transfer.
-    #[must_use]
-    pub fn source_buffers(&self) -> &BufferAvailability {
-        &self.sources
-    }
-
-    /// Recovers local sources; the receipt remains valid for `into_reply`.
-    #[must_use]
-    pub fn take_sources(&mut self) -> BufferAvailability {
-        self.sources.take()
-    }
-
-    /// Builds a server reply and releases any retained source buffers.
-    #[must_use]
+    /// Pairs a completed write with an application response.
     pub fn into_reply<T>(self, response: T) -> BufferReply<T> {
         BufferReply::new(response, BufferAvailability::NotAttached)
     }
@@ -158,13 +142,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn completed_write_with_unavailable_sources_still_builds_a_wire_reply() {
-        let receipt = WriteReceipt::new(BufferAvailability::Unavailable);
-        assert!(matches!(
-            receipt.source_buffers(),
-            BufferAvailability::Unavailable
-        ));
-        let reply = receipt.into_reply(17_u32);
+    fn completed_write_builds_a_wire_reply() {
+        let reply = WriteReceipt::new().into_reply(17_u32);
         assert_eq!(*reply.response(), 17);
         assert!(matches!(
             reply.destinations(),
@@ -178,19 +157,6 @@ mod tests {
             schemars::schema_for!(BufferReply<u32>),
             schemars::schema_for!(u32)
         );
-    }
-
-    #[test]
-    fn taking_sources_preserves_the_completed_write_receipt() {
-        let mut receipt = WriteReceipt::new(BufferAvailability::Available(Vec::new()));
-        assert!(
-            matches!(receipt.take_sources(), BufferAvailability::Available(buffers) if buffers.is_empty())
-        );
-        assert!(matches!(
-            receipt.source_buffers(),
-            BufferAvailability::NotAttached
-        ));
-        assert_eq!(serde_json::to_value(receipt.into_reply(7)).unwrap(), 7);
     }
 
     #[test]

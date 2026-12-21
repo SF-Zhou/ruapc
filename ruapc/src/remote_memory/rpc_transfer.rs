@@ -2,16 +2,17 @@
 
 use std::{sync::Arc, time::Instant};
 
+#[cfg(any(feature = "rdma", target_os = "linux"))]
+use ruapc_memory::ReadSource;
 use ruapc_memory::{CopyBatch, MAX_COPY_OPS, RangeCursor, RemoteSpace};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BufferAvailability, ReadSourceSender, WriteTarget, WriteTargetOwner,
-    data::{self, LentSources, request_gone},
-    transfer::{PreparedRead, PreparedWrite},
+    ReadSourceSender, WriteTarget, WriteTargetOwner,
+    data::{self, request_gone},
+    transfer::PreparedRead,
 };
-use crate::Socket;
 use crate::msg::frame::{MAX_DATA_LEN, deserialize_ranges};
 use crate::{
     Buffer, Client, Context, CopyOp, Error, ErrorKind, RemoteIoError, Result,
@@ -20,6 +21,8 @@ use crate::{
 
 /// Wire name of [`MemoryService::read_inline`].
 const READ_INLINE: &str = "MemoryService/read_inline";
+#[cfg(any(feature = "rdma", target_os = "linux"))]
+const READ_INTO_TARGET: &str = "MemoryService/read_into_target";
 
 /// Request to read byte ranges of the client's read space (TCP/WS/HTTP
 /// fallback of `Context::remote_read`).
@@ -128,7 +131,7 @@ impl MemoryService for () {
         while ranges.remaining() > 0 {
             let piece = ranges.split_to(MAX_DATA_LEN as u64);
             let len = piece.remaining() as usize;
-            let head = data::packed_head(ctx.msg_meta.msgid, len)?;
+            let head = data::packed_head(ctx.msg_meta().msgid, len)?;
             let reservation = channel.reserve_data(head.len() + len, deadline).await?;
             reservation
                 .send_gathered(|permit| source.gather_reserved(piece, head, deadline, permit))
@@ -144,7 +147,7 @@ impl MemoryService for () {
     async fn read_into_target(&self, ctx: &Context, req: &ReadIntoTargetRequest) -> Result<()> {
         // The server's source buffers are advertised as this request's
         // read regions.
-        let regions = &ctx.msg_meta.read_regions;
+        let regions = &ctx.msg_meta().read_regions;
         if regions.is_empty() {
             return Err(Error::new(
                 ErrorKind::MissingBufferInfo,
@@ -180,9 +183,8 @@ impl MemoryService for () {
 /// Only the reverse call owns the destination plan. It seals the target after
 /// the ordered packed frames and their response, or on cancellation.
 pub(crate) async fn read(
-    prepared: PreparedRead<'_, '_>,
+    transfer: PreparedRead<'_, '_>,
 ) -> std::result::Result<Vec<Buffer>, RemoteIoError> {
-    let transfer = prepared.into_parts();
     let request = ReadInlineRequest {
         ranges: transfer
             .ops
@@ -191,7 +193,7 @@ pub(crate) async fn read(
             .filter(|op| op.len != 0)
             .map(|op| (op.src_offset, op.len))
             .collect(),
-        request_id: transfer.ctx.msg_meta.msgid,
+        request_id: transfer.ctx.msg_meta().msgid,
     };
     let target = WriteTargetOwner::new(WriteTarget::expecting(transfer.local, &transfer.ops));
     let result = Client::default()
@@ -220,66 +222,27 @@ pub(crate) async fn read(
     }
 }
 
-/// Consumes a prepared stream write: pushes the sources into the request's
-/// write space as data frames that share the buffers, and returns once the
-/// peer has confirmed the last frame.
-///
-/// The buffers come back when the connection has dropped every frame that
-/// shares them. On success that is awaited within the transfer's deadline,
-/// and a set that is still shared then is reported unavailable. A failed
-/// transfer does not wait: frames it queued can outlive it.
-pub(crate) async fn write(
-    prepared: PreparedWrite<'_, '_>,
-    socket: &Socket,
-) -> std::result::Result<BufferAvailability, RemoteIoError> {
-    let transfer = prepared.into_parts();
-    // The budget of a reverse call made with a default client.
-    let deadline = Client::default().response_deadline(transfer.ctx);
-    let layout = transfer.local.layout().clone();
-    let (lent, sources) = LentSources::lend(transfer.local.into_buffers());
-    let pushed = data::push(
-        transfer.ctx,
-        socket,
-        &transfer.ops,
-        &layout,
-        &sources,
-        deadline,
-    )
-    .await;
-    drop(sources);
-    match pushed {
-        Ok(()) => Ok(match lent.recover(Some(deadline)).await {
-            Some(buffers) => BufferAvailability::Available(buffers),
-            None => BufferAvailability::Unavailable,
-        }),
-        Err(error) => Err(RemoteIoError::new(error, lent.recover(None).await)),
-    }
-}
-
-/// Asks the peer to READ the prepared source into its attached write target.
-#[cfg(feature = "rdma")]
-pub(crate) async fn write_via_read(
-    prepared: PreparedWrite<'_, '_>,
-) -> std::result::Result<BufferAvailability, RemoteIoError> {
-    let transfer = prepared.into_parts();
+/// Direct handlers and managed callbacks both lend the source to the reverse
+/// call. Charge the requested ranges, which may repeat or omit source bytes.
+#[cfg(any(feature = "rdma", target_os = "linux"))]
+pub(super) async fn write_via_read(
+    ctx: &Context,
+    batch: &CopyBatch<'_>,
+    source: &ReadSource<'_>,
+) -> Result<()> {
     let request = ReadIntoTargetRequest {
-        request_id: transfer.ctx.msg_meta.msgid,
-        ops: transfer.ops.ops().to_vec(),
+        request_id: ctx.msg_meta().msgid,
+        ops: batch.ops().to_vec(),
     };
-    // Own the source locally and lend it to the reverse RPC until its reply.
-    // Error recovery does not prove remote completion; see
-    // Context::remote_write for the source reuse and result-validity contract.
-    let client = Client::default();
-    let result = client
-        .with_read_buffers(transfer.local.buffers())
-        .with_read_charge_bytes(transfer.ops.byte_count())
-        .read_into_target(transfer.ctx, &request)
-        .await;
-    let buffers = transfer.local.into_buffers();
-    match result {
-        Ok(()) => Ok(BufferAvailability::Available(buffers)),
-        Err(error) => Err(RemoteIoError::new(error, Some(buffers))),
-    }
+    Client::default()
+        .ruapc_request(
+            ctx,
+            &request,
+            ReadAttachment::new(Some(source), Some(batch.byte_count())),
+            None,
+            crate::__method_name!(READ_INTO_TARGET),
+        )
+        .await
 }
 
 #[cfg(test)]
@@ -306,6 +269,8 @@ mod tests {
     fn inline_read_is_registered_under_its_wire_name() {
         let router = crate::Router::default();
         assert!(router.has_method(READ_INLINE));
+        #[cfg(any(feature = "rdma", target_os = "linux"))]
+        assert!(router.has_method(READ_INTO_TARGET));
         assert!(!router.has_method("MemoryService/write_inline"));
         // The request names operations only; no bytes travel in a payload.
         let request = ReadInlineRequest {
@@ -352,6 +317,25 @@ mod tests {
             ..Default::default()
         };
         arrival(&Context::create(&config).unwrap().state)
+    }
+
+    fn with_read_region(ctx: &Context) -> Context {
+        let ContextEndpoint::Connected(socket) = &ctx.endpoint else {
+            unreachable!()
+        };
+        Context::server_ctx(
+            &ctx.state,
+            socket,
+            MsgMeta {
+                read_regions: [RemoteBufferInfo {
+                    addr: 0x1000,
+                    len: 4,
+                    ..Default::default()
+                }]
+                .into(),
+                ..ctx.msg_meta().clone()
+            },
+        )
     }
 
     #[tokio::test]
@@ -460,7 +444,7 @@ mod tests {
         };
         service.drive(().read_inline(&ctx, &request)).await.unwrap();
         assert_eq!(
-            queued_data(&mut queue, ctx.msg_meta.msgid),
+            queued_data(&mut queue, ctx.msg_meta().msgid),
             [b"cdefabcdefgh"]
         );
         for ranges in [vec![(7, 2)], vec![(0, 4), (u64::MAX, 1)]] {
@@ -493,7 +477,7 @@ mod tests {
         };
         service.drive(().read_inline(&ctx, &request)).await.unwrap();
 
-        let frames = queued_data(&mut queue, ctx.msg_meta.msgid);
+        let frames = queued_data(&mut queue, ctx.msg_meta().msgid);
         assert_eq!(
             frames.iter().map(Vec::len).collect::<Vec<_>>(),
             [MAX_DATA_LEN, MAX_DATA_LEN, 8]
@@ -506,8 +490,7 @@ mod tests {
     #[tokio::test]
     async fn zero_byte_read_into_target_validates_attachments_and_connection() {
         for ops in [Vec::new(), vec![CopyOp::new(u64::MAX, u64::MAX, 0)]] {
-            let (mut ctx, conn_id, _queue) = connected();
-            let connection = ctx.endpoint.clone();
+            let (ctx, conn_id, _queue) = connected();
             let mut buffer = ctx.state.buffer_pool.allocate(4).unwrap();
             buffer.set_len(4);
             let (request_id, _rx) = ctx.state.waiter.alloc_until(
@@ -524,12 +507,7 @@ mod tests {
                 ().read_into_target(&ctx, &request).await.unwrap_err().kind,
                 ErrorKind::MissingBufferInfo,
             );
-            ctx.msg_meta.read_regions = [RemoteBufferInfo {
-                addr: 0x1000,
-                len: 4,
-                ..Default::default()
-            }]
-            .into();
+            let ctx = with_read_region(&ctx);
 
             // Without the request's connection, its target cannot be named.
             for endpoint in [
@@ -537,14 +515,17 @@ mod tests {
                 ContextEndpoint::Endpoint("tcp://127.0.0.1:8000".parse().unwrap()),
                 arrival(&ctx.state).0.endpoint,
             ] {
-                ctx.endpoint = endpoint;
+                let mut foreign = ctx.clone();
+                foreign.endpoint = endpoint;
                 assert_eq!(
-                    ().read_into_target(&ctx, &request).await.unwrap_err().kind,
+                    ().read_into_target(&foreign, &request)
+                        .await
+                        .unwrap_err()
+                        .kind,
                     ErrorKind::Timeout,
                 );
             }
 
-            ctx.endpoint = connection;
             let (unattached_id, _unattached) = ctx.state.waiter.alloc(Duration::from_secs(5));
             ctx.state.waiter.bind_connection(unattached_id, conn_id);
             let unattached = ReadIntoTargetRequest {
@@ -706,13 +687,7 @@ mod tests {
             ranges: vec![(0, 4)],
         };
         let validate = ValidateSourceRequest { request_id };
-        let mut into_target = other.clone();
-        into_target.msg_meta.read_regions = [RemoteBufferInfo {
-            addr: 0x1000,
-            len: 4,
-            ..Default::default()
-        }]
-        .into();
+        let into_target = with_read_region(&other);
         let read_into = ReadIntoTargetRequest {
             request_id,
             ops: vec![CopyOp::new(0, 0, 4)],
@@ -749,7 +724,7 @@ mod tests {
                 ().validate_read_source(&ctx, &validate).await.unwrap();
             })
             .await;
-        assert_eq!(queued_data(&mut queue, ctx.msg_meta.msgid), [b"read"]);
+        assert_eq!(queued_data(&mut queue, ctx.msg_meta().msgid), [b"read"]);
         // Data frames check the connection the same way; see `data`.
         assert_eq!(&target.seal(None).await.unwrap()[0][..], b"keep");
     }

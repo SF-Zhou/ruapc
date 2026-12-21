@@ -4,7 +4,7 @@ pub use socket::Socket;
 
 mod channel;
 mod outbound;
-pub(crate) use outbound::{Outbound, OutboundQueue, Segment};
+pub(crate) use outbound::{Outbound, OutboundQueue};
 mod send_queue;
 #[cfg(test)]
 pub(crate) mod test_util;

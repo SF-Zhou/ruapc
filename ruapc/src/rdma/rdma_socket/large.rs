@@ -977,7 +977,7 @@ mod lifecycle_tests {
         let mut router = Router::default();
         router.wrap_method("RdmaService/offer", move |_original| {
             Box::new(move |mut ctx, payload| {
-                let offer = payload.deserialize(&ctx.msg_meta)?;
+                let offer = payload.deserialize(ctx.msg_meta())?;
                 let Some(socket) = ctx.rdma_control_path() else {
                     unreachable!();
                 };
@@ -1237,13 +1237,8 @@ mod lifecycle_tests {
             SendPermit::Granted { .. }
         ));
         let release = Arc::new(Semaphore::new(0));
-        for (method, rejected) in [
-            ("Application/call", "RdmaService/offer"),
-            ("Application/call", "RdmaService/finish"),
-            ("RdmaService/offer", "Application/call"),
-            ("RdmaService/finish", "Application/call"),
-        ] {
-            let mut context = Context::server_ctx(
+        let context = |method: &'static str| {
+            Context::server_ctx(
                 &state,
                 Socket::RDMA(fixture.socket.clone()),
                 MsgMeta {
@@ -1252,15 +1247,21 @@ mod lifecycle_tests {
                     timeout_ms: 30_000,
                     ..Default::default()
                 },
-            );
+            )
+        };
+        for (method, rejected) in [
+            ("Application/call", "RdmaService/offer"),
+            ("Application/call", "RdmaService/finish"),
+            ("RdmaService/offer", "Application/call"),
+            ("RdmaService/finish", "Application/call"),
+        ] {
             let held = release.clone();
-            spawn_handler(context.clone(), method, Payload::Empty, |_, _| async move {
+            spawn_handler(context(method), method, Payload::Empty, |_, _| async move {
                 let permit = held.acquire().await.unwrap();
                 permit.forget();
             });
             assert_eq!(state.server_inflight.load(Ordering::Relaxed), 1);
-            context.msg_meta.method = rejected.into();
-            spawn_handler(context, rejected, Payload::Empty, |_, _| async {
+            spawn_handler(context(rejected), rejected, Payload::Empty, |_, _| async {
                 panic!("all handlers must share the same capacity");
             });
             let response = tokio::time::timeout(Duration::from_secs(2), fixture.pending.recv())

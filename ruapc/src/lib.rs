@@ -28,7 +28,8 @@
 //! Handlers use [`Context::remote_read`] and [`Context::remote_write`] with
 //! logical [`CopyOp`] ranges. Handlers and clients share the declared service
 //! trait and [`BufferReply`] result type, with explicit local destination availability.
-//! [`RemoteIoError`] describes recovery after a failed transfer.
+//! Writes borrow their sources. [`RemoteIoError`] describes destination recovery
+//! after a failed [`Context::remote_read`].
 //!
 //! See the [quick start] for a complete service and the [documentation index]
 //! for architecture, ownership contracts and runnable workloads.

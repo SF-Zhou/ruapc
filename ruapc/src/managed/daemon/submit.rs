@@ -9,8 +9,8 @@ use crate::{
         Permit,
         ids::Issued,
         protocol::{
-            Call, Control, Deadline, Descriptor, Direction, HEADROOM, Op, Route, SHARE_AT,
-            SLOT_BYTES, Submission, Template, invalid, request_len,
+            Call, Control, Deadline, Descriptor, HEADROOM, Op, Route, SHARE_AT, SLOT_BYTES,
+            Submission, Template, invalid, request_len,
         },
     },
     rdma::{ManagedTraffic, RdmaSocket},
@@ -146,11 +146,10 @@ pub(super) struct PendingRequest {
 
 pub(super) enum Operation {
     Request(Box<PendingRequest>),
-    Transfer {
+    Read {
         token: u64,
         regions: Vec<Region>,
         ops: Vec<CopyOp>,
-        direction: Direction,
     },
 }
 
@@ -679,7 +678,7 @@ mod tests {
         router.add_method::<(), ()>(
             "Shared/check",
             Box::new(move |ctx, payload| {
-                tx.send((ctx.msg_meta.msgid, payload.to_vec())).unwrap();
+                tx.send((ctx.msg_meta().msgid, payload.to_vec())).unwrap();
                 Ok(())
             }),
         );

@@ -114,13 +114,12 @@ mod tests {
         router.wrap_method("RdmaService/probe", move |original| {
             Box::new(move |mut ctx, payload| {
                 assert!(ctx.rdma_control_path().is_some());
-                assert!(crate::MethodName::is_static(&ctx.msg_meta.method));
-                ctx.msg_meta
-                    .set_rdma_binding(ruapc_wire::RdmaBinding::Session);
+                assert!(crate::MethodName::is_static(&ctx.msg_meta().method));
+                assert_eq!(ctx.msg_meta().rdma_binding(), ruapc_wire::RdmaBinding::Path);
                 if !forge.load(Ordering::Acquire) {
                     return original(ctx, payload);
                 }
-                let nonce: u64 = payload.deserialize(&ctx.msg_meta)?;
+                let nonce: u64 = payload.deserialize(ctx.msg_meta())?;
                 tokio::spawn(async move {
                     ctx.send_rsp::<_, Error>(Ok(ProbeReply {
                         rpc_nonce: nonce,
@@ -165,8 +164,7 @@ mod tests {
             assert!(error.msg.contains("exactly eight bytes"));
         }
 
-        // The public endpoint call selects its QP and binds validation and
-        // response there even when middleware edits the public metadata.
+        // The public endpoint call binds validation and response to its selected QP.
         let mut source = context.state.buffer_pool.allocate(PROBE_BYTES).unwrap();
         source.set_len(PROBE_BYTES);
         source.copy_from_slice(&42u64.to_le_bytes());

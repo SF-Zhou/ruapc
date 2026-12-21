@@ -25,10 +25,10 @@ registrars alive until all backing blocks have been released; each block drops
 its registrations before its memory.
 
 TCP, WebSocket and HTTP/2 need no memory registration. Their attachment metadata
-contains logical buffer lengths with zero addresses and keys; reverse RPCs
-route source-copy requests to the original borrowing future and resolve write
-targets through its waiter. RDMA exports
-registered addresses and keys for the connection's actual NIC.
+contains logical buffer lengths with zero addresses and keys. Reverse reads
+route copy requests to the original borrowing future. Incoming data frames
+resolve write targets through the waiter. RDMA exports registered addresses
+and keys for the connection's actual NIC.
 
 `ActiveDevice::register` and `QueuePair::connect` restrict one-sided remote
 access to RDMA READ. The local NIC retains write access to the registered
@@ -193,7 +193,9 @@ frame. Bytes placed before failure follow the usual error-buffer rules.
 
 The waiter entry holds a request's source route and write target from the
 moment its ID exists. Every access requires both the request ID and the
-connection binding. Streams use the exact TCP, WebSocket or HTTP/2 stream.
+connection binding. `Context::msg_meta()` gives handlers read-only access to
+the incoming metadata, including the request ID used for replies and transfers.
+Streams use the exact TCP, WebSocket or HTTP/2 stream.
 An RDMA application request uses its [logical session](rdma-connection.md#logical-sessions).
 Responses and reverse RPCs may use another member of that session. A new
 session to the same endpoint has a different binding. Probes, their source
@@ -306,14 +308,18 @@ applies on failure.
 
 ### `remote_write` and transport payloads
 
-RDMA `remote_write` publishes an immutable server source in a reverse
-`read_into_target` RPC. Its successful response follows the client's READ
-completions; the server owns the source and borrows it into the reverse request while awaiting
-that response.
-This path does not use the `remote_read` pending probe. After reverse-RPC
-failure or cancellation, source recovery still does not prove that remote
-DMA has stopped. Recovered write destinations likewise carry no successful
-transfer guarantee.
+`remote_write` and `remote_write_all` borrow an immutable `&[Buffer]`.
+On streams, the write future reserves each frame's wire bytes and copies
+the requested ranges into that frame before queueing it. The queue never
+holds a reference to the borrowed buffers.
+
+On RDMA, the reverse `read_into_target` RPC borrows the source while
+awaiting the client's reply. The client reports success only after its
+READs complete, so no separate `remote_read` validation probe is needed.
+Failure, cancellation or forgetting the future can end the borrow while
+remote DMA is still in flight. A failed transfer can therefore read bytes
+from reused storage. Recovered destinations carry no guarantee of valid
+results on failure.
 
 The [large-payload protocol](#large-payload-source-ownership) retains separate
 serialized sources until finish or successful QP destruction. It does not
@@ -410,11 +416,12 @@ sources keep their original mapping lifetime.
   the same sealed grant. An abandoned allocation may remain held indefinitely
   if the runtime stops before settlement. Losing the daemon terminates live
   clients. Restart creates fresh connections and arenas.
-- **Callbacks.** A reverse handler's own transfer lends its local vector
-  exclusively to the daemon. The callback token resolves the original
-  server metadata and session. The application sees logical region lengths
-  with addresses and keys cleared. The daemon runs the ordinary transfer,
-  validation and completion rules before returning the vector.
+- **Callbacks.** The callback token resolves the original session. The daemon
+  preserves the request ID and region lengths in the forwarded metadata and
+  clears region addresses and keys. A callback's
+  `remote_read` grants the daemon exclusive access to its destinations.
+  Its [`remote_write`](#remote_write-and-transport-payloads) borrows sources
+  through a nested RPC bound to the original callback's write target.
 
 ## Validation
 

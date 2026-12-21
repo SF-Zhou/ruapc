@@ -230,13 +230,12 @@ impl RdmaSocket {
         state: Arc<State>,
         deadline: Option<Instant>,
     ) -> Context {
-        Context {
-            endpoint: ContextEndpoint::RdmaControl(self.clone()),
-            msg_meta: Default::default(),
-            deadline,
+        Context::on_connection(
             state,
-            drop_guard: None,
-        }
+            ContextEndpoint::RdmaControl(self.clone()),
+            MsgMeta::default(),
+            deadline,
+        )
     }
 
     /// Ordinary RPCs follow the session. The public probe wire method selects

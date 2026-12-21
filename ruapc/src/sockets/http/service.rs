@@ -310,9 +310,9 @@ mod tests {
             Box::new(move |mut ctx, payload| {
                 let observed_tx = observed_tx.clone();
                 tokio::spawn(async move {
-                    payload.deserialize::<()>(&ctx.msg_meta).unwrap();
+                    payload.deserialize::<()>(ctx.msg_meta()).unwrap();
                     let observed = (
-                        ctx.msg_meta.timeout_ms,
+                        ctx.msg_meta().timeout_ms,
                         ctx.remaining_time().unwrap().as_millis() as u64,
                         ctx.state.waiter.pending_count(),
                     );
