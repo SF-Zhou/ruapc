@@ -702,6 +702,7 @@ impl ConnState {
             self.qp_error_requested = true;
             if let Some(receiver) = self.pending_receiver.take() {
                 self.socket.session.recover_pending(
+                    &self.registration.state,
                     &self.socket,
                     std::mem::take(&mut self.pending_sends),
                     receiver,

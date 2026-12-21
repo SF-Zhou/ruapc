@@ -144,6 +144,11 @@ jobs:
         cargo clippy -p ruapc-rdma --all-targets --no-default-features -- -D warnings
         cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+    # Check the production feature graph without the test-support dev-dependency.
+    - name: Build ruapcd in release mode
+      if: matrix.suite == 'Lint' && matrix.runner == 'ubuntu-latest'
+      run: cargo build -p ruapc --release --features rdma --bin ruapcd
+
     - name: Test the stream-only demo with both core configurations
       if: matrix.suite == 'RDMA tests'
       run: |

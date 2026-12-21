@@ -23,7 +23,7 @@ use crate::{
     core::{ContextEndpoint, RdmaIngress},
     error::{ErrorKind, Result},
     msg::MsgMeta,
-    rdma::poller::{PollerWaker, ReservedQueuePair},
+    rdma::poller::ReservedQueuePair,
     task::next_conn_id,
 };
 
@@ -62,8 +62,6 @@ pub struct RdmaSocket {
     /// Window-blocked framed sends, flushed by the poll thread once
     /// credits free up.
     pub(crate) pending_sender: Sender<Buffer>,
-    /// Wakes the device poll thread (pending sends, error teardown).
-    poller_waker: PollerWaker,
     /// Set while this connection is queued for poll-thread maintenance.
     pub(crate) maintenance_queued: AtomicBool,
     /// Negotiated maximum serialized message size (= the peer's receive
@@ -117,7 +115,6 @@ impl RdmaSocket {
         queue_pair: ReservedQueuePair,
         rdmabuf_pool: Arc<BufferPool>,
         pending_sender: Sender<Buffer>,
-        poller_waker: PollerWaker,
         config: RdmaSocketConfig,
     ) -> Arc<Self> {
         let conn_id = next_conn_id();
@@ -130,7 +127,6 @@ impl RdmaSocket {
             state: RdmaState::new(config.send_window.max(1)),
             progress: config.progress,
             pending_sender,
-            poller_waker,
             maintenance_queued: AtomicBool::new(false),
             max_msg_size: config.max_msg_size,
             max_large_msg_size: config.max_large_msg_size,

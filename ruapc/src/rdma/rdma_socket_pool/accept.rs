@@ -71,7 +71,7 @@ impl RdmaSocketPool {
                 loop {
                     let token = [random()?, random()?];
                     if token != [0; 2] {
-                        return Ok(RdmaSession::new(token, state));
+                        return Ok(RdmaSession::new(token, Arc::downgrade(&state.waiter)));
                     }
                 }
             }

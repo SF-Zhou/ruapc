@@ -4,7 +4,7 @@ use std::{
     io::Write as _,
     os::unix::net::UnixStream,
     sync::{
-        Arc, Mutex,
+        Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -17,7 +17,7 @@ use std::{
 /// observes the other: either the poll thread skips `poll(2)`, or the waker
 /// writes the pipe. A busy poll thread therefore costs wakers no syscall.
 #[derive(Debug)]
-pub(super) struct WakeShared {
+pub(super) struct PollerWaker {
     pipe: UnixStream,
     /// Set by every wake; consumed at the top of each poll-loop iteration.
     pub(super) pending: AtomicBool,
@@ -28,26 +28,22 @@ pub(super) struct WakeShared {
     pub(super) conns: Mutex<Vec<u32>>,
 }
 
-/// Wakes the poll thread, optionally scheduling one connection's maintenance.
-#[derive(Clone, Debug)]
-pub struct PollerWaker(pub(super) Arc<WakeShared>);
-
 impl PollerWaker {
     pub(super) fn new(pipe: UnixStream) -> Self {
-        Self(Arc::new(WakeShared {
+        Self {
             pipe,
             pending: AtomicBool::new(false),
             sleeping: AtomicBool::new(false),
             conns: Mutex::new(Vec::new()),
-        }))
+        }
     }
 
     /// Breaks an idle sleep so the poll thread observes inbox, budget or
     /// shutdown changes. Best-effort pipe write: a full pipe already wakes it.
-    pub fn wake(&self) {
-        self.0.pending.store(true, Ordering::SeqCst);
-        if self.0.sleeping.load(Ordering::SeqCst) {
-            let _ = (&self.0.pipe).write(&[1u8]);
+    pub(super) fn wake(&self) {
+        self.pending.store(true, Ordering::SeqCst);
+        if self.sleeping.load(Ordering::SeqCst) {
+            let _ = (&self.pipe).write(&[1u8]);
         }
     }
 
@@ -55,9 +51,9 @@ impl PollerWaker {
     /// activation, error teardown), then wakes the poll thread. `queued` is
     /// the socket's flag; the poll thread clears it before maintenance, so a
     /// change published before this call is observed by that maintenance.
-    pub(crate) fn wake_conn(&self, qp_num: u32, queued: &AtomicBool) {
+    pub(super) fn wake_conn(&self, qp_num: u32, queued: &AtomicBool) {
         if !queued.swap(true, Ordering::AcqRel) {
-            self.0.conns.lock().unwrap().push(qp_num);
+            self.conns.lock().unwrap().push(qp_num);
         }
         self.wake();
     }
@@ -75,16 +71,15 @@ mod tests {
         writer.set_nonblocking(true).unwrap();
         reader.set_nonblocking(true).unwrap();
         let waker = PollerWaker::new(writer);
-        let shared = &waker.0;
         // A busy poll thread only needs the hint: no pipe byte is written.
         waker.wake();
-        assert!(shared.pending.swap(false, Ordering::AcqRel));
+        assert!(waker.pending.swap(false, Ordering::AcqRel));
         assert!(reader.read(&mut [0; 1]).is_err());
         // A sleeping poll thread is woken through the pipe.
-        shared.sleeping.store(true, Ordering::SeqCst);
-        waker.clone().wake();
+        waker.sleeping.store(true, Ordering::SeqCst);
+        waker.wake();
         reader.read_exact(&mut [0; 1]).unwrap();
-        assert!(shared.pending.swap(false, Ordering::AcqRel));
+        assert!(waker.pending.swap(false, Ordering::AcqRel));
     }
 
     #[test]
@@ -95,13 +90,13 @@ mod tests {
         let queued = AtomicBool::new(false);
         waker.wake_conn(7, &queued);
         waker.wake_conn(7, &queued);
-        assert_eq!(*waker.0.conns.lock().unwrap(), [7]);
-        assert!(waker.0.pending.load(Ordering::Acquire));
+        assert_eq!(*waker.conns.lock().unwrap(), [7]);
+        assert!(waker.pending.load(Ordering::Acquire));
         // The poll thread clears the flag before maintenance; a later change
         // queues the connection again.
-        waker.0.conns.lock().unwrap().clear();
+        waker.conns.lock().unwrap().clear();
         assert!(queued.swap(false, Ordering::AcqRel));
         waker.wake_conn(7, &queued);
-        assert_eq!(*waker.0.conns.lock().unwrap(), [7]);
+        assert_eq!(*waker.conns.lock().unwrap(), [7]);
     }
 }

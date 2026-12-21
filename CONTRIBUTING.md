@@ -98,6 +98,10 @@ and coverage jobs use Soft-RoCE. The RDMA job includes the demo tests and
 runs all-feature doctests separately because `cargo llvm-cov` skips doctests.
 Pushing a new commit to a PR cancels the previous run for that PR.
 
+The x86-64 lint job also builds `ruapcd` in release mode to catch trait
+resolution overflows during code generation without `test-support`. Reproduce
+this build with `cargo build -p ruapc --release --features rdma --bin ruapcd`.
+
 The stream job blocks libibverbs detection, checks the standalone RDMA
 policy crate and tests the core with and without metrics.
 Buffer initialization tests also run under Miri. Run them locally with

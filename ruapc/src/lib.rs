@@ -39,8 +39,6 @@
 //! [metrics guide]: https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md
 
 #![forbid(unsafe_code)]
-// Allow rustc to prove Send across the RDMA poller, session and controller cycle.
-#![cfg_attr(feature = "rdma", recursion_limit = "256")]
 // Transport enums and client call glue use statically dispatched futures.
 // Their concrete implementations determine Send; user service traits instead
 // receive an explicit `impl Future + Send` contract from `#[service]`.

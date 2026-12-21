@@ -25,6 +25,7 @@ impl RdmaSession {
     /// publish, including the suffix of an already accepted gather.
     pub(crate) fn recover_pending(
         self: &Arc<Self>,
+        state: &Arc<State>,
         failed: &RdmaSocket,
         staged: VecDeque<Buffer>,
         mut ingress: mpsc::Receiver<Buffer>,
@@ -36,9 +37,10 @@ impl RdmaSession {
         if count == 0 || self.members.load().all.is_empty() {
             return;
         }
-        let Some(state) = self.state.upgrade() else {
+        // Message IDs are local to a waiter. Only the owner may recover this queue.
+        if !std::ptr::eq(self.waiter.as_ptr(), Arc::as_ptr(&state.waiter)) {
             return;
-        };
+        }
         // At most one full two-stage backlog may wait for activation,
         // pacing or target queue capacity across all failed members.
         let capacity = self
@@ -50,7 +52,7 @@ impl RdmaSession {
         let supervisor = state.socket_pool.task_supervisor_handle();
         let recovery = Recovery {
             session: self.clone(),
-            state,
+            state: state.clone(),
             device: failed.queue_pair.device_index,
             port: failed.bandwidth_limiter.clone(),
         };

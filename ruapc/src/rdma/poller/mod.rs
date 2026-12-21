@@ -62,8 +62,7 @@ use budget::{CqBudget, CqDrain, Demand};
 use conn::ConnState;
 use dispatch::{DispatchBatch, Dispatcher, MAX_DISPATCH_BATCH};
 pub use shards::DevicePollers;
-pub use wake::PollerWaker;
-use wake::WakeShared;
+use wake::PollerWaker;
 
 use super::RdmaSocket;
 use crate::{Buffer, Error, ErrorKind, Result, State, task::TaskSupervisorGuard};
@@ -136,33 +135,22 @@ pub struct RegisterConn {
     pub conn_count_guard: super::ConnCountGuard,
 }
 
-/// State shared between registrars and the poll thread: the registration
-/// inbox and the shutdown flag. QP identity leases belong to the CQ.
-struct PollerShared {
-    inner: Mutex<SharedInner>,
-    budget: CqBudget,
-    /// Fast-path hint that `inner.incoming` is non-empty; written under
-    /// the `inner` lock, read lock-free by the poll thread.
+/// Shared only by registrars and the poll thread. A queued connection
+/// owns its QP, so QPs must not retain this inbox through their reservations.
+#[derive(Default)]
+struct RegistrationInbox {
+    incoming: Mutex<ThinVec<RegisterConn>>,
+    /// Fast-path hint written under the inbox lock and read by the poll thread.
     has_incoming: AtomicBool,
-    /// Set (under the `inner` lock) when the poller shuts down; after the
-    /// poll thread's final inbox drain no registration can be lost.
+    /// Set under the inbox lock before the poller's final drain.
     shutdown: AtomicBool,
 }
 
-impl std::fmt::Debug for PollerShared {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PollerShared")
-            .field("budget", &self.budget)
-            .finish_non_exhaustive()
-    }
-}
-
-#[derive(Default)]
-struct SharedInner {
-    /// Registered connections awaiting pickup by the poll thread.
-    /// ThinVec keeps this usually empty inbox one word wide and bounds
-    /// Send/Sync trait expansion on the poller -> socket -> state cycle.
-    incoming: ThinVec<RegisterConn>,
+/// All a QP needs from its poller, including after the poll thread exits.
+#[derive(Debug)]
+struct PollerShared {
+    budget: CqBudget,
+    waker: PollerWaker,
 }
 
 /// CQ credits owned from before QP creation through destruction. Owners
@@ -172,7 +160,6 @@ struct SharedInner {
 pub(crate) struct ConnReservation {
     shared: Arc<PollerShared>,
     demand: Demand,
-    waker: PollerWaker,
 }
 
 /// This wrapper preserves destruction order even on setup errors and when
@@ -181,6 +168,15 @@ pub(crate) struct ConnReservation {
 pub(crate) struct ReservedQueuePair {
     qp: ruapc_rdma::QueuePair,
     reservation: ConnReservation,
+}
+
+impl ReservedQueuePair {
+    pub(super) fn wake_poller(&self, queued: &AtomicBool) {
+        self.reservation
+            .shared
+            .waker
+            .wake_conn(self.qp.qp_num(), queued);
+    }
 }
 
 impl std::ops::Deref for ReservedQueuePair {
@@ -202,7 +198,7 @@ impl ConnReservation {
 impl Drop for ConnReservation {
     fn drop(&mut self) {
         self.shared.budget.retire(self.demand);
-        self.waker.wake();
+        self.shared.waker.wake();
     }
 }
 
@@ -214,7 +210,7 @@ impl Drop for ConnReservation {
 pub struct DevicePoller {
     cq: Arc<CompletionQueue>,
     shared: Arc<PollerShared>,
-    waker: PollerWaker,
+    inbox: Arc<RegistrationInbox>,
     thread: Option<std::thread::JoinHandle<()>>,
     cq_capacity: u32,
 }
@@ -285,19 +281,17 @@ impl DevicePoller {
             .map_err(|e| Error::new(ErrorKind::RdmaSendFailed, e.to_string()))?;
 
         let shared = Arc::new(PollerShared {
-            inner: Mutex::new(SharedInner::default()),
             budget: CqBudget::new(cq_capacity, config.read_limit),
-            has_incoming: AtomicBool::new(false),
-            shutdown: AtomicBool::new(false),
+            waker: PollerWaker::new(wake_tx),
         });
-        let waker = PollerWaker::new(wake_tx);
+        let inbox = Arc::new(RegistrationInbox::default());
         let handle = tokio::runtime::Handle::current();
 
         let thread = {
             let cq = cq.clone();
             let comp_channel = comp_channel.clone();
             let shared = shared.clone();
-            let wake = waker.0.clone();
+            let inbox = inbox.clone();
             std::thread::Builder::new()
                 .name(format!("ruapc-rdma-poll-{device_name}"))
                 .spawn(move || {
@@ -311,13 +305,13 @@ impl DevicePoller {
                         comp_channel,
                         wake_rx,
                         shared,
+                        inbox,
                         dispatcher,
                         spin: Duration::from_micros(config.spin_us),
                         conns: HashMap::default(),
                         dirty_qps: Vec::new(),
                         watched: Vec::new(),
                         drain: CqDrain::default(),
-                        wake,
                         woken_qps: Vec::new(),
                         unack_cq_events: 0,
                     }
@@ -329,7 +323,7 @@ impl DevicePoller {
         Ok(Self {
             cq,
             shared,
-            waker,
+            inbox,
             thread: Some(thread),
             cq_capacity,
         })
@@ -340,14 +334,9 @@ impl DevicePoller {
         &self.cq
     }
 
-    /// A waker for sockets on this device.
-    pub fn waker(&self) -> PollerWaker {
-        self.waker.clone()
-    }
-
     /// Reserve before creating a QP, including connections still negotiating.
     fn reserve(&self, demand: Demand) -> Result<ConnReservation> {
-        if self.shared.shutdown.load(Ordering::Acquire) {
+        if self.inbox.shutdown.load(Ordering::Acquire) {
             return Err(Error::new(
                 ErrorKind::ConnectionClosed,
                 "RDMA poll thread is not running".into(),
@@ -366,7 +355,6 @@ impl DevicePoller {
         Ok(ConnReservation {
             shared: self.shared.clone(),
             demand,
-            waker: self.waker(),
         })
     }
 
@@ -378,27 +366,25 @@ impl DevicePoller {
         post_receives: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let qp = &conn.socket.queue_pair;
-        if !Arc::ptr_eq(&conn.socket.queue_pair.reservation.shared, &self.shared)
-            || !Arc::ptr_eq(qp.cq(), &self.cq)
-        {
+        if !Arc::ptr_eq(&qp.reservation.shared, &self.shared) || !Arc::ptr_eq(qp.cq(), &self.cq) {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
                 "connection and reservation must belong to this RDMA poller's CQ".into(),
             ));
         }
         {
-            let mut inner = self.shared.inner.lock().unwrap();
-            if self.shared.shutdown.load(Ordering::Acquire) {
+            let mut incoming = self.inbox.incoming.lock().unwrap();
+            if self.inbox.shutdown.load(Ordering::Acquire) {
                 return Err(Error::new(
                     ErrorKind::ConnectionClosed,
                     "RDMA poll thread is not running".into(),
                 ));
             }
             post_receives()?;
-            inner.incoming.push(conn);
-            self.shared.has_incoming.store(true, Ordering::Release);
+            incoming.push(conn);
+            self.inbox.has_incoming.store(true, Ordering::Release);
         }
-        self.waker.wake();
+        self.shared.waker.wake();
         Ok(())
     }
 }
@@ -406,10 +392,10 @@ impl DevicePoller {
 impl Drop for DevicePoller {
     fn drop(&mut self) {
         {
-            let _inner = self.shared.inner.lock().unwrap();
-            self.shared.shutdown.store(true, Ordering::Release);
+            let _incoming = self.inbox.incoming.lock().unwrap();
+            self.inbox.shutdown.store(true, Ordering::Release);
         }
-        self.waker.wake();
+        self.shared.waker.wake();
         if let Some(thread) = self.thread.take() {
             // Teardown can be triggered from the poll thread itself when the
             // last `Arc<State>` is dropped during connection removal; never
@@ -438,6 +424,7 @@ struct PollLoop {
     comp_channel: Arc<CompChannel>,
     wake_rx: UnixStream,
     shared: Arc<PollerShared>,
+    inbox: Arc<RegistrationInbox>,
     /// Hands received buffers to the pool's dispatch worker tasks.
     dispatcher: Dispatcher,
     spin: Duration,
@@ -449,10 +436,7 @@ struct PollLoop {
     watched: Vec<(u32, u64)>,
     /// Undrained retirement snapshots survive scheduling yields.
     drain: CqDrain,
-    /// Pending/error/activation changes produce no CQE identifying their
-    /// connection; wakers queue the QP number for targeted maintenance.
-    wake: Arc<WakeShared>,
-    /// Reused buffer swapped with `wake.conns` to keep both allocations.
+    /// Reused buffer swapped with the waker's queue to keep both allocations.
     woken_qps: Vec<u32>,
     unack_cq_events: u32,
 }
@@ -504,13 +488,13 @@ impl PollLoop {
             self.dispatcher.flush(&mut batch);
 
             let now = Instant::now();
-            if self.shared.shutdown.load(Ordering::Acquire) {
+            if self.inbox.shutdown.load(Ordering::Acquire) {
                 return Ok(());
             }
             // Consume before touching connections: wakeups racing maintenance
             // remain set for the next loop, even when their pipe bytes coalesce.
-            let woken = self.wake.pending.load(Ordering::Acquire)
-                && self.wake.pending.swap(false, Ordering::AcqRel);
+            let woken = self.shared.waker.pending.load(Ordering::Acquire)
+                && self.shared.waker.pending.swap(false, Ordering::AcqRel);
             let registered = self.drain_incoming(false);
             if woken {
                 self.drain_woken_connections();
@@ -622,7 +606,10 @@ impl PollLoop {
     /// Unknown QPs belong to unregistered or removed sockets; registration
     /// clears the flag and marks the new connection dirty itself.
     fn drain_woken_connections(&mut self) {
-        std::mem::swap(&mut self.woken_qps, &mut self.wake.conns.lock().unwrap());
+        std::mem::swap(
+            &mut self.woken_qps,
+            &mut self.shared.waker.conns.lock().unwrap(),
+        );
         for &qp_num in &self.woken_qps {
             if let Some(conn) = self.conns.get_mut(&qp_num) {
                 conn.socket.maintenance_queued.swap(false, Ordering::AcqRel);
@@ -697,10 +684,10 @@ impl PollLoop {
     /// Sleep until a CQ notification, explicit wake, or housekeeping timeout.
     /// Draining both sources before returning avoids a permanently readable fd.
     fn wait_for_event(&mut self) -> ruapc_rdma::Result<bool> {
-        // Announce sleep, then recheck: see `WakeShared` for the handshake.
-        self.wake.sleeping.store(true, Ordering::SeqCst);
-        if self.wake.pending.load(Ordering::SeqCst) {
-            self.wake.sleeping.store(false, Ordering::Relaxed);
+        // Announce sleep, then recheck: see `PollerWaker` for the handshake.
+        self.shared.waker.sleeping.store(true, Ordering::SeqCst);
+        if self.shared.waker.pending.load(Ordering::SeqCst) {
+            self.shared.waker.sleeping.store(false, Ordering::Relaxed);
             return Ok(true);
         }
         let polled = poll_readable2(
@@ -713,7 +700,7 @@ impl PollLoop {
                 1
             },
         );
-        self.wake.sleeping.store(false, Ordering::Relaxed);
+        self.shared.waker.sleeping.store(false, Ordering::Relaxed);
         let (cq_ready, wake_ready) = polled?;
         if cq_ready {
             while self.comp_channel.get_event().is_ok() {
@@ -734,13 +721,13 @@ impl PollLoop {
     /// Moves newly registered connections from the shared inbox into the
     /// provider QP-number registry.
     fn drain_incoming(&mut self, routing_miss: bool) -> bool {
-        if !routing_miss && !self.shared.has_incoming.load(Ordering::Acquire) {
+        if !routing_miss && !self.inbox.has_incoming.load(Ordering::Acquire) {
             return false;
         }
         let drained = {
-            let mut inner = self.shared.inner.lock().unwrap();
-            self.shared.has_incoming.store(false, Ordering::Release);
-            std::mem::take(&mut inner.incoming)
+            let mut incoming = self.inbox.incoming.lock().unwrap();
+            self.inbox.has_incoming.store(false, Ordering::Release);
+            std::mem::take(&mut *incoming)
         };
         let registered = !drained.is_empty();
         for incoming in drained {
@@ -787,11 +774,11 @@ impl PollLoop {
     /// registration (with its budget and supervisor guards) is leaked.
     fn shutdown_cleanup(&mut self) {
         let drained = {
-            let mut inner = self.shared.inner.lock().unwrap();
+            let mut incoming = self.inbox.incoming.lock().unwrap();
             // Under the same lock registrars check the flag, so after this
             // section the inbox stays empty forever.
-            self.shared.shutdown.store(true, Ordering::Release);
-            std::mem::take(&mut inner.incoming)
+            self.inbox.shutdown.store(true, Ordering::Release);
+            std::mem::take(&mut *incoming)
         };
         for incoming in &drained {
             incoming.socket.set_error();
@@ -826,6 +813,7 @@ impl PollLoop {
         // connection on this stopped CQ may use them to replenish its CQEs.
         for incoming in drained {
             incoming.socket.session.recover_pending(
+                &incoming.state,
                 &incoming.socket,
                 Default::default(),
                 incoming.pending_receiver,
@@ -1027,21 +1015,18 @@ mod tests {
     fn manual_poller(context: &Arc<ruapc_rdma::Context>) -> (DevicePoller, PollLoop) {
         let channel = CompChannel::create(context).unwrap();
         let cq = CompletionQueue::create(context, 16, Some(&channel)).unwrap();
-        let shared = Arc::new(PollerShared {
-            inner: Mutex::new(SharedInner::default()),
-            budget: CqBudget::new(cq.capacity(), 1),
-            has_incoming: AtomicBool::new(false),
-            shutdown: AtomicBool::new(false),
-        });
         let (wake_tx, wake_rx) = UnixStream::pair().unwrap();
         wake_tx.set_nonblocking(true).unwrap();
         wake_rx.set_nonblocking(true).unwrap();
-        let waker = PollerWaker::new(wake_tx);
-        let wake = waker.0.clone();
+        let shared = Arc::new(PollerShared {
+            budget: CqBudget::new(cq.capacity(), 1),
+            waker: PollerWaker::new(wake_tx),
+        });
+        let inbox = Arc::new(RegistrationInbox::default());
         let poller = DevicePoller {
             cq: cq.clone(),
             shared: shared.clone(),
-            waker,
+            inbox: inbox.clone(),
             thread: None,
             cq_capacity: cq.capacity(),
         };
@@ -1050,17 +1035,41 @@ mod tests {
             comp_channel: channel,
             wake_rx,
             shared,
+            inbox,
             dispatcher: Dispatcher::start(1, Duration::ZERO),
             spin: Duration::ZERO,
             conns: HashMap::default(),
             dirty_qps: Vec::new(),
             watched: Vec::new(),
             drain: CqDrain::default(),
-            wake,
             woken_qps: Vec::new(),
             unack_cq_events: 0,
         };
         (poller, poll_loop)
+    }
+
+    #[tokio::test]
+    async fn reservation_outlives_the_registration_inbox() {
+        let device = open_rdma_device();
+        let (poller, poll_loop) = manual_poller(device.context());
+        let inbox = Arc::downgrade(&poller.inbox);
+        let shared = Arc::downgrade(&poller.shared);
+        let reservation = poller
+            .reserve(Demand::connection(&RdmaConnectionConfig {
+                recv_queue_len: 2,
+                max_msg_size: 1024,
+                max_large_msg_size: 0,
+                traffic_class: 0,
+                qp: RdmaQueuePairConfig::default(),
+            }))
+            .unwrap();
+
+        drop((poller, poll_loop));
+        assert!(inbox.upgrade().is_none());
+        let shared = shared.upgrade().expect("reservation keeps its CQ budget");
+        assert!(shared.budget.take_retired().is_empty());
+        drop(reservation);
+        assert!(!shared.budget.take_retired().is_empty());
     }
 
     /// An admitted QP with no posted WRs lets maintenance tests control software
@@ -1166,7 +1175,6 @@ mod tests {
             reservation.bind(qp),
             buffer_pool.clone(),
             pending_sender,
-            poller.waker(),
             RdmaSocketConfig {
                 remote_domain: 1,
                 accepted_id: None,
@@ -2160,7 +2168,7 @@ mod tests {
             },
         )
         .unwrap();
-        let session = crate::rdma::RdmaSession::new([1, 2], &state);
+        let session = crate::rdma::RdmaSession::new([1, 2], Arc::downgrade(&state.waiter));
         let permits = Arc::new(tokio::sync::Semaphore::new(1));
         let register = |poller: &DevicePoller| {
             let socket = register_socket_with_config(
@@ -2966,7 +2974,7 @@ mod tests {
         }
         // This manual poller has consumed nothing yet. Account for each real
         // receive before publishing the connections to its local registry.
-        for incoming in &mut poller.shared.inner.lock().unwrap().incoming {
+        for incoming in &mut *poller.inbox.incoming.lock().unwrap() {
             incoming.recv_submitted = 1;
         }
         assert!(poll_loop.drain_incoming(false));
@@ -3065,7 +3073,6 @@ mod tests {
                 .bind(qp),
             buffer_pool.clone(),
             pending_sender,
-            poller.waker(),
             RdmaSocketConfig {
                 remote_domain: 1,
                 accepted_id: None,
@@ -3144,8 +3151,8 @@ mod tests {
                 })
             });
             posted_rx.recv_timeout(timeout).unwrap();
-            assert!(!poller.shared.has_incoming.load(Ordering::Acquire));
-            assert!(poller.shared.inner.try_lock().is_err());
+            assert!(!poller.inbox.has_incoming.load(Ordering::Acquire));
+            assert!(poller.inbox.incoming.try_lock().is_err());
 
             let router = scope.spawn(|| {
                 let mut storage = CompletionBatch::<1>::new();
