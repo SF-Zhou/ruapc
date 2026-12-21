@@ -1,8 +1,11 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, mpsc::Sender};
+
+use super::{RdmaBandwidthLimiter, StripePhase};
+use crate::Buffer;
 
 const ERROR: u64 = 1 << 63;
 
@@ -41,6 +44,14 @@ pub enum SendPermit {
 /// completion.
 #[derive(Debug)]
 pub struct RdmaState {
+    /// Publication or activation makes this member selectable. A coordinated
+    /// drain is permanent even when it races the acceptor's first receive.
+    pub(super) phase: AtomicU8,
+    /// Set by the poll thread on the first successful SEND or receive
+    /// completion. RTS programs only local state, so a connection that fails
+    /// before this point usually ran on an unreachable NIC pair.
+    pub(super) path_verified: AtomicBool,
+
     /// Maximum number of in-flight data work requests.
     limit: u64,
     /// Credits acquired so far; the most significant bit is the error flag.
@@ -60,6 +71,8 @@ impl RdmaState {
     /// Creates a new send window allowing `limit` in-flight data WRs.
     pub fn new(limit: u32) -> Self {
         Self {
+            phase: AtomicU8::new(StripePhase::Prepared as u8),
+            path_verified: AtomicBool::new(false),
             limit: u64::from(limit.max(1)),
             submitted: AtomicU64::new(0),
             finished: AtomicU64::new(0),
@@ -69,6 +82,32 @@ impl RdmaState {
             changed: Arc::default(),
             probe: Mutex::default(),
         }
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == StripePhase::Active as u8
+    }
+
+    /// Lower is better. Prefer paths verified by traffic, demote a timed-out
+    /// probe even before its close threshold, then compare local backpressure.
+    /// This is advisory: ranking never reserves a queue entry or a credit.
+    pub(super) fn route_rank(
+        &self,
+        pending: &Sender<Buffer>,
+        limiter: &RdmaBandwidthLimiter,
+    ) -> (u8, usize, u64, u64) {
+        let health = if self.is_suspect() {
+            2
+        } else {
+            u8::from(!self.path_verified.load(Ordering::Acquire))
+        };
+        let queued = pending.max_capacity() - pending.capacity();
+        (
+            health,
+            queued,
+            limiter.send_debt_us(),
+            self.window_pressure(),
+        )
     }
 
     /// Tries to acquire one send credit against the published window.

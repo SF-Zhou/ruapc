@@ -13,14 +13,31 @@ use std::{
 
 use arc_swap::ArcSwap;
 use ruapc_wire::RdmaBinding;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc::Sender};
 
-use super::{RdmaService, RdmaSocket, SendReservations};
+use super::{RdmaBandwidthLimiter, RdmaService, RdmaSocket, RdmaState, SendReservations};
 use crate::{
-    Client, Error, ErrorKind, MsgFlags, MsgMeta, Result, State, Waiter, task::next_conn_id,
+    Buffer, Client, Error, ErrorKind, MsgFlags, MsgMeta, Result, State, Waiter, task::next_conn_id,
 };
 
-type Member = (u64, Weak<RdmaSocket>);
+/// Observe load without taking a strong reference to every socket or QP.
+/// Only the selected socket can authorize an actual submission.
+#[derive(Clone)]
+struct Member {
+    id: u64,
+    socket: Weak<RdmaSocket>,
+    state: Arc<RdmaState>,
+    pending: Sender<Buffer>,
+    limiter: Arc<RdmaBandwidthLimiter>,
+}
+
+impl Member {
+    fn live(&self) -> Option<Arc<RdmaSocket>> {
+        self.socket
+            .upgrade()
+            .filter(|path| path.is_active() && path.state.is_ok())
+    }
+}
 
 #[derive(Clone, Default)]
 struct Members {
@@ -37,7 +54,7 @@ struct PathGroup {
     path: super::RdmaPathInfo,
     remote_domain: u64,
     activity: Arc<Activity>,
-    members: Vec<Member>,
+    members: Vec<(u64, Weak<RdmaSocket>)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -62,20 +79,20 @@ impl Members {
             .iter_mut()
             .find(|g| g.matches(path, remote_domain))
         {
-            group.members.push(member.clone());
+            group.members.push((member.id, member.socket.clone()));
         } else {
             self.groups.push(PathGroup {
                 path: path.clone(),
                 remote_domain,
                 activity: Arc::new(Activity::new()),
-                members: vec![member.clone()],
+                members: vec![(member.id, member.socket.clone())],
             });
         }
         self.all.push(member);
     }
 
     fn detach(&mut self, path_id: u64) {
-        self.all.retain(|(id, _)| *id != path_id);
+        self.all.retain(|m| m.id != path_id);
         #[cfg(target_os = "linux")]
         self.groups.retain_mut(|group| {
             group.members.retain(|(id, _)| *id != path_id);
@@ -225,7 +242,13 @@ impl RdmaSession {
         }
         let mut members = (**self.members.load()).clone();
         members.attach(
-            (socket.conn_id, Arc::downgrade(socket)),
+            Member {
+                id: socket.conn_id,
+                socket: Arc::downgrade(socket),
+                state: socket.state.clone(),
+                pending: socket.pending_sender.clone(),
+                limiter: socket.bandwidth_limiter.clone(),
+            },
             #[cfg(target_os = "linux")]
             &socket.path,
             #[cfg(target_os = "linux")]
@@ -242,7 +265,7 @@ impl RdmaSession {
     pub(crate) fn detach(&self, path_id: u64) {
         let mut closed = self.closed.lock().unwrap();
         let current = self.members.load();
-        if !current.all.iter().any(|(id, _)| *id == path_id) {
+        if !current.all.iter().any(|m| m.id == path_id) {
             return;
         }
         let mut members = (**current).clone();
@@ -323,36 +346,55 @@ impl RdmaSession {
     /// A stall can interrupt admission only while a better route exists.
     /// This check leaves the round-robin cursor for the actual selection.
     pub(super) fn has_healthy_sibling(&self, path_id: u64) -> bool {
-        self.members.load().all.iter().any(|(id, weak)| {
-            *id != path_id
-                && weak.upgrade().is_some_and(|path| {
+        self.members.load().all.iter().any(|m| {
+            m.id != path_id
+                && m.socket.upgrade().is_some_and(|path| {
                     path.is_active() && path.state.is_ok() && !path.state.is_suspect()
                 })
         })
     }
 
-    /// Only published or activated sockets may initiate traffic.
+    fn rotated<'a>(&self, members: &'a [Member]) -> impl Iterator<Item = &'a Member> + Clone {
+        let start = match members.len() {
+            0 | 1 => 0,
+            n => self.cursor.fetch_add(1, Ordering::Relaxed) % n,
+        };
+        let (head, tail) = members.split_at(start);
+        tail.iter().chain(head)
+    }
+
+    /// Rank the published load signals first. Upgrading every weak socket
+    /// writes to each QP's reference count on every response.
     pub(crate) fn select(&self) -> Option<Arc<RdmaSocket>> {
-        self.select_where(|_| true)
+        let members = &self.members.load().all;
+        if let [only] = members.as_slice() {
+            return only.live();
+        }
+        let paths = self.rotated(members);
+        let usable = paths
+            .clone()
+            .filter(|m| m.state.is_active() && m.state.is_ok());
+        let chosen = best_route(usable, |m| m.state.route_rank(&m.pending, &m.limiter))?;
+        // A concurrent close or drain can invalidate the winner. Recheck
+        // live sockets in the same order without rotating the cursor twice.
+        chosen
+            .live()
+            .or_else(|| best_route(paths.filter_map(Member::live), |p| p.route_rank()))
     }
 
     pub(super) fn select_where(
         &self,
         allowed: impl Fn(&RdmaSocket) -> bool,
     ) -> Option<Arc<RdmaSocket>> {
-        let usable = |s: &Arc<RdmaSocket>| s.is_active() && s.state.is_ok() && allowed(s);
         let members = &self.members.load().all;
-        let start = match members.len() {
-            0 => return None,
-            1 => return members[0].1.upgrade().filter(usable),
-            n => self.cursor.fetch_add(1, Ordering::Relaxed) % n,
-        };
-        let paths = members[start..]
-            .iter()
-            .chain(&members[..start])
-            .filter_map(|(_, member)| member.upgrade())
-            .filter(usable);
-        best_route(paths, |s| s.route_rank())
+        if let [only] = members.as_slice() {
+            return only.live().filter(|p| allowed(p));
+        }
+        let paths = self
+            .rotated(members)
+            .filter_map(Member::live)
+            .filter(|p| allowed(p));
+        best_route(paths, |p| p.route_rank())
     }
 
     pub(crate) fn activated(&self) {
@@ -360,8 +402,8 @@ impl RdmaSession {
         // A stalled QP may have been the only usable member when it
         // initially woke its senders. Recheck them on activation or recovery.
         if self.multiple.load(Ordering::Relaxed) {
-            for (_, member) in &self.members.load().all {
-                if let Some(path) = member.upgrade()
+            for member in &self.members.load().all {
+                if let Some(path) = member.socket.upgrade()
                     && path.state.is_stalled()
                 {
                     path.wake_session_waiters();
@@ -403,7 +445,7 @@ impl RdmaSession {
             .load()
             .all
             .iter()
-            .filter_map(|(_, path)| path.upgrade())
+            .filter_map(|m| m.socket.upgrade())
             .find(|path| path.accepted_id == accepted_id)
     }
 
@@ -471,6 +513,57 @@ impl RdmaSession {
 mod tests {
     use super::*;
 
+    fn dead_member(id: u64) -> Member {
+        Member {
+            id,
+            socket: Weak::new(),
+            state: Arc::new(RdmaState::new(4)),
+            pending: tokio::sync::mpsc::channel(4).0,
+            limiter: Arc::new(RdmaBandwidthLimiter::new(
+                "test".into(),
+                1,
+                0,
+                Default::default(),
+                Default::default(),
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_winner_retries_live_members_without_rotating_again() {
+        let conn = crate::rdma::test_utils::RdmaConnection::establish().await;
+        let session = &conn.socket.session;
+        let snapshot = session.members.load_full();
+        let [member] = snapshot.all.as_slice() else {
+            panic!()
+        };
+        let rank = || member.state.route_rank(&member.pending, &member.limiter);
+        let held = conn.socket.pending_sender.try_reserve().unwrap();
+        assert_eq!(rank().1, 1);
+        drop(held);
+        assert_eq!(rank().1, 0);
+
+        // Model a reader that loaded membership before the best socket dropped.
+        let id = next_conn_id();
+        let stale = dead_member(id);
+        stale
+            .state
+            .phase
+            .store(super::super::StripePhase::Active as u8, Ordering::Release);
+        stale.state.path_verified.store(true, Ordering::Release);
+        let mut members = (*snapshot).clone();
+        members.all.insert(0, stale);
+        session.members.store(Arc::new(members));
+        session.cursor.store(0, Ordering::Relaxed);
+        assert!(Arc::ptr_eq(&session.select().unwrap(), &conn.socket));
+        assert_eq!(session.cursor.load(Ordering::Relaxed), 1);
+        session.detach(id);
+
+        // Holding the old snapshot must not keep a physical connection alive.
+        conn.shutdown().await;
+        assert!(member.socket.upgrade().is_none());
+    }
+
     #[test]
     fn detach_fails_session_waiters_only_after_the_last_path() {
         use std::time::Duration;
@@ -482,7 +575,7 @@ mod tests {
         let mut members = Members::default();
         members
             .all
-            .extend([(first, Weak::new()), (second, Weak::new())]);
+            .extend([dead_member(first), dead_member(second)]);
         session.members.store(Arc::new(members));
 
         let bind = |conn_id| {
@@ -525,7 +618,7 @@ mod tests {
         };
         let mut members = Members::default();
         for (id, path, domain) in [(1, &a, 7), (2, &a, 7), (3, &b, 7), (4, &b, 7), (5, &a, 8)] {
-            members.attach((id, Weak::new()), path, domain);
+            members.attach(dead_member(id), path, domain);
         }
         let [first, second, foreign] = members.groups.as_slice() else {
             panic!()
