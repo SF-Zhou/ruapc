@@ -8,16 +8,14 @@ mod send;
 
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicBool, AtomicU8, AtomicU64},
+    atomic::{AtomicBool, AtomicU64},
 };
 use std::time::{Duration, Instant};
 
 use ruapc_wire::RdmaBinding;
 use tokio::sync::{Notify, mpsc::Sender, oneshot};
 
-use super::{
-    RdmaBandwidthLimiter, RdmaConnDirection, RdmaPathInfo, RdmaSession, RdmaState, StripePhase,
-};
+use super::{RdmaBandwidthLimiter, RdmaConnDirection, RdmaPathInfo, RdmaSession, RdmaState};
 use crate::{
     Buffer, BufferPool, Context, Error, State,
     core::{ContextEndpoint, RdmaIngress},
@@ -57,7 +55,7 @@ pub struct RdmaSocket {
     pub(crate) read_credits: ReadCredits,
     pending_reads: read::PendingReads,
     pub(crate) rdmabuf_pool: Arc<BufferPool>,
-    pub(crate) state: RdmaState,
+    pub(crate) state: Arc<RdmaState>,
     pub(super) progress: super::poller::Activity,
     /// Window-blocked framed sends, flushed by the poll thread once
     /// credits free up.
@@ -85,9 +83,6 @@ pub struct RdmaSocket {
     /// Initiator asks the poll thread to send one accounted immediate-only
     /// SEND after publication.
     activation_requested: AtomicBool,
-    /// Publication or activation makes this member selectable. A coordinated
-    /// drain is permanent even when it races the acceptor's first receive.
-    phase: AtomicU8,
     /// A drain acknowledges exclusion of new logical sends. Readers hold
     /// this guard only across the synchronous transport acceptance point.
     session_submission: RwLock<()>,
@@ -98,10 +93,6 @@ pub struct RdmaSocket {
     send_released: AtomicBool,
     /// Server-side accept lease notified by the first successful receive.
     accept_lease_id: AtomicU64,
-    /// Set by the poll thread on the first successful SEND or receive
-    /// completion. RTS programs only local state, so a connection that fails
-    /// before this point usually ran on an unreachable NIC pair.
-    path_verified: AtomicBool,
     /// Shared bandwidth shaper for the local RDMA port.
     pub(crate) bandwidth_limiter: Arc<RdmaBandwidthLimiter>,
     /// Software budget for READ admission and completion. `None` disables
@@ -124,7 +115,7 @@ impl RdmaSocket {
             read_credits: ReadCredits::new(config.read_permits, config.sq_read_cap),
             pending_reads: read::PendingReads::default(),
             rdmabuf_pool,
-            state: RdmaState::new(config.send_window.max(1)),
+            state: Arc::new(RdmaState::new(config.send_window.max(1))),
             progress: config.progress,
             pending_sender,
             maintenance_queued: AtomicBool::new(false),
@@ -148,12 +139,10 @@ impl RdmaSocket {
             failure: Mutex::new(config.failure),
             session: config.session,
             activation_requested: AtomicBool::new(false),
-            phase: AtomicU8::new(StripePhase::Prepared as u8),
             session_submission: RwLock::new(()),
             session_send_closed: Notify::new(),
             send_released: AtomicBool::new(false),
             accept_lease_id: AtomicU64::new(0),
-            path_verified: AtomicBool::new(false),
             bandwidth_limiter: config.bandwidth_limiter,
             read_timeout: config.read_timeout,
         })
@@ -201,22 +190,9 @@ impl RdmaSocket {
         self.read_credits.device_exhausted()
     }
 
-    /// Lower is better. Prefer paths verified by traffic, demote a timed-out
-    /// probe even before its close threshold, then compare local backpressure.
-    /// This is advisory: ranking never reserves a queue entry or a credit.
     pub(crate) fn route_rank(&self) -> (u8, usize, u64, u64) {
-        let health = if self.state.is_suspect() {
-            2
-        } else {
-            u8::from(!self.is_path_verified())
-        };
-        let queued = self.pending_sender.max_capacity() - self.pending_sender.capacity();
-        (
-            health,
-            queued,
-            self.bandwidth_limiter.send_debt_us(),
-            self.state.window_pressure(),
-        )
+        self.state
+            .route_rank(&self.pending_sender, &self.bandwidth_limiter)
     }
 
     /// Physical control RPCs, including their responses and nested probes,

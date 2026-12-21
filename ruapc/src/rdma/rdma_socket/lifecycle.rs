@@ -43,6 +43,7 @@ impl RdmaSocket {
 
     pub(crate) fn mark_active(&self) {
         if self
+            .state
             .phase
             .compare_exchange(
                 StripePhase::Prepared as u8,
@@ -60,6 +61,7 @@ impl RdmaSocket {
     /// complete until the drain timer closes this physical connection.
     pub(crate) fn mark_draining(&self) -> bool {
         let old = self
+            .state
             .phase
             .swap(StripePhase::Draining as u8, Ordering::AcqRel);
         self.session_send_closed.notify_waiters();
@@ -179,13 +181,14 @@ impl RdmaSocket {
     }
 
     pub(crate) fn is_active(&self) -> bool {
-        self.phase.load(Ordering::Acquire) == StripePhase::Active as u8
+        self.state.is_active()
     }
 
     /// A probe issued before a peer's drain notice can finish afterwards.
     /// Claim the active member before closing it on a probe timeout.
     pub(in crate::rdma) fn fail_if_active(&self) {
         if self
+            .state
             .phase
             .compare_exchange(
                 StripePhase::Active as u8,
@@ -200,7 +203,7 @@ impl RdmaSocket {
     }
 
     pub(in crate::rdma) fn phase(&self) -> StripePhase {
-        match self.phase.load(Ordering::Acquire) {
+        match self.state.phase.load(Ordering::Acquire) {
             n if n == StripePhase::Active as u8 => StripePhase::Active,
             n if n == StripePhase::Draining as u8 => StripePhase::Draining,
             _ => StripePhase::Prepared,
@@ -209,7 +212,8 @@ impl RdmaSocket {
 
     #[cfg(test)]
     pub(in crate::rdma) fn reset_activation(&self) {
-        self.phase
+        self.state
+            .phase
             .store(StripePhase::Prepared as u8, Ordering::Release);
     }
 
@@ -226,19 +230,19 @@ impl RdmaSocket {
     }
 
     pub(crate) fn mark_path_verified(&self) {
-        if !self.path_verified.load(Ordering::Relaxed) {
-            self.path_verified.store(true, Ordering::Release);
+        if !self.state.path_verified.load(Ordering::Relaxed) {
+            self.state.path_verified.store(true, Ordering::Release);
         }
     }
 
     #[cfg(test)]
     pub(crate) fn reset_path_verified(&self) {
-        self.path_verified.store(false, Ordering::Release);
+        self.state.path_verified.store(false, Ordering::Release);
     }
 
     /// Whether traffic has completed successfully on this NIC pair.
     pub(crate) fn is_path_verified(&self) -> bool {
-        self.path_verified.load(Ordering::Acquire)
+        self.state.path_verified.load(Ordering::Acquire)
     }
 
     pub(crate) fn accept_lease_id(&self) -> Option<u64> {
