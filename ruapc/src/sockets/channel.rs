@@ -604,39 +604,18 @@ mod tests {
         tokio::pin!(sending);
         assert!(futures_util::poll!(sending.as_mut()).is_pending());
 
-        // The send loop taking the first frame releases its queued bytes.
-        assert_eq!(receiver.recv().await.unwrap().byte_len(), half);
+        // Dequeueing releases the entry. The bytes stay reserved until
+        // the carrier finishes writing the frame.
+        let frame = receiver.recv().await.unwrap();
+        assert_eq!(frame.byte_len(), half);
+        assert!(futures_util::poll!(sending.as_mut()).is_pending());
+        drop(frame);
         sending.await.unwrap();
         assert_eq!(receiver.recv().await.unwrap().byte_len(), half);
         assert_eq!(
             connection.data_bytes.available_permits(),
             MAX_QUEUED_DATA_BYTES
         );
-    }
-
-    /// A data frame's bytes stay reserved until its last segment is written,
-    /// not just its head: a frame that shares its sender's buffers is still
-    /// queued while those segments wait.
-    #[tokio::test]
-    async fn multi_segment_frames_release_their_bytes_after_the_last_segment() {
-        let half = MAX_QUEUED_DATA_BYTES / 2 + 1;
-        let (sender, mut receiver) = mpsc::channel(4);
-        let connection = ChannelConnection::new(sender, "test");
-        let deadline = in_five_seconds();
-        let frame = Outbound::with_data(
-            Bytes::from_static(b"head"),
-            vec![Bytes::from(vec![7u8; half - 4])],
-        );
-        connection.send_data(frame, deadline).await.unwrap();
-
-        let sending = connection.send_data(data_frame(half), deadline);
-        tokio::pin!(sending);
-        let mut segments: Vec<_> = receiver.recv().await.unwrap().segments().collect();
-        // The head is written; the shared data still waits.
-        segments.remove(0);
-        assert!(futures_util::poll!(sending.as_mut()).is_pending());
-        drop(segments);
-        sending.await.unwrap();
     }
 
     /// A frame that waits for queued bytes holds no queue entry, so messages

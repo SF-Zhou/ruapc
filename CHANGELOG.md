@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Changed
+- **Breaking** `Context::remote_write` and `remote_write_all` now borrow
+  `&[Buffer]` and return `Result<WriteReceipt>`. Pass `&buffers` and reuse
+  them directly. This removes `WriteReceipt::source_buffers` and `take_sources`.
+  [Stream writes](docs/remote-memory.md#stream-transports-data-frames) copy
+  bytes into each queued frame. RDMA still reads registered buffers directly.
+- **Breaking** `Context::msg_meta()` replaces the public field and returns
+  `&MsgMeta`. Read the request ID with `ctx.msg_meta().msgid`.
+- **Breaking** Upgrade the Linux SDK and `ruapcd` together. Local protocol
+  `RUAIPC13` uses [nested RPCs](docs/rdma-manager.md#reverse-calls) for
+  borrowed writes from callbacks. The network wire format is unchanged.
+
 ## [0.2.0-alpha.10] - 2026-12-21
 
 Upgrade both ends of WebSocket and RDMA connections together. Older WebSocket

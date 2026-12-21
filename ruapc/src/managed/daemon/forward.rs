@@ -29,9 +29,7 @@ use crate::{
     core::ContextEndpoint,
     managed::{
         Permit, Reservation,
-        protocol::{
-            Call, Control, Deadline, Descriptor, Direction, Op, Route, Submission, invalid,
-        },
+        protocol::{Call, Control, Deadline, Descriptor, Op, Route, Submission, invalid},
     },
     rdma::{ManagedTraffic, RdmaSocket},
     task::next_conn_id,
@@ -52,13 +50,12 @@ impl Peer {
                 Ok(Some(reply)) => Ok(reply),
                 Err(err) => Err(err),
             },
-            Operation::Transfer {
+            Operation::Read {
                 token,
                 regions,
                 ops,
-                direction,
             } => self
-                .transfer(token, &regions, &ops, direction)
+                .read(token, &regions, &ops)
                 .await
                 .map(Completion::Inline),
         };
@@ -66,13 +63,7 @@ impl Peer {
         self.respond(id, result);
     }
 
-    async fn transfer(
-        &self,
-        token: u64,
-        regions: &[Region],
-        ops: &[CopyOp],
-        direction: Direction,
-    ) -> Result<Message> {
+    async fn read(&self, token: u64, regions: &[Region], ops: &[CopyOp]) -> Result<Message> {
         let ctx = self
             .callbacks
             .get(&token)
@@ -83,10 +74,7 @@ impl Peer {
             return Err(ErrorKind::Timeout.into());
         }
         let local = self.arenas.claim(regions).map_err(invalid)?;
-        match direction {
-            Direction::Read => drop(ctx.remote_read(ops, local).await?),
-            Direction::Write => drop(ctx.remote_write(ops, local).await?),
-        }
+        drop(ctx.remote_read(ops, local).await?);
         Ok(Message::new(MsgMeta::default(), Payload::Empty))
     }
 
@@ -383,7 +371,7 @@ impl Attachments {
     }
 
     pub(super) async fn reverse(&self, ctx: &Context, payload: Payload) -> Result<()> {
-        let ContextEndpoint::RdmaSession(ingress, _) = &ctx.endpoint else {
+        let ContextEndpoint::RdmaSession(ingress) = &ctx.endpoint else {
             return Err(ErrorKind::NotConnected.into());
         };
         let deadline = ctx.deadline.ok_or(ErrorKind::Timeout)?;
@@ -407,7 +395,7 @@ impl Attachments {
         let _guard = Remove(&self.peer.callbacks, token);
         // The application needs only logical lengths. Keep server keys
         // and registration addresses on the trusted verbs path.
-        let mut meta = ctx.msg_meta.clone();
+        let mut meta = ctx.msg_meta().clone();
         for region in meta.read_regions.iter_mut().chain(&mut meta.write_regions) {
             region.addr = 0;
             region.key = Default::default();
@@ -433,8 +421,8 @@ impl Attachments {
             }
         };
         let mut meta = MsgMeta {
-            msgid: ctx.msg_meta.msgid,
-            flags: callback_flags(ctx.msg_meta.flags, flags),
+            msgid: ctx.msg_meta().msgid,
+            flags: callback_flags(ctx.msg_meta().flags, flags),
             ..Default::default()
         };
         ingress
@@ -606,7 +594,7 @@ mod tests {
         };
         let reply = async {
             let mut ctx = received.recv().await.unwrap();
-            let wire_id = ctx.msg_meta.msgid;
+            let wire_id = ctx.msg_meta().msgid;
             assert_ne!(wire_id, id);
             assert_eq!(
                 waiter.deadline_on_connection(wire_id, path.session.conn_id),

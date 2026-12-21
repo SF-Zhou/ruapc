@@ -26,9 +26,15 @@ buffer boundaries may differ.
 | Operation | Source space | Destination space |
 |---|---|---|
 | `remote_read(ops, local)` | Client read attachments | Handler's `local` buffers |
-| `remote_write(ops, local)` | Handler's `local` buffers | Client write attachments |
+| `remote_write(ops, &local)` | Handler's `local` buffers | Client write attachments |
 | `remote_read_all()` | Entire client read space | Newly allocated handler buffers |
-| `remote_write_all(local)` | Entire `local` space | Beginning of client write space |
+| `remote_write_all(&local)` | Entire `local` space | Beginning of client write space |
+
+Both write methods borrow the source as `&[Buffer]` and return
+`Result<WriteReceipt>`. For a single buffer, use
+`ctx.remote_write_all(std::slice::from_ref(&buffer)).await?`.
+Several handlers can share the same immutable source concurrently.
+Coordinate separate writes to the same destination space.
 
 Set each buffer's logical length with `Buffer::set_len` before attaching or
 transferring it: allocations initially expose their full size class
@@ -54,8 +60,7 @@ space. They validate operation structure, overflow, region/op limits, destinatio
 overlap and bounds against the actual spaces. Empty or all-zero batches follow
 these same checks, then return without destination checkout or I/O. Use
 `sent_nothing()` for an intentional no-transfer reply that does not access remote
-memory. Only the requested destination ranges are filled; separate calls require
-caller coordination.
+memory. Only the requested destination ranges are filled.
 
 On TCP, WebSocket and HTTP/2 the bytes travel as
 [data frames](#stream-transports-data-frames) of at most 1 MiB each, so no
@@ -88,33 +93,23 @@ an earlier refusal. Returning or dropping the owning call seals the target,
 including for a frame already routed to it. The receive loop consumes bytes
 for a gone or sealed request to preserve framing.
 
-For writes, TCP and HTTP/2 can share the source buffers with the send queue.
-TCP uses vectored writes, and HTTP/2 yields each segment as a body chunk. A
-write frame spanning more than 64 source slices is gathered into contiguous
-storage. For HTTP/2 frames of at most 64 KiB of raw bytes the threshold is 16
-slices. WebSocket packs each data frame into its own binary message. On receive,
-TCP can read directly into destination slices. WebSocket and HTTP/2 copy from
-incoming chunks.
+For each write frame, the handler copies the requested bytes from its
+borrowed source into the frame. The send queue owns the copy, so queued
+frames can outlive a cancelled write without retaining the source. On
+receive, TCP can read directly into destination slices. WebSocket and
+HTTP/2 copy from incoming chunks.
 
 Every connection has an 8 MiB budget for data frames in preparation, in the
 queue and being written. A producer reserves the encoded header and raw byte
 count before allocating or gathering the payload, then takes a queue entry
 when the frame is ready. Producers waiting for bytes keep their place and
 leave the queue available for other messages. A frame releases its reservation
-after its last segment is written or the frame is dropped.
+when the transport finishes with it or drops it.
 
 A receive loop that cannot queue an acknowledgement immediately hands it to a
 task and continues reading. These tasks share the
 [per-connection deferral limit](../DESIGN.md#message-ownership-and-framing)
 with request rejections. See [connection-bound routes](safe-boundaries.md#routes-belong-to-the-requests-connection).
-
-The source buffers of a stream `remote_write` return once the connection has
-dropped every frame that shares them, usually as soon as they are written to
-the socket. A successful write waits for that within its deadline; a set that
-is still shared then is reported `Unavailable`. A failed write does not wait:
-its queued frames can outlive it, so its error recovers the buffers only when
-no frame holds them, and otherwise each buffer returns to its pool as soon as
-its own last frame is dropped.
 
 The [stream frame metrics](metrics.md#runtime-metrics) measure frame and byte
 counts, including frames whose bytes fail to reach a write space. They also
@@ -140,7 +135,7 @@ impl BlobService for Blob {
     async fn copy(&self, ctx: &Context, _req: &()) -> Result<BufferReply<u64>> {
         let data = ctx.remote_read_all().await?;
         let total = data.iter().map(|buffer| buffer.len() as u64).sum();
-        let receipt = ctx.remote_write_all(data).await?;
+        let receipt = ctx.remote_write_all(&data).await?;
         Ok(receipt.into_reply(total))
     }
 }
@@ -183,11 +178,9 @@ The client populates the same reply type with its local destination recovery
 state after receiving the response. `response()` borrows the application value;
 `destinations()` reports that local state, and `into_parts()` returns both.
 
-Use `ctx.sent_nothing().into_reply(value)` when a handler intentionally performs
-no write. A receipt records completion, independently of whether its local
-sources can be recovered; `take_sources()` returns their `BufferAvailability`
-and leaves the receipt usable for `into_reply`. It does not claim that every
-destination byte was filled or bind the write to a particular response value.
+A receipt records a completed write or an explicit decision to skip it
+with `ctx.sent_nothing().into_reply(value)`. It does not guarantee that
+every destination byte was filled or bind the write to a response value.
 
 `with_read_buffer(&Buffer)` and `with_read_buffers(&[Buffer])` return a
 `ClientWithBuffers` directly. They borrow the buffers and cache their logical
@@ -202,9 +195,9 @@ The standalone memory crate likewise constructs `ReadSource::new(&[Buffer])`,
 `BufferSet::new(Vec<Buffer>)` and `SpaceLayout::from_buffers(&[Buffer])` without
 a construction error. Copying, planning and slice traversal check region limits
 and ranges before accessing bytes, including empty batches. Remote-memory
-transfer preparation performs these checks before I/O and returns supplied
-local buffers in `RemoteIoError` on failure. See the
-[memory crate guide](../ruapc-memory/README.md) for the standalone APIs.
+transfer preparation performs these checks before I/O. On a preparation
+error, `remote_read` returns the supplied destinations in `RemoteIoError`.
+See the [memory crate guide](../ruapc-memory/README.md) for the standalone APIs.
 
 ## Timeouts
 
@@ -243,15 +236,14 @@ below.
 | Read attachments | Borrowed and immutable; reusable across calls. Attaching a new list replaces the old one. `read_buffers()` exposes the borrowed list. The caller retains ownership and can mutate or release sources once their borrow ends. |
 | Owned write attachments | Consumed by the next call. A successful `BufferReply` reports the set's availability through `destinations()`, and `into_parts()` recovers the response and that state. After an error or a successful plain result, `take_write_buffers()` reports it instead; an available set left in the wrapper is attached again by that wrapper's next call. |
 | Lent write attachments | Moved out of the caller's slots by each call and moved back before it returns, so the same slots serve the wrapper's next call. Only a call that is not polled to completion can leave them empty; see [lending](#lend-write-destinations). |
-| Handler buffers | `remote_read` returns its destinations; `remote_write` returns a `WriteReceipt` with separate source availability. `RemoteIoError::recovered_buffers()` and `take_recovered_buffers()` expose any recoverable buffers on failure; converting the error with `?` to `Error` drops them. |
+| Handler read destinations | `remote_read` takes ownership and returns the buffers on success. On failure, `RemoteIoError::recovered_buffers()` and `take_recovered_buffers()` expose any recoverable buffers. Converting the error with `?` to `Error` drops them. |
+| Handler write sources | `remote_write` and `remote_write_all` borrow the buffers for the duration of the call. The handler retains ownership on success and failure. See [RDMA source reuse](safe-boundaries.md#remote_write-and-transport-payloads). |
 
 `BufferAvailability` distinguishes `NotAttached`, `Available(Vec<Buffer>)` and
 `Unavailable`. An explicitly attached empty set is `Available(vec![])`.
-`Unavailable` describes local recovery only: it does not prove that DMA is
-still running, since the pool may already have recycled the buffers. An
-unavailable response, write-attachment state or receipt is not a handle that
-can later recover buffers. Read sources are borrowed separately and never enter
-this recovery state machine.
+`Unavailable` provides no way to recover the buffers later. DMA may still
+be in flight, or the pool may already have recycled the buffers. Borrowed
+sources never enter this recovery state machine.
 
 Returning or dropping a call seals its write target, revoking every existing
 writer. A returning call reports a set that no READ owns as `Available`.
@@ -363,10 +355,12 @@ expose memory that a READ can still write.
 
 ### Read-source validation
 
-Application RDMA reads validate the source request after READ completion. The
+RDMA `remote_read` validates the source request after READ completion. The
 original borrowing future must be polled to answer the probe or service an
-inline read; a forgotten future cannot authorize a new source operation.
-Source reuse after failure still does not prove remote DMA has stopped.
+inline read. A forgotten future cannot authorize a new source operation.
+RDMA `remote_write` waits for the client's reply after READ completion.
+In either direction, source reuse after failure does not prove remote DMA
+has stopped.
 The [safety contract](safe-boundaries.md#application-read-source-validation-and-recovery)
 explains successful-result validation, its assumptions and the failed-read
 boundary.

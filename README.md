@@ -47,7 +47,8 @@ The request carries only a byte count. The handler uses `remote_read` to pull
 the input, transforms the received bytes in place, then uses `remote_write`
 to fill the client's output buffer before replying.
 
-This example uses **0.2.0-alpha.10**. Add these dependencies to your
+This example uses the API in this checkout. If your application and the
+`ruapc` repository are sibling directories, add the following to your
 application's `Cargo.toml`.
 
 ```toml
@@ -55,7 +56,7 @@ application's `Cargo.toml`.
 rdma = ["ruapc/rdma"]
 
 [dependencies]
-ruapc = "0.2.0-alpha.10"
+ruapc = { path = "../ruapc/ruapc" }
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -103,8 +104,8 @@ impl TransformService for Transform {
             buffer.make_ascii_uppercase();
         }
 
-        // Pass the same buffers to the write, then build a reply from its receipt.
-        let written = ctx.remote_write(&ops, data).await?;
+        // Borrow the transformed buffers for the write.
+        let written = ctx.remote_write(&ops, &data).await?;
         Ok(written.into_reply(req.len))
     }
 }
@@ -187,9 +188,10 @@ independently of how either side divides memory into buffers. See the
 [spaces and copy operations guide](docs/remote-memory.md#spaces-and-copy-operations)
 for buffer sizing, validation rules and the operation reference.
 
-The handler awaits each transfer, so it can process read results and observe
-write errors before responding. A completed write returns a `WriteReceipt`;
-`into_reply(value)` pairs that completion with an application response.
+`remote_write` borrows its source buffers, so several handlers can serve
+the same cached data concurrently. A successful write returns a
+`WriteReceipt`. Its `into_reply(value)` method pairs that completion with
+an application response.
 
 The example lends `dst` with `with_write_buffer_mut`: the awaited call restores
 the buffer to that slot before returning, so the caller reads it in place.
@@ -201,9 +203,8 @@ no-transfer replies and recovery options.
 
 ## Safe memory across transports
 
-The safe API uses ownership to protect local memory during asynchronous I/O.
-Read attachments borrow immutable buffers. Transfer execution takes ownership
-of destinations; while a posted RDMA READ can write them, neither the caller
+Both sides borrow immutable sources. The runtime takes ownership of
+destinations. While a posted RDMA READ can write them, neither the caller
 nor another CPU copy or READ can access those bytes. The runtime retains them
 until completion evidence or successful queue-pair destruction allows recovery.
 A timeout or cancelled task alone cannot release posted memory.

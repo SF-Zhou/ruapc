@@ -373,7 +373,7 @@ impl RdmaService for () {
         let began = ctx
             .deadline()
             .and_then(|deadline| {
-                deadline.checked_sub(Duration::from_millis(u64::from(ctx.msg_meta.timeout_ms)))
+                deadline.checked_sub(Duration::from_millis(u64::from(ctx.msg_meta().timeout_ms)))
             })
             .ok_or_else(|| Error::kind(ErrorKind::InvalidArgument))?;
         socket.start_large_receive(offer.clone(), &ctx.state, began)

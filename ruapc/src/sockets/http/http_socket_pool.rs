@@ -712,31 +712,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn data_segments_stay_shared_and_ordered_between_messages() {
+    async fn data_frame_keeps_its_budget_and_order_between_messages() {
         let (tx, rx) = mpsc::channel(3);
         let mut outgoing = ChannelBody::new(rx, &StreamSocket::from_sender(tx.clone()));
         let before = crate::msg::frame::encode(&MsgMeta::default(), &"before").unwrap();
         let after = crate::msg::frame::encode(&MsgMeta::default(), &"after").unwrap();
         let data = data_frame(1, None, &[(0, 4)], b"abcd");
-        let head = data.slice(..data.len() - 4);
-        let payload = data.slice(head.len()..);
         let budget = Arc::new(Semaphore::new(data.len()));
         let permit = budget
             .clone()
             .try_acquire_many_owned(data.len() as u32)
             .unwrap();
-        let frame = Outbound::with_data(head.clone(), vec![payload.clone()]).admitted(permit);
+        let frame = Outbound::from(data.clone()).admitted(permit);
         tx.try_send(before.clone().into()).unwrap();
         tx.try_send(frame).unwrap();
         tx.try_send(after.clone().into()).unwrap();
         drop(tx);
 
-        for (expected, available) in [
-            (&before, 0),
-            (&head, 0),
-            (&payload, 0),
-            (&after, data.len()),
-        ] {
+        for (expected, available) in [(&before, 0), (&data, 0), (&after, data.len())] {
             let chunk = ready_chunk(&mut outgoing);
             assert_eq!(&chunk, expected);
             assert_eq!(chunk.as_ptr(), expected.as_ptr());

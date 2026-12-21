@@ -203,7 +203,7 @@ pub(super) async fn acquire_for_attempt(
         #[cfg(feature = "rdma")]
         ContextEndpoint::RdmaControl(path) => return Ok(Socket::RDMA(path.clone())),
         #[cfg(feature = "rdma")]
-        ContextEndpoint::RdmaSession(ingress, _) => {
+        ContextEndpoint::RdmaSession(ingress) => {
             return ingress
                 .session
                 .acquire(Some(connect_deadline))

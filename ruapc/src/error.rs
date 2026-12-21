@@ -16,8 +16,8 @@ pub enum ErrorKind {
     NotConnected,
     /// Local buffer capacity is too small for the requested transfer.
     BufferTooSmall,
-    /// An active reader prevents source recovery, or an in-flight DMA
-    /// operation owns a write target needed by another transfer.
+    /// Destination buffers are unavailable, for example while an in-flight
+    /// RDMA READ owns the write target.
     BuffersInUse,
     /// The request carries no memory regions for the attempted operation
     /// (client did not attach buffers via `with_read_buffers` /
@@ -242,13 +242,12 @@ impl std::fmt::Display for Error {
     }
 }
 
-/// Error from a remote-memory attachment or read/write operation.
+/// Error from [`Context::remote_read`](crate::Context::remote_read).
 ///
-/// Remote reads and writes consume local buffers. This error returns them
-/// when ownership is recoverable. `None` can mean an active reader or DMA
-/// still owns them, or that a failed operation has already recycled them.
-/// Posted destinations remain owned until completion or QP destruction;
-/// error recovery cannot release them early.
+/// The error returns the local destinations when ownership is recoverable.
+/// `None` means a reader or DMA may still own them, or the pool may have
+/// recycled them. Posted destinations stay owned until completion or
+/// successful QP destruction.
 ///
 /// Recovered buffers permit reuse but do not certify successful transfer
 /// contents. Their bytes remain readable and are not cleared; failed reads

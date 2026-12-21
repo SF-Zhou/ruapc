@@ -45,9 +45,9 @@ messages carry a distinct wire binding. The receiver constructs either a
 session context with a weak ingress path hint or a physical control context.
 A session handler can keep its context across retirement of its ingress QP.
 The hint retains the original registration domain and port for later READs.
-The context supplies the binding for reverse calls and replies, including
-when a handler edits its copy of the metadata. Waiters use the local identity
-associated with that binding. See [route binding](safe-boundaries.md#routes-belong-to-the-requests-connection).
+The context supplies the binding for reverse calls and replies. Waiters use
+the local identity associated with that binding. See
+[route binding](safe-boundaries.md#routes-belong-to-the-requests-connection).
 
 An application request, its reverse calls and its response can use different
 active QPs. Both directions prefer verified paths, followed by unverified

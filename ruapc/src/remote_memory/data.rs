@@ -9,24 +9,18 @@
 //! A frame names a request by its message ID. As for the reverse RPCs, the ID
 //! selects a write space only on the connection that carries the request.
 
-use std::{
-    io::IoSliceMut,
-    sync::{Arc, Mutex, Weak},
-    time::Instant,
-};
+use std::{io::IoSliceMut, sync::Arc, time::Instant};
 
-use bytes::{Bytes, BytesMut};
-use ruapc_memory::{CopyBatch, RangeCursor, SpaceLayout};
-use tokio::sync::Notify;
+use bytes::BytesMut;
+use ruapc_memory::{CopyBatch, RangeCursor, ReadSource};
 
 use super::WriteTarget;
 use crate::{
-    Buffer, Context, CopyOp, Error, ErrorKind, MAX_COPY_OPS, MsgFlags, MsgMeta, Result, Socket,
-    State,
+    Context, CopyOp, Error, ErrorKind, MAX_COPY_OPS, MsgFlags, MsgMeta, Result, Socket, State,
     msg::frame::{
         DataHead, DataPlacement, DataRange, MAX_DATA_LEN, MAX_DATA_RANGES, encode_data_head,
     },
-    sockets::{ChannelConnection, Outbound},
+    sockets::ChannelConnection,
     task::MemoryRoutes,
 };
 
@@ -96,40 +90,6 @@ pub(super) fn data_channel(socket: &Socket) -> Result<&Arc<ChannelConnection>> {
     })
 }
 
-/// Gather into one allocation once the carrier's segment limit is reached.
-/// At most `segment_limit` shared slices are materialized, even when each
-/// copy operation spans many small source buffers.
-fn write_frame(
-    mut head: BytesMut,
-    len: usize,
-    piece: &[CopyOp],
-    layout: &SpaceLayout,
-    sources: &[Bytes],
-    segment_limit: usize,
-) -> Result<Outbound> {
-    let mut segments: Vec<Bytes> = Vec::with_capacity(segment_limit.min(piece.len()));
-    let mut packed = false;
-    for (offset, length) in contiguous_ranges(piece, |op| op.src_offset) {
-        layout.for_each_slice::<Error>(offset, length, |index, offset, length| {
-            let range = offset as usize..(offset + length) as usize;
-            if !packed && segments.len() == segment_limit {
-                head.reserve(len);
-                for segment in std::mem::take(&mut segments) {
-                    head.extend_from_slice(&segment);
-                }
-                packed = true;
-            }
-            if packed {
-                head.extend_from_slice(&sources[index][range]);
-            } else {
-                segments.push(sources[index].slice(range));
-            }
-            Ok(())
-        })?;
-    }
-    Ok(Outbound::with_data(head.freeze(), segments))
-}
-
 /// Splits a checked batch into the pieces that one data frame each carries.
 ///
 /// Each operation can require its own destination range on the wire.
@@ -140,10 +100,9 @@ fn frame_pieces<'a>(batch: &CopyBatch<'a>) -> Result<impl Iterator<Item = Vec<Co
 /// Pushes the source bytes of `batch` into the write space of the request
 /// that `ctx` handles, and waits for the peer to confirm the last frame.
 ///
-/// `sources` are the buffers of the source space described by `layout`.
-/// Vectored frames share them and may outlive this call if the transfer
-/// fails after queueing. Contiguous carriers and heavily fragmented frames
-/// copy them within the connection's byte reservation.
+/// Each frame owns its bytes so that the queue can outlive the source
+/// borrow on cancellation or failure. Gather only after reserving the
+/// frame's wire bytes and before taking a queue entry.
 ///
 /// The peer applies frames in order and acknowledges only the last one. Its
 /// write space refuses every frame after one it could not accept, so that
@@ -152,8 +111,7 @@ pub(super) async fn push(
     ctx: &Context,
     socket: &Socket,
     batch: &CopyBatch<'_>,
-    layout: &SpaceLayout,
-    sources: &[Bytes],
+    source: &ReadSource<'_>,
     deadline: Instant,
 ) -> Result<()> {
     let channel = data_channel(socket)?;
@@ -168,135 +126,18 @@ pub(super) async fn push(
     waiter.bind_connection(ack, channel.conn_id());
     while let Some(piece) = pieces.next() {
         let ack = pieces.peek().is_none().then_some(ack);
-        let (head, len) = write_head(ctx.msg_meta.msgid, ack, &piece)?;
-        let reservation = channel.reserve_data(head.len() + len, deadline).await?;
-        // WebSocket sends one contiguous binary message. On HTTP/2 a tiny
-        // segment costs an entire body chunk, so pack fragmented small frames.
-        // Large spans stay vectored; a TCP write accepts up to 64 segments.
-        let segment_limit = match socket {
-            Socket::WS(_) => 0,
-            Socket::HTTP(_) if len <= 64 << 10 => 16,
-            _ => 64,
-        };
-        let frame = write_frame(head, len, &piece, layout, sources, segment_limit)?;
-        reservation.send(frame).await?;
+        let (mut frame, len) = write_head(ctx.msg_meta().msgid, ack, &piece)?;
+        let reservation = channel.reserve_data(frame.len() + len, deadline).await?;
+        frame.reserve(len);
+        for (offset, length) in contiguous_ranges(&piece, |op| op.src_offset) {
+            source.for_each_slice(offset, length, |slice| frame.extend_from_slice(slice))?;
+        }
+        reservation.send(frame.freeze().into()).await?;
         #[cfg(feature = "metrics")]
         ctx.state.metrics.data_frame_sent(len);
     }
     let reply = acknowledged.recv().await?;
     reply.payload.deserialize::<Result<()>>(&reply.meta)?
-}
-
-/// Owned source buffers shared with queued data frames.
-///
-/// Each buffer becomes a `Bytes` that frames slice without copying. A buffer
-/// comes home when the last such slice is dropped: after the send loop wrote
-/// it, or when the connection's queue is torn down. Until then nobody can
-/// reuse it, however the transfer ended.
-///
-/// Home is this handle while it exists. Once it is dropped without having
-/// recovered the complete set, every buffer goes back to its pool on its own,
-/// as soon as its last share is dropped.
-pub(super) struct LentSources {
-    home: Arc<Home>,
-}
-
-#[derive(Debug)]
-struct Home {
-    slots: Mutex<Slots>,
-    returned: Notify,
-}
-
-#[derive(Debug)]
-struct Slots {
-    /// The lent buffers at their original positions, once returned.
-    buffers: Vec<Option<Buffer>>,
-    missing: usize,
-}
-
-/// One lent buffer, as the owner of the `Bytes` that shares it.
-struct LentBuffer {
-    buffer: Option<Buffer>,
-    index: usize,
-    home: Weak<Home>,
-}
-
-impl AsRef<[u8]> for LentBuffer {
-    fn as_ref(&self) -> &[u8] {
-        self.buffer.as_ref().map_or(&[], Buffer::as_slice)
-    }
-}
-
-impl Drop for LentBuffer {
-    fn drop(&mut self) {
-        let Some(home) = self.home.upgrade() else {
-            return;
-        };
-        let mut slots = home.slots.lock().unwrap();
-        slots.buffers[self.index] = self.buffer.take();
-        slots.missing -= 1;
-        if slots.missing == 0 {
-            drop(slots);
-            home.returned.notify_one();
-        }
-    }
-}
-
-impl LentSources {
-    /// Shares `buffers` as `Bytes`, in the same order.
-    pub(super) fn lend(buffers: Vec<Buffer>) -> (Self, Vec<Bytes>) {
-        let home = Arc::new(Home {
-            slots: Mutex::new(Slots {
-                buffers: buffers.iter().map(|_| None).collect(),
-                missing: buffers.len(),
-            }),
-            returned: Notify::new(),
-        });
-        let shared = buffers
-            .into_iter()
-            .enumerate()
-            .map(|(index, buffer)| {
-                Bytes::from_owner(LentBuffer {
-                    buffer: Some(buffer),
-                    index,
-                    home: Arc::downgrade(&home),
-                })
-            })
-            .collect();
-        (Self { home }, shared)
-    }
-
-    /// Takes the complete original set once every share of it is dropped,
-    /// waiting until `until` at most; `None` does not wait.
-    ///
-    /// Without the complete set this returns `None`, and each buffer goes
-    /// back to its pool when its last share is dropped.
-    pub(super) async fn recover(self, until: Option<Instant>) -> Option<Vec<Buffer>> {
-        loop {
-            if let Some(buffers) = self.take() {
-                return Some(buffers);
-            }
-            // A return that precedes this wait left its permit behind.
-            let returned = self.home.returned.notified();
-            match until {
-                Some(until)
-                    if tokio::time::timeout_at(until.into(), returned)
-                        .await
-                        .is_ok() => {}
-                _ => return self.take(),
-            }
-        }
-    }
-
-    fn take(&self) -> Option<Vec<Buffer>> {
-        let mut slots = self.home.slots.lock().unwrap();
-        (slots.missing == 0).then(|| {
-            std::mem::take(&mut slots.buffers)
-                .into_iter()
-                .map(|buffer| buffer.expect("every lent buffer has returned"))
-                .collect()
-        })
-    }
 }
 
 /// One data frame being received: its bytes go to the write space it names,
@@ -454,13 +295,14 @@ impl IncomingData {
 mod tests {
     use std::time::Duration;
 
+    use bytes::Bytes;
     use ruapc_memory::BufferSet;
 
     use super::*;
     use crate::{
-        Message, Payload, SocketPoolConfig,
+        Buffer, Message, Payload, SocketPoolConfig,
         core::ContextEndpoint,
-        sockets::{MAX_DEFERRED_RESPONSES, test_util::Sent},
+        sockets::{MAX_DEFERRED_RESPONSES, Outbound, test_util::Sent},
         tcp::TcpSocket,
     };
 
@@ -519,83 +361,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lent_sources_come_home_in_order_once_every_share_is_dropped() {
+    async fn queued_frames_own_their_bytes_after_drop_or_forget() {
         let state = state();
-        let buffers = vec![filled(&state, b"ab"), filled(&state, b"cde")];
-        let pointers: Vec<_> = buffers.iter().map(Buffer::as_ptr).collect();
-        let (lent, shared) = LentSources::lend(buffers);
-        assert_eq!(&shared[1][..], b"cde");
-        // A slice of a share keeps its buffer away, past any deadline.
-        let held = shared[1].slice(1..);
-        drop(shared);
-        let soon = Instant::now() + Duration::from_millis(20);
-        let (other, other_shared) = LentSources::lend(vec![filled(&state, b"x")]);
-        assert!(other.recover(Some(soon)).await.is_none());
-        assert!(
-            LentSources::lend(Vec::new())
-                .0
-                .recover(None)
-                .await
-                .is_some()
-        );
-        drop(other_shared);
+        let ops = [
+            CopyOp::new(1, 3, 3),
+            CopyOp::new(0, 6, 1),
+            CopyOp::new(0, 0, 2),
+        ];
+        let batch = CopyBatch::new(&ops).unwrap();
+        for forget in [false, true] {
+            let (ctx, mut queue) = handler(&state, 41);
+            let mut buffers = [filled(&state, b"ab"), filled(&state, b"cd")];
+            let source = ReadSource::new(&buffers);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut pushing = Box::pin(push(&ctx, socket(&ctx), &batch, &source, deadline));
+            assert!(futures_util::poll!(pushing.as_mut()).is_pending());
+            assert_eq!(queue.len(), 1);
+            if forget {
+                std::mem::forget(pushing);
+            } else {
+                drop(pushing);
+            }
 
-        let waiting = tokio::spawn(lent.recover(Some(Instant::now() + Duration::from_secs(5))));
-        tokio::task::yield_now().await;
-        drop(held);
-        let recovered = waiting.await.unwrap().unwrap();
-        assert_eq!(
-            recovered.iter().map(Buffer::as_ptr).collect::<Vec<_>>(),
-            pointers
-        );
-        assert_eq!(recovered[1].as_slice(), b"cde");
+            // The caller can reuse the source before the send loop sees the frame.
+            for buffer in &mut buffers {
+                buffer.fill(0);
+            }
+            let (head, payload) = Sent::decode(queue.try_recv().unwrap()).data();
+            assert_eq!(payload.as_ref(), b"bcdaab");
+            let DataPlacement::Ranges {
+                ranges,
+                ack: Some(ack),
+            } = head.placement
+            else {
+                panic!("the last write frame requests an ACK");
+            };
+            assert_eq!(ranges, [(3, 4), (0, 2)]);
+            answer(&ctx, ack, &Ok(()));
+            assert_eq!(state.waiter.pending_count(), 0);
+        }
     }
 
-    /// Once nobody waits for the set, a buffer goes back to its pool when
-    /// its own last share is dropped, not when the set's last one is.
     #[tokio::test]
-    async fn abandoned_sources_return_to_the_pool_one_by_one() {
-        let state = state();
-        let pool = &state.buffer_pool;
-        let buffers: Vec<_> = (0..2).map(|_| pool.allocate(1 << 20).unwrap()).collect();
-        let free = || (pool.free_counts(), pool.pending_counts());
-        let both_lent = free();
-        let (lent, mut shared) = LentSources::lend(buffers);
-        let queued = shared.pop().unwrap();
-        // The first buffer comes home while the set is still awaited.
-        drop(shared);
-        assert_eq!(free(), both_lent);
-        // A failed transfer does not wait for the frame that is still queued.
-        assert!(lent.recover(None).await.is_none());
-        let one_lent = free();
-        assert_ne!(one_lent, both_lent);
-        drop(queued);
-        assert_ne!(free(), one_lent);
-
-        // A buffer still shared when the set is abandoned returns directly.
-        let (lent, shared) = LentSources::lend(vec![pool.allocate(1 << 20).unwrap()]);
-        let one_lent = free();
-        drop(lent);
-        assert_eq!(free(), one_lent);
-        drop(shared);
-        assert_ne!(free(), one_lent);
-    }
-
-    /// Pushed frames share the sources, follow the batch's operation order and
-    /// ask for one acknowledgement, on the last frame. The transfer's result
-    /// is that acknowledgement, or a timeout without it.
-    #[tokio::test]
-    async fn pushes_share_sources_and_wait_for_the_last_frames_acknowledgement() {
+    async fn multi_frame_push_waits_for_the_final_ack() {
         let state = state();
         let (ctx, mut queue) = handler(&state, 41);
         let len = MAX_DATA_LEN + 5;
         let pattern: Vec<u8> = (0..len).map(|index| (index % 253) as u8).collect();
-        let set = BufferSet::new(vec![
-            filled(&state, &pattern[..7]),
-            filled(&state, &pattern[7..]),
-        ]);
-        let layout = set.layout().clone();
-        let (lent, sources) = LentSources::lend(set.into_buffers());
+        let buffers = [filled(&state, &pattern[..7]), filled(&state, &pattern[7..])];
+        let source = ReadSource::new(&buffers);
         let ops = [
             CopyOp::new(3, 0, len as u64 - 3),
             CopyOp::new(0, len as u64, 3),
@@ -608,26 +422,24 @@ mod tests {
             None,
         ] {
             let deadline = Instant::now() + Duration::from_millis(300);
-            let pushing = push(&ctx, socket(&ctx), &batch, &layout, &sources, deadline);
+            let pushing = push(&ctx, socket(&ctx), &batch, &source, deadline);
             let peer = async {
-                let mut frames = Vec::new();
-                while frames.len() < 2 {
-                    frames.push(Sent::decode(queue.recv().await.unwrap()).data());
-                }
-                let DataPlacement::Ranges { ack: Some(ack), .. } = frames[1].0.placement else {
+                let (first, bytes) = Sent::decode(queue.recv().await.unwrap()).data();
+                assert_eq!(first, head(41, &[(0, MAX_DATA_LEN as u64)]));
+                assert!(bytes[..] == pattern[3..3 + MAX_DATA_LEN]);
+
+                let (last, bytes) = Sent::decode(queue.recv().await.unwrap()).data();
+                assert_eq!(last.id, 41);
+                let DataPlacement::Ranges {
+                    ranges,
+                    ack: Some(ack),
+                } = last.placement
+                else {
                     panic!("the last write frame requests an ACK");
                 };
-                assert!(matches!(
-                    frames[0].0.placement,
-                    DataPlacement::Ranges { ack: None, .. }
-                ));
-                assert!(frames.iter().all(|(head, _)| head.id == 41));
-                let bytes: Vec<u8> = frames
-                    .iter()
-                    .flat_map(|(_, bytes)| bytes.to_vec())
-                    .collect();
-                assert!(bytes[..len - 3] == pattern[3..]);
-                assert_eq!(&bytes[len - 3..], &pattern[..3]);
+                assert_eq!(ranges, [(MAX_DATA_LEN as u64, 2), (len as u64, 3)]);
+                assert_eq!(&bytes[..2], &pattern[3 + MAX_DATA_LEN..]);
+                assert_eq!(&bytes[2..], &pattern[..3]);
                 if let Some(result) = &outcome {
                     answer(&ctx, ack, result);
                 }
@@ -640,8 +452,6 @@ mod tests {
             }
             assert_eq!(state.waiter.pending_count(), 0);
         }
-        drop(sources);
-        assert_eq!(lent.recover(None).await.unwrap().len(), 2);
     }
 
     /// A target and the ID of the request that attaches it on the
@@ -824,15 +634,20 @@ mod tests {
                 let (target, id, _pending) = pending_target(&base, &[&vec![0; len]]);
                 // The connection loops back: the handler pushes to a request
                 // that is pending on its own connection.
-                let mut ctx = base.clone();
-                ctx.msg_meta.msgid = id;
-                let set = BufferSet::new(vec![filled(&state, &vec![7; len])]);
-                let layout = set.layout().clone();
-                let (_lent, sources) = LentSources::lend(set.into_buffers());
+                let ctx = Context::server_ctx(
+                    &state,
+                    socket(&base),
+                    MsgMeta {
+                        msgid: id,
+                        ..Default::default()
+                    },
+                );
+                let buffers = [filled(&state, &vec![7; len])];
+                let source = ReadSource::new(&buffers);
                 let ops = [CopyOp::new(0, 0, len as u64)];
                 let batch = CopyBatch::new(&ops).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(5);
-                let pushing = push(&ctx, socket(&ctx), &batch, &layout, &sources, deadline);
+                let pushing = push(&ctx, socket(&ctx), &batch, &source, deadline);
                 let peer = async {
                     loop {
                         let frame = queue.recv().await.unwrap();
@@ -875,39 +690,6 @@ mod tests {
             len as u64 + 3
         );
         assert_eq!(counter("ruapc.data.frames.discarded.total", None), 1);
-    }
-
-    #[test]
-    fn fragmented_writes_bound_segments_and_preserve_copy_order() {
-        let sources = [Bytes::from_static(b"ab"), Bytes::from_static(b"cd")];
-        let layout = SpaceLayout::from_lens([2, 2]).unwrap();
-        let ops = [
-            CopyOp::new(1, 3, 3),
-            CopyOp::new(0, 6, 1),
-            CopyOp::new(0, 0, 2),
-        ];
-        for (limit, count) in [(0, 1), (3, 1), (4, 5)] {
-            let (head, len) = write_head(99, Some(7), &ops).unwrap();
-            let frame = write_frame(head, len, &ops, &layout, &sources, limit).unwrap();
-            let segments: Vec<_> = frame.segments().collect();
-            assert_eq!(segments.len(), count);
-            if limit == 4 {
-                assert_eq!(segments[2].bytes.as_ptr(), sources[1].as_ptr());
-            }
-            let bytes: Vec<_> = segments
-                .iter()
-                .flat_map(|segment| segment.bytes.iter().copied())
-                .collect();
-            let (head, payload) = Sent::decode(Outbound::from(Bytes::from(bytes))).data();
-            assert_eq!(payload.as_ref(), b"bcdaab");
-            assert_eq!(
-                head.placement,
-                DataPlacement::Ranges {
-                    ranges: vec![(3, 4), (0, 2)],
-                    ack: Some(7),
-                }
-            );
-        }
     }
 
     /// A full batch of disjoint, 64-bit destinations encodes successfully

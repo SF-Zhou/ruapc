@@ -21,7 +21,6 @@ mod stream;
 mod watchdog;
 pub(crate) use client::{CallbackRoute, Manager, RecoveryRoute};
 pub(crate) use grant::Grant;
-pub(crate) use protocol::Direction;
 #[cfg(feature = "rdma")]
 pub(crate) use protocol::HEADROOM;
 #[cfg(feature = "rdma")]

@@ -60,7 +60,7 @@ impl Holder for HolderImpl {
         // The request's own connection still reaches both attachments.
         let data = ctx.remote_read_all().await?;
         let total = data.iter().map(|buffer| buffer.len() as u64).sum();
-        let receipt = ctx.remote_write_all(data).await?;
+        let receipt = ctx.remote_write_all(&data).await?;
         Ok(receipt.into_reply(total))
     }
 }

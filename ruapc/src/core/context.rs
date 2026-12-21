@@ -39,8 +39,7 @@ pub(crate) enum ContextEndpoint {
     /// Application work belongs to the session. The ingress QP supplies the
     /// initial memory registration and a fast path for a single-member reply.
     #[cfg(feature = "rdma")]
-    // Retain the original parent independently of the public, mutable MsgMeta.
-    RdmaSession(Arc<RdmaIngress>, u64),
+    RdmaSession(Arc<RdmaIngress>),
     /// Physical control and reverse calls made on its behalf stay on this QP.
     #[cfg(feature = "rdma")]
     RdmaControl(Arc<RdmaSocket>),
@@ -55,7 +54,7 @@ impl ContextEndpoint {
         #[cfg(feature = "rdma")]
         if let Socket::RDMA(path) = socket {
             return match _meta.rdma_binding() {
-                RdmaBinding::Session => Self::RdmaSession(path.ingress.clone(), _meta.msgid),
+                RdmaBinding::Session => Self::RdmaSession(path.ingress.clone()),
                 RdmaBinding::Path => Self::RdmaControl(path.clone()),
             };
         }
@@ -85,12 +84,11 @@ impl ContextEndpoint {
 /// ```
 #[derive(Clone)]
 pub struct Context {
-    pub(crate) drop_guard: Option<Arc<DropGuard>>,
+    drop_guard: Option<Arc<DropGuard>>,
     /// Shared state containing router and socket pool.
     pub state: Arc<State>,
     pub(crate) endpoint: ContextEndpoint,
-    /// Message metadata for the current RPC operation.
-    pub msg_meta: MsgMeta,
+    pub(super) msg_meta: MsgMeta,
     /// Deadline of the request being handled, derived from the client's
     /// `timeout_ms` budget on arrival. `None` for client-created contexts.
     pub(crate) deadline: Option<std::time::Instant>,
@@ -150,6 +148,25 @@ impl Context {
         }
     }
 
+    /// Borrows this context's message metadata. Replies and remote memory
+    /// operations use the request ID and regions from the same message.
+    ///
+    /// ```compile_fail,E0616
+    /// fn replace(ctx: &mut ruapc::Context, other: &ruapc::Context) {
+    ///     ctx.msg_meta = other.msg_meta().clone();
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0594
+    /// fn change_id(ctx: &mut ruapc::Context) {
+    ///     ctx.msg_meta().msgid = 42;
+    /// }
+    /// ```
+    #[must_use]
+    pub fn msg_meta(&self) -> &MsgMeta {
+        &self.msg_meta
+    }
+
     /// Deadline derived from the incoming time budget; client-created contexts
     /// have none. A missing or zero wire budget expires on arrival.
     #[must_use]
@@ -194,7 +211,7 @@ impl Context {
         match &self.endpoint {
             ContextEndpoint::Connected(socket) => socket.conn_id(),
             #[cfg(feature = "rdma")]
-            ContextEndpoint::RdmaSession(ingress, _) => Some(ingress.session.conn_id),
+            ContextEndpoint::RdmaSession(ingress) => Some(ingress.session.conn_id),
             #[cfg(feature = "rdma")]
             ContextEndpoint::RdmaControl(path) => Some(path.conn_id),
             _ => None,
@@ -204,7 +221,7 @@ impl Context {
     #[cfg(all(test, feature = "rdma"))]
     pub(crate) fn rdma_ingress(&self) -> Option<Arc<RdmaSocket>> {
         match &self.endpoint {
-            ContextEndpoint::RdmaSession(ingress, _) => ingress.path.upgrade(),
+            ContextEndpoint::RdmaSession(ingress) => ingress.path.upgrade(),
             ContextEndpoint::RdmaControl(path) => Some(path.clone()),
             _ => None,
         }
@@ -213,7 +230,7 @@ impl Context {
     #[cfg(all(test, feature = "rdma"))]
     pub(crate) fn rdma_session(&self) -> Option<&Arc<RdmaSession>> {
         match &self.endpoint {
-            ContextEndpoint::RdmaSession(ingress, _) => Some(&ingress.session),
+            ContextEndpoint::RdmaSession(ingress) => Some(&ingress.session),
             _ => None,
         }
     }
@@ -255,12 +272,22 @@ impl Context {
             std::time::Instant::now()
                 + std::time::Duration::from_millis(u64::from(msg_meta.timeout_ms)),
         );
+        let endpoint = ContextEndpoint::received(socket.borrow(), &msg_meta);
+        Self::on_connection(state.clone(), endpoint, msg_meta, deadline)
+    }
+
+    pub(crate) fn on_connection(
+        state: Arc<State>,
+        endpoint: ContextEndpoint,
+        msg_meta: MsgMeta,
+        deadline: Option<std::time::Instant>,
+    ) -> Self {
         Self {
-            state: state.clone(),
-            endpoint: ContextEndpoint::received(socket.borrow(), &msg_meta),
-            drop_guard: None,
+            state,
+            endpoint,
             msg_meta,
             deadline,
+            drop_guard: None,
         }
     }
 
@@ -382,7 +409,7 @@ impl Context {
                     .await
             }
             #[cfg(feature = "rdma")]
-            ContextEndpoint::RdmaSession(ingress, _) => {
+            ContextEndpoint::RdmaSession(ingress) => {
                 ingress
                     .session
                     .respond(

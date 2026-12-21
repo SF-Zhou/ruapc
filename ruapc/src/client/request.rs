@@ -269,8 +269,8 @@ impl Client {
         #[cfg(feature = "rdma")]
         let preferred = if binding == RdmaBinding::Session && avoided_remote_nics.is_none() {
             match (&ctx.endpoint, &socket) {
-                (ContextEndpoint::RdmaSession(ingress, _), _)
-                    if ctx.msg_meta.flags.contains(MsgFlags::PreferRdmaIngress) =>
+                (ContextEndpoint::RdmaSession(ingress), _)
+                    if ctx.msg_meta().flags.contains(MsgFlags::PreferRdmaIngress) =>
                 {
                     ingress.session.preferred_ingress(&ingress.path)
                 }
@@ -366,7 +366,7 @@ impl Client {
             msgid,
             parent_msgid: match &ctx.endpoint {
                 #[cfg(feature = "rdma")]
-                ContextEndpoint::RdmaSession(_, id) => NonZeroU64::new(*id),
+                ContextEndpoint::RdmaSession(_) => NonZeroU64::new(ctx.msg_meta().msgid),
                 _ => None,
             },
             read_regions,

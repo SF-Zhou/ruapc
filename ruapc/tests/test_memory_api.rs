@@ -1,5 +1,4 @@
 use ruapc::{Context, CopyOp, Error, ErrorKind, RemoteSpace, Result, SocketPoolConfig};
-use ruapc_bufpool::{MemoryKey, RemoteBufferInfo};
 use ruapc_memory::{MemoryError, MemoryErrorKind};
 use schemars::JsonSchema;
 
@@ -20,28 +19,11 @@ async fn public_memory_types_are_shared_and_context_keeps_rpc_errors() {
     assert_eq!(ruapc::MAX_COPY_OPS, ruapc_memory::MAX_COPY_OPS);
     assert_eq!(ruapc::MAX_REGIONS, ruapc_memory::MAX_REGIONS);
 
-    let mut ctx = Context::create(&SocketPoolConfig::default()).unwrap();
-    assert_eq!(
-        read_space(&ctx).unwrap_err().kind,
-        ErrorKind::MissingBufferInfo
-    );
-    assert_eq!(
-        write_space(&ctx).unwrap_err().kind,
-        ErrorKind::MissingBufferInfo
-    );
-
-    ctx.msg_meta.read_regions.push(RemoteBufferInfo {
-        key: MemoryKey { lkey: 0, rkey: 0 },
-        addr: 0x1000,
-        len: 4,
-    });
-    let space: RemoteSpace<'_> = read_space(&ctx).unwrap();
-    assert_eq!(space.total_len(), 4);
-    assert_eq!(space.region_count(), 1);
-    assert_eq!(space.regions().as_ptr(), ctx.msg_meta.read_regions.as_ptr());
-
-    ctx.msg_meta.read_regions[0].addr = u64::MAX;
-    assert_eq!(read_space(&ctx).unwrap_err().kind, ErrorKind::InvalidCopyOp);
+    let ctx = Context::create(&SocketPoolConfig::default()).unwrap();
+    for result in [read_space(&ctx), write_space(&ctx)] {
+        let space: Result<RemoteSpace<'_>> = result;
+        assert_eq!(space.unwrap_err().kind, ErrorKind::MissingBufferInfo);
+    }
 }
 
 #[test]

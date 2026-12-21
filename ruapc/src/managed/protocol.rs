@@ -11,7 +11,7 @@ pub(super) use ruapc_wire::ipc::{Descriptor, Submission};
 use ruapc_wire::{EncodePayload, MethodName, MsgFlags};
 use serde::{Deserialize, Serialize};
 
-pub(super) const HELLO: &[u8; 8] = b"RUAIPC12";
+pub(super) const HELLO: &[u8; 8] = b"RUAIPC13";
 pub(super) type ProcessNonce = [u8; 16];
 pub(super) const HANDSHAKE: Duration = Duration::from_secs(5);
 pub(super) const MAX_CALLS: usize = 4096;
@@ -121,12 +121,6 @@ pub(super) struct Call {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) enum Direction {
-    Read,
-    Write,
-}
-
-#[derive(Serialize, Deserialize)]
 pub(super) enum Control {
     Call(Call),
     Define {
@@ -135,12 +129,11 @@ pub(super) enum Control {
     },
     #[serde(skip)]
     Op(Descriptor),
-    Transfer {
+    Read {
         id: u64,
         token: u64,
         regions: Vec<Region>,
         ops: Vec<CopyOp>,
-        direction: Direction,
     },
     Failed {
         id: u64,

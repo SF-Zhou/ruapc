@@ -5,12 +5,15 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::PathBuf,
     process::{self, Child, Command},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
-use crate::{ListenMode, SocketPoolConfig};
-use tokio::time;
+use crate::{ErrorKind, ListenMode, MsgMeta, Result, Router, SocketPoolConfig};
+use tokio::{sync::mpsc, time};
 
 /// Keep tests on one connectable device, including CI's Soft-RoCE NIC.
 pub fn config() -> SocketPoolConfig {
@@ -125,4 +128,21 @@ pub fn shared_replies(ctx: &crate::Context) -> u64 {
         .as_ref()
         .expect("managed context")
         .shared_replies()
+}
+
+/// Hold two incoming callback writes before READ dispatch. Each continuation
+/// runs the original handler with its unmodified context and payload.
+pub fn hold_target_reads(
+    router: &mut Router,
+) -> mpsc::Receiver<(MsgMeta, impl FnOnce() -> Result<()> + use<>)> {
+    let (tx, rx) = mpsc::channel(2);
+    router.wrap_method("MemoryService/read_into_target", move |handler| {
+        let handler = Arc::new(handler);
+        Box::new(move |ctx, payload| {
+            let handler = handler.clone();
+            tx.try_send((ctx.msg_meta().clone(), move || handler(ctx, payload)))
+                .map_err(|_| ErrorKind::Overloaded.into())
+        })
+    });
+    rx
 }

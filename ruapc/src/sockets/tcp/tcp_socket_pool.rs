@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, io::IoSlice, net::SocketAddr, sync::Arc};
+use std::{io::IoSlice, net::SocketAddr, sync::Arc};
 
 use bytes::{Buf, BufMut, BytesMut};
 use tokio::{
@@ -181,46 +181,41 @@ impl TcpSocketPool {
     ) -> Result<()> {
         const LIMIT: usize = 64;
         let mut frames = Vec::with_capacity(LIMIT);
-        // Unwritten segments of the received frames, in wire order.
-        let mut segments = VecDeque::with_capacity(LIMIT);
-        loop {
-            if receiver.recv_many(&mut frames, LIMIT).await == 0 {
-                return Ok(());
-            }
-            segments.extend(frames.drain(..).flat_map(Outbound::segments));
-
-            while !segments.is_empty() {
+        while receiver.recv_many(&mut frames, LIMIT).await > 0 {
+            frames.retain(|frame| !frame.bytes.is_empty());
+            while !frames.is_empty() {
                 let mut slices = [IoSlice::new(&[]); LIMIT];
-                let mut count = 0;
-                for (slice, segment) in slices.iter_mut().zip(&segments) {
-                    *slice = IoSlice::new(&segment.bytes);
-                    count += 1;
+                for (slice, frame) in slices.iter_mut().zip(&frames) {
+                    *slice = IoSlice::new(&frame.bytes);
                 }
-                let mut written = match send_stream.write_vectored(&slices[..count]).await {
+                match send_stream.write_vectored(&slices[..frames.len()]).await {
                     Ok(0) => {
                         return Err(Error::new(
                             ErrorKind::TcpSendMsgFailed,
                             "socket accepted no bytes".into(),
                         ));
                     }
-                    Ok(written) => written,
+                    Ok(written) => consume_written(&mut frames, written),
                     Err(e) => return Err(Error::new(ErrorKind::TcpSendMsgFailed, e.to_string())),
-                };
-                // Release every segment as soon as it is written: a data
-                // frame's segments share buffers that their owner waits for,
-                // and its last one returns the frame's queued bytes.
-                while written > 0 {
-                    let first = segments.front_mut().expect("written bytes were queued");
-                    if written < first.bytes.len() {
-                        first.bytes.advance(written);
-                        break;
-                    }
-                    written -= first.bytes.len();
-                    segments.pop_front();
                 }
             }
         }
+        Ok(())
     }
+}
+
+/// Release only complete frames and keep a partial frame's full reservation.
+fn consume_written(frames: &mut Vec<Outbound>, mut written: usize) {
+    let mut complete = 0;
+    for frame in frames.iter_mut() {
+        if written < frame.byte_len() {
+            frame.bytes.advance(written);
+            break;
+        }
+        written -= frame.byte_len();
+        complete += 1;
+    }
+    frames.drain(..complete);
 }
 
 /// Bytes read beyond what the frame under assembly needs. Batches small
@@ -250,14 +245,36 @@ impl std::fmt::Debug for TcpSocketPool {
 mod tests {
     use std::time::Duration;
 
+    use bytes::Bytes;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
+        sync::Semaphore,
     };
 
     use super::*;
     use crate::sockets::lifecycle::DuplexSocket;
     use crate::{Context, MsgFlags, MsgMeta, RawStream, SocketPoolConfig, sockets::AcquireOptions};
+
+    #[test]
+    fn partial_vectored_writes_release_only_complete_frames() {
+        let budget = Arc::new(Semaphore::new(8));
+        let mut frames: Vec<_> = [b"abcd", b"efgh"]
+            .map(|bytes| {
+                let permit = budget.clone().try_acquire_many_owned(4).unwrap();
+                Outbound::from(Bytes::from_static(bytes)).admitted(permit)
+            })
+            .into();
+        consume_written(&mut frames, 2);
+        assert_eq!(budget.available_permits(), 0);
+        assert_eq!(frames[0].bytes, b"cd"[..]);
+        consume_written(&mut frames, 3);
+        assert_eq!(budget.available_permits(), 4);
+        assert_eq!(frames[0].bytes, b"fgh"[..]);
+        consume_written(&mut frames, 3);
+        assert_eq!(budget.available_permits(), 8);
+        assert!(frames.is_empty());
+    }
 
     #[tokio::test]
     async fn test_tcp_socket_pool_debug_format() {

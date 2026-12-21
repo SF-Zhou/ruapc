@@ -74,7 +74,6 @@ use super::{Client, ReadAttachment};
 pub struct ClientWithBuffers<'a> {
     client: &'a Client,
     read_source: Option<ReadSource<'a>>,
-    read_charge_bytes: Option<u64>,
     write: Mutex<WriteAttachment<'a>>,
     write_buffer_grace: Option<Duration>,
 }
@@ -164,7 +163,6 @@ impl<'a> ClientWithBuffers<'a> {
         Self {
             client,
             read_source: None,
-            read_charge_bytes: None,
             write: Mutex::new(WriteAttachment::Owned(BufferAvailability::NotAttached)),
             write_buffer_grace: None,
         }
@@ -191,14 +189,6 @@ impl<'a> ClientWithBuffers<'a> {
         self.read_source
             .as_ref()
             .map_or(&[], |source| source.buffers())
-    }
-
-    /// Overrides the SEND bandwidth charge for an internal request whose
-    /// peer will read only part of the advertised read space.
-    #[cfg(feature = "rdma")]
-    pub(crate) fn with_read_charge_bytes(mut self, bytes: u64) -> Self {
-        self.read_charge_bytes = Some(bytes);
-        self
     }
 
     /// Attaches owned write buffers, replacing any previous write attachment.
@@ -352,7 +342,7 @@ impl<'a> ClientWithBuffers<'a> {
             .ruapc_request(
                 ctx,
                 req,
-                ReadAttachment::new(self.read_source.as_ref(), self.read_charge_bytes),
+                ReadAttachment::new(self.read_source.as_ref(), None),
                 target,
                 method_name,
             )

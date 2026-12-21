@@ -223,10 +223,9 @@ impl WebSocketPool {
         let mut queue = OutboundQueue::new(receiver);
         while let Some(frame) = poll_fn(|cx| queue.poll_recv(cx)).await {
             // Tungstenite can drop the bytes before flushing its own buffer.
-            // Leave the byte reservation in the segment until send completes.
-            let segment = frame.into_segment();
+            // Leave the byte reservation in the frame until send completes.
             send_stream
-                .send(tungstenite::Message::Binary(segment.bytes))
+                .send(tungstenite::Message::Binary(frame.bytes))
                 .await
                 .map_err(|e| Error::new(ErrorKind::WebSocketSendFailed, e.to_string()))?;
         }

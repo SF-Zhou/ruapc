@@ -19,7 +19,7 @@ use crate::{
     core::ContextEndpoint,
     remote_memory::{
         ReadSourceSender, ReadSourceService, WriteTarget, WriteTargetOwner, serve_read_source,
-        transfer::Transfer,
+        transfer::PreparedRead,
     },
 };
 use bytes::Bytes;
@@ -475,15 +475,13 @@ impl Manager {
             .sum()
     }
 
-    /// A reverse handler owns both its READ destination and its WRITE source.
-    /// Use the same exclusive grant for either, with the daemon responsible
-    /// for validation, verbs completion and releasing the imported vector.
+    /// Grant the daemon exclusive access to a callback's READ destinations.
+    /// Callback writes borrow sources through the ordinary nested call path.
     pub(crate) async fn transfer(
         &self,
         callback: CallbackRoute,
-        work: Transfer<'_, '_>,
-        direction: Direction,
-    ) -> std::result::Result<Option<Vec<Buffer>>, RemoteIoError> {
+        work: PreparedRead<'_, '_>,
+    ) -> std::result::Result<Vec<Buffer>, RemoteIoError> {
         let target = WriteTargetOwner::new(WriteTarget::new(work.local));
         let transfer = async {
             let link = &self.links[callback.lane];
@@ -497,11 +495,10 @@ impl Manager {
             };
             let regions = target.grant(&work.ctx.state.buffer_pool, route)?;
             let deadline = work.ctx.deadline.ok_or(ErrorKind::Timeout)?;
-            let request = Control::Transfer {
+            let request = Control::Read {
                 id,
                 token: callback.token,
                 regions,
-                direction,
                 ops: work.ops.ops().to_vec(),
             };
             let response = tokio::time::timeout_at(
@@ -511,15 +508,15 @@ impl Manager {
             .await
             .map_err(|_| ErrorKind::Timeout)??;
             if !matches!(response, reply::Response::Inline(..)) {
-                return Err(invalid("unexpected shared reply for transfer"));
+                return Err(invalid("unexpected shared reply for callback READ"));
             }
             Ok(())
         }
         .await;
-        let buffers = target.seal_now();
-        match transfer {
-            Ok(()) => Ok(buffers),
-            Err(e) => Err(RemoteIoError::new(e, buffers)),
+        match (transfer, target.seal_now()) {
+            (Ok(()), Some(buffers)) => Ok(buffers),
+            (Ok(()), None) => Err(RemoteIoError::new(ErrorKind::BuffersInUse.into(), None)),
+            (Err(e), buffers) => Err(RemoteIoError::new(e, buffers)),
         }
     }
 
@@ -629,16 +626,15 @@ impl Link {
                 by,
             } => {
                 if let Some(state) = state.upgrade() {
-                    let mut ctx = Context {
-                        state: state.clone(),
-                        drop_guard: None,
-                        endpoint: ContextEndpoint::ManagedCallback(CallbackRoute {
+                    let mut ctx = Context::on_connection(
+                        state.clone(),
+                        ContextEndpoint::ManagedCallback(CallbackRoute {
                             lane: self.lane,
                             token,
                         }),
-                        deadline: Some(by.instant()),
-                        msg_meta: meta,
-                    };
+                        meta,
+                        Some(by.instant()),
+                    );
                     if self.calls.contains_key(&id) {
                         state.router.dispatch(ctx, data.into());
                     } else {

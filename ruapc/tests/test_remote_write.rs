@@ -1,10 +1,11 @@
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ruapc::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Barrier;
 
 // ==========================================================================
 // Service definition
@@ -56,7 +57,7 @@ impl WriteTestService for WriteTestImpl {
         local[..req.data.len()].copy_from_slice(&req.data);
         local.set_len(req.data.len());
         // Transfer first; the response is decided afterwards.
-        let sent = ctx.remote_write_all(vec![local]).await?;
+        let sent = ctx.remote_write_all(&[local]).await?;
         Ok(sent.into_reply(req.data.len() as u64))
     }
 
@@ -82,7 +83,7 @@ impl WriteTestService for WriteTestImpl {
             CopyOp::new(0, total - half, half),
             CopyOp::new(half, 0, total - half),
         ];
-        let sent = ctx.remote_write(&ops, vec![a, b]).await?;
+        let sent = ctx.remote_write(&ops, &[a, b]).await?;
         Ok(sent.into_reply(total))
     }
 
@@ -157,10 +158,7 @@ impl AliasService for AliasImpl {
         buf[..req.data.len()].copy_from_slice(&req.data);
         buf.set_len(req.data.len());
         let pushed = buf.len() as u64;
-        let sent = ctx
-            .remote_write_all(vec![buf])
-            .await
-            .map_err(|e| MyError::from(Error::from(e)))?;
+        let sent = ctx.remote_write_all(&[buf]).await?;
         Ok(sent.into_reply(pushed))
     }
 }
@@ -396,6 +394,120 @@ async fn test_rdma_remote_write_timeout() {
         expect: Expected::Err(ErrorKind::Timeout),
     })
     .await;
+}
+
+#[service]
+trait RangeService {
+    async fn fetch_range(&self, ctx: &Context, offset: &u64) -> ResultBufferReply<()>;
+}
+
+struct SharedSource {
+    buffers: OnceLock<[Buffer; 2]>,
+    ready: Barrier,
+}
+
+impl RangeService for SharedSource {
+    async fn fetch_range(&self, ctx: &Context, offset: &u64) -> ResultBufferReply<()> {
+        let ops = [CopyOp::new(*offset, 1, 5)];
+        let cloned = ctx.clone();
+        let write = cloned.remote_write(&ops, self.buffers.get().unwrap());
+        // Both requests hold a borrow of the same buffers before either can finish.
+        self.ready.wait().await;
+        Ok(write.await?.into_reply(()))
+    }
+}
+
+async fn check_range(ctx: &Context, offset: u64, expected: Option<&[u8]>) {
+    let client = Client {
+        timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let mut dst = ctx.state.buffer_pool.allocate(7).unwrap();
+    dst.set_len(7);
+    dst.fill(b'.');
+    let result = client
+        .with_write_buffer_mut(&mut dst)
+        .fetch_range(ctx, &offset)
+        .await;
+    match expected {
+        Some(bytes) => {
+            result.unwrap();
+            assert_eq!(dst.as_slice(), bytes);
+        }
+        None => {
+            assert_eq!(result.unwrap_err().kind, ErrorKind::InvalidCopyOp);
+            assert_eq!(dst.as_slice(), b".......");
+        }
+    }
+}
+
+async fn check_shared_source(
+    scheme: &str,
+    server_cfg: &SocketPoolConfig,
+    client_cfg: &SocketPoolConfig,
+) {
+    let source = Arc::new(SharedSource {
+        buffers: OnceLock::new(),
+        ready: Barrier::new(2),
+    });
+    let mut router = Router::default();
+    source.clone().ruapc_export(&mut router);
+    let server = Server::create(router, server_cfg).unwrap();
+    let buffers = [b"abc".as_slice(), b"defgh"].map(|bytes| {
+        let mut buf = server.state().buffer_pool.allocate(bytes.len()).unwrap();
+        buf.set_len(bytes.len());
+        buf.copy_from_slice(bytes);
+        buf
+    });
+    source.buffers.set(buffers).unwrap();
+    let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let connect = || {
+        Context::create(client_cfg)
+            .unwrap()
+            .with_endpoint(format!("{scheme}://{addr}").parse().unwrap())
+    };
+    let (a, b) = (connect(), connect());
+
+    // One range crosses a buffer boundary while the other runs past the end.
+    tokio::join!(
+        check_range(&a, 1, Some(b".bcdef.")),
+        check_range(&b, 4, None)
+    );
+    // Both clients reuse the same source after the failed request.
+    tokio::join!(
+        check_range(&a, 2, Some(b".cdefg.")),
+        check_range(&b, 0, Some(b".abcde."))
+    );
+    assert_eq!(flatten(source.buffers.get().unwrap()), b"abcdefgh");
+    server.stop();
+    server.join().await;
+}
+
+#[tokio::test]
+async fn concurrent_stream_writes_borrow_one_source() {
+    let config = SocketPoolConfig {
+        listen_mode: ListenMode::UNIFIED,
+        ..SocketPoolConfig::stream_only()
+    };
+    for scheme in ["tcp", "ws", "http"] {
+        check_shared_source(scheme, &config, &config).await;
+    }
+}
+
+#[cfg(feature = "rdma")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_rdma_writes_borrow_one_source() {
+    let config = SocketPoolConfig::default();
+    check_shared_source("tcp+rdma", &config, &config).await;
+}
+
+#[cfg(all(feature = "rdma", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_managed_writes_borrow_one_source() {
+    let config = ruapc::managed::test_utils::config();
+    let daemon =
+        ruapc::managed::test_utils::Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &config).await;
+    check_shared_source("tcp+rdma", &config, &daemon.client_config()).await;
 }
 
 /// Spawns a server and returns (server, client ctx).
@@ -656,7 +768,7 @@ impl EchoBufService for EchoBufImpl {
             .map_err(|e| Error::new(ErrorKind::InvalidArgument, e.to_string()))?;
         out[..data.len()].copy_from_slice(&data);
         out.set_len(data.len());
-        let sent = ctx.remote_write_all(vec![out]).await?;
+        let sent = ctx.remote_write_all(&[out]).await?;
         Ok(sent.into_reply(data.len() as u64))
     }
 }

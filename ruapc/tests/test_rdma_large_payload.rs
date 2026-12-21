@@ -63,8 +63,8 @@ fn flatten(buffers: &[Buffer]) -> Vec<u8> {
 }
 
 fn assert_no_attachments(ctx: &Context) {
-    assert!(ctx.msg_meta.read_regions.is_empty());
-    assert!(ctx.msg_meta.write_regions.is_empty());
+    assert!(ctx.msg_meta().read_regions.is_empty());
+    assert!(ctx.msg_meta().write_regions.is_empty());
 }
 
 #[ruapc::service]
@@ -103,8 +103,8 @@ impl LargePayloadService for LargePayloadServiceImpl {
 
     async fn exchange_attached(&self, ctx: &Context, req: &Blob) -> ResultBufferReply<Blob> {
         // Transport payload regions must never replace application regions.
-        assert_eq!(ctx.msg_meta.read_regions.len(), 2);
-        assert_eq!(ctx.msg_meta.write_regions.len(), 2);
+        assert_eq!(ctx.msg_meta().read_regions.len(), 2);
+        assert_eq!(ctx.msg_meta().write_regions.len(), 2);
         let buffers = ctx.remote_read_all().await?;
         let mut data = flatten(&buffers);
         drop(buffers);
@@ -112,7 +112,7 @@ impl LargePayloadService for LargePayloadServiceImpl {
         let mut source = ctx.state.buffer_pool.allocate(data.len()).unwrap();
         source[..data.len()].copy_from_slice(&data);
         source.set_len(data.len());
-        let sent = ctx.remote_write_all(vec![source]).await?;
+        let sent = ctx.remote_write_all(&[source]).await?;
         Ok(sent.into_reply(req.clone()))
     }
 

@@ -17,7 +17,7 @@
 //! one-sided reads; TCP/WS/HTTP push data frames.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -53,8 +53,8 @@ trait RemoteMemoryBench {
 
 struct Case {
     expected: Vec<u8>,
-    write_source: Mutex<Option<Vec<Buffer>>>,
-    fragmented_source: Mutex<Option<Vec<Buffer>>>,
+    write_source: OnceLock<[Buffer; 1]>,
+    fragmented_source: OnceLock<Vec<Buffer>>,
     ops: Vec<CopyOp>,
 }
 
@@ -69,8 +69,8 @@ impl BenchService {
                 expected: (0..size)
                     .map(|offset| ((offset.wrapping_mul(31) ^ (offset >> 8)) & 0xff) as u8)
                     .collect(),
-                write_source: Mutex::new(None),
-                fragmented_source: Mutex::new(None),
+                write_source: OnceLock::new(),
+                fragmented_source: OnceLock::new(),
                 ops: (0..FRAGMENTS)
                     .map(|i| {
                         let len = (size / FRAGMENTS) as u64;
@@ -83,13 +83,15 @@ impl BenchService {
 
     fn initialize_sources(&self, pool: &Arc<BufferPool>) {
         for case in &self.cases {
-            *case.write_source.lock().unwrap() = Some(vec![make_buffer(pool, &case.expected)]);
-            *case.fragmented_source.lock().unwrap() = Some(
-                case.expected
-                    .chunks_exact(case.expected.len() / FRAGMENTS)
-                    .map(|chunk| make_buffer(pool, chunk))
-                    .collect(),
-            );
+            case.write_source
+                .set([make_buffer(pool, &case.expected)])
+                .unwrap();
+            let fragments = case
+                .expected
+                .chunks_exact(case.expected.len() / FRAGMENTS)
+                .map(|chunk| make_buffer(pool, chunk))
+                .collect();
+            case.fragmented_source.set(fragments).unwrap();
         }
     }
 }
@@ -108,22 +110,13 @@ impl RemoteMemoryBench for BenchService {
 
     async fn write_all(&self, ctx: &Context, req: &BenchRequest) -> ResultBufferReply<usize> {
         let case = &self.cases[req.case];
-        let slot = if req.fragmented {
-            &case.fragmented_source
+        let sent = if req.fragmented {
+            ctx.remote_write(&case.ops, case.fragmented_source.get().unwrap())
+                .await?
         } else {
-            &case.write_source
+            ctx.remote_write_all(case.write_source.get().unwrap())
+                .await?
         };
-        let source = slot
-            .lock()
-            .unwrap()
-            .take()
-            .expect("serial benchmark must have one reusable write source");
-        let mut sent = if req.fragmented {
-            ctx.remote_write(&case.ops, source).await?
-        } else {
-            ctx.remote_write_all(source).await?
-        };
-        *slot.lock().unwrap() = sent.take_sources().into_available();
         Ok(sent.into_reply(case.expected.len()))
     }
 }

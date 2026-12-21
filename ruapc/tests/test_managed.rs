@@ -2,9 +2,13 @@
 #![cfg(target_os = "linux")]
 
 use futures_util::future::join_all;
-use ruapc::managed::test_utils::{Daemon, config, shared_replies};
+use ruapc::managed::test_utils::{Daemon, config, hold_target_reads, shared_replies};
 use ruapc::*;
-use std::{process::Command, sync::Arc, time::Duration};
+use std::{
+    process::Command,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::sync::{Barrier, Semaphore};
 
 #[derive(
@@ -56,20 +60,17 @@ impl Origin for OriginService {
         Ok(())
     }
     async fn roundtrip(&self, ctx: &Context, req: &u64) -> Result<u64> {
-        assert_eq!(ctx.msg_meta.parent_msgid, None);
-        assert_ne!(ctx.msg_meta.msgid, 0);
-        // The stored ingress ID determines the parent even on a private
-        // Context clone whose public metadata the application has edited.
-        let mut cloned = ctx.clone();
-        cloned.msg_meta.msgid = u64::MAX;
+        assert_eq!(ctx.msg_meta().parent_msgid, None);
+        assert_ne!(ctx.msg_meta().msgid, 0);
+        let cloned = ctx.clone();
         let nested = Nested {
-            parent: ctx.msg_meta.msgid,
+            parent: ctx.msg_meta().msgid,
             value: *req,
         };
         client().identify(&cloned, &nested).await
     }
     async fn finish(&self, ctx: &Context, req: &Nested) -> Result<u64> {
-        assert_eq!(ctx.msg_meta.parent_msgid.unwrap().get(), req.parent);
+        assert_eq!(ctx.msg_meta().parent_msgid.unwrap().get(), req.parent);
         Ok(req.value + 1)
     }
     async fn echo(&self, _ctx: &Context, req: &Body) -> Result<Body> {
@@ -77,12 +78,13 @@ impl Origin for OriginService {
     }
     async fn memory(&self, ctx: &Context, req: &u64) -> Result<u64> {
         let source = [word(ctx, *req)];
-        let mut target = [word(ctx, 0)];
+        let mut target = [word(ctx, 0), word(ctx, u64::MAX)];
         client()
             .with_read_buffers(&source)
             .with_write_buffers_mut(&mut target)
-            .revise(ctx, &ctx.msg_meta.msgid)
+            .revise(ctx, &ctx.msg_meta().msgid)
             .await?;
+        assert_eq!(target[0].as_slice(), target[1].as_slice());
         Ok(u64::from_le_bytes(target[0].as_slice().try_into().unwrap()))
     }
 }
@@ -90,23 +92,19 @@ impl Origin for OriginService {
 struct Local(u64);
 impl Reverse for Local {
     async fn identify(&self, ctx: &Context, req: &Nested) -> Result<u64> {
-        assert_eq!(ctx.msg_meta.parent_msgid.unwrap().get(), req.parent);
-        assert_ne!(ctx.msg_meta.msgid, 0);
+        assert_eq!(ctx.msg_meta().parent_msgid.unwrap().get(), req.parent);
+        assert_ne!(ctx.msg_meta().msgid, 0);
         assert!(ctx.deadline().is_some());
         let nested = Nested {
-            parent: ctx.msg_meta.msgid,
+            parent: ctx.msg_meta().msgid,
             value: req.value + self.0,
         };
         client().finish(ctx, &nested).await
     }
     async fn revise(&self, ctx: &Context, parent: &u64) -> Result<()> {
-        assert_eq!(ctx.msg_meta.parent_msgid.unwrap().get(), *parent);
-        for region in ctx
-            .msg_meta
-            .read_regions
-            .iter()
-            .chain(&ctx.msg_meta.write_regions)
-        {
+        let meta = ctx.msg_meta();
+        assert_eq!(meta.parent_msgid.unwrap().get(), *parent);
+        for region in meta.read_regions.iter().chain(&meta.write_regions) {
             assert_eq!(region.addr, 0);
             assert_eq!(region.key, Default::default());
             assert_eq!(region.len, 8);
@@ -114,7 +112,10 @@ impl Reverse for Local {
         let mut bytes = ctx.remote_read_all().await?;
         let n = u64::from_le_bytes(bytes[0].as_slice().try_into().unwrap());
         bytes[0].copy_from_slice(&(n + self.0).to_le_bytes());
-        ctx.remote_write_all(bytes).await?;
+        // The clone and original must write to the same callback target.
+        let cloned = ctx.clone();
+        cloned.remote_write(&[CopyOp::new(0, 8, 8)], &bytes).await?;
+        ctx.remote_write_all(&bytes).await?;
         Ok(())
     }
 }
@@ -394,7 +395,7 @@ async fn callbacks_route_to_the_parent_across_clients_and_nested_calls() {
     rpc.retain(&one, &()).await.unwrap();
     let stale = retained.recv().await.unwrap();
     let stale_call = Nested {
-        parent: stale.msg_meta.msgid,
+        parent: stale.msg_meta().msgid,
         value: 0,
     };
     let (rejected, current) =
@@ -465,6 +466,100 @@ async fn callbacks_route_to_the_parent_across_clients_and_nested_calls() {
     assert_eq!(rpc.echo(&direct, &message).await.unwrap(), message);
     drop(direct);
     drop(one);
+    server.stop();
+    server.join().await;
+}
+
+#[service]
+trait Fetch {
+    async fn fetch(&self, ctx: &Context, req: &(usize, usize)) -> Result<Vec<u8>>;
+}
+
+impl Fetch for () {
+    async fn fetch(&self, ctx: &Context, req: &(usize, usize)) -> Result<Vec<u8>> {
+        let mut target = ctx.state.buffer_pool.allocate(req.0 + 2)?;
+        target.set_len(req.0 + 2);
+        target.fill(0xff);
+        client()
+            .with_write_buffer_mut(&mut target)
+            .fill_target(ctx, req)
+            .await?;
+        Ok(target.to_vec())
+    }
+}
+
+#[service]
+trait CachedWrite {
+    async fn fill_target(&self, ctx: &Context, req: &(usize, usize)) -> Result<()>;
+}
+
+#[derive(Default)]
+struct Cache(OnceLock<[Buffer; 1]>);
+
+impl CachedWrite for Cache {
+    async fn fill_target(&self, ctx: &Context, &(count, start): &(usize, usize)) -> Result<()> {
+        // The two callbacks select even and odd bytes from the same allocation.
+        let ops: Vec<_> = (0..count as u64)
+            .map(|i| CopyOp::new(2 * i + start as u64, i + 1, 1))
+            .collect();
+        ctx.remote_write(&ops, self.0.get().unwrap()).await?;
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_callbacks_borrow_one_managed_source() {
+    let mut config = config();
+    config.rdma_manager_lanes = 1;
+    let daemon = Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &config).await;
+    let mut router = Router::default();
+    Fetch::ruapc_export(Arc::new(()), &mut router);
+    let mut reads = hold_target_reads(&mut router);
+    let server = Server::create(router, &config).unwrap();
+    let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+
+    let cache = Arc::new(Cache::default());
+    let mut router = Router::default();
+    cache.clone().ruapc_export(&mut router);
+    let ctx = Context::create_with_router(router, &daemon.client_config())
+        .unwrap()
+        .with_endpoint(Endpoint::rdma(Transport::TCP, [addr]).unwrap());
+    let mut source = ctx.state.buffer_pool.allocate(2 * MAX_COPY_OPS).unwrap();
+    source.set_len(2 * MAX_COPY_OPS);
+    for (i, byte) in source.iter_mut().enumerate() {
+        *byte = (i % 251) as u8;
+    }
+    cache.0.set([source]).unwrap();
+
+    let rpc = client();
+    for count in [1, 128, MAX_COPY_OPS] {
+        // Neither write can complete until both requests reach the server.
+        let release = async {
+            let (a, first) = reads.recv().await.unwrap();
+            let (b, second) = reads.recv().await.unwrap();
+            assert_ne!(a.parent_msgid.unwrap(), b.parent_msgid.unwrap());
+            assert_eq!(a.read_regions.len(), 1);
+            assert_eq!(a.read_regions, b.read_regions);
+            second()?;
+            first()
+        };
+        let even = (count, 0);
+        let odd = (count, 1);
+        let (even, odd, ()) = tokio::time::timeout(rpc.timeout, async {
+            tokio::try_join!(rpc.fetch(&ctx, &even), rpc.fetch(&ctx, &odd), release)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        for (start, bytes) in [even, odd].into_iter().enumerate() {
+            let mut expected = vec![0xff; count + 2];
+            for i in 0..count {
+                expected[i + 1] = ((2 * i + start) % 251) as u8;
+            }
+            assert_eq!(bytes, expected);
+        }
+    }
+    drop(ctx);
     server.stop();
     server.join().await;
 }

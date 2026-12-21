@@ -380,11 +380,7 @@ mod tests {
     use super::*;
     use crate::{
         SocketPoolConfig,
-        managed::{
-            admission::Admission,
-            protocol::{Control, Direction},
-            stream::test_sender,
-        },
+        managed::{admission::Admission, protocol::Control, stream::test_sender},
     };
     use bytes::Bytes;
     use ruapc_bufpool::managed::ArenaServer;
@@ -455,15 +451,14 @@ mod tests {
         let initial = metrics.num_alive_tasks();
         let mut tasks = JoinSet::new();
         let mut workers = Workers::start(2, &mut tasks);
-        let transfer = |peer: &Arc<Peer>, id| {
+        let read = |peer: &Arc<Peer>, id| {
             peer.receive(
                 &base,
-                Control::Transfer {
+                Control::Read {
                     id,
                     token: 0,
                     regions: vec![],
                     ops: vec![],
-                    direction: Direction::Read,
                 },
                 Bytes::new(),
             )
@@ -489,9 +484,9 @@ mod tests {
                 let client = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
                 peer.register(base.clone(), stream, id, Arc::new(client))
                     .unwrap();
-                // An unknown transfer must finish with NotConnected. Use it
+                // An unknown callback READ must finish with NotConnected. Use it
                 // as a marker behind registration in the worker inbox.
-                transfer(&peer, id);
+                read(&peer, id);
                 lanes.push(peer);
                 clients.push((socket, reader));
             }
@@ -516,7 +511,7 @@ mod tests {
         // Shut down before the last operation's first poll. Dropping
         // the inbox must remove its cancellation token and return credit.
         let peer = &other[0];
-        transfer(peer, base.state.waiter.reserve_ids().unwrap());
+        read(peer, base.state.waiter.reserve_ids().unwrap());
         assert_eq!(peer.calls.len(), 1);
         assert_eq!(peer.slots.available(), MAX_CALLS - 1);
         tasks.shutdown().await;

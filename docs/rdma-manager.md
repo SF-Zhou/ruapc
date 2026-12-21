@@ -43,7 +43,7 @@ no RDMA device, and no libibverbs. The server and daemon need the
 of the three components so reverse calls carry the parent request ID and
 the server honors the ingress preference for mixed traffic.
 Upgrade the Linux SDK and daemon together. They check the local IPC version
-(`RUAIPC12`) during connection setup. Incompatible versions fail before allocation.
+(`RUAIPC13`) during connection setup. Incompatible versions fail before allocation.
 
 ```bash
 cargo build --release -p ruapc --features rdma --bin ruapcd --bin ruapcctl
@@ -670,6 +670,12 @@ remote transfers on the original session. No extra session or service-name
 registry is required. The normal router applies admission, deadlines and
 panic handling. Built-in memory and transport methods stay in the daemon.
 After parent removal, a new callback cannot be routed to that client.
+
+Inside an SDK callback, `remote_read` grants the daemon exclusive access to
+the local destinations through `Control::Read`. For `remote_write`, the SDK
+issues a nested `read_into_target` RPC through `Control::Call`, borrowing the
+source from the callback's buffer pool. The server reads the requested
+ranges into the callback's original write target.
 
 Reverse calls enter the parent lane's worker after admission. The same
 worker can process nested requests and confirmations while a callback
