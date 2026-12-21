@@ -46,6 +46,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   now follow the selected transport features. Add `--features rdma` to
   include direct RDMA. Use `SocketPoolConfig::stream_only()` for stream
   transports even when another dependency enables RDMA.
+- **Breaking** RuaPC now emits through `metrics` 0.25. Upgrade your
+  recorder too, for example to [`metrics-exporter-prometheus` 0.19](docs/metrics.md#prometheus).
+  Recorders using `metrics` 0.24 will miss RuaPC metrics. Metric names and
+  labels are unchanged.
+- Cargo benchmarks now use `tikv-jemallocator` 0.8. Keep the
+  [allocator version](docs/benchmark.md#process-allocator) fixed when
+  comparing results. The demo still uses the system allocator.
 - **Breaking** The implicit `ruapc-rdma` feature on `ruapc` has been removed.
   Enable `rdma` for the direct transport or depend on the `ruapc-rdma` crate
   directly for low-level verbs access.

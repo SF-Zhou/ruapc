@@ -3,10 +3,13 @@
 The `metrics` Cargo feature is enabled by default. Set `default-features = false`
 on the `ruapc` dependency to build without the `metrics` facade or instrumentation.
 
-Install a [`metrics` recorder](https://docs.rs/metrics/) before making or serving
-calls. RuaPC caches metric handles per `State` on first use. The recorder
-collects and exports the metrics, and the monitoring backend computes rates and
-percentiles. The completion metrics use the client/server split and duration
+Install a [`metrics` 0.25 recorder](https://docs.rs/metrics/0.25/metrics/)
+before making or serving calls. RuaPC caches metric handles per `State` on
+first use. A recorder installed through `metrics` 0.24 cannot receive
+events emitted through 0.25.
+
+The recorder collects and exports the metrics. The monitoring backend computes
+rates and percentiles. Completion metrics use the client/server split and duration
 units from the [OpenTelemetry RPC conventions](https://opentelemetry.io/docs/specs/semconv/rpc/rpc-metrics/).
 
 ## Completed calls
@@ -115,18 +118,17 @@ profiling the device.
 
 ## Prometheus
 
-Add a recorder compatible with RuaPC's `metrics` 0.24 dependency. Enable the
-Prometheus exporter's `http-listener` feature to serve scrape requests.
+Enable the Prometheus exporter's `http-listener` feature to serve scrape requests.
 
 ```toml
 [dependencies]
-metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
+metrics-exporter-prometheus = { version = "0.19", default-features = false, features = ["http-listener"] }
 ```
 
 Configure bucket boundaries for the call durations so Prometheus can aggregate
 p95 latency across instances. The example adds buckets below 100 µs to the
 OpenTelemetry boundaries for fast calls such as RDMA. See the
-[exporter bucket configuration](https://docs.rs/metrics-exporter-prometheus/0.18.1/metrics_exporter_prometheus/struct.PrometheusBuilder.html#method.set_buckets_for_metric).
+[exporter bucket configuration](https://docs.rs/metrics-exporter-prometheus/0.19/metrics_exporter_prometheus/struct.PrometheusBuilder.html#method.set_buckets_for_metric).
 
 ```rust,ignore
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder};

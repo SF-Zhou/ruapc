@@ -20,7 +20,7 @@ arcstr = { version = "1.2", default-features = false, features = ["serde"] }
 bindgen = "0.73"
 bitflags = "2.13"
 bytes = "1.12"
-cc = "1.10"
+cc = "1.15"
 clap = { version = "4.6", features = ["derive"] }
 crc-fast = "1.10"
 dashmap = "6.2"
@@ -31,13 +31,13 @@ getrandom = "0.4"
 hdrhistogram = { version = "7.6", default-features = false }
 http-body-util = "0.1"
 humantime-serde = "1.1"
-hyper = { version = "1.12", features = ["client", "server", "http1", "http2"] }
+hyper = { version = "1.13", features = ["client", "server", "http1", "http2"] }
 hyper-tungstenite = "0.30"
 hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto"] }
-indexmap = "2.14"
+indexmap = "2.15"
 ipnet = { version = "2.12", features = ["serde"] }
 libc = "0.2"
-metrics = "0.24"
+metrics = "0.25"
 openapiv3 = "2.2"
 pkg-config = "0.3"
 prettyplease = "0.3"
@@ -65,8 +65,8 @@ socket2 = "0.6"
 strum = { version = "0.28", features = ["derive"] }
 syn = { version = "3.0", features = ["full"] }
 thin-vec = { version = "0.2", features = ["serde"] }
-tikv-jemallocator = "0.7"
-tokio = { version = "1.54", features = ["full"] }
+tikv-jemallocator = "0.8"
+tokio = { version = "1.55", features = ["full"] }
 tokio-tungstenite = "0.30"
 tokio-util = "0.7"
 tracing = "0.1"
