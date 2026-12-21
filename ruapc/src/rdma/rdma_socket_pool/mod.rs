@@ -914,6 +914,25 @@ mod session_tests {
     }
 
     #[tokio::test]
+    async fn recovery_rejects_a_foreign_waiter_with_the_same_session_token() {
+        let fixture = Fixture::new().await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+        let (client, server) = &paths[0];
+        assert_eq!(client.session.token, server.session.token);
+
+        // An outstanding reservation counts as pending work after ingress closes.
+        let (tx, rx) = mpsc::channel(1);
+        let permit = tx.try_reserve().unwrap();
+        client
+            .session
+            .recover_pending(fixture.server.state(), client, Default::default(), rx);
+        assert!(tx.is_closed());
+        assert_eq!(client.session.available_recovery_permits(), None);
+        drop(permit);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn hard_failure_moves_a_queued_reply_without_reexecuting_the_handler() {
         // Use the admission count as a barrier for reply submission below.
         let mut config = manual_stalls();

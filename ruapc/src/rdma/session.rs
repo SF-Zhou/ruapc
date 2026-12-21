@@ -16,7 +16,9 @@ use ruapc_wire::RdmaBinding;
 use tokio::sync::Notify;
 
 use super::{RdmaService, RdmaSocket, SendReservations};
-use crate::{Client, Error, ErrorKind, MsgFlags, MsgMeta, Result, State, task::next_conn_id};
+use crate::{
+    Client, Error, ErrorKind, MsgFlags, MsgMeta, Result, State, Waiter, task::next_conn_id,
+};
 
 type Member = (u64, Weak<RdmaSocket>);
 
@@ -168,7 +170,9 @@ pub(crate) struct RdmaSession {
     pub(crate) token: [u64; 2],
     /// Local identity, in the same namespace as physical connection IDs.
     pub(crate) conn_id: u64,
-    state: Weak<State>,
+    /// Detaching a path only needs to fail its bound requests. The poller
+    /// supplies the registered State if unposted requests need recovery.
+    waiter: Weak<Waiter>,
     members: ArcSwap<Members>,
     /// Serializes membership changes. Closure is irreversible.
     closed: Mutex<bool>,
@@ -190,15 +194,11 @@ impl fmt::Debug for RdmaSession {
 }
 
 impl RdmaSession {
-    pub(crate) fn new(token: [u64; 2], state: &Arc<State>) -> Arc<Self> {
-        Self::with_state(token, Arc::downgrade(state))
-    }
-
-    fn with_state(token: [u64; 2], state: Weak<State>) -> Arc<Self> {
+    pub(crate) fn new(token: [u64; 2], waiter: Weak<Waiter>) -> Arc<Self> {
         Arc::new(Self {
             token,
             conn_id: next_conn_id(),
-            state,
+            waiter,
             members: ArcSwap::from_pointee(Members::default()),
             closed: Mutex::new(false),
             multiple: AtomicBool::new(false),
@@ -210,7 +210,7 @@ impl RdmaSession {
 
     #[cfg(test)]
     pub(crate) fn isolated() -> Arc<Self> {
-        Self::with_state([0, 1], Weak::new())
+        Self::new([0, 1], Weak::new())
     }
 
     #[cfg(test)]
@@ -254,11 +254,11 @@ impl RdmaSession {
         self.members.store(Arc::new(members));
         drop(closed);
         self.changed.notify_waiters();
-        if let Some(state) = self.state.upgrade() {
+        if let Some(waiter) = self.waiter.upgrade() {
             let err = Error::kind(ErrorKind::ConnectionClosed);
-            state.connection_closed(path_id, &err);
+            waiter.fail_connection(path_id, &err);
             if last {
-                state.connection_closed(self.conn_id, &err);
+                waiter.fail_connection(self.conn_id, &err);
             }
         }
     }
@@ -470,6 +470,38 @@ impl RdmaSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detach_fails_session_waiters_only_after_the_last_path() {
+        use std::time::Duration;
+
+        let waiter = Arc::new(Waiter::default());
+        let session = RdmaSession::new([1, 2], Arc::downgrade(&waiter));
+        let first = next_conn_id();
+        let second = next_conn_id();
+        let mut members = Members::default();
+        members
+            .all
+            .extend([(first, Weak::new()), (second, Weak::new())]);
+        session.members.store(Arc::new(members));
+
+        let bind = |conn_id| {
+            let (id, rx) = waiter.alloc(Duration::from_secs(30));
+            waiter.bind_connection(id, conn_id);
+            (id, rx)
+        };
+        let (a, _first_rx) = bind(first);
+        let (b, _second_rx) = bind(second);
+        let (call, _call_rx) = bind(session.conn_id);
+
+        session.detach(first);
+        assert!(!waiter.contains_message_id(a));
+        assert!(waiter.contains_message_id(b));
+        assert!(waiter.contains_message_id(call));
+
+        session.detach(second);
+        assert_eq!(waiter.pending_count(), 0);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

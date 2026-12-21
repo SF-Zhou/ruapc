@@ -226,7 +226,9 @@ impl RdmaSocketPool {
             self.blacklist_path(peer, &candidate.path);
             PathFailure::TryNext(err)
         })?;
-        let session = session.unwrap_or_else(|| RdmaSession::new(response.session_token, state));
+        let session = session.unwrap_or_else(|| {
+            RdmaSession::new(response.session_token, Arc::downgrade(&state.waiter))
+        });
         tracing::Span::current().record("session_id", session.conn_id);
         let socket = local
             .register(

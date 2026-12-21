@@ -1112,7 +1112,6 @@ mod lifecycle_tests {
                 reservation.bind(qp),
                 pool,
                 pending_sender,
-                poller.waker(),
                 RdmaSocketConfig {
                     remote_domain: 1,
                     accepted_id: None,

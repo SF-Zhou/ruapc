@@ -388,7 +388,6 @@ impl RdmaSocketPool {
             queue_pair,
             self.buffer_pool.clone(),
             tx,
-            poller.waker(),
             RdmaSocketConfig {
                 remote_domain,
                 accepted_id: outbound.map(|(_, id)| id),

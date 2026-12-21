@@ -38,8 +38,7 @@ impl RdmaSocket {
     /// Schedules poll-thread maintenance of this connection. Use after any
     /// change that produces no completion: pending sends, activation, errors.
     pub(crate) fn wake_poller(&self) {
-        self.poller_waker
-            .wake_conn(self.queue_pair.qp_num(), &self.maintenance_queued);
+        self.queue_pair.wake_poller(&self.maintenance_queued);
     }
 
     pub(crate) fn mark_active(&self) {
