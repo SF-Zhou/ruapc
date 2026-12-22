@@ -989,7 +989,25 @@ mod session_tests {
         reply_after_path_loss(7).await;
     }
 
-    fn fill_send_window(path: &RdmaSocket) {
+    fn queued_sends(mut config: SocketPoolConfig) -> SocketPoolConfig {
+        let rdma = config.rdma.as_mut().unwrap();
+        rdma.probe.stall_timeout_ms = 0;
+        // Disabling stall detection also disables signaling the first SEND.
+        // Give the activation RPC its own completion on both ends.
+        rdma.connection.send_signal_interval = 1;
+        config
+    }
+
+    async fn fill_send_window(path: &RdmaSocket) {
+        // Activation uses DATA credits. A late completion or peer ACK could
+        // otherwise release a credit and post the frame we intend to move.
+        timeout(WAIT, async {
+            while path.state.window_pressure() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("prior DATA sends must settle before blocking the window");
         // Hold every DATA credit without posting a WR that could return one.
         while let crate::rdma::SendPermit::Granted { .. } = path.state.try_acquire() {}
         assert!(path.state.window_full());
@@ -1017,7 +1035,7 @@ mod session_tests {
     #[tokio::test]
     async fn hard_failure_moves_a_queued_reply_without_reexecuting_the_handler() {
         // Use the admission count as a barrier for reply submission below.
-        let mut config = manual_stalls();
+        let mut config = queued_sends(small_rdma_config());
         config.max_inflight_requests = usize::MAX;
         let mut fixture = Fixture::with_config(config, Router::default()).await;
         let paths = fixture.connect(&fixture.endpoint).await;
@@ -1033,7 +1051,7 @@ mod session_tests {
             .peer(&fixture.endpoint);
         let connecting = peer.connect.lock().await;
         let (client, server) = &paths[0];
-        fill_send_window(server);
+        fill_send_window(server).await;
         paths[1].1.state.set_suspect(true);
         gate.resume.send(()).unwrap();
         // Dispatch finishes only after the reply has been accepted.
@@ -1059,7 +1077,8 @@ mod session_tests {
 
     #[tokio::test]
     async fn hard_failure_moves_a_queued_request_with_its_original_deadline() {
-        let mut fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
+        let mut fixture =
+            Fixture::with_config(queued_sends(small_rdma_config()), Router::default()).await;
         let paths = fixture.connect(&fixture.endpoint).await;
         let (out, incoming) = &paths[0];
         let (other, sibling) = &paths[1];
@@ -1071,7 +1090,7 @@ mod session_tests {
             .unwrap()
             .peer(&fixture.endpoint);
         let connecting = peer.connect.lock().await;
-        fill_send_window(out);
+        fill_send_window(out).await;
         other.state.set_suspect(true);
         let client = Client {
             timeout: WAIT * 6,
@@ -1118,7 +1137,8 @@ mod session_tests {
 
     #[tokio::test]
     async fn hard_failure_drains_a_late_permit_and_filters_each_packed_request() {
-        let mut fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
+        let mut fixture =
+            Fixture::with_config(queued_sends(small_rdma_config()), Router::default()).await;
         let paths = fixture.connect(&fixture.endpoint).await;
         let (out, incoming) = &paths[0];
         let state = &fixture.context.state;
@@ -1128,7 +1148,7 @@ mod session_tests {
             .unwrap()
             .peer(&fixture.endpoint);
         let connecting = peer.connect.lock().await;
-        fill_send_window(out);
+        fill_send_window(out).await;
         let slot = out.pending_sender.try_reserve().unwrap();
         let waiter = &state.waiter;
         let (first, a) = waiter.alloc(WAIT * 2);
@@ -1189,7 +1209,8 @@ mod session_tests {
 
     #[tokio::test]
     async fn hard_failures_share_and_release_the_session_recovery_limit() {
-        let mut fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
+        let mut fixture =
+            Fixture::with_config(queued_sends(small_rdma_config()), Router::default()).await;
         let original = fixture.connect(&fixture.endpoint).await;
         let (running, gate) = fixture.start(11).await;
         let session = &original[0].0.session;
@@ -1238,7 +1259,7 @@ mod session_tests {
         let paths = fixture.connect(&fixture.endpoint).await;
         let connecting = peer.connect.lock().await;
         let (out, incoming) = &paths[0];
-        fill_send_window(out);
+        fill_send_window(out).await;
         paths[1].0.state.set_suspect(true);
         let mut first = Box::pin(client.gated_reply(&fixture.context, &3));
         let mut second = Box::pin(client.gated_reply(&fixture.context, &5));
@@ -1273,7 +1294,7 @@ mod session_tests {
         let paths = fixture.connect(&fixture.endpoint).await;
         assert!(Arc::ptr_eq(session, &paths[0].0.session));
         let connecting = peer.connect.lock().await;
-        fill_send_window(&paths[0].0);
+        fill_send_window(&paths[0].0).await;
         paths[1].0.state.set_suspect(true);
         let mut call = Box::pin(client.gated_reply(&fixture.context, &7));
         assert!(futures_util::poll!(&mut call).is_pending());
@@ -1451,7 +1472,7 @@ mod session_tests {
         if stage == FaultStage::Queued {
             // Publish the inline request to the first QP's full window.
             // The borrowing future stays live to service both memory routes.
-            fill_send_window(&paths[0].0);
+            fill_send_window(&paths[0].0).await;
             paths[1].0.state.set_suspect(true);
             assert!(futures_util::poll!(&mut call).is_pending());
             assert_eq!(state.waiter.pending_count(), 1);
@@ -1604,10 +1625,9 @@ mod session_tests {
         // Each sender port can admit the source once. Its charge remains
         // visible until the handler checks the surviving path's keys.
         let rdma = config.rdma.as_mut().unwrap();
-        rdma.probe.stall_timeout_ms = 0;
         rdma.remote_memory.bandwidth_limit_ratio = 1e-15;
         rdma.remote_memory.bandwidth_limit_max_wait_ms = 0;
-        round_trip_after_path_loss(config, 11, FaultStage::Queued).await;
+        round_trip_after_path_loss(queued_sends(config), 11, FaultStage::Queued).await;
     }
 
     #[tokio::test]
@@ -2206,13 +2226,12 @@ mod session_tests {
 
     #[tokio::test]
     async fn last_retry_uses_a_healthy_sibling_when_the_other_nic_is_stalled() {
-        let mut config = attachment_config();
+        let mut config = queued_sends(attachment_config());
         let rdma = config.rdma.as_mut().unwrap();
         if rdma.path.device_filter.len() != 2 {
             return;
         }
         rdma.peers.connections_per_peer = 3;
-        rdma.probe.stall_timeout_ms = 0;
         let mut fixture = Fixture::with_config(config, Router::default()).await;
         let mut paths = fixture.connect(&fixture.endpoint).await;
         // Either NIC can get the third QP. Put the pair on the same NIC first.
@@ -2233,7 +2252,7 @@ mod session_tests {
         let connecting = peer.connect.lock().await;
         sibling.state.set_suspect(true);
         stalled.set_stalled(true);
-        fill_send_window(first);
+        fill_send_window(first).await;
         let held = first
             .pending_sender
             .try_reserve_many(first.pending_sender.max_capacity())
