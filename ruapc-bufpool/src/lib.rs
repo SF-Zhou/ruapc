@@ -5,11 +5,12 @@
 //! caches by default. [`Buffer`] returns its allocation to the pool on drop.
 //!
 //! Ordinary blocks come from the process global allocator. On Linux, managed
-//! pools can also obtain registered shared blocks over a Unix stream.
+//! application pools allocate shared blocks and send them over a Unix
+//! stream to a manager for registration.
 //! Both paths zero-initialize new blocks. Reused buffers retain their contents.
 //! [`BufferPool::allocate`] fails when capacity is unavailable, while
 //! [`BufferPool::async_allocate`] can wait for a returned buffer. Growth and
-//! device registration run on the calling thread.
+//! registration block the calling thread.
 //!
 //! ## Example
 //!

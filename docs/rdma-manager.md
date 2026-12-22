@@ -43,7 +43,7 @@ no RDMA device, and no libibverbs. The server and daemon need the
 of the three components so reverse calls carry the parent request ID and
 the server honors the ingress preference for mixed traffic.
 Upgrade the Linux SDK and daemon together. They check the local IPC version
-(`RUAIPC13`) during connection setup. Incompatible versions fail before allocation.
+(`RUAIPC14`) during connection setup. Incompatible versions fail before allocation.
 
 ```bash
 cargo build --release -p ruapc --features rdma --bin ruapcd --bin ruapcctl
@@ -86,6 +86,54 @@ build. Its `rdma` settings have no effect. `tcp+rdma`, `ws+rdma` and
 use their normal sockets. Leave the option unset on servers and on direct
 clients. Device reports and local RDMA resources live in the daemon.
 
+### Application memory
+
+Use a single `--sock` path for all trusted containers on the host. Each
+SDK state allocates its own application pool. The daemon registers its
+data on each configured device and keeps a private arena table for that
+state. No container list, per-container socket or daemon application quota
+is required. Size the pool in the **client** configuration. For example,
+to have 10 GiB available when `Context::create` returns, use these settings.
+
+```json
+{
+  "rdma_manager_sock": "/run/ruapc/manager.sock",
+  "buffer_pool_memory": 10737418240,
+  "buffer_pool_preallocate": true
+}
+```
+
+By default the managed application pool grows on demand. Preallocation
+requires a positive multiple of 1 MiB and installs the largest fitting
+[arena sizes](../ruapc-bufpool/README.md#managed-pools-on-linux) first.
+The example registers 160 blocks of 64 MiB per device. Reusing these
+blocks requires no registration exchange. Setup blocks the calling thread.
+The five-second socket timeout applies to individual I/O operations during
+setup. If allocation or registration fails, creation returns an error and
+the session closes, releasing any earlier blocks. Staging and reply storage
+remain lazy. This option applies only to managed clients.
+
+Place the process in its intended cgroup and set any NUMA policy before
+allocating. The SDK populates each new memfd, including its grant area,
+before sending it to the daemon. This places the initial
+[cgroup v2 memory charge](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-ownership)
+in the application. Size the container limit for **all** its SDK states,
+the process itself, page tables, IPC and grant metadata. The 10 GiB example
+adds 20 MiB of grant metadata alone. Memory pressure can cause an allocation
+failure or an OOM kill. To verify placement, compare `memory.current` and
+the `shmem` field of `memory.stat` in each leaf cgroup before and after
+creation. Both processes map the same pages, so summing RSS double counts
+shared memory.
+
+Allow for daemon page tables, registration resources and its own
+[pool budgets](#capacity). Size the daemon's
+[locked memory allowance](https://docs.kernel.org/infiniband/user_verbs.html)
+for concurrent registrations across **all** clients and devices. Pinning
+the same data on two devices can charge `RLIMIT_MEMLOCK` twice. The
+`application_bytes` counter in `ruapcctl stats` counts each registered
+data block once, including blocks still held after disconnect. It measures
+capacity independently of both the cgroup charge and the pin count.
+
 ### SDK connection limits
 
 Two daemon settings bound setup work before any RPC can be submitted.
@@ -100,8 +148,9 @@ several states share one process scheduling account. A handshake uses
 the same thread that will serve the state's arena requests. The daemon
 does not queue work waiting for a free connection slot.
 
-Allow one descriptor per lane, two for arena growth and one for an enabled
-watchdog per connected state, plus temporary descriptors during setup.
+Allow one descriptor per lane, two for arena growth, one for an optional
+pidfd and one for an enabled watchdog per connected state, plus temporary
+descriptors during setup.
 When `/proc/self/fd` is accessible the daemon checks the current soft
 `RLIMIT_NOFILE` against open descriptors and pending handshake demand.
 It aims to leave at least 16 descriptors for accepting connections, admin
@@ -278,19 +327,42 @@ operations in flight. Their admission limits apply across all workers.
   Keep the same Linux time namespace so monotonic deadlines agree.
 - Unix descriptor passing supplies sealed memfds. Shared `/dev/shm`, matching
   virtual addresses and a shared IPC namespace are unnecessary. Allow Unix
-  stream sockets, descriptor passing, memfd seals and shared mappings. Only
-  the daemon needs access to the RDMA devices, the remote server and
-  adequate locked memory. Use a kernel supporting `F_SEAL_FUTURE_WRITE`.
+  stream sockets, descriptor passing, memfd creation and seals, shared
+  mappings and `madvise`. Only the daemon needs RDMA devices, access to
+  the remote server and adequate locked memory for registration.
+- Linux 5.4 supports both preallocation and on-demand growth. Allow
+  `fallocate` in the SDK container on kernels without
+  [`MADV_POPULATE_WRITE`](https://man7.org/linux/man-pages/man2/madvise.2.html)
+  (introduced in Linux 5.14). The SDK automatically reserves the memfd
+  and writes one byte per page before registration on these kernels.
+  Both paths keep the [memory charge](#application-memory) in the SDK's
+  cgroup. Neither path requires a kernel version setting.
 - Start the daemon before the applications. Wait for readiness, then create
   contexts. A missing socket or failed handshake returns a creation error.
   Shut down all clients first. SIGINT and SIGTERM remove the daemon socket.
   The daemon refuses to overwrite an existing path. After a crash, the
   supervisor should remove a stale socket only after confirming the old
   instance is gone.
-- Losing an established manager stream while state is live terminates the
-  client process with exit code 70. Restart the daemon and clients together.
+- Losing a data lane or an enabled watchdog stream while state is live
+  terminates the client process with exit code 70. Restart the daemon and
+  clients together. Losing only the growth stream prevents further growth
+  of the application and staging pools. Existing application blocks remain
+  usable.
   A remote RPC or RDMA connection failure remains an ordinary RPC error.
   The manager never replays an accepted request after an ambiguous failure.
+
+On normal exit or `SIGKILL`, lane EOF closes that SDK's session.
+The SDK also passes a pidfd for itself when `pidfd_open` is allowed.
+The daemon checks it once per second so a child holding inherited sockets
+cannot keep a dead parent's session open indefinitely. Without a pidfd,
+inherited sockets can delay EOF. The SDK marks application mappings
+`MADV_DONTFORK`. Never use inherited SDK state in a child process.
+
+Release is asynchronous. Once growth stops and the session closes, the
+daemon detaches its table and deregisters unused blocks. Each outstanding
+grant claim keeps just the blocks in its vector until the last imported
+buffer can be released under the [DMA rules](safe-boundaries.md#managed-client-ownership).
+Other clients' mappings remain installed.
 
 ### Worker watchdog
 
@@ -566,8 +638,7 @@ for cancellation, publication races and DMA settlement.
 | RDMA sessions, stripes, connection establishment and retry policy | One shared client state, keyed by the [complete endpoint](endpoints.md) |
 | READ concurrency and throughput | All clients share the daemon's [NIC limits](rdma-capacity.md#nic-limits) for READs issued by the daemon |
 | CQ capacity and path selection | The daemon's [RDMA settings](rdma-capacity.md) across all clients |
-| Application buffers | One grow-only set of [1–64 MiB data arenas](../ruapc-bufpool/README.md#managed-pools-on-linux) per connected state, capped by the client's `buffer_pool_memory` |
-| Aggregate application arena capacity | Daemon `buffer_pool_memory`, across all clients and outstanding DMA holds |
+| Application buffers | One [application pool](#application-memory) per SDK state sized by the client's `buffer_pool_memory`. The application's cgroup controls container memory. |
 | Serialized request staging | Additional, lazy pool. Each state caps it at the smaller of 64 MiB and the client's `buffer_pool_memory`. Across all states the daemon caps it at the smaller of 64 MiB and its own `buffer_pool_memory` |
 | Registered reply storage | Lazy RX pool per SDK state, capped by the smaller of 64 MiB and the client's `buffer_pool_memory`. All RX registrations together have a separate daemon `buffer_pool_memory` budget. |
 | Transport and internal RDMA buffers | A separate daemon pool with the same `buffer_pool_memory` limit |
@@ -643,14 +714,15 @@ already have executed. The SDK never retries that response failure.
 Cancellation and validation also use the control reserve. Exhausting it
 breaks the link and triggers the same exit policy as a disconnect.
 
-Account for the four independent daemon budgets, registration overhead,
+Account for the three independent daemon budgets, registration overhead,
 CQ/QP resources, mapping metadata and queued RPC payloads. Application
 and request pools use the SDK's dedicated growth socket. The RX pool
 uses a separate sparse mapping with a 128 MiB data range per SDK state
 to accommodate alignment. The daemon registers only the roots it needs.
 `rx_bytes` measures their capacity. A reply must fit one contiguous
 allocation. For example, 1 MiB plus five codec bytes requires 4 MiB.
-An aggregate budget can prevent growth even when an SDK has room.
+Aggregate staging and RX budgets can prevent those pools from growing even
+when an SDK has room.
 
 The SDK checks for idle request staging every 30 seconds. The daemon
 independently checks the RX pool on the same interval. After an interval

@@ -21,8 +21,11 @@ use crate::{
 };
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use ruapc_bufpool::managed::{WriteGrant, recv_stream, ring, rx};
-use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+use ruapc_bufpool::managed::{WriteGrant, recv_stream, ring, rx, send_pidfd};
+use rustix::{
+    net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType},
+    process::{PidfdFlags, getpid, pidfd_open},
+};
 use serde::Serialize;
 use std::{
     io::{Read, Write},
@@ -33,7 +36,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -311,13 +314,53 @@ fn open_growth(mut socket: &UnixStream) -> Result<UnixStream> {
     })
 }
 
+// Bound each blocking exchange during setup. A large pool can take many
+// exchanges, so a single handshake timeout for the whole pool is too short.
+fn preallocate_pools(
+    growth: UnixStream,
+    max_memory: usize,
+    staging: usize,
+    timeout: Duration,
+) -> Result<(Arc<BufferPool>, Arc<BufferPool>)> {
+    use std::io::ErrorKind as IoErrorKind;
+
+    configure(&growth, Some(timeout))?;
+    let pools =
+        BufferPool::managed_preallocated_with_staging(growth.try_clone()?, max_memory, staging)
+            .map_err(|error| {
+                let kind = match error.kind() {
+                    IoErrorKind::WouldBlock | IoErrorKind::TimedOut => ErrorKind::Timeout,
+                    IoErrorKind::BrokenPipe
+                    | IoErrorKind::ConnectionReset
+                    | IoErrorKind::UnexpectedEof => ErrorKind::ConnectionClosed,
+                    kind => ErrorKind::Unknown(kind.to_string()),
+                };
+                crate::Error::new(
+                    kind,
+                    format!("failed to preallocate {max_memory} managed bytes: {error}"),
+                )
+            })?;
+    // Socket options are shared with the pools' descriptor. Normal growth
+    // and staging retirement run with the live State's watchdog instead.
+    growth.set_read_timeout(None)?;
+    growth.set_write_timeout(None)?;
+    Ok(pools)
+}
+
 impl Manager {
-    pub(crate) fn connect(path: &Path, max_memory: usize) -> Result<(Self, Arc<BufferPool>)> {
+    pub(crate) fn connect(
+        path: &Path,
+        max_memory: usize,
+        preallocate: bool,
+    ) -> Result<(Self, Arc<BufferPool>)> {
         let address = SocketAddrUnix::new(path).map_err(std::io::Error::from)?;
         let mut socket = connect_control(&address)?;
         configure(&socket, Some(HANDSHAKE))?;
         let growth = open_growth(&socket)?;
         socket.write_all(&process_nonce()?)?;
+        // Open in the SDK's PID namespace. On older or restricted kernels
+        // the daemon can still detect disconnection through lane EOF.
+        send_pidfd(&socket, pidfd_open(getpid(), PidfdFlags::empty()).ok())?;
         let watchdog = Monitor::accept(&socket)?;
         let limit = max_memory.min(MAX_STAGING);
         socket.write_all(&(limit as u64).to_le_bytes())?;
@@ -326,7 +369,6 @@ impl Manager {
         let credits = Credits::default();
         let reclaimer = Reclaimer::new();
         let staging_used = Arc::new(AtomicBool::new(false));
-        let (application, staging) = BufferPool::managed_with_staging(growth, max_memory, limit);
         let mut links = Vec::with_capacity(rings.len());
         let mut streams = Vec::with_capacity(rings.len());
         for (lane, pair) in rings.into_iter().enumerate() {
@@ -342,6 +384,14 @@ impl Manager {
             // Switch it to nonblocking only after all descriptors arrive.
             links.push((signal, pair, calls));
         }
+        // The daemon starts serving growth after sending the last lane.
+        // Complete preallocation before Manager::start arms the watchdog
+        // and lane readers so any failure is a context creation error.
+        let (application, staging) = if preallocate {
+            preallocate_pools(growth, max_memory, limit, HANDSHAKE)?
+        } else {
+            BufferPool::managed_with_staging(growth, max_memory, limit)
+        };
         let links = links
             .into_iter()
             .enumerate()
@@ -932,6 +982,26 @@ mod tests {
             open_growth(&client).unwrap_err().kind,
             ErrorKind::Overloaded
         );
+    }
+
+    #[test]
+    fn stalled_preallocation_reports_a_creation_timeout() {
+        let (client, _daemon) = UnixStream::pair().unwrap();
+        let result = preallocate_pools(client, 1 << 20, 0, Duration::from_millis(20));
+        assert!(matches!(result, Err(error) if error.kind == ErrorKind::Timeout));
+    }
+
+    #[test]
+    fn preallocation_restores_blocking_growth_for_live_pools() {
+        use ruapc_bufpool::managed::ArenaServer;
+        let (client, daemon) = UnixStream::pair().unwrap();
+        let observer = client.try_clone().unwrap();
+        let worker = std::thread::spawn(move || ArenaServer::new(vec![]).serve(daemon));
+        let pools = preallocate_pools(client, 1 << 20, 0, HANDSHAKE).unwrap();
+        assert_eq!(observer.read_timeout().unwrap(), None);
+        assert_eq!(observer.write_timeout().unwrap(), None);
+        drop((pools, observer));
+        worker.join().unwrap().unwrap();
     }
 
     #[test]

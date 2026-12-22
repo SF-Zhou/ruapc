@@ -123,11 +123,11 @@ impl Opening {
             }
             Err(_) => return false,
         };
-        // Two growth endpoints, watchdog, lane sockets and one transient
-        // peer endpoint or memfd. Saturate even for extreme configured caps.
+        // Two growth endpoints, watchdog, optional pidfd, lane sockets and
+        // one transient peer endpoint or memfd.
         let required = self
             .pending
-            .saturating_mul(lanes + 4)
+            .saturating_mul(lanes + 5)
             .saturating_add(FD_RESERVE);
         limit.saturating_sub(open as u64) >= required as u64
     }

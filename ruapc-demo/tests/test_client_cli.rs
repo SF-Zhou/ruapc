@@ -216,12 +216,14 @@ async fn client_requires_the_demo_feature_for_direct_rdma() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn client_routes_rdma_to_the_configured_manager() {
+    rejects(&["--pool-preallocate"], "--rdma-manager-sock").await;
     let path = std::env::temp_dir().join(format!("ruapc-demo-{}.sock", std::process::id()));
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let args = [
         "tcp+rdma://127.0.0.1:0",
         "--rdma-manager-sock",
         path.to_str().unwrap(),
+        "--pool-preallocate",
     ];
     // Catch the attempted manager handshake without opening an RDMA device.
     let (output, accepted) = tokio::join!(

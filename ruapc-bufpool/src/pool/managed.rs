@@ -12,7 +12,7 @@ use std::{
 use super::{AllocationStep, BufferPool, BufferPoolBuilder, Handoffs, invalid_size_error};
 use crate::{
     AlignedMemory, Buffer,
-    buddy::{BuddyBlock, LEVEL_SIZES, SIZE_4MIB, SIZE_16MIB, SIZE_64MIB, size_to_level},
+    buddy::{BuddyBlock, LEVEL_SIZES, SIZE_1MIB, SIZE_4MIB, SIZE_16MIB, SIZE_64MIB, size_to_level},
     managed::Growth,
     slab::size_to_class,
     thread_cache,
@@ -24,7 +24,8 @@ pub(super) struct Source {
 }
 
 impl BufferPool {
-    /// Creates a CPU-side pool backed by a trusted manager's registered arenas.
+    /// Creates a client pool that allocates and populates shared application
+    /// arenas locally, then sends each one to a trusted manager for registration.
     ///
     /// Give this pool exclusive use of a dedicated, blocking growth stream.
     /// Each new arena requires one growth exchange. Arenas are independent
@@ -52,6 +53,41 @@ impl BufferPool {
             Self::from_growth(growth.clone(), max_memory, false),
             Self::from_growth(growth, staging_memory, true),
         )
+    }
+
+    /// Like [`Self::managed_with_staging`], with all application arenas
+    /// registered before returning. Staging still grows on demand.
+    ///
+    /// The application size must be a positive multiple of 1 MiB. This
+    /// blocking constructor requests the largest fitting roots first.
+    /// On failure it drops both pools and their dedicated growth stream.
+    pub fn managed_preallocated_with_staging(
+        stream: UnixStream,
+        max_memory: usize,
+        staging_memory: usize,
+    ) -> Result<(Arc<Self>, Arc<Self>)> {
+        if max_memory == 0 || !max_memory.is_multiple_of(SIZE_1MIB) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "managed preallocation requires a positive multiple of 1 MiB",
+            ));
+        }
+        let (mut app, staging) = Self::managed_with_staging(stream, max_memory, staging_memory);
+        // Neither pool is visible yet. Install roots directly with no
+        // allocator lock held across IPC and no temporary live buffers.
+        let pool = Arc::get_mut(&mut app).expect("fresh pool");
+        let source = pool.manager.as_ref().expect("managed pool");
+        let mut growth = source.growth.lock().unwrap();
+        let inner = pool.inner.get_mut().unwrap();
+        for (level, size) in LEVEL_SIZES.into_iter().enumerate().rev() {
+            while max_memory - inner.allocated_memory >= size {
+                let memory = growth.grow(level, level, false)?;
+                inner.allocated_memory += memory.size();
+                inner.install_block(BuddyBlock::new(Arc::new(memory), Vec::new()));
+            }
+        }
+        drop(growth);
+        Ok((app, staging))
     }
 
     fn from_growth(growth: Arc<Mutex<Growth>>, limit: usize, staging: bool) -> Arc<Self> {
@@ -172,8 +208,8 @@ impl BufferPool {
         let buffer = if let Some(buffer) = inner.try_allocate_local(level, self, handoffs) {
             buffer
         } else if let Some(max) = growth_level(level, inner.allocated_memory, self.max_memory) {
-            // Reserve the preferred batch. The daemon may have a tighter cap
-            // and return a smaller root, still large enough for this request.
+            // Reserve the preferred batch. For staging the daemon may return
+            // a smaller root that still satisfies the request.
             inner.allocated_memory += LEVEL_SIZES[max];
             drop(inner);
             let result = manager.grow(level, max, staging);
@@ -288,12 +324,70 @@ mod tests {
     };
 
     use super::*;
-    use crate::{buddy::SIZE_1MIB, managed::ArenaServer};
+    use crate::managed::ArenaServer;
+
+    #[test]
+    fn preallocation_rejects_partial_roots_before_growth() {
+        for size in [0, SIZE_1MIB - 1, SIZE_1MIB + 1] {
+            let (local, remote) = UnixStream::pair().unwrap();
+            drop(remote);
+            let result = BufferPool::managed_preallocated_with_staging(local, size, 0);
+            assert!(matches!(result, Err(error) if error.kind() == ErrorKind::InvalidInput));
+        }
+    }
+
+    #[test]
+    fn preallocation_installs_largest_roots_and_leaves_staging_lazy() {
+        let sizes = [SIZE_64MIB, SIZE_16MIB, SIZE_4MIB, SIZE_1MIB, SIZE_1MIB];
+        let limit = sizes.iter().sum();
+        let (local, remote) = UnixStream::pair().unwrap();
+        let worker = thread::spawn(move || ArenaServer::new(vec![]).serve(remote));
+        let (app, staging) =
+            BufferPool::managed_preallocated_with_staging(local, limit, SIZE_4MIB).unwrap();
+        assert_eq!(app.allocated_memory(), limit);
+        assert_eq!(staging.allocated_memory(), 0);
+        let roots = sizes.map(|size| app.try_allocate_managed_spare(size).unwrap());
+        assert!(app.try_allocate_managed_spare(SIZE_1MIB).is_none());
+        drop((roots, app, staging));
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn failed_preallocation_closes_the_stream_and_releases_registered_roots() {
+        use crate::{MemoryKey, MemoryRegistrar, Registration, managed::ArenaUsage};
+
+        #[derive(Debug, Clone)]
+        struct Device(Arc<ArenaUsage>);
+        impl Registration for Device {
+            fn memory_key(&self) -> MemoryKey {
+                MemoryKey::default()
+            }
+        }
+        // SAFETY: the mock only inspects the size and retains no memory.
+        unsafe impl MemoryRegistrar for Device {
+            fn register(&self, memory: &Arc<AlignedMemory>) -> Result<Box<dyn Registration>> {
+                if memory.size() == SIZE_1MIB {
+                    assert_eq!(self.0.allocated_memory(), SIZE_4MIB);
+                    return Err(Error::other("second registration failed"));
+                }
+                Ok(Box::new(self.clone()))
+            }
+        }
+
+        let usage = Arc::<ArenaUsage>::default();
+        let server = ArenaServer::with_usage(vec![Arc::new(Device(usage.clone()))], usage.clone());
+        let (local, remote) = UnixStream::pair().unwrap();
+        let worker = thread::spawn(move || server.serve(remote));
+        let pools = BufferPool::managed_preallocated_with_staging(local, SIZE_4MIB + SIZE_1MIB, 0);
+        assert!(pools.is_err());
+        worker.join().unwrap().unwrap();
+        assert_eq!(usage.allocated_memory(), 0);
+    }
 
     #[test]
     fn speculative_managed_allocations_do_not_grow_or_refill_slabs() {
         let limit = SIZE_4MIB * 2;
-        let server = ArenaServer::new(Vec::new(), limit);
+        let server = ArenaServer::new(Vec::new());
         let (local, remote) = UnixStream::pair().unwrap();
         let worker = thread::spawn(move || server.serve(remote));
         let pool = BufferPool::managed(local, limit);
@@ -316,7 +410,7 @@ mod tests {
     fn starving_waiter_drains_only_a_large_enough_mapping() {
         for cancel in [false, true] {
             let limit = SIZE_4MIB + SIZE_16MIB;
-            let server = ArenaServer::new(Vec::new(), limit);
+            let server = ArenaServer::new(Vec::new());
             let (local, remote) = UnixStream::pair().unwrap();
             let worker = thread::spawn(move || server.serve(remote));
             let mut pool = BufferPool::managed(local, limit);

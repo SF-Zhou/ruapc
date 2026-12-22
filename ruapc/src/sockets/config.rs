@@ -27,10 +27,18 @@ pub struct SocketPoolConfig {
     /// Outbound transport is part of each [`Endpoint`](crate::Endpoint), not
     /// this configuration.
     pub listen_mode: ListenMode,
-    /// Maximum memory of the shared buffer pool in bytes.
+    /// Buffer pool capacity in bytes. Each managed client sizes its own
+    /// application pool. On the daemon this sizes transport, staging and RX.
     pub buffer_pool_memory: usize,
-    /// Linux client-side RDMA manager socket. When configured, RDMA calls
-    /// and buffer allocation use this daemon. No local RDMA device is opened.
+    /// With [`Self::rdma_manager_sock`], allocate and register the entire
+    /// application pool during context creation. The size must be a multiple
+    /// of 1 MiB. Staging and replies still grow on demand. Defaults to false.
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub buffer_pool_preallocate: bool,
+    /// Linux client-side RDMA manager socket. The client allocates shared
+    /// application memory and the daemon registers it and runs RDMA calls.
+    /// No local RDMA device is opened.
     #[cfg(target_os = "linux")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdma_manager_sock: Option<std::path::PathBuf>,
@@ -101,6 +109,8 @@ impl SocketPoolConfig {
             listen_mode: ListenMode::TCP,
             buffer_pool_memory: DEFAULT_BUFFER_POOL_MEMORY,
             #[cfg(target_os = "linux")]
+            buffer_pool_preallocate: false,
+            #[cfg(target_os = "linux")]
             rdma_manager_sock: None,
             #[cfg(target_os = "linux")]
             rdma_manager_lanes: 0,
@@ -131,6 +141,17 @@ impl SocketPoolConfig {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
                 "buffer_pool_memory must be nonzero".into(),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if self.rdma_manager_sock.is_some()
+            && self.buffer_pool_preallocate
+            && !self.buffer_pool_memory.is_multiple_of(1 << 20)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "buffer_pool_preallocate requires buffer_pool_memory to be a multiple of 1 MiB"
+                    .into(),
             ));
         }
         Ok(())
@@ -195,6 +216,31 @@ mod tests {
         let config: SocketPoolConfig =
             serde_json::from_str(r#"{"listen_mode":"http|ws"}"#).unwrap();
         assert_eq!(config.listen_mode, ListenMode::HTTP | ListenMode::WS);
+        config.validate().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_managed_preallocation_requires_whole_mib() {
+        let mut config = SocketPoolConfig {
+            rdma_manager_sock: Some("/run/ruapc/manager.sock".into()),
+            buffer_pool_memory: (1 << 20) + 1,
+            ..Default::default()
+        };
+        assert!(!config.buffer_pool_preallocate);
+        config.validate().unwrap();
+        config.buffer_pool_preallocate = true;
+        assert_eq!(
+            config.validate().unwrap_err().kind,
+            ErrorKind::InvalidArgument
+        );
+        config.rdma_manager_sock = None;
+        config.validate().unwrap();
+        let config: SocketPoolConfig = serde_json::from_str(
+            r#"{"rdma_manager_sock":"manager.sock","buffer_pool_preallocate":true}"#,
+        )
+        .unwrap();
+        assert!(config.buffer_pool_preallocate);
         config.validate().unwrap();
     }
 

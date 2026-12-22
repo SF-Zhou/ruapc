@@ -19,7 +19,7 @@ use worker::{Worker, Workers};
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use ruapc_bufpool::managed::{ArenaBudget, ArenaServer, refuse_stream};
+use ruapc_bufpool::managed::{ArenaBudget, ArenaServer, ArenaUsage, refuse_stream};
 use ruapc_rdma::ReadHandle;
 #[cfg(feature = "metrics")]
 use std::time::Instant;
@@ -105,7 +105,7 @@ pub async fn serve_with_admin(
     if base.state.rdma_devices.is_empty() {
         return Err(invalid("ruapcd found no usable RDMA devices"));
     }
-    let budget = ArenaBudget::new(config.buffer_pool_memory);
+    let application = Arc::new(ArenaUsage::default());
     let rx_budget = ArenaBudget::new(config.buffer_pool_memory);
     let staging = ArenaBudget::new(config.buffer_pool_memory.min(MAX_STAGING));
     let (listener, _guard) = BoundSocket::bind(path)?;
@@ -118,7 +118,7 @@ pub async fn serve_with_admin(
         let server = admin::Server {
             clients: clients.clone(),
             state: base.state.clone(),
-            budget: budget.clone(),
+            application: application.clone(),
             staging: staging.clone(),
             rx_budget: rx_budget.clone(),
             lanes,
@@ -160,14 +160,13 @@ pub async fn serve_with_admin(
             continue;
         };
         let base = base.clone();
-        let arenas = ArenaServer::with_budget(
+        let arenas = ArenaServer::with_usage(
             base.state
                 .rdma_devices
                 .iter()
                 .map(|d| d.registrar())
                 .collect(),
-            config.buffer_pool_memory,
-            budget.clone(),
+            application.clone(),
         );
         let slots = slots.clone();
         let clients = clients.clone();
@@ -452,7 +451,7 @@ mod tests {
             Worker::test(),
             CancellationToken::new(),
             tx,
-            ArenaServer::new(vec![], 0),
+            ArenaServer::new(vec![]),
             Admission::default(),
             reply::pair().0,
             #[cfg(feature = "metrics")]
