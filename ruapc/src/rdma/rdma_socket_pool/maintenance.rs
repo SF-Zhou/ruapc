@@ -10,7 +10,7 @@ use std::{
 
 use ruapc_rdma_policy::{
     rebalance::{ExistingStripe, Replacement, choose_rebalance},
-    retain_preferred_paths,
+    retain_preferred_paths_per_remote,
 };
 
 use super::super::{RdmaNicInfo, RdmaSocket};
@@ -54,7 +54,7 @@ impl RdmaSocketPool {
     }
 
     /// One maintenance tick: fail connections on dead local ports, prune
-    /// dead stripes, and replenish peers below `connections_per_peer`.
+    /// dead stripes, and replenish peers below their connection targets.
     pub(crate) async fn run_maintenance(&self, state: &Arc<State>) {
         self.fail_paths_on_dead_ports();
         self.prune_inbound();
@@ -180,10 +180,12 @@ impl RdmaSocketPool {
                     && self.reconnect_ready(peer, &candidate.path.remote.device)
             })
             .collect();
-        retain_preferred_paths(&mut eligible, self.config.path.subnet_policy, |candidate| {
-            candidate.policy_path()
-        });
-        if eligible.is_empty() || self.pseudo_random().is_multiple_of(2) {
+        retain_preferred_paths_per_remote(
+            &mut eligible,
+            self.config.path.subnet_policy,
+            |candidate| candidate.policy_path(),
+        );
+        if eligible.is_empty() {
             return;
         }
 
@@ -239,7 +241,7 @@ impl RdmaSocketPool {
         let best = eligible[best_index];
 
         let result = async {
-            let established = self.connect_stripe(peer, state, best, true).await?;
+            let established = self.connect_stripe(peer, state, best).await?;
             self.admit_replacing(peer, state, &victim.socket, established)
                 .await
         }

@@ -367,7 +367,7 @@ impl RdmaSocketPool {
                  max_msg_size ({}) = {ring_bytes}B, and in-flight messages typically need a \
                  multiple of that); raise SocketPoolConfig::buffer_pool_memory to >= 4x the \
                  ring total, or lower rdma.connection.recv_queue_len / \
-                 rdma.connection.max_msg_size / rdma.peers.connections_per_peer",
+                 rdma.connection.max_msg_size / rdma.peers.connections_per_remote_nic",
                 config.recv_queue_len,
                 config.max_msg_size,
             );

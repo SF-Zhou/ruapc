@@ -409,15 +409,6 @@ impl ConnState {
             self.start_error_flush();
             return Ok(());
         }
-        // Activation consumes the same bounded ACK capacity as keepalives.
-        // Leave the request pending when the limit is full.
-        if self.flow.can_submit_ack(0)
-            && self.socket.take_activation_request()
-            && let Err(err) = self.submit_ack(0)
-        {
-            self.socket.request_activation();
-            return Err(err);
-        }
 
         // One credit per data WR, returned once the WR completed locally
         // (buffer reclaimed) *and* the peer acknowledged the matching

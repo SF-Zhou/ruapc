@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// Version of the RDMA bootstrap protocol.
-pub(crate) const RDMA_BOOTSTRAP_PROTOCOL_VERSION: u32 = 5;
+pub(crate) const RDMA_BOOTSTRAP_PROTOCOL_VERSION: u32 = 6;
 
 fn port_is_connectable(port: &Port) -> bool {
     port.is_usable() && (!port.port_attr.link_layer.is_ethernet() || !port.gids.is_empty())
@@ -240,7 +240,7 @@ pub(crate) trait RdmaService {
     /// Retires another path in the same session by its acceptor connection ID.
     async fn retire_path(&self, ctx: &Context, accepted_id: &u64) -> Result<()>;
 
-    /// Publishes a verified replacement on the physical QP used to verify it.
+    /// Activates a staged QP over its own physical connection.
     async fn activate_path(&self, ctx: &Context, _: &()) -> Result<()>;
 
     /// Starts a bounded drain over the group's bootstrap transport.
@@ -552,7 +552,7 @@ mod tests {
             rd_atomic_cap: 1,
         };
         let request = rdma::PrepareConnectionRequest {
-            session: rdma::endpoint::SessionRequest::Open,
+            session: rdma::endpoint::SessionRequest::OpenBatch([1, 2]),
             attempt_id: 1,
             endpoint,
             source_device: "test".into(),

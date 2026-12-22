@@ -239,6 +239,11 @@ impl RdmaSession {
         self.recovery.get().map(|slots| slots.available_permits())
     }
 
+    /// The last detach is final, even if a prepare RPC is still in flight.
+    pub(super) fn is_closed(&self) -> bool {
+        *self.closed.lock().unwrap()
+    }
+
     pub(crate) fn attach(&self, socket: &Arc<RdmaSocket>) -> Result<()> {
         let closed = self.closed.lock().unwrap();
         if *closed || !socket.state.is_ok() {

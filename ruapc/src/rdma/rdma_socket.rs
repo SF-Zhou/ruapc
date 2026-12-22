@@ -80,18 +80,14 @@ pub struct RdmaSocket {
     failure: Mutex<Option<oneshot::Sender<bool>>>,
     pub(crate) session: Arc<RdmaSession>,
     pub(crate) ingress: Arc<RdmaIngress>,
-    /// Initiator asks the poll thread to send one accounted immediate-only
-    /// SEND after publication.
-    activation_requested: AtomicBool,
     /// A drain acknowledges exclusion of new logical sends. Readers hold
     /// this guard only across the synchronous transport acceptance point.
     session_submission: RwLock<()>,
     session_send_closed: Notify,
-    /// Gates autonomous ACKs and keepalives. Ordinary initiators release at
-    /// publication, staged initiators release for physical verification, and
-    /// acceptors release after a receive authorized by their lease.
+    /// Initiators release keepalives for physical verification. Acceptors
+    /// release them after a receive authorized by their lease.
     send_released: AtomicBool,
-    /// Server-side accept lease notified by the first successful receive.
+    /// Server-side prepare lease held until explicit activation.
     accept_lease_id: AtomicU64,
     /// Shared bandwidth shaper for the local RDMA port.
     pub(crate) bandwidth_limiter: Arc<RdmaBandwidthLimiter>,
@@ -138,7 +134,6 @@ impl RdmaSocket {
             },
             failure: Mutex::new(config.failure),
             session: config.session,
-            activation_requested: AtomicBool::new(false),
             session_submission: RwLock::new(()),
             session_send_closed: Notify::new(),
             send_released: AtomicBool::new(false),

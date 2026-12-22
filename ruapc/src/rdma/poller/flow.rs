@@ -45,7 +45,7 @@ pub(super) struct FlowControl {
 }
 
 impl FlowControl {
-    /// Standalone ACKs, including connection activation, share this limit.
+    /// Standalone ACKs, including keepalives, share this limit.
     /// CQ admission reserves the same count for success and flush CQEs.
     pub(super) fn ack_limit(send_window: u32) -> u32 {
         send_window.max(2)
@@ -265,8 +265,7 @@ mod tests {
     fn keepalive_waits_until_autonomous_sends_are_released() {
         let now = Instant::now();
         let flow = FlowControl::new(4, 4, now);
-        // A registered but unpublished connection must not emit a packet that
-        // the peer could mistake for activation.
+        // Allow physical setup to finish before sending any keepalives.
         assert_eq!(flow.due_ack(now + ACK_KEEPALIVE, false), None);
         assert_eq!(flow.due_ack(now + ACK_KEEPALIVE, true), Some(0));
     }
@@ -278,13 +277,13 @@ mod tests {
         for _ in 0..2 {
             flow.received_data();
         }
-        // Data cannot arrive on an unpublished connection, so its credit must
+        // Physical setup can send data before publication. Its credit must
         // be published even while the idle keepalive remains gated.
         assert_eq!(flow.due_ack(now, false), Some(2));
     }
 
     #[test]
-    fn single_activation_does_not_start_standalone_ack_ping_pong() {
+    fn single_keepalive_does_not_start_standalone_ack_ping_pong() {
         let now = Instant::now();
         let mut sender = FlowControl::new(1, 2, now);
         let mut receiver = FlowControl::new(1, 2, now);
@@ -310,7 +309,7 @@ mod tests {
         assert_eq!(server.due_ack(now, true), None);
 
         // The first data message must return its window credit immediately,
-        // carrying the pending activation confirmation in the same ACK.
+        // carrying the pending keepalive confirmation in the same ACK.
         server.received_data();
         let ack = server
             .due_ack(now, true)
@@ -325,7 +324,7 @@ mod tests {
         assert_eq!(server.due_ack(now, true), None);
         assert!(
             client.can_submit_ack(0),
-            "activation credit was not restored"
+            "keepalive credit was not restored"
         );
         client.ack_posted(true);
         assert!(!client.can_submit_ack(0));

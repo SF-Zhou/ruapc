@@ -165,6 +165,8 @@ pub(crate) struct PeerState {
     pub(super) last_used: LastUsed,
     pub(super) controller: OnceLock<PeerController>,
     pub(super) retry_wakeup: Arc<tokio::sync::Notify>,
+    /// Wake every acquisition as soon as a member becomes selectable.
+    pub(super) published: tokio::sync::Notify,
 }
 
 impl PeerState {
@@ -183,6 +185,7 @@ impl PeerState {
             last_used: LastUsed::new(),
             controller: OnceLock::new(),
             retry_wakeup: Arc::default(),
+            published: Default::default(),
         }
     }
 
@@ -413,8 +416,7 @@ impl PeerState {
         stripes.fill_pending = pending;
     }
 
-    /// Marks an unfinished fill after a failed reconciliation pass. Retries
-    /// follow, but the mark does not keep an idle peer from being evicted.
+    /// A fill in progress or awaiting retry does not keep an idle peer alive.
     pub(super) fn request_fill(&self) {
         self.lock_stripes().fill_pending = true;
     }
@@ -495,6 +497,9 @@ mod tests {
         })
         .await
         .expect("activation on both paths");
+        // The first acquisition can race the controller's final selection.
+        // Wait until both are done before checking either rotation cursor.
+        drop(peer.connect.lock().await);
         let (a, b) = (&stripes[0].socket, &stripes[1].socket);
         let pick = || {
             pool.try_acquire(&endpoint, &avoided)
@@ -504,22 +509,21 @@ mod tests {
         };
         assert_eq!(a.route_rank(), b.route_rank());
         let select = || a.session.select().unwrap().conn_id;
-        let first = select();
-        let second = select();
-        assert_ne!(first, second);
+        let pool_order = [pick(), pick()];
+        let session_order = [select(), select()];
+        for order in [pool_order, session_order] {
+            assert!(order == [a.conn_id, b.conn_id] || order == [b.conn_id, a.conn_id]);
+        }
         for _ in 0..3 {
-            assert_eq!(pick(), a.conn_id);
-            assert_eq!(pick(), b.conn_id);
-            assert_eq!(select(), first);
-            assert_eq!(select(), second);
+            assert_eq!([pick(), pick()], pool_order);
+            assert_eq!([select(), select()], session_order);
         }
         let slot = a.pending_sender.try_reserve().unwrap();
         assert_eq!(pick(), b.conn_id);
         assert_eq!(pick(), b.conn_id);
         assert_eq!(select(), b.conn_id);
         assert_eq!(select(), b.conn_id);
-        // Keep the queued path preferred over a newly published path that
-        // has yet to prove its reachability.
+        // A verified path still wins with a queued send.
         b.reset_path_verified();
         assert_eq!(pick(), a.conn_id);
         assert_eq!(pick(), a.conn_id);
@@ -582,7 +586,7 @@ mod tests {
         let connect = peer.connect.lock().await;
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let replacement = pool
-            .connect_stripe(&peer, state, &plan.candidates[0], false)
+            .connect_stripe(&peer, state, &plan.candidates[0])
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {

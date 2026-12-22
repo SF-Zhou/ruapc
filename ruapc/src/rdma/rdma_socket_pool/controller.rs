@@ -126,12 +126,28 @@ impl PeerController {
         let mut key: Vec<_> = avoided.iter().cloned().collect();
         key.sort_unstable();
         let wait = async {
-            let mut flight = self.join(peer, key).await?;
-            let outcome = flight
-                .wait_for(Option::is_some)
-                .await
-                .map_err(|_| ErrorKind::ConnectionClosed)?;
-            outcome.clone().expect("published outcome")
+            // Publication can come from a concurrent fill or a different
+            // preference, even while this command is still waiting for space.
+            let outcome = async {
+                let mut flight = self.join(peer, key).await?;
+                let result = flight
+                    .wait_for(Option::is_some)
+                    .await
+                    .map_err(|_| ErrorKind::ConnectionClosed)?;
+                result.clone().expect("published outcome")
+            };
+            tokio::pin!(outcome);
+            loop {
+                let published = peer.published.notified();
+                if let Some(socket) = peer.pick_stripe(&peer.active_view(), avoided) {
+                    peer.touch(Instant::now());
+                    return Ok(socket);
+                }
+                tokio::select! {
+                    result = &mut outcome => return result,
+                    () = published => {}
+                }
+            }
         };
         if let Some(deadline) = deadline {
             tokio::time::timeout_at(deadline.into(), wait)
@@ -182,8 +198,8 @@ async fn run(
     let mut next = NextPass::Idle;
     let mut foreground_turn = true;
     loop {
-        // Alternate under contention. At every background handshake boundary
-        // a queued foreground request has a chance to use the published path.
+        // Alternate commands between bounded passes. Publication also wakes
+        // waiting callers directly, independently of the command queue.
         let command = if foreground_turn && let Ok(queued) = commands.try_recv() {
             Some(queued)
         } else {
@@ -255,10 +271,7 @@ async fn acquire(
     if outcome.is_ok() {
         peer.touch(Instant::now());
     }
-    let fill = peer.needs_connections()
-        || (outcome.is_ok()
-            && (pool.config.peers.connections_per_remote_nic != 0
-                || peer.healthy_count() < pool.config.peers.connections_per_peer as usize));
+    let fill = peer.needs_connections();
     let mut flights = peer.controller.get().unwrap().flights.lock().unwrap();
     result.send_replace(Some(outcome));
     flights.remove(&avoided);

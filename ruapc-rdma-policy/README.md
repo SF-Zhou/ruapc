@@ -18,13 +18,14 @@ use ruapc_rdma_policy::{
 
 let candidate = |remote, load| Candidate {
     path: Path {
+        local_index: 0,
         remote,
         same_connectivity_domain: true,
         class: PathClass::RoceV2,
     },
-    local_index: 0,
     blacklisted: false,
-    new_nics: 2,
+    session_local_count: 0,
+    session_remote_count: 0,
     local_load: 0,
     remote_load: load,
 };
@@ -40,13 +41,19 @@ assert_eq!(selected, Some(1));
 
 ## Maintaining a peer
 
-- `coverage::eligible_remote_nics` derives the coverage goal from all compatible
-  paths. Pass one NIC name per healthy connection to
-  `coverage::next_connection_action`. Refresh the snapshot after each attempt.
+- `coverage::eligible_remote_nics` lists compatible remote NICs, starting
+  with those that have fewer local NIC choices. Pass one remote NIC name
+  per healthy or reserved connection to `coverage::next_connection_action`.
+  Release reservations as attempts finish.
+- Within the preferred paths, `choose_path` favors the least-used remote and
+  then local NIC in the session. Include active and reserved paths in both
+  session counts. Overall device load breaks ties.
 - For optional migration, remove unreachable and penalized pairs before
-  calling `retain_preferred_paths`. Give `rebalance::choose_rebalance` all
-  healthy stripes and the remaining replacements in order. Its two indices
-  identify the stripe to withdraw and the replacement to establish.
+  calling `retain_preferred_paths_per_remote`. Give `rebalance::choose_rebalance`
+  all healthy stripes and the remaining replacements in order. It can
+  move the only connection to a remote NIC onto a different local NIC.
+  Reducing session imbalance takes priority over overall load. Its two
+  indices identify the stripe to withdraw and the replacement to establish.
 
 The caller owns discovery, scheduling, connection setup and retirement.
 See the [connection lifecycle guide](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-connection.md)

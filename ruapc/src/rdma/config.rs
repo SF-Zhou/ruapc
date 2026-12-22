@@ -242,9 +242,8 @@ pub struct RdmaPeerPoolConfig {
     /// extra stripes on an already covered NIC. Replacements drain separately.
     /// Defaults to `u32::MAX`. CQ and memory limits always apply.
     pub preconnect_max_per_peer: u32,
-    /// Acceptor budget from preparation to the first data-plane receive; an
-    /// unactivated accepted connection is closed after it. Initiators abandon
-    /// setup that has used half of it. Milliseconds; must be at least 15s.
+    /// Acceptor budget from preparation to explicit activation. Initiators
+    /// abandon setup that has used half of it. At least 15,000 milliseconds.
     pub connect_lease_ms: u64,
 }
 
@@ -288,7 +287,8 @@ pub struct RdmaMaintenanceConfig {
     /// retries and rebalancing. First-use preconnection and independently
     /// configured health probes and recovery still run.
     pub interval_ms: u64,
-    /// Minimum load improvement required before migrating a connection.
+    /// Minimum device load improvement for a migration that leaves the
+    /// session's local NIC balance unchanged.
     pub rebalance_threshold: u32,
     /// Maximum duration of a planned drain, including notice delivery, in milliseconds.
     pub drain_timeout_ms: u64,

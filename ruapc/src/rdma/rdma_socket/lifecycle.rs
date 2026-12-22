@@ -11,17 +11,6 @@ use super::RdmaSocket;
 use crate::{Error, ErrorKind, Result, rdma::StripePhase};
 
 impl RdmaSocket {
-    /// Start an outbound connection after publication has disarmed rollback.
-    pub(crate) fn activate_published(&self) {
-        self.release_sends();
-        self.request_activation();
-        self.mark_active();
-    }
-
-    /// Allows the poll thread to post autonomous SENDs (standalone ACKs and
-    /// keepalives) on this connection. Ordinary members release on publication
-    /// or first receive. Staged members release during physical verification
-    /// while their activation lease and session admission remain separate.
     pub(crate) fn release_sends(&self) {
         self.send_released.store(true, Ordering::Release);
     }
@@ -30,13 +19,8 @@ impl RdmaSocket {
         self.send_released.load(Ordering::Acquire)
     }
 
-    pub(crate) fn request_activation(&self) {
-        self.activation_requested.store(true, Ordering::Release);
-        self.wake_poller();
-    }
-
     /// Schedules poll-thread maintenance of this connection. Use after any
-    /// change that produces no completion: pending sends, activation, errors.
+    /// change that produces no completion: pending sends or errors.
     pub(crate) fn wake_poller(&self) {
         self.queue_pair.wake_poller(&self.maintenance_queued);
     }
@@ -215,13 +199,6 @@ impl RdmaSocket {
         self.state
             .phase
             .store(StripePhase::Prepared as u8, Ordering::Release);
-    }
-
-    /// Runs on every maintenance pass; the plain load keeps the common
-    /// no-request case free of a locked read-modify-write.
-    pub(crate) fn take_activation_request(&self) -> bool {
-        self.activation_requested.load(Ordering::Acquire)
-            && self.activation_requested.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn set_accept_lease(&self, connection_id: u64) {

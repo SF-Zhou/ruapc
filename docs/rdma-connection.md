@@ -12,9 +12,9 @@ failures and stripes belong to that full group, independently of which address
 answered a bootstrap RPC. Different or overlapping groups are not
 automatically merged.
 
-Callers declare all group addresses equivalent: they must reach one server
-`State`, including shared prepare/cancel lease records. Bootstrap does
-not negotiate an instance ID to verify this. A later RPC or rollback can use
+Callers declare all group addresses equivalent. They must reach one server
+`State` with shared opening batches and lease records. Bootstrap does not
+negotiate an instance ID to verify this. A later RPC or rollback can use
 another group address. See [endpoint identity and strings](endpoints.md).
 
 This page owns bootstrap, path selection, negotiation, peer maintenance, and
@@ -25,17 +25,26 @@ the adjacent contracts.
 
 ## Logical sessions
 
-An RDMA peer uses one logical connection (a session) with multiple physical
-QP pairs. The first prepare sends `Open`. The acceptor returns a fresh nonzero
-128-bit random token. Subsequent prepares for the same endpoint send
-`Join(token)` and must receive the same token back. The acceptor requires a
-live inbound member in its own pool. Planned migrations use
-`StageReplacement(token)` to lease a candidate for a physical probe before
-publishing it. A draining member can still authorize a join.
-A prepared member can authorize a join until its activation lease
-expires. A failed join never opens a session implicitly.
-Closing the last member ends that generation. The next open assigns new
-identities on both ends, even when an old handler still owns a socket.
+One logical connection (a session) groups the physical QP pairs for a peer.
+By default the client targets one QP per compatible remote NIC and spreads
+these QPs across its local NICs. It starts up to eight handshakes concurrently.
+The first verified path can serve requests while the others finish. See
+[path policy and maintenance](#path-policy-and-maintenance) for examples.
+
+The initial prepares all carry `OpenBatch(id)` with the same nonzero
+128-bit random ID chosen by the initiator. Each QP has its own `attempt_id`.
+The acceptor coalesces the batch in its pool and issues a distinct nonzero
+128-bit random session token. The initiator binds the batch to one local
+session and requires every successful prepare to return the same token.
+
+Later additions, repairs and migrations use `Join(token)`. A join requires
+a live inbound member in the accepting pool. A draining member still
+qualifies, as does a prepared member with an unexpired lease. Once the
+acceptor issues the first lease, the same rule applies to later prepares
+in the opening batch. The pool rechecks membership when issuing each lease.
+A failed join never opens a session implicitly. Closing the last member ends
+that generation. The next open assigns new identities on both ends, even
+when an old handler still owns a socket.
 
 The token is private to bootstrap. It identifies a session within a trusted
 control plane and does not establish endpoint equivalence. Each side allocates
@@ -50,9 +59,9 @@ the local identity associated with that binding. See
 [route binding](safe-boundaries.md#routes-belong-to-the-requests-connection).
 
 An application request, its reverse calls and its response can use different
-active QPs. Both directions prefer verified paths, followed by unverified
-and then suspect paths. They compare queued messages, local port bandwidth
-already reserved for sends, and the fraction of the SEND window in use.
+active QPs. Both directions prefer paths without recent probe timeouts or
+progress stalls. They compare queued messages, local port bandwidth already
+reserved for sends, and the fraction of the SEND window in use.
 Ties rotate. A new QP can return a response for an older request in its session.
 [Progress monitoring](#fast-stall-detection) can move new work away from a
 stalled member before a transport failure or a periodic probe timeout.
@@ -71,11 +80,9 @@ group or a retry avoiding a failed NIC also preserves ordinary selection.
 The [device window](rdma-manager.md#capacity) uses separate congestion
 signals shared across QPs.
 
-For grouped submissions the `PreferRdmaIngress` flag asks the peer to send
-replies and reverse calls on the ingress QP while it remains healthy.
-Session binding and failover still apply. Upgrade the server and manager
-together. An older server may send those replies through competing queues
-and severely delay memory operations.
+Grouped submissions use the `PreferRdmaIngress` flag to ask the peer to
+send replies and reverse calls on the ingress QP while it remains healthy.
+Session binding and failover still apply.
 
 When a QP fails, its own waiters fail immediately. Waiters for session RPCs
 remain live until a response, cancellation, deadline or loss of the last
@@ -154,217 +161,265 @@ Paths are relative to the repository root.
 | `ruapc/src/rdma/rdma_socket_pool/placement.rs` | Enumerate usable NIC pairs, match GIDs and gather live load and failure information. |
 | `ruapc/src/rdma_report.rs` | Path report and device load types for the runtime and diagnostics. |
 | `ruapc/src/rdma/rdma_socket_pool/report.rs` | Collect live device, CQ and peer information for a report. |
-| `ruapc/src/rdma/rdma_socket_pool/connect.rs` | Discovery cache, path failover, stripe publication. |
-| `ruapc/src/rdma/rdma_socket_pool/handshake.rs` | One outbound handshake and rollback until publication. |
+| `ruapc/src/rdma/rdma_socket_pool/connect.rs` | Discovery cache, physical verification, path failover and publication. |
+| `ruapc/src/rdma/rdma_socket_pool/handshake.rs` | Shared session identity for a batch, individual outbound handshakes and rollback until publication. |
 | `ruapc/src/rdma/rdma_socket_pool/setup.rs` | Shared negotiation, poller/QP creation, endpoint generation, connection and registration. |
-| `ruapc/src/rdma/rdma_socket_pool/accept.rs` | Acceptor prepare/cancel, activation leases, expiry. |
+| `ruapc/src/rdma/rdma_socket_pool/accept.rs` | Coalesce opening batches, prepare and activate inbound QPs, cancel and expire leases. |
 | `ruapc/src/rdma/probe.rs` | Client health-check round trip, RPC and READ nonce verification, per-probe deadline. |
 | `ruapc/src/rdma/poller/progress.rs` | Sample posted work, detect stalls and restore path preference. |
 | `ruapc/src/rdma/rdma_socket_pool/probe.rs` | Periodic checks, recovery challenges, timeout counts and reconnect scheduling. |
-| `ruapc/src/rdma/rdma_socket_pool/reconcile.rs` | Coverage, target counts and retry backoff. |
+| `ruapc/src/rdma/rdma_socket_pool/reconcile.rs` | Parallel placement, coverage, target counts and retry backoff. |
 | `ruapc/src/rdma/rdma_socket_pool/controller.rs` | Per-address-group ownership of connection acquisition, replenishment and migration. |
 | `ruapc/src/rdma/rdma_socket_pool/peer.rs` | Group state, connection identity checks and recovery intent synchronized with publication. |
 | `ruapc/src/rdma/rdma_socket_pool/maintenance.rs` | Local port health checks, idle-peer eviction, rebalancing and drain deadlines. |
 | `ruapc-rdma/src/verbs/qp_connection.rs`, `ruapc-rdma/src/verbs/queue_pair.rs` | Verbs parameter validation and RESET → INIT → RTR → RTS transitions. |
-| `ruapc/src/rdma/poller/conn.rs` | Activation SEND, first successful receive, completion failures. |
+| `ruapc/src/rdma/poller/conn.rs` | Receive authorization during setup, completion handling and failure detection. |
 
 <a id="完整时序"></a>
 
 ## Establishment and activation
 
-Opening the first connection and adding an ordinary stripe use this
-sequence. Planned migration uses the staged activation described under
-[path policy and maintenance](#path-policy-and-maintenance).
-Discovery must return bootstrap protocol version **5**.
+Discovery must return bootstrap protocol version **6**. The controller
+negotiates queue and message limits separately for each candidate.
+A successful prepare means that the acceptor brought its QP to RTS,
+posted receives, registered the QP with a poller and granted a lease.
+The initiator validates the response, connects and registers its own QP,
+then verifies the path over RDMA. RTS alone provides no delivery evidence.
+
+For example, the second of two parallel handshakes can finish first.
 
 ```mermaid
 sequenceDiagram
-    participant I as Initiator pool
-    participant IP as Initiator poller
-    participant A as Acceptor bootstrap
-    participant AP as Acceptor poller
-    I->>A: bootstrap discover()
-    A-->>I: version, devices/ports/GIDs, load, limits
-    I->>I: Validate version and select paths
-    loop Each stripe (the controller publishes the first before filling additional paths)
-        I->>I: Negotiate limits; create local QP and endpoint
-        I->>A: bootstrap prepare_connection(session, attempt_id, endpoint, target, limits)
-        A->>A: Validate; create QP and connect to RTS
-        A->>AP: Post receives and register socket
-        A->>A: Create accept lease
-        A-->>I: Session token, endpoint, lease, actual limits
-        I->>I: Hold rollback guard; validate response
-        I->>I: Connect local QP to RTS
-        I->>IP: Post receives and register socket
-        I->>I: Check half the lease remains; retain rollback guard
-        I->>I: Publish the stripe
-        I->>IP: Request activation and wake poller
-        Note over I,IP: Acquire may return before activation completes
-        IP->>AP: Empty RDMA SEND_WITH_IMM
-        AP->>A: First successful receive completion
-        A->>A: Remove lease; enable probes
+    participant W as Waiting callers
+    participant C as Client controller
+    participant S as Server bootstrap
+    participant R as Server RDMA
+    W->>C: Acquire for the endpoint group
+    C->>S: discover()
+    S-->>C: Version, devices, ports, GIDs, loads and limits
+    C->>C: Reserve candidate paths A and B
+    par Prepare A
+        C->>S: prepare_connection(OpenBatch(id), attempt A, ...)
+    and Prepare B
+        C->>S: prepare_connection(OpenBatch(id), attempt B, ...)
     end
+    S-->>C: Token, endpoint B, lease B and limits
+    C->>C: Validate, connect and register B
+    C->>R: activate_path() on B
+    R-->>C: B activated, lease B retired
+    C->>C: Publish B and notify waiters
+    C-->>W: B is ready
+    S-->>C: Same token, endpoint A, lease A and limits
+    C->>C: Validate, connect and register A
+    C->>R: activate_path() on A
+    R-->>C: A activated, lease A retired
+    C->>C: Add A to the active session and notify waiters
 ```
 
-RTS records local NIC configuration. For ordinary connections, the
-initiator publishes before requesting activation, so the
-acceptor's first successful receive proves initiator QP ownership without a
-separate bootstrap confirmation; routing failures may first appear in the
-activation SEND's completion. Publication and acquire do not wait for
-activation. Either the activation packet or ordinary traffic can provide the
-acceptor's first successful receive. For these connections the poller
-suppresses idle ACKs and keepalives until initiator publication or the
-acceptor's first receive. On a staged replacement, pre-publication traffic
-serves physical verification and the acceptor retains its lease.
+Every new path starts in `Prepared`. The initiator enables physical sends
+for verification. The acceptor checks the lease on receive and allows
+inline physical controls while the path is prepared. It rejects session
+traffic and large-payload offers during that period. The
+[`activate_path` RPC](builtin-services.md#session-maintenance) uses the
+candidate's own DATA SEND window in each direction. The acceptor activates
+the path when handling the request. The initiator publishes the path only
+after a successful reply on that QP and a final local health check.
 
-When a local CQ reservation fails, placement can try another device or a
-pair whose negotiated queue depths may require fewer entries. Other local
-setup and registration failures stop the pass. Background fills retry with
-a separate delay that neither penalizes the remote NIC nor delays a new
-foreground acquisition. If the peer returns `Overloaded` during prepare,
-another remote NIC may have capacity. Placement skips all remaining pairs
-on the refusing remote NIC for this pass.
-
-If QP connection fails, the initiator can try another candidate. It penalizes
-a NIC pair for 30 seconds if local QP connection fails, a published path fails
-before its first successful SEND or receive completion, or a staged path's
-physical probe times out or encounters a transport failure. Selection prefers
-other pairs but can fall back to penalized paths. Each placement pass tries
-each pair at most once. Advertisements are cached for 30 seconds. Prepare RPC
-failure, invalid prepare responses, and path enumeration failure invalidate
-that cache for subsequent discovery.
+For an addition, including repair after a hard failure, the activation
+round trip has a one-second limit. A planned replacement also exercises
+a reverse READ before activation while the incumbent continues serving
+requests. See [replacement and drain](#replacement-and-drain).
 
 <a id="路径策略与维护"></a>
 
 ## Path policy and maintenance
 
-These settings are under `SocketPoolConfig.rdma`. A context fixes its device
-set at creation; use separate contexts for different device policies.
+### Connection targets
 
-| `path` setting | Behavior |
-|---|---|
-| `device_filter` | A nonempty list restricts local devices to those names. |
-| `device_exclude` | Excludes names, taking precedence over the filter. |
-| `allow_down_ports` | Default `false`. Retains devices with DOWN ports for later recovery; a DOWN port itself remains ineligible. |
-| `subnets` | A list of connectivity domains, each a list of CIDRs. A pair matches when each NIC address belongs to any CIDR in the same domain. |
-| `subnet_policy` | Default `prefer`: prefer matching paths, otherwise fall back. `require`: reject nonmatching paths; an empty domain list matches nothing. |
-
-Only the initiator applies connectivity-domain policy. After that filter,
-selection prefers InfiniBand, then RoCE v2, then other RoCE, before comparing
-load. Within the preferred paths it first maximizes the number of new NICs
-covered across both ends. It then draws two remote NIC candidates and
-chooses the lighter one using
-advertised connection count plus locally known healthy stripes. Among local
-NICs able to reach that candidate, it chooses the lowest connection count,
-including both inbound and outbound connections. These policies rank paths;
-they do not establish reachability.
-
-Ethernet paths require a matching GID type on both ends. RoCE v1 and RoCE v2
-do not match each other; a NIC with no compatible local GID pair is skipped.
-
-After the first foreground stripe is published, the pool immediately
-schedules background preconnection for that address group. The first request
-does not wait for this work. A background fill that ends below its target
-stays pending. The task retries under backoff while the peer remains desired.
-Losing a verified active path keeps recovery pending until verified
-replacements restore the targets, including for idle peers with probes disabled.
-An incomplete initial fill or failed activation alone allows idle eviction.
-Each remote NIC is a coverage target only if at least one local device/port/GID
-pair passes the connection constraints, including limit negotiation and a
-required connectivity domain. A remote NIC without such a pair is skipped.
-Subnet `prefer`, link-class preferences and load ranking choose paths within
-each target NIC; they do not exclude other compatible NICs from coverage.
-
-One controller per full endpoint group owns slow-path acquisition, coverage,
-repair and migration. Requests select an existing QP from a lock-free
-snapshot. After a miss, requests with the same placement preference wait for
-the same connection attempt. Each caller can leave at its own deadline.
-The controller completes the handshake and reconciles any missing verified
-paths even after all original callers have left. Queued foreground work
-gets a turn between background placement decisions. A failure immediately closes the
-QP to new traffic and wakes the controller to compare actual membership with
-the configured targets. An unfinished drain also keeps the peer desired.
-A failed remote coverage attempt backs off the target NIC and leaves slots
-free for other NICs. Total-count fills also skip NICs in backoff.
-A replacement discarded because its generation or
-incumbent changed leaves the target's retry history intact. Discovery
-failures and published paths that fail before the first successful
-completion back off the peer as a whole. Delays start at
-100 ms and double to 25.6 s, with up to 50% additional jitter. Shutdown
-cancels the task and rolls back unpublished connections through the normal
-handshake cleanup.
-
-Periodic maintenance starts on use and runs every `maintenance.interval_ms`
-(default 5000), with 0.5–1.5× jitter. Zero disables periodic upkeep and
-rebalancing. Background preconnection, repairs and the independent
-[health probes](#periodic-connection-probes) still run. An independent
-task refreshes device properties every 15 seconds. Maintenance fails connections
-on unusable local ports and wakes their controllers to prune dead stripes.
-Periodic replenishment and rebalancing skip groups with a queued or running
-foreground acquisition, including one waiting for backoff after its callers
-have left. For peers with active stripes or use within the last 60 seconds,
-and peers recovering from verified path loss, maintenance replenishes
-remote-NIC coverage first, then total connections.
+Configure the initiating pool through `SocketPoolConfig.rdma`.
 
 | Setting | Default | Purpose |
 |---|---:|---|
 | `peers.connections_per_remote_nic` | 1 | Desired number of active connections per compatible remote NIC. Zero disables the per-NIC target. |
 | `peers.connections_per_peer` | 1 | Additional floor on the group's total active count. Must be positive. |
 | `peers.preconnect_max_per_peer` | `u32::MAX` | Active connection cap for the group. Must cover the total floor. |
-| `maintenance.rebalance_threshold` | 2 | Required load improvement before migration. |
-| `maintenance.drain_timeout_ms` | 10000 | Maximum local drain duration, including notice delivery, retry and outstanding work. |
+| `maintenance.interval_ms` | 5000 | Base interval for periodic upkeep and rebalancing. Zero disables both. |
+| `maintenance.rebalance_threshold` | 2 | Minimum device load improvement for a migration that leaves session balance unchanged. |
+| `maintenance.drain_timeout_ms` | 10000 | Maximum local drain duration, including notice delivery, retries and outstanding work. |
 
-For two independent paths, make both NICs eligible on each side and set
-`peers.connections_per_peer` to at least 2. Keep
-`peers.connections_per_remote_nic` at 1 or higher and allow enough slots
-in `peers.preconnect_max_per_peer`. Inspect `State::rdma_path_report()` to
-verify that the paths actually use different NICs on both ends. The first
-call can run before the second path is ready.
+For `N` compatible remote NICs, the desired count when all are reachable is
 
-Coverage takes priority over extra connections to an already covered NIC.
-At the active-connection cap, a missing NIC can replace a redundant connection.
-Selection scores NIC diversity against the stripes that would remain after
-the planned removal. The replacement is published before the old stripe drains.
-If the cap cannot hold the configured per-NIC targets, coverage is distributed
-across eligible NICs within that cap. Set the cap high enough to cover every
-desired NIC.
+```text
+min(preconnect_max_per_peer, max(connections_per_peer, N * connections_per_remote_nic))
+```
 
-Each maintenance pass considers one peer for rebalancing. Both coverage
-replacement and rebalancing stage a candidate under a prepare lease. A
-physical nonce probe and its reverse READ complete on the candidate while
-the incumbent stays active. The controller then calls `activate_path` on
-the candidate and publishes it locally after the acceptor acknowledges it.
-Failed verification or activation rolls back the candidate alone.
-For coverage, a probe timeout or transport failure triggers another attempt
-on a different eligible pair for the same remote NIC before backing off.
-Probe overload, local allocation failure and activation errors end the pass
-without penalizing the pair. A lost activation reply can follow successful
-activation on the acceptor.
+The controller fills the least-covered remote NICs first, then adds paths
+as needed to meet the total floor. A remote NIC that cannot be reached can
+leave coverage incomplete even when the total floor is met. CQ capacity
+and [receive-ring memory](rdma-capacity.md#completion-credit-budget) can
+also limit the number of QPs. A planned replacement temporarily needs one
+extra QP during setup and drain.
 
-The controller withdraws the old QP from local selection and sends
-`drain_path` over the endpoint's bootstrap transport. The notice carries
-the server-issued session token, the old acceptor path ID and the remaining
-grace period. If a graceful notice overtakes the first data frame, the
-acceptor returns `NotConnected` while the path still has a prepare lease.
-The initiator retries within the original grace period, allowing the first
-receive to activate an ordinary path. Zero-grace rollback revokes any
-matching lease and closes the path immediately.
+For example, suppose the server advertises compatible NICs A and B.
+With the default floor and cap, these are possible steady states.
 
-On an active path the acceptor stops admitting new session traffic and
-schedules closure on its own clock. Both sides bound the drain even when the ACK is
-lost. Duplicate notices cannot extend it. Path-local controls for work
-already accepted remain available during the grace period. Closure may fail
-that work. Only completion evidence or successful provider QP destruction
-can release DMA ownership.
+| Client routes | Per remote NIC | Result |
+|---|---:|---|
+| X reaches both | 1 | X–A and X–B |
+| X and Y each reach both equally well | 1 | X–A and Y–B, or the reverse pairing |
+| Only X reaches A, both X and Y reach B | 1 | X–A and Y–B |
+| X and Y each reach both equally well | 2 | Four QPs, two per remote and two per local NIC |
 
-`State::rdma_path_report()` reports each NIC pair, direction, QP, health
-and device connection counts. Each entry shows its phase (`Prepared`,
-`Active` or `Draining`), local `session_id` and `suspect` status.
+### Path selection
+
+A context fixes its device set at creation. Use separate contexts for
+different device policies.
+
+| `path` setting | Behavior |
+|---|---|
+| `device_filter` | A nonempty list restricts local devices to those names. |
+| `device_exclude` | Excludes names, taking precedence over the filter. |
+| `allow_down_ports` | Default `false`. Retains devices with DOWN ports for later recovery. A DOWN port itself remains ineligible. |
+| `subnets` | A list of connectivity domains, each a list of CIDRs. A pair matches when each NIC address belongs to any CIDR in the same domain. |
+| `subnet_policy` | Default `prefer` favors matching paths and permits fallback. With `require`, both NICs must match a domain, so an empty domain list excludes every pair. |
+
+Only the initiator applies connectivity-domain policy. A remote NIC counts
+once across all its ports and GIDs. It is eligible if at least one local
+pair has usable ports, compatible link layers, negotiable limits and any
+required domain match. Ethernet requires matching GID types on both ends,
+so a RoCE v1 GID cannot pair with a RoCE v2 GID.
+
+1. Among equally covered NICs, start with the remote that has the fewest
+   distinct local NIC choices on its preferred paths. This leaves more
+   choices for the remaining connections. A retry can defer a remote NIC
+   that failed an earlier send.
+2. Reserve each selected pair while its handshake runs. Subsequent decisions
+   count both active and reserved QPs on each NIC. Release the reservation
+   when the attempt fails or the controller publishes the QP.
+3. For a required remote NIC, rank paths to that NIC only. For extra paths
+   to meet the total floor, consider all eligible NICs. Avoid penalized
+   pairs when alternatives exist. Prefer a shared connectivity domain, then
+   InfiniBand, RoCE v2 and other RoCE in that order.
+4. Among equally preferred paths, minimize this session's remote count and
+   then its local count. If multiple remote NICs remain, sample two distinct
+   ones and favor the smaller advertised load plus session count. Break
+   local ties by total device load, including inbound and outbound QPs.
+
+The policy aims to balance connection counts. Actual traffic also depends
+on request sizes, queue pressure and [session routing](#logical-sessions).
+Only the physical round trip establishes reachability.
+
+### Acquisition, repair and backoff
+
+One controller per complete endpoint group owns acquisition, replenishment
+and migration. Requests select an existing QP from a lock-free snapshot.
+After a miss, callers with the same placement preference share a pending
+acquisition. Each successful publication wakes waiting callers, including
+those whose commands are still queued. They can immediately select a
+suitable path. Each caller can leave at its own deadline.
+
+The controller runs up to eight additions concurrently per pass, or a
+single replacement. It continues the remaining handshakes even if all
+original callers leave. A partial fill stays pending while the peer is
+desired. Hard failure closes the QP to new work immediately and wakes the
+controller to recompute the missing paths. If the last member closes
+while other prepares are still waiting, the controller cancels the stale
+attempts and opens a new generation without waiting for their deadlines.
+Losing a verified path keeps an idle group eligible for repair until the
+targets recover. An unfinished drain also keeps the group eligible.
+
+The acceptor can revoke the last lease while another prepare is in
+flight. If a prepare reports a closed connection before any member is
+available, other outstanding prepares can still publish. After they
+finish, the controller retries setup once in the same pass, joining
+the surviving session or opening a fresh one. This retry applies only
+to connection setup.
+
+The controller caches device advertisements for 30 seconds. A prepare RPC
+failure, invalid prepare response or path enumeration failure invalidates
+the cache. Retry scope depends on the failure.
+
+| Failure | Controller behavior |
+|---|---|
+| Local CQ reservation refused | Try another device or a pair that may need fewer CQ entries on the same device. |
+| Other local setup or registration failure | Stop starting new attempts in the pass. Pace background retries separately, leaving the remote NIC and foreground acquisition unpenalized. |
+| Acceptor returns `Overloaded` during prepare | Skip further attempts on that remote NIC for the pass. Other NICs may still have capacity. |
+| Local QP connection failure, activation timeout or transport error on an addition | Prefer another pair. A failed pair is removed from this pass and penalized for 30 seconds. Later fills can fall back to it. |
+| Remote target exhausted | Back off that NIC. Both coverage and total-count fills can continue on other NICs. |
+| Discovery failure or exhaustion of remote routes with no surviving path | Back off the group. Existing paths remain available during discovery backoff. |
+
+Backoff starts at 100 ms and doubles to 25.6 s, with up to 50% additional
+jitter. A partial fill counts at most one failure per exhausted NIC per
+pass. Another successful connection to that NIC clears its backoff unless
+the same pass exhausted its routes and left the fill incomplete. Discarding
+a replacement because the session or incumbent changed leaves the target's
+retry history intact.
+
+If the last verified path fails while every compatible NIC is in backoff
+from earlier fills, recovery can try the NIC with the earliest retry time
+immediately. Group backoff still applies if recovery fails.
+
+Periodic maintenance starts on use with 0.5–1.5× interval jitter. An
+independent task refreshes device properties every 15 seconds. Maintenance
+fails connections on unusable local ports and skips busy groups for
+replenishment and migration. It considers peers with active or draining
+connections, recent use within 60 seconds, or pending recovery from verified
+path loss. An incomplete initial fill alone allows idle eviction.
+Initial connection attempts, repairs and the independent
+[health probes](#periodic-connection-probes) can run with periodic
+maintenance disabled.
+
+### Replacement and drain
+
+At the active cap, the controller can restore missing remote coverage by
+replacing a path to an ineligible NIC or a NIC with at least two more
+connections than the target. It scores candidates against the paths that
+would remain. A cap below the full target can leave some NICs uncovered.
+
+Each maintenance pass considers one group for rebalancing. The policy
+preserves remote coverage and can move the sole connection to a remote NIC
+onto a different local NIC. It prefers moves that reduce the difference
+between this session's local counts. A difference of at least two can
+justify moving one QP independently of overall device load. A move that
+leaves session balance unchanged must improve the combined device load by
+at least `rebalance_threshold`, discounting the departing QP. Optional
+migration skips penalized pairs. Another planned replacement waits until
+the current drain ends.
+
+In both cases, the incumbent continues serving requests while the candidate
+completes a [nonce probe](builtin-services.md#health-probe), its reverse READ
+and `activate_path` on the new QP. These checks share a five-second budget.
+The initiator rechecks the candidate, session and incumbent before publishing
+the replacement and withdrawing the old QP. Failed verification or activation
+rolls back the candidate alone. For coverage, a probe timeout or transport
+failure penalizes the pair and allows another pair to the same remote NIC.
+Probe overload, local allocation failure and a failed replacement activation
+end that attempt without penalizing the pair.
+
+The controller sends `drain_path` over the group's bootstrap transport with
+the session token, the old acceptor path ID and the remaining grace period.
+The acceptor stops admitting new session sends and schedules closure on its
+own clock. A positive grace period requires an activated path. Zero-grace
+rollback revokes any matching prepare lease and closes the path immediately.
+
+Both sides bound the drain even if the acknowledgement is lost. Duplicate
+notices cannot extend it. Physical controls for accepted work remain
+available during the grace period. Closure may fail that work. Only
+completion evidence or successful provider QP destruction can release DMA
+ownership.
+
+### Checking placement
+
+Use `State::rdma_path_report()` to check the actual distribution. For the
+endpoint group, count healthy `Active` outbound paths by local and remote
+device. The report includes draining paths and prepared inbound QPs.
+Each entry shows the NIC pair, direction, QP number, local `session_id`,
+phase and `suspect` status.
 A healthy QP can be suspect due to a periodic timeout, a progress stall or
 both. `stalled` includes recovery verification. `stall_count` counts separate
 stall episodes over this QP's lifetime, including the current episode.
-`pending_fill_peers` lists peers whose last reconciliation pass ended
-below the stripe-count or per-remote-NIC coverage target, and
+`pending_fill_peers` lists peers filling their connection targets or
+waiting for a retry, including during the first batch.
 `recovering_peers` lists peers that lost a verified path until their replacements
 are verified and meet the targets. Servers access the report through
 `Server::state()`. CQ fields are described in
@@ -482,8 +537,8 @@ Reaching the threshold marks that socket failed and immediately fails its
 path-local RPC waiters. The poller performs normal QP teardown. The initiator queues
 background replenishment for the original address group under its connection
 lock, preserving compatible-NIC coverage and the total connection target.
-`peers.connections_per_remote_nic = 0` disables coverage, but does not
-disable replacement of the configured `peers.connections_per_peer` target.
+With `peers.connections_per_remote_nic = 0` the controller still restores
+the configured `peers.connections_per_peer` floor.
 Reconnection uses the shared [background retry policy](#path-policy-and-maintenance).
 
 The acceptor does not have the initiator's bootstrap address group. When it
@@ -539,9 +594,8 @@ therefore fail and roll back setup rather than produce incompatible peers.
 | `traffic_class` | Chosen by the initiator and reused by the acceptor. |
 | `attempt_id`, `accepted_connection_id` | Nonzero; the response attempt must match. Together they identify an accepted connection. |
 
-`max_large_msg_size` is an optional named MessagePack field: missing defaults
-to zero, and zero is omitted. Zero selects inline-only operation. Protocol
-version 5 negotiates registration domains and staged replacement membership. The local
+`max_large_msg_size` is an optional named MessagePack field. It defaults
+to zero when missing, and zero is omitted. Zero selects inline-only operation. The local
 [`max_inflight_large_bytes` budget](rdma-capacity.md#large-payload-admission-and-cleanup)
 is not negotiated. SGE limits, inline SEND capacity, P_Key index, selective
 signaling, transport ACK timeout and retry count, and CQ settings also remain
@@ -556,47 +610,48 @@ Bootstrap assumes a trusted control plane.
 ## Lease states and deadlines
 
 `peers.connect_lease_ms` defaults to 30000 ms and must be at least 15000 ms.
-An ordinary connection holds its prepare lease until the first successful
-receive. That receive removes the lease and enables probes. A staged
-replacement retains its lease through physical verification until its
-`activate_path` request succeeds. Lease expiry closes either kind of
-prepared connection. A receive after
-expiry cannot revive it. A matching cancel closes a still-leased connection;
-duplicate, unmatched or post-activation cancels do nothing. A live duplicate
-prepare attempt ID is rejected.
+The acceptor starts a separate lease for each prepared connection. The first
+successful receive permits physical sends and keeps the lease in place.
+The acceptor retires the lease only when `activate_path` succeeds. Expiry
+closes the prepared QP. A later receive cannot revive it. A matching cancel
+closes a still-leased connection. Duplicate, unmatched and post-activation
+cancels have no effect. A live duplicate prepare attempt ID is rejected.
 
-The initiator abandons, and rolls back, a handshake whose local connect and
-registration finish after half the lease has elapsed since it sent prepare,
-leaving the other half for publication and the activation round trip.
+The initiator abandons a handshake if local connection and registration
+take more than half its configured lease duration, measured from sending
+prepare. This leaves time for the physical activation round trip.
 
-A separate sweeper runs every `clamp(connect_lease_ms / 4, 100ms, 1s)`.
-The first receive and repeated prepare also check expiry. A join whose sole
-anchor is a prepared QP must still have a live lease when adding its member,
-even if the sweeper has yet to run.
+The acceptor also keeps a weak reference to the session for one lease
+duration from the start of the opening batch. Further prepares cannot
+extend this window. Expiry of the batch record leaves existing QPs and
+their individual leases intact. Later joins use the server-issued token.
+
+A sweeper runs every `clamp(connect_lease_ms / 4, 100ms, 1s)` to reclaim
+expired leases and expired or unused batch records. The acceptor also checks
+expiry when processing prepares, receives and activations. A prepared QP
+whose lease has expired cannot authorize a join even before the next sweep.
 
 <a id="期限回滚与发布"></a>
 
 ## Deadlines, rollback, and publication
 
-The foreground connection deadline bounds a caller's wait for the peer
-controller. The controller uses the pool's bootstrap client budgets
-(default 5 seconds each for acquisition and response). A caller timing out
-during discovery or prepare can leave without cancelling another caller's
-handshake or pending repair. Shutdown cancels the controller.
+The foreground deadline bounds a caller's wait for a suitable path. The
+controller uses its own bootstrap client budgets (default five seconds each
+for acquisition and response). Timing out a caller leaves shared handshakes
+and pending repairs running. Pool shutdown cancels the controller.
 
 Once prepare returns a valid lease, `BootstrapRollback` owns cleanup through
-publication. Ordinary unpublished connections close locally and send
-`cancel_connection` over bootstrap. A staged replacement can already have
-been activated remotely if its ACK was lost. After local registration its
-rollback uses a generation-qualified zero-grace drain. A lost prepare reply
-leaves the acceptor's finite lease responsible for reclamation.
+publication. Before local registration it sends a best-effort
+`cancel_connection`. After registration it closes the local QP and requests
+a zero-grace `drain_path` over bootstrap, naming the session token and
+accepted connection ID. This also covers a lost activation reply after the
+acceptor has already retired the lease. A lost prepare reply leaves the
+acceptor's finite lease responsible for reclamation.
 
-The first published path serves waiting requests while the controller fills
-additional paths. Ordinary additions disarm rollback before requesting
-data-plane activation. A staged candidate accepts physical controls during
-verification and keeps its accept lease until explicit activation. While
-leased, the acceptor admits inline physical controls and rejects application
-traffic, including offers to transfer a large serialized message.
+The controller disarms rollback and makes each verified member routable
+before publishing the active snapshot. It then wakes waiters without waiting
+for any other handshakes. A concurrent failure either prevents publication
+or wakes the controller to repair the newly published member.
 
 <a id="日志定位"></a>
 
@@ -615,15 +670,17 @@ and `local_qp`. Connection IDs differ between peers; prepare's
 | `RDMA connection attempt failed` | `error_kind`, stage context, `elapsed_ms`; discovery errors include peer and stage. |
 | `ibv_modify_qp failed` | RESET→INIT / INIT→RTR / RTR→RTS stage, target state, attribute mask, provider errno, connection parameters. |
 | `RDMA connection established; awaiting publication` | Both QPs reached RTS and registered; reachability is still unproven. |
-| `RDMA ... published; activation requested` | Selectable connection; activation remains asynchronous. |
+| `RDMA accepted connection activated after verification` | The acceptor processed the physical activation RPC and retired the lease. |
+| `RDMA stripe verified and published` | The initiator received the activation reply and made this QP available to callers. |
+| `RDMA replacement verified and published` | The new QP is active and the old QP is draining. |
 | `RDMA replacement discarded; previous stripe is no longer active` | Peer and old/new connection IDs; a concurrent failure removed the victim, so the unpublished replacement rolls back. |
-| `RDMA accept lease expired before activation` | Attempt, connection, QP, path; the initiator never published or its activation never arrived. |
+| `RDMA accept lease expired before activation` | The acceptor did not complete activation of this QP before its lease elapsed. |
 | `RDMA work completion failed; closing connection` | Connection, QP, path, WR ID, status, `vendor_err`; activation may expose reachability failure. |
 | `RDMA progress stalled, avoiding path` | Local QP, connection and stalled signal (Send, Read or Ack). |
 | `RDMA progress restored` | Local QP and connection that completed recovery. |
 | `RDMA connection probe failed` | Connection, NIC pair, error and consecutive-timeout count. Non-timeout errors interrupt the count. |
 | `RDMA connection probe timeout threshold reached; closing connection` | Connection, NIC pair and timeout count that triggered closure. |
-| `rdma_bootstrap_cancel` | Unpublished-connection rollback; failed peer cleanup falls back to lease expiry. |
+| `rdma_bootstrap_cancel` | Rollback of an unpublished connection. A still-leased QP expires if cleanup fails. |
 
 Stage wrappers preserve `ErrorKind`; verbs errors retain their `RdmaError`
 category, and insufficient CQ capacity reports `Overloaded`. Find the first

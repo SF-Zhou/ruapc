@@ -7,6 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ## [Unreleased]
 
 ### Changed
+- **Breaking** RDMA bootstrap v6 requires upgrading the server and all
+  initiators, including `ruapcd`, together. Rename `min_connections_per_remote_nic`
+  to `connections_per_remote_nic` in `rdma.peers` (default 1).
+  `preconnect_max_per_peer` now defaults to `u32::MAX`. The client starts
+  [parallel handshakes](docs/rdma-connection.md#establishment-and-activation)
+  and serves requests on the first verified QP. Placement and migration
+  spread connections across local NICs while preserving remote coverage.
 - **Breaking** `Context::remote_write` and `remote_write_all` now borrow
   `&[Buffer]` and return `Result<WriteReceipt>`. Pass `&buffers` and reuse
   them directly. This removes `WriteReceipt::source_buffers` and `take_sources`.

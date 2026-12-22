@@ -607,8 +607,7 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(client.ping(&context, &19).await.unwrap(), 19);
-            // The first call publishes one stripe; reconciliation adds the
-            // second in the background.
+            // The first call can complete before the second QP is ready.
             let (outbound, inbound) = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     let outbound = healthy_qps(&context.state, RdmaConnDirection::Outbound).await;
