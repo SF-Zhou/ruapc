@@ -967,7 +967,7 @@ mod lifecycle_tests {
             .as_mut()
             .unwrap()
             .peers
-            .min_connections_per_remote_nic = 0;
+            .connections_per_remote_nic = 0;
         let mut router = Router::default();
         AckOrderingService::ruapc_export(Arc::new(()), &mut router);
         let server = Server::create(router, &config).unwrap();

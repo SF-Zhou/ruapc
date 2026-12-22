@@ -143,7 +143,7 @@ pub struct RdmaPathReport {
     pub paths: Vec<RdmaPathEntry>,
     /// Peers whose last reconciliation pass ended below a connection target:
     /// the `connections_per_peer` healthy-stripe count or the per-remote-NIC
-    /// coverage (`min_connections_per_remote_nic`). Retried under backoff
+    /// coverage (`connections_per_remote_nic`). Retried under backoff
     /// while the peer remains desired; never keeps an idle peer alive.
     #[serde(default)]
     pub pending_fill_peers: Vec<Endpoint>,

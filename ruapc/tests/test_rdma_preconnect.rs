@@ -100,7 +100,7 @@ fn config(nics: &[Nic], minimum: u32, maximum: u32) -> SocketPoolConfig {
     rdma.connection.recv_queue_len = 4;
     rdma.connection.max_msg_size = 16 * 1024;
     rdma.peers.connections_per_peer = 1;
-    rdma.peers.min_connections_per_remote_nic = minimum;
+    rdma.peers.connections_per_remote_nic = minimum;
     rdma.peers.preconnect_max_per_peer = maximum;
     rdma.polling.poll_threads_per_device = 1;
     rdma.polling.dispatch_workers = 1;

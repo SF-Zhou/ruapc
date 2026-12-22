@@ -7,8 +7,7 @@
       ]
     },
     "peers": {
-      "connections_per_peer": 8,
-      "min_connections_per_remote_nic": 8
+      "connections_per_remote_nic": 8
     },
     "connection": {
       "recv_queue_len": 32

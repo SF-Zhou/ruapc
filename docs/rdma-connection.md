@@ -308,15 +308,15 @@ remote-NIC coverage first, then total connections.
 
 | Setting | Default | Purpose |
 |---|---:|---|
-| `peers.min_connections_per_remote_nic` | 1 | Coverage target per compatible remote NIC; zero disables per-NIC preconnection. |
-| `peers.connections_per_peer` | 1 | Total healthy-stripe target; stripes beyond the first connect in the background. |
-| `peers.preconnect_max_per_peer` | 16 | Upper bound on active connections for replenishment/additional connections. |
+| `peers.connections_per_remote_nic` | 1 | Desired number of active connections per compatible remote NIC. Zero disables the per-NIC target. |
+| `peers.connections_per_peer` | 1 | Additional floor on the group's total active count. Must be positive. |
+| `peers.preconnect_max_per_peer` | `u32::MAX` | Active connection cap for the group. Must cover the total floor. |
 | `maintenance.rebalance_threshold` | 2 | Required load improvement before migration. |
 | `maintenance.drain_timeout_ms` | 10000 | Maximum local drain duration, including notice delivery, retry and outstanding work. |
 
 For two independent paths, make both NICs eligible on each side and set
 `peers.connections_per_peer` to at least 2. Keep
-`peers.min_connections_per_remote_nic` at 1 or higher and allow enough slots
+`peers.connections_per_remote_nic` at 1 or higher and allow enough slots
 in `peers.preconnect_max_per_peer`. Inspect `State::rdma_path_report()` to
 verify that the paths actually use different NICs on both ends. The first
 call can run before the second path is ready.
@@ -482,7 +482,7 @@ Reaching the threshold marks that socket failed and immediately fails its
 path-local RPC waiters. The poller performs normal QP teardown. The initiator queues
 background replenishment for the original address group under its connection
 lock, preserving compatible-NIC coverage and the total connection target.
-`peers.min_connections_per_remote_nic = 0` disables coverage, but does not
+`peers.connections_per_remote_nic = 0` disables coverage, but does not
 disable replacement of the configured `peers.connections_per_peer` target.
 Reconnection uses the shared [background retry policy](#path-policy-and-maintenance).
 

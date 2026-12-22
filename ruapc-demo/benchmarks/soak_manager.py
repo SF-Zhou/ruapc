@@ -76,7 +76,7 @@ def main():
         "rdma_manager_lanes": 4,
         "rdma": {
             "path": {"device_filter": [args.device]},
-            "peers": {"connections_per_peer": 2, "min_connections_per_remote_nic": 2},
+            "peers": {"connections_per_remote_nic": 2},
             "polling": {"poll_threads_per_device": 1, "dispatch_workers": 4},
         },
     }
@@ -97,7 +97,7 @@ def main():
             "server",
             "127.0.0.1:0",
             f"--rdma-devices={args.device}",
-            "--conns-per-peer=2",
+            "--conns-per-remote-nic=2",
             "--pool-mem-mb=1024",
             "--poll-threads=1",
             "--dispatch-workers=4",

@@ -194,7 +194,7 @@ impl RdmaSocketPool {
                 &remote_names,
                 &remotes,
                 &blocked,
-                config.min_connections_per_remote_nic as usize,
+                config.connections_per_remote_nic as usize,
                 config.connections_per_peer as usize,
                 config.preconnect_max_per_peer as usize,
             );
@@ -359,7 +359,7 @@ mod tests {
     async fn local_capacity_failure_paces_only_background_work() {
         let mut config = small_rdma_config();
         let rdma = config.rdma.as_mut().unwrap();
-        rdma.peers.min_connections_per_remote_nic = 1;
+        rdma.peers.connections_per_remote_nic = 1;
         rdma.peers.connections_per_peer = 2;
         // An RXE or mlx5 CQ with 16 requested entries can hold one 16-CQE
         // reservation even when rounded up to 31.
@@ -411,7 +411,7 @@ mod tests {
     async fn discarded_coverage_replacement_keeps_the_target_backoff() {
         let mut config = small_rdma_config();
         let peers = &mut config.rdma.as_mut().unwrap().peers;
-        peers.min_connections_per_remote_nic = 1;
+        peers.connections_per_remote_nic = 1;
         peers.preconnect_max_per_peer = 1;
         let (router, mut pending) = gated_router();
         let server = Server::create(router, &config).unwrap();
@@ -468,7 +468,7 @@ mod tests {
     async fn check_coverage_replacement(fail_first: bool) {
         let mut config = small_rdma_config();
         let peers = &mut config.rdma.as_mut().unwrap().peers;
-        peers.min_connections_per_remote_nic = 1;
+        peers.connections_per_remote_nic = 1;
         peers.preconnect_max_per_peer = 2;
         let mut router = Router::default();
         let probes = Arc::new(AtomicUsize::new(0));
@@ -876,7 +876,7 @@ mod tests {
         let mut config = small_rdma_config();
         let rdma = config.rdma.as_mut().unwrap();
         rdma.peers.connections_per_peer = 1;
-        rdma.peers.min_connections_per_remote_nic = 4;
+        rdma.peers.connections_per_remote_nic = 4;
         rdma.peers.preconnect_max_per_peer = 4;
         assert_eq!(rdma.maintenance.interval_ms, 0);
         assert_eq!(rdma.probe.interval_ms, 0);
@@ -990,7 +990,7 @@ mod tests {
         rdma.probe.timeout_ms = 2_000;
         rdma.probe.max_consecutive_timeouts = 3;
         assert_eq!(rdma.maintenance.interval_ms, 0);
-        assert_eq!(rdma.peers.min_connections_per_remote_nic, 0);
+        assert_eq!(rdma.peers.connections_per_remote_nic, 0);
 
         // The second prepare request (the first background fill) fails; every
         // later request is served normally.
@@ -1037,7 +1037,7 @@ mod tests {
         let mut config = small_rdma_config();
         let rdma = config.rdma.as_mut().unwrap();
         rdma.polling.device_cq_len = 16;
-        rdma.peers.min_connections_per_remote_nic = 1;
+        rdma.peers.connections_per_remote_nic = 1;
         let server = Server::create(Router::default(), &config).unwrap();
         let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();

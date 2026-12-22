@@ -405,7 +405,7 @@ impl PeerState {
             remote_names,
             &healthy_remotes,
             &HashSet::new(),
-            config.min_connections_per_remote_nic as usize,
+            config.connections_per_remote_nic as usize,
             config.connections_per_peer as usize,
             config.preconnect_max_per_peer as usize,
         )
@@ -674,7 +674,7 @@ mod tests {
         let peer = peer();
         peer.lock_stripes().reconnect_requested = true;
         let config = RdmaPeerPoolConfig {
-            min_connections_per_remote_nic: 0,
+            connections_per_remote_nic: 0,
             ..Default::default()
         };
         peer.finish_recovery(&[], &config);
@@ -692,7 +692,7 @@ mod tests {
         // the fill pending, so probes or maintenance retry it.
         let config = RdmaPeerPoolConfig {
             connections_per_peer: 2,
-            min_connections_per_remote_nic: 0,
+            connections_per_remote_nic: 0,
             ..Default::default()
         };
         peer.finish_recovery(&[], &config);
@@ -711,7 +711,7 @@ mod tests {
         // A pass that reaches every target clears both intents.
         let config = RdmaPeerPoolConfig {
             connections_per_peer: 0,
-            min_connections_per_remote_nic: 0,
+            connections_per_remote_nic: 0,
             ..Default::default()
         };
         peer.finish_recovery(&[], &config);

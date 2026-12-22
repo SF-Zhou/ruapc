@@ -232,14 +232,15 @@ impl RdmaPathPolicyConfig {
 #[derive(Deserialize, Serialize, Debug, PartialEq, Eq, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct RdmaPeerPoolConfig {
-    /// Total healthy-stripe target; stripes beyond the first connect in the
-    /// background.
+    /// Desired active QPs per compatible remote NIC. Defaults to one.
+    /// Zero requests only the group-wide minimum.
+    pub connections_per_remote_nic: u32,
+    /// Additional lower bound on the total across the endpoint group.
+    /// Defaults to one, so per-NIC targets normally determine the count.
     pub connections_per_peer: u32,
-    /// Background coverage target for each remote NIC with a compatible
-    /// local path. Zero disables per-NIC coverage preconnection.
-    pub min_connections_per_remote_nic: u32,
     /// Maximum active connections per peer. Coverage takes priority over
-    /// extra stripes on an already covered NIC; replacements drain separately.
+    /// extra stripes on an already covered NIC. Replacements drain separately.
+    /// Defaults to `u32::MAX`. CQ and memory limits always apply.
     pub preconnect_max_per_peer: u32,
     /// Acceptor budget from preparation to the first data-plane receive; an
     /// unactivated accepted connection is closed after it. Initiators abandon
@@ -251,8 +252,8 @@ impl Default for RdmaPeerPoolConfig {
     fn default() -> Self {
         Self {
             connections_per_peer: 1,
-            min_connections_per_remote_nic: 1,
-            preconnect_max_per_peer: 16,
+            connections_per_remote_nic: 1,
+            preconnect_max_per_peer: u32::MAX,
             connect_lease_ms: 30_000,
         }
     }

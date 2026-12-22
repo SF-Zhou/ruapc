@@ -257,7 +257,7 @@ async fn acquire(
     }
     let fill = peer.needs_connections()
         || (outcome.is_ok()
-            && (pool.config.peers.min_connections_per_remote_nic != 0
+            && (pool.config.peers.connections_per_remote_nic != 0
                 || peer.healthy_count() < pool.config.peers.connections_per_peer as usize));
     let mut flights = peer.controller.get().unwrap().flights.lock().unwrap();
     result.send_replace(Some(outcome));

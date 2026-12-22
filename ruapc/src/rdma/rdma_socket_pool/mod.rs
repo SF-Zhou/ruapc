@@ -1305,7 +1305,7 @@ mod session_tests {
                         nics.iter().map(|(_, ip)| vec![(*ip).into()]).collect(),
                     );
                     rdma.path.subnet_policy = RdmaSubnetPolicy::Require;
-                    rdma.peers.min_connections_per_remote_nic = 1;
+                    rdma.peers.connections_per_remote_nic = 1;
                     break;
                 }
             }

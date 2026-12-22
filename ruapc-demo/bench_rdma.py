@@ -94,7 +94,10 @@ def record_environment(args):
         "buffer_pool_memory": 4 * 256 * MIB,
         "rdma": {
             "path": {"device_filter": [args.device]},
-            "peers": {"connections_per_peer": args.conns_per_peer},
+            "peers": {
+                "connections_per_remote_nic": args.conns_per_remote_nic,
+                "connections_per_peer": args.conns_per_peer,
+            },
             "polling": {
                 "poll_spin_us": args.poll_spin_us,
                 "poll_threads_per_device": getattr(
@@ -228,6 +231,7 @@ def trial(args, number, case, managed):
         runtime = f"--worker-threads={args.worker_threads}"
         rdma = [
             f"--rdma-devices={args.device}",
+            f"--conns-per-remote-nic={args.conns_per_remote_nic}",
             f"--conns-per-peer={args.conns_per_peer}",
             f"--poll-spin-us={args.poll_spin_us}",
             f"--poll-threads={args.poll_threads}",
@@ -338,7 +342,12 @@ def main():
     parser.add_argument("--cpu-base", type=int, required=True)
     parser.add_argument("--numa-node", type=int, required=True)
     parser.add_argument("--cores-per-process", type=int, default=DEFAULT_CORES)
-    parser.add_argument("--conns-per-peer", type=int, default=1)
+    parser.add_argument(
+        "--conns-per-remote-nic", type=int, default=1, help="target per remote NIC"
+    )
+    parser.add_argument(
+        "--conns-per-peer", type=int, default=1, help="minimum total per peer"
+    )
     parser.add_argument(
         "--manager-lanes",
         type=int,
@@ -380,8 +389,12 @@ def main():
         parser.error(
             "rounds, warmup, measured seconds and worker count must be positive"
         )
-    if not 1 <= args.conns_per_peer <= 16 or args.poll_spin_us < 0:
-        parser.error("expected 1–16 stripes and a nonnegative poll spin duration")
+    if not 0 <= args.conns_per_remote_nic < 2**32:
+        parser.error("connections per remote NIC must fit in a u32")
+    if not 1 <= args.conns_per_peer < 2**32:
+        parser.error("connections per peer must be a positive u32")
+    if args.poll_spin_us < 0:
+        parser.error("poll spin duration must be nonnegative")
     if min(args.cores_per_process, args.poll_threads, args.dispatch_workers) < 1:
         parser.error(
             "cores per process, poll threads and dispatch workers must be positive"

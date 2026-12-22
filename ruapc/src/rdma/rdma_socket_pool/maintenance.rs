@@ -230,7 +230,7 @@ impl RdmaSocketPool {
         let Some((victim_index, best_index)) = choose_rebalance(
             &stripe_views,
             &replacements,
-            self.config.peers.min_connections_per_remote_nic as usize,
+            self.config.peers.connections_per_remote_nic as usize,
             u64::from(self.config.maintenance.rebalance_threshold),
         ) else {
             return;

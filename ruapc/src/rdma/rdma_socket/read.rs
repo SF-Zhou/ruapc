@@ -879,7 +879,7 @@ mod timeout_tests {
             rdma.remote_memory.bandwidth_limit_ratio = 0.0;
             rdma.peers.connections_per_peer = 1;
             rdma.peers.preconnect_max_per_peer = 1;
-            assert_eq!(rdma.peers.min_connections_per_remote_nic, 0);
+            assert_eq!(rdma.peers.connections_per_remote_nic, 0);
             assert_eq!(rdma.maintenance.interval_ms, 0);
             assert_eq!(rdma.probe.interval_ms, 0);
             let (completed, receiver) = mpsc::unbounded_channel();
