@@ -92,19 +92,37 @@ Use a single `--sock` path for all trusted containers on the host. Each
 SDK state allocates its own application pool. The daemon registers its
 data on each configured device and keeps a private arena table for that
 state. No container list, per-container socket or daemon application quota
-is required. Size the pool in the **client** configuration. The pool
-grows on demand.
+is required. Size the pool in the **client** configuration. For example,
+to have 10 GiB available when `Context::create` returns, use these settings.
+
+```json
+{
+  "rdma_manager_sock": "/run/ruapc/manager.sock",
+  "buffer_pool_memory": 10737418240,
+  "buffer_pool_preallocate": true
+}
+```
+
+By default the managed application pool grows on demand. Preallocation
+requires a positive multiple of 1 MiB and installs the largest fitting
+[arena sizes](../ruapc-bufpool/README.md#managed-pools-on-linux) first.
+The example registers 160 blocks of 64 MiB per device. Reusing these
+blocks requires no registration exchange. Setup blocks the calling thread.
+The five-second socket timeout applies to individual I/O operations during
+setup. If allocation or registration fails, creation returns an error and
+the session closes, releasing any earlier blocks. Staging and reply storage
+remain lazy. This option applies only to managed clients.
 
 Place the process in its intended cgroup and set any NUMA policy before
 allocating. The SDK populates each new memfd, including its grant area,
 before sending it to the daemon. This places the initial
 [cgroup v2 memory charge](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-ownership)
 in the application. Size the container limit for **all** its SDK states,
-the process itself, page tables, IPC and grant metadata. A full 10 GiB pool
+the process itself, page tables, IPC and grant metadata. The 10 GiB example
 adds 20 MiB of grant metadata alone. Memory pressure can cause an allocation
 failure or an OOM kill. To verify placement, compare `memory.current` and
 the `shmem` field of `memory.stat` in each leaf cgroup before and after
-allocation. Both processes map the same pages, so summing RSS double counts
+creation. Both processes map the same pages, so summing RSS double counts
 shared memory.
 
 Allow for daemon page tables, registration resources and its own
@@ -312,7 +330,7 @@ operations in flight. Their admission limits apply across all workers.
   stream sockets, descriptor passing, memfd creation and seals, shared
   mappings and `madvise`. Only the daemon needs RDMA devices, access to
   the remote server and adequate locked memory for registration.
-- Linux 5.4 supports on-demand growth. Allow
+- Linux 5.4 supports both preallocation and on-demand growth. Allow
   `fallocate` in the SDK container on kernels without
   [`MADV_POPULATE_WRITE`](https://man7.org/linux/man-pages/man2/madvise.2.html)
   (introduced in Linux 5.14). The SDK automatically reserves the memfd

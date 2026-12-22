@@ -44,6 +44,11 @@ struct Args {
     #[arg(long)]
     rdma_manager_sock: Option<PathBuf>,
 
+    /// Allocate and register the full application pool before the workload.
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "rdma_manager_sock")]
+    pool_preallocate: bool,
+
     /// Run a throughput workload with periodic progress.
     #[arg(long, conflicts_with = "bench")]
     stress: bool,
@@ -108,7 +113,10 @@ impl Args {
         let enable_rdma = self.endpoint.transport() == ruapc::Transport::RDMA;
         let mut config = self.pool.config(enable_rdma);
         #[cfg(target_os = "linux")]
-        config.rdma_manager_sock.clone_from(&self.rdma_manager_sock);
+        {
+            config.rdma_manager_sock.clone_from(&self.rdma_manager_sock);
+            config.buffer_pool_preallocate = self.pool_preallocate;
+        }
         config.http_base_path.clone_from(&self.http_base_path);
         Ok(Context::create(&config)?.with_endpoint(self.endpoint.clone()))
     }

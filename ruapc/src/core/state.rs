@@ -96,7 +96,13 @@ impl State {
         let connection = config
             .rdma_manager_sock
             .as_deref()
-            .map(|path| crate::managed::Manager::connect(path, config.buffer_pool_memory))
+            .map(|path| {
+                crate::managed::Manager::connect(
+                    path,
+                    config.buffer_pool_memory,
+                    config.buffer_pool_preallocate,
+                )
+            })
             .transpose()?;
         let local_pool = || {
             ruapc_bufpool::BufferPoolBuilder::new(registrars)

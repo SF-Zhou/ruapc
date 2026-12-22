@@ -304,6 +304,12 @@ cargo run --release -p ruapc-demo --bin client -- tcp+rdma://127.0.0.1:8000 \
   --rdma-manager-sock "$HOME"/.ruapc-demo/control.sock --rpc write-lent --buffer-size 1048576
 ```
 
+Add `--pool-mem-mb 10240 --pool-preallocate` to allocate and register a
+10 GiB application pool during client setup. Check the
+[application memory requirements](../docs/rdma-manager.md#application-memory)
+before launching the client. Without `--pool-preallocate` the pool grows
+on demand.
+
 ### Comparing direct and managed RDMA
 
 For small echo calls, start with the [four-QP example](ruapcd-throughput.json).

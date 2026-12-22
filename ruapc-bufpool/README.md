@@ -87,6 +87,12 @@ the server. Run `ArenaServer::serve_with_staging` with a dedicated shared
 further requests of that size or larger for 50 ms on budget exhaustion.
 Smaller growth, local reuse and application allocations remain available.
 
+`BufferPool::managed_preallocated_with_staging` eagerly installs the entire
+application pool before returning. Give it a positive multiple of 1 MiB.
+It chooses the largest fitting roots first, without allocating temporary
+buffers. Failure drops both pools and closes the growth stream. Staging
+still grows on demand.
+
 On-demand growth starts at 4 MiB. Once the pool has 16 MiB of backing, the
 preferred growth size is 16 MiB. At 64 MiB it becomes 64 MiB. A larger
 request raises the minimum immediately. The client limit and, for staging,

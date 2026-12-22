@@ -25,7 +25,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   `RUAIPC14` lets each SDK allocate and populate its own
   [application pool](docs/rdma-manager.md#application-memory) before
   registration. On Linux 5.4 the SDK uses `fallocate` and touches each
-  page when `MADV_POPULATE_WRITE` is unavailable.
+  page when `MADV_POPULATE_WRITE` is unavailable. Set
+  `buffer_pool_preallocate` on the client to register the full pool during
+  startup.
   The daemon no longer caps aggregate application memory. It releases
   unused arenas on disconnect while preserving outstanding DMA holds.
   Borrowed writes from callbacks use [nested RPCs](docs/rdma-manager.md#reverse-calls).

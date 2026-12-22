@@ -160,22 +160,34 @@ async fn operator_sees_live_clients_physical_reads_and_disconnects() {
 #[tokio::test]
 async fn scheduling_accounts_follow_processes_across_states_and_exit() {
     const SOCKET: &str = "RUAPC_SCHEDULING_TEST_SOCKET";
+    const PER_STATE: usize = 5 << 20;
     if let Some(socket) = std::env::var_os(SOCKET) {
         let config = SocketPoolConfig {
             rdma_manager_sock: Some(socket.into()),
+            buffer_pool_memory: PER_STATE,
+            buffer_pool_preallocate: true,
             ..Default::default()
         };
-        let _states = [
+        let states = [
             Context::create(&config).unwrap(),
             Context::create(&config).unwrap(),
         ];
+        for state in &states {
+            assert_eq!(state.state.buffer_pool.allocated_memory(), PER_STATE);
+        }
         // The parent observes both live States and kills only this fixture.
         sleep(Duration::from_secs(30)).await;
         return;
     }
-    let daemon = Daemon::with_admin(env!("CARGO_BIN_EXE_ruapcd"), &config()).await;
+    // Each SDK alone exceeds the daemon's own pool. No remote traffic or
+    // transport buffer allocation is needed for application registration.
+    let mut manager = config();
+    manager.buffer_pool_memory = 4 << 20;
+    let daemon = Daemon::with_admin(env!("CARGO_BIN_EXE_ruapcd"), &manager).await;
     let admin = daemon.sock.with_file_name("admin.sock");
-    let _local = Context::create(&daemon.client_config()).unwrap();
+    let local = Context::create(&daemon.client_config()).unwrap();
+    let mut held = local.state.buffer_pool.allocate(4 << 20).unwrap();
+    held[0] = 42;
     let wait_for = async |count| {
         timeout(Duration::from_secs(10), async {
             loop {
@@ -218,10 +230,24 @@ async fn scheduling_accounts_follow_processes_across_states_and_exit() {
         .map(|row| row.split('\t').nth(1).unwrap())
         .collect();
     assert_eq!(labels, ["A1", "A2", "A2"]);
+    let wait_bytes = async |bytes: usize| {
+        timeout(Duration::from_secs(10), async {
+            while inspect(&admin, "stats").await["application_bytes"] != bytes {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait_bytes(held.len() + 2 * PER_STATE).await;
     child.kill().await.unwrap();
     let survivors = wait_for(1).await;
     assert_eq!(survivors[0]["id"], parent["id"]);
     assert_eq!(survivors[0]["account"], parent["account"]);
+    wait_bytes(held.len()).await;
+    assert_eq!(held[0], 42);
+    drop((held, local));
+    wait_bytes(0).await;
 }
 
 #[tokio::test]
