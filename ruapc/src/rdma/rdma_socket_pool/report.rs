@@ -41,6 +41,7 @@ impl RdmaSocketPool {
                     paths.push(path_entry(
                         &stripe.socket,
                         Some(peer.endpoint.clone()),
+                        Some(stripe.slot),
                         phase,
                     ));
                 }
@@ -55,7 +56,7 @@ impl RdmaSocketPool {
             .filter_map(Weak::upgrade)
             .collect();
         for socket in inbound {
-            paths.push(path_entry(&socket, None, socket.phase()));
+            paths.push(path_entry(&socket, None, None, socket.phase()));
         }
         RdmaPathReport {
             devices,
@@ -67,11 +68,17 @@ impl RdmaSocketPool {
     }
 }
 
-fn path_entry(socket: &RdmaSocket, peer: Option<Endpoint>, phase: StripePhase) -> RdmaPathEntry {
+fn path_entry(
+    socket: &RdmaSocket,
+    peer: Option<Endpoint>,
+    slot: Option<usize>,
+    phase: StripePhase,
+) -> RdmaPathEntry {
     let (suspect, stalled, stall_count) = socket.state.path_health();
     RdmaPathEntry {
         session_id: socket.session.conn_id,
         peer,
+        slot,
         direction: socket.direction,
         path: socket.path.clone(),
         qp_num: socket.queue_pair.qp_num(),

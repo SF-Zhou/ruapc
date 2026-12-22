@@ -28,16 +28,18 @@ mod probe;
 mod reconcile;
 mod report;
 mod setup;
+mod slots;
 
 type PathKey = (String, u8, u8, String, u8, u8);
 type PeerMap = dashmap::DashMap<Endpoint, Arc<PeerState>, RandomState>;
 
 /// One RDMA connection towards a peer, tagged with bookkeeping metadata.
 ///
-/// Each stripe carries its own path (NIC pair): stripes of one peer are
-/// placed independently, spreading load across the NICs of both sides.
+/// The ordinal identifies a slot on the remote device. Its current QP
+/// can change without losing that slot during local NIC migration.
 #[derive(Clone)]
 pub(crate) struct Stripe {
+    slot: usize,
     pub(crate) socket: Arc<RdmaSocket>,
 }
 

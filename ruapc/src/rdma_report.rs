@@ -71,6 +71,10 @@ pub struct RdmaPathEntry {
     pub direction: RdmaConnDirection,
     /// The NIC pair the connection runs on.
     pub path: RdmaPathInfo,
+    /// Zero-based connection slot on the remote NIC for outbound paths.
+    /// A replacement can share this number with the old draining QP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<usize>,
     /// Local queue pair number.
     pub qp_num: u32,
     /// Whether the connection is usable (not in the error state).

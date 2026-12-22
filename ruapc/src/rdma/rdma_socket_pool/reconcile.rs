@@ -15,6 +15,8 @@ use ruapc_rdma_policy::{
 use super::connect::{ConnectPlan, PathFailure, PathResult};
 use super::controller::NextPass;
 use super::handshake::HandshakeBatch;
+use super::placement::PathCandidate;
+use super::slots::Reservations;
 use super::{PeerState, RdmaSocketPool, Stripe};
 use crate::{Error, ErrorKind, State};
 
@@ -27,6 +29,97 @@ enum FillPhase {
     WaitingForSiblings,
     Retrying,
     Stopped,
+}
+
+/// Reopen a remote at most once per fill while other handshakes are
+/// outstanding. A second failed round belongs to the next controller pass.
+#[derive(Default)]
+struct RemoteRetries {
+    // Preserve every eligible local route, including those temporarily
+    // suppressed by a remote overload. Clone only when a NIC is deferred.
+    original: Option<ConnectPlan>,
+    waiting: HashSet<String>,
+    exhausted: HashSet<String>,
+    resumed: HashSet<String>,
+}
+
+impl RemoteRetries {
+    fn new(plan: &mut ConnectPlan, blocked: HashSet<String>) -> Self {
+        let original = (!blocked.is_empty()).then(|| plan.clone());
+        plan.candidates
+            .retain(|pair| !blocked.contains(&pair.path.remote.device));
+        Self {
+            original,
+            waiting: blocked,
+            ..Self::default()
+        }
+    }
+
+    fn failed(
+        &mut self,
+        pool: &RdmaSocketPool,
+        peer: &PeerState,
+        plan: &mut ConnectPlan,
+        candidate: &PathCandidate,
+        failure: &PathFailure,
+    ) {
+        // A full local device also constrains a future remote retry.
+        // It never penalizes an advertised remote NIC.
+        if failure.is_local() {
+            if let Some(original) = &mut self.original {
+                original.discard_failed(candidate, failure);
+            }
+            plan.discard_failed(candidate, failure);
+            return;
+        }
+
+        self.original.get_or_insert_with(|| plan.clone());
+        let remote = &candidate.path.remote.device;
+        if !plan.discard_failed(candidate, failure) {
+            plan.candidates
+                .retain(|pair| pair.path.remote.device != *remote);
+        }
+        // Many attempts on one NIC can report the same failure. Start the
+        // timer at the first exhaustion, without extending it for siblings.
+        if !pool.eligible_remote_nics(&plan.candidates).contains(remote)
+            && self.exhausted.insert(remote.clone())
+        {
+            pool.record_reconnect_failure(peer, remote);
+            if !self.resumed.contains(remote) {
+                self.waiting.insert(remote.clone());
+            }
+        }
+    }
+
+    fn resume_ready(&mut self, peer: &PeerState, plan: &mut ConnectPlan) -> NextPass {
+        if self.waiting.is_empty() {
+            return NextPass::Idle;
+        }
+        let meta = peer.meta.lock().unwrap();
+        let now = Instant::now();
+        let mut next = None;
+        let original = self
+            .original
+            .as_mut()
+            .expect("waiting NICs have a placement snapshot");
+        self.waiting.retain(|remote| {
+            if let Some(backoff) = meta.backoff.get(remote)
+                && backoff.retry_at > now
+            {
+                next = Some(next.map_or(backoff.retry_at, |at: Instant| at.min(backoff.retry_at)));
+                return true;
+            }
+            self.exhausted.remove(remote);
+            self.resumed.insert(remote.clone());
+            plan.candidates.extend(
+                original
+                    .candidates
+                    .extract_if(.., |pair| pair.path.remote.device == *remote),
+            );
+            false
+        });
+        next.map_or(NextPass::Idle, NextPass::At)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -94,13 +187,35 @@ impl PeerState {
         })
     }
 
+    /// Speculative replacement yields to hard failure, including loss of
+    /// a different path. Keep polling the same attempt on unrelated wakes.
+    /// Dropping it runs the bootstrap rollback guard.
+    pub(super) async fn until_path_failure<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::pin!(work);
+        loop {
+            let wake = self.retry_wakeup.notified();
+            if self.active_view().iter().any(|s| !s.socket.state.is_ok()) {
+                self.retry_wakeup.notify_one();
+                return None;
+            }
+            tokio::select! {
+                biased;
+                () = wake => {}
+                result = &mut work => return Some(result),
+            }
+        }
+    }
+
     /// Per-NIC backoff paces partial fills. After the last path fails, a
     /// delay from an earlier fill must not block every route. The controller
     /// already enforces group backoff when no connection can be established.
     fn blocked_remotes(&self, remotes: &[String]) -> HashSet<String> {
-        let recovering = {
+        let (empty, recovering) = {
             let stripes = self.lock_stripes();
-            stripes.recovery_requested() && !stripes.active.iter().any(|s| s.socket.state.is_ok())
+            (
+                !stripes.active.iter().any(|s| s.socket.state.is_ok()),
+                stripes.recovery_requested(),
+            )
         };
         let meta = self.meta.lock().unwrap();
         let now = Instant::now();
@@ -109,7 +224,14 @@ impl PeerState {
             .filter(|name| meta.backoff.get(*name).is_some_and(|b| b.retry_at > now))
             .cloned()
             .collect();
-        if recovering
+        // Group and NIC timers have independent jitter. Once the group
+        // delay has elapsed, a cold retry also needs a real route to try.
+        let group_ready = meta
+            .backoff
+            .get(PEER_BACKOFF_KEY)
+            .is_some_and(|b| b.retry_at <= now);
+        if empty
+            && (recovering || group_ready)
             && blocked.len() == remotes.len()
             && let Some(first) = remotes
                 .iter()
@@ -204,8 +326,8 @@ impl RdmaSocketPool {
         self.place_paths(peer, state, plan, &HashSet::new()).await
     }
 
-    /// A pass commits up to eight additions or one swap. Only successful
-    /// publications appear in the request snapshot and recovery accounting.
+    /// Drive a rolling window of additions or a single staged replacement.
+    /// Only verified publications enter the request snapshot.
     pub(super) async fn place_paths(
         &self,
         peer: &Arc<PeerState>,
@@ -213,9 +335,8 @@ impl RdmaSocketPool {
         mut plan: ConnectPlan,
         avoided: &HashSet<String>,
     ) -> PathResult<bool> {
-        const PARALLELISM: usize = 8;
         let config = &self.config.peers;
-        let mut remotes = self.eligible_remote_nics(&plan.candidates);
+        let remotes = self.eligible_remote_nics(&plan.candidates);
         if remotes.is_empty() {
             return Err(PathFailure::Stop(Error::new(
                 ErrorKind::InvalidArgument,
@@ -225,180 +346,163 @@ impl RdmaSocketPool {
                 ),
             )));
         }
-        if !avoided.is_empty() {
-            remotes.sort_by_key(|name| avoided.contains(name));
-        }
-        let mut blocked = peer.blocked_remotes(&remotes);
-        plan.candidates
-            .retain(|pair| !blocked.contains(&pair.path.remote.device));
-
-        let mut pending = FuturesUnordered::new();
-        let mut reserved = Vec::new();
-        let mut batch: Option<Arc<HandshakeBatch>> = None;
-        let mut published = Vec::new();
-        let mut exhausted = HashSet::new();
-        let mut last_failure = None;
-        let mut phase = FillPhase::Adding;
-        loop {
-            if batch.as_ref().is_some_and(|b| b.is_closed()) {
-                // A late prepare cannot attach to a closed generation. Drop
-                // its reservation and rollback guard before opening another.
-                pending.clear();
-                reserved.clear();
-                batch = None;
-            }
-            if matches!(phase, FillPhase::WaitingForSiblings) && pending.is_empty() {
-                batch = None;
-                phase = FillPhase::Retrying;
-            }
-            let existing: Vec<Stripe> = peer
-                .active_view()
-                .iter()
+        let blocked = peer.blocked_remotes(&remotes);
+        let cap = config.preconnect_max_per_peer as usize;
+        if peer.healthy_count() >= cap && peer.lock_stripes().draining.is_empty() {
+            let existing: Vec<_> = peer
+                .active_snapshot()
+                .into_iter()
                 .filter(|s| s.socket.state.is_ok())
-                .cloned()
                 .collect();
-            let mut projected: Vec<_> = existing
+            let names: Vec<_> = existing
                 .iter()
-                .map(|s| s.socket.path.clone())
-                .chain(reserved.iter().cloned())
+                .map(|s| s.socket.path.remote.device.clone())
                 .collect();
-            while matches!(phase, FillPhase::Adding | FillPhase::Retrying)
-                && published.len() + pending.len() < PARALLELISM
-                && !plan.candidates.is_empty()
-            {
-                let names: Vec<_> = projected.iter().map(|p| p.remote.device.clone()).collect();
-                let action = next_connection_action(
+            if let Some(ReconcileAction::ReplaceCoverage { remote, victim }) =
+                next_connection_action(
                     &remotes,
                     &names,
                     &blocked,
                     config.connections_per_remote_nic as usize,
                     config.connections_per_peer as usize,
-                    config.preconnect_max_per_peer as usize,
-                );
-                let remote = match action {
-                    Some(ReconcileAction::ConnectCoverage(name)) => Some(name),
-                    Some(ReconcileAction::ConnectTarget) => None,
-                    Some(ReconcileAction::ReplaceCoverage { remote, victim })
-                        if pending.is_empty()
-                            && published.is_empty()
-                            && peer.lock_stripes().draining.is_empty() =>
-                    {
+                    cap,
+                )
+            {
+                let work =
+                    self.replace_coverage(peer, state, &mut plan, existing, &remote, &victim);
+                let result = peer.until_path_failure(work).await.unwrap_or(Ok(false));
+                peer.finish_recovery(&remotes, config);
+                return result;
+            }
+        }
+        self.fill_slots(peer, state, plan, &remotes, blocked, avoided)
+            .await
+    }
+
+    async fn fill_slots(
+        &self,
+        peer: &Arc<PeerState>,
+        state: &Arc<State>,
+        mut plan: ConnectPlan,
+        remotes: &[String],
+        blocked: HashSet<String>,
+        avoided: &HashSet<String>,
+    ) -> PathResult<bool> {
+        const PARALLELISM: usize = 8;
+        let mut pending = FuturesUnordered::new();
+        let mut reserved = Reservations::default();
+        let mut batch: Option<Arc<HandshakeBatch>> = None;
+        let mut published = HashSet::new();
+        let mut retries = RemoteRetries::new(&mut plan, blocked);
+        let mut last_failure = None;
+        let mut phase = FillPhase::Adding;
+        loop {
+            if batch.as_ref().is_some_and(|b| b.is_closed()) {
+                // Drop every reservation and rollback guard from a closed
+                // generation before launching the next batch.
+                pending.clear();
+                published.clear();
+                reserved = Reservations::default();
+                batch = None;
+            }
+            if matches!(phase, FillPhase::WaitingForSiblings)
+                && (pending.is_empty() || peer.live_session().is_some())
+            {
+                batch = None;
+                phase = FillPhase::Retrying;
+            }
+            let mut retry = NextPass::Idle;
+            if matches!(phase, FillPhase::Adding | FillPhase::Retrying)
+                && pending.len() < PARALLELISM
+            {
+                retry = retries.resume_ready(peer, &mut plan);
+                let existing = peer.active_view();
+                let projected: Vec<_> = existing
+                    .iter()
+                    .filter(|s| s.socket.state.is_ok())
+                    .map(|s| s.socket.path.clone())
+                    .chain(reserved.paths().cloned())
+                    .collect();
+                for candidate in self.plan_additions(
+                    peer,
+                    &plan,
+                    &projected,
+                    avoided,
+                    PARALLELISM - pending.len(),
+                ) {
+                    let batch = match &batch {
+                        Some(current) => current.clone(),
+                        None => {
+                            peer.request_fill();
+                            batch.insert(Arc::new(HandshakeBatch::new(peer)?)).clone()
+                        }
+                    };
+                    let id = reserved.reserve(&existing, &candidate.path);
+                    let resumed = retries.resumed.contains(&candidate.path.remote.device);
+                    pending.push(async move {
                         let result = self
-                            .replace_coverage(peer, state, &mut plan, existing, &remote, &victim)
+                            .connect_addition(peer, state, &batch, &candidate, id)
                             .await;
-                        peer.finish_recovery(&remotes, config);
-                        return result;
-                    }
-                    _ => break,
-                };
-                let preference = PathPreference {
-                    remote_device: remote.as_deref(),
-                    avoided_remote_nics: avoided,
-                };
-                let candidate = self
-                    .select_candidate(
-                        peer,
-                        &plan.candidates,
-                        preference,
-                        &plan.remote_info,
-                        &projected,
-                    )
-                    .map_err(PathFailure::Stop)?
-                    .clone();
-                let batch = match &batch {
-                    Some(current) => current.clone(),
-                    None => {
-                        peer.request_fill();
-                        batch.insert(Arc::new(HandshakeBatch::new(peer)?)).clone()
-                    }
-                };
-                projected.push(candidate.path.clone());
-                reserved.push(candidate.path.clone());
-                pending.push(async move {
-                    let result = self.connect_addition(peer, state, &batch, &candidate).await;
-                    (candidate, result)
-                });
+                        (id, candidate, resumed, result)
+                    });
+                }
             }
             let completed = tokio::select! {
                 biased;
-                result = pending.next() => result,
                 () = peer.retry_wakeup.notified() => {
-                    // A published path can fail while another prepare is
-                    // blocked. Do not wait for the slow RPC to finish.
                     peer.prune_dead();
                     continue;
                 }
+                // An empty stream ends the pass immediately. Timers only
+                // overlap live attempts, never delay a foreground failure.
+                result = pending.next() => result,
+                () = retry.due(), if !pending.is_empty() => continue,
             };
-            let Some((candidate, result)) = completed else {
+            let Some((id, candidate, resumed, result)) = completed else {
                 break;
             };
-            let index = reserved.iter().position(|p| *p == candidate.path).unwrap();
-            reserved.swap_remove(index);
+            let slot = reserved.release(id);
             let remote = &candidate.path.remote.device;
-            match result.and_then(|path| self.admit_established(peer, path)) {
-                Ok(()) => {
-                    published.push(remote.clone());
-                }
-                Err(failure) => {
-                    // The acceptor can lose its last lease before we learn
-                    // of the failure locally. Avoid denying a working route
-                    // or cancelling a successful sibling on that evidence.
-                    if matches!(phase, FillPhase::Adding | FillPhase::WaitingForSiblings)
-                        && matches!(&failure, PathFailure::Stop(err) if err.kind == ErrorKind::ConnectionClosed)
-                        && peer.live_session().is_none()
-                    {
-                        phase = FillPhase::WaitingForSiblings;
-                        continue;
-                    }
-                    // If setup failed before local registration there is no
-                    // detach to close the batch. Rollback can still revoke
-                    // the last lease. Rejoin or reopen on the next attempt.
-                    if pending.is_empty() {
-                        batch = None;
-                    }
-                    tracing::debug!(peer = %peer.endpoint, remote, ?failure, "RDMA addition failed");
-                    if !plan.discard_failed(&candidate, &failure) {
-                        if failure.is_local() {
-                            phase = FillPhase::Stopped;
-                        } else {
-                            plan.candidates
-                                .retain(|pair| pair.path.remote.device != *remote);
-                        }
-                    }
-                    // Failed attempts on the same remote count as one round.
-                    // Device capacity never penalizes the remote NIC.
-                    let available = self.eligible_remote_nics(&plan.candidates);
-                    if !failure.is_local() && !available.contains(remote) {
-                        exhausted.insert(remote.clone());
-                    }
-                    blocked.extend(
-                        remotes
-                            .iter()
-                            .filter(|name| !available.contains(name))
-                            .cloned(),
-                    );
-                    last_failure = Some(failure);
-                }
+            let Err(failure) = result.and_then(|path| self.admit_established(peer, path, slot))
+            else {
+                published.insert(remote.clone());
+                continue;
+            };
+            // An old sibling may finish after the timer fired. Its failure
+            // cannot discard a newly reopened route or charge the new round.
+            if !resumed && retries.resumed.contains(remote) && !failure.is_local() {
+                continue;
             }
-        }
-        peer.finish_recovery(&remotes, config);
-        // A successful sibling must not erase a failure just because its
-        // reply arrived later. Count an exhausted NIC once per partial pass.
-        if peer.needs_connections() {
-            for remote in &exhausted {
-                self.record_reconnect_failure(peer, remote);
+            // A rejected opening does not rule out this route. Let a sibling
+            // supply a live token before retrying, or reopen once if all fail.
+            if matches!(phase, FillPhase::Adding | FillPhase::WaitingForSiblings)
+                && matches!(&failure, PathFailure::Stop(err) if err.kind == ErrorKind::ConnectionClosed)
+                && peer.live_session().is_none()
+            {
+                phase = FillPhase::WaitingForSiblings;
+                continue;
             }
-        } else {
-            exhausted.clear();
+            if pending.is_empty() {
+                batch = None;
+            }
+            tracing::debug!(peer = %peer.endpoint, remote, ?failure, "RDMA addition failed");
+            retries.failed(self, peer, &mut plan, &candidate, &failure);
+            if matches!(failure, PathFailure::Local(_)) {
+                phase = FillPhase::Stopped;
+            }
+            last_failure = Some(failure);
         }
-        for remote in &published {
-            if !exhausted.contains(remote) {
+        peer.finish_recovery(remotes, &self.config.peers);
+        if !peer.needs_connections() {
+            for remote in &retries.exhausted {
                 self.clear_reconnect_failure(peer, remote);
             }
         }
-        if published.is_empty()
-            && let Some(failure) = last_failure
-            && (failure.is_local() || peer.healthy_count() == 0)
+        for remote in published.difference(&retries.exhausted) {
+            self.clear_reconnect_failure(peer, remote);
+        }
+        if let Some(failure) = last_failure
+            && (peer.healthy_count() == 0 || (published.is_empty() && failure.is_local()))
         {
             return Err(failure);
         }
@@ -650,12 +754,12 @@ mod tests {
         let mut y_a = x_a.clone();
         y_a.path.local.device = "local-y".into();
         let batch = super::HandshakeBatch::new(&peer).unwrap();
-        for pair in [&x_a, &y_a] {
+        for (slot, pair) in [&x_a, &y_a].into_iter().enumerate() {
             let path = pool
-                .connect_addition(&peer, state, &batch, pair)
+                .connect_addition(&peer, state, &batch, pair, super::super::next_attempt_id())
                 .await
                 .unwrap();
-            pool.admit_established(&peer, path).unwrap();
+            pool.admit_established(&peer, path, slot).unwrap();
         }
         let mut x_b = x_a.clone();
         x_b.path.remote.device = "remote-b".into();
@@ -1019,6 +1123,315 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_restores_all_remote_routes_except_full_local_devices() {
+        let config = small_rdma_config();
+        let server = Server::create(Router::default(), &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        let ctx = Context::create(&config).unwrap();
+        let pool = ctx.state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peer(&endpoint);
+        let mut plan = pool.prepare_connect_plan(&peer, &ctx.state).await.unwrap();
+        let first = plan.candidates[0].clone();
+        let remote = first.path.remote.device.clone();
+        plan.candidates = (0..3)
+            .map(|index| {
+                let mut pair = first.clone();
+                pair.local_device_index = index;
+                pair.path.local.device = format!("local-{index}");
+                pair
+            })
+            .collect();
+        let mut retries = super::RemoteRetries::new(&mut plan, HashSet::new());
+        let local = plan.candidates[1].clone();
+        retries.failed(
+            pool,
+            &peer,
+            &mut plan,
+            &first,
+            &PathFailure::PrepareOverloaded(ErrorKind::Overloaded.into()),
+        );
+        assert!(plan.candidates.is_empty());
+        retries.failed(
+            pool,
+            &peer,
+            &mut plan,
+            &local,
+            &PathFailure::DeviceFull(ErrorKind::Overloaded.into()),
+        );
+        peer.meta
+            .lock()
+            .unwrap()
+            .backoff
+            .get_mut(&remote)
+            .unwrap()
+            .retry_at = Instant::now();
+        retries.resume_ready(&peer, &mut plan);
+        let devices: Vec<_> = plan
+            .candidates
+            .iter()
+            .map(|c| c.local_device_index)
+            .collect();
+        assert_eq!(devices, [0, 2]);
+        ctx.state.socket_pool.stop();
+        server.stop();
+        tokio::join!(ctx.state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test]
+    async fn a_newly_exhausted_remote_recovers_before_an_unrelated_prepare_finishes() {
+        let mut config = small_rdma_config();
+        config
+            .rdma
+            .as_mut()
+            .unwrap()
+            .peers
+            .connections_per_remote_nic = 1;
+        let (router, mut prepares) = gated_router();
+        let server = Server::create(router, &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        let ctx = Context::create(&config).unwrap();
+        let state = &ctx.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peer(&endpoint);
+        let guard = peer.connect.lock().await;
+        // Both labels use real QPs on the fixture's one physical pair.
+        let mut plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
+        let first = plan.candidates[0].clone();
+        let mut second = first.clone();
+        second.path.remote.device = "second".into();
+        plan.candidates = vec![first, second];
+
+        let (result, ()) = tokio::join!(pool.apply_placement(&peer, state, plan), async {
+            let held = next_prepare(&mut prepares).await;
+            let mut rejected = next_prepare(&mut prepares).await;
+            let start = Instant::now();
+            rejected
+                .context
+                .send_err_rsp(ErrorKind::Overloaded.into())
+                .await;
+            let retry = timeout(Duration::from_secs(2), next_prepare(&mut prepares))
+                .await
+                .expect("retry waited for the held prepare");
+            let failed = {
+                let meta = peer.meta.lock().unwrap();
+                let (remote, backoff) = meta.backoff.iter().next().unwrap();
+                assert_eq!(backoff.failures, 1);
+                assert!(backoff.retry_at >= start + backoff_delay(1));
+                assert!(backoff.retry_at <= Instant::now());
+                remote.clone()
+            };
+            retry.release();
+            timeout(Duration::from_secs(2), wait_for_stripes(&ctx, &server, 1))
+                .await
+                .unwrap();
+            assert_eq!(peer.active_view()[0].socket.path.remote.device, failed);
+            held.release();
+        });
+        assert!(result.unwrap());
+        assert_eq!(peer.healthy_count(), 2);
+        assert!(peer.meta.lock().unwrap().backoff.is_empty());
+        assert!(prepares.try_recv().is_err());
+        drop(guard);
+        state.socket_pool.stop();
+        server.stop();
+        tokio::join!(state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test]
+    async fn a_slow_sibling_cannot_extend_the_fill_with_repeated_failures() {
+        let mut config = small_rdma_config();
+        config
+            .rdma
+            .as_mut()
+            .unwrap()
+            .peers
+            .connections_per_remote_nic = 3;
+        let (router, mut prepares) = gated_router();
+        let server = Server::create(router, &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        let ctx = Context::create(&config).unwrap();
+        let state = &ctx.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peer(&endpoint);
+        let guard = peer.connect.lock().await;
+        let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
+        let remote = plan.candidates[0].path.remote.device.clone();
+        let reject = |mut prepare: PendingPrepare| async move {
+            prepare
+                .context
+                .send_err_rsp(ErrorKind::Overloaded.into())
+                .await;
+        };
+        let (result, ()) = tokio::join!(pool.apply_placement(&peer, state, plan), async {
+            let held = next_prepare(&mut prepares).await;
+            for _ in 0..2 {
+                reject(next_prepare(&mut prepares).await).await;
+            }
+            let retry = next_prepare(&mut prepares).await;
+            let sibling = next_prepare(&mut prepares).await;
+            assert_eq!(peer.meta.lock().unwrap().backoff[&remote].failures, 1);
+            reject(retry).await;
+            reject(sibling).await;
+            // The next timer expires in 200–300ms. The next controller
+            // pass owns it even if the original sibling is still pending.
+            assert!(
+                timeout(Duration::from_millis(400), prepares.recv())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(peer.meta.lock().unwrap().backoff[&remote].failures, 2);
+            held.release();
+        });
+        assert!(result.unwrap());
+        assert_eq!(peer.healthy_count(), 1);
+        assert_eq!(peer.meta.lock().unwrap().backoff[&remote].failures, 2);
+        assert!(peer.needs_connections());
+        drop(guard);
+        state.socket_pool.stop();
+        server.stop();
+        tokio::join!(state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test]
+    async fn a_free_handshake_slot_can_fill_the_entire_target_while_seven_are_blocked() {
+        let mut config = small_rdma_config();
+        config.rdma.as_mut().unwrap().peers.connections_per_peer = 10;
+        let (router, mut prepares) = gated_router();
+        let server = Server::create(router, &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        let ctx = Context::create(&config).unwrap();
+        let pool = ctx.state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peer(&endpoint);
+        let avoid = HashSet::new();
+        let mut acquire = Box::pin(pool.acquire_with_options(&endpoint, &avoid, None, &ctx.state));
+        assert!(futures_util::poll!(&mut acquire).is_pending());
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            held.push(next_prepare(&mut prepares).await);
+        }
+        assert!(
+            timeout(Duration::from_millis(25), prepares.recv())
+                .await
+                .is_err()
+        );
+        held.pop().unwrap().release();
+        let Socket::RDMA(first) = acquire.await.unwrap() else {
+            unreachable!()
+        };
+        let avoided = HashSet::from([first.path.remote.device.clone()]);
+        let fallback = pool
+            .acquire_with_options(
+                &endpoint,
+                &avoided,
+                Some(Instant::now() + Duration::from_secs(1)),
+                &ctx.state,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fallback.conn_id(), Some(first.conn_id));
+        for _ in 8..10 {
+            timeout(Duration::from_secs(2), next_prepare(&mut prepares))
+                .await
+                .expect("a completed handshake did not free its window slot")
+                .release();
+        }
+        wait_for_stripes(&ctx, &server, 3).await;
+        let ordinal = peer
+            .active_view()
+            .iter()
+            .find(|s| s.socket.conn_id == first.conn_id)
+            .unwrap()
+            .slot;
+        first.set_error();
+        timeout(Duration::from_secs(2), next_prepare(&mut prepares))
+            .await
+            .expect("repair waited for an unrelated prepare")
+            .release();
+        for prepare in held.into_iter().rev() {
+            prepare.release();
+        }
+        timeout(Duration::from_secs(3), async {
+            while peer.healthy_count() != 10 || peer.needs_connections() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let entries = ctx.state.rdma_path_report().await.unwrap().paths;
+        assert_eq!(entries.len(), 10);
+        assert_eq!(
+            entries
+                .iter()
+                .filter_map(|p| p.slot)
+                .collect::<HashSet<_>>(),
+            (0..10).collect()
+        );
+        assert!(
+            peer.active_view()
+                .iter()
+                .all(|s| Arc::ptr_eq(&s.socket.session, &first.session)
+                    && (s.slot != ordinal || s.socket.conn_id != first.conn_id))
+        );
+        assert!(prepares.try_recv().is_err());
+        ctx.state.socket_pool.stop();
+        server.stop();
+        tokio::join!(ctx.state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test]
+    async fn a_hard_failure_preempts_an_unanswered_coverage_replacement() {
+        let mut config = small_rdma_config();
+        let peers = &mut config.rdma.as_mut().unwrap().peers;
+        peers.connections_per_remote_nic = 1;
+        peers.preconnect_max_per_peer = 1;
+        let (router, mut prepares) = gated_router();
+        let server = Server::create(router, &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        let ctx = Context::create(&config).unwrap();
+        let pool = ctx.state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peer(&endpoint);
+        let guard = peer.connect.lock().await;
+        let avoided = HashSet::new();
+        let (first, ()) = tokio::join!(pool.connect_peer(&peer, &ctx.state, &avoided), async {
+            next_prepare(&mut prepares).await.release();
+        });
+        let Socket::RDMA(first) = first.unwrap() else {
+            unreachable!()
+        };
+        let mut plan = pool.prepare_connect_plan(&peer, &ctx.state).await.unwrap();
+        for candidate in &mut plan.candidates {
+            candidate.path.remote.device = "new-target".into();
+        }
+        let mut work = Box::pin(pool.apply_placement(&peer, &ctx.state, plan));
+        let held = tokio::select! {
+            prepare = next_prepare(&mut prepares) => prepare,
+            _ = &mut work => panic!("expected a staged replacement"),
+        };
+        first.set_error();
+        assert!(
+            !timeout(Duration::from_secs(2), work)
+                .await
+                .expect("failure did not preempt the staged replacement")
+                .unwrap()
+        );
+        assert!(peer.meta.lock().unwrap().backoff.is_empty());
+        assert!(peer.lock_stripes().draining.is_empty());
+        drop(guard);
+        next_prepare(&mut prepares).await.release();
+        wait_for_stripes(&ctx, &server, 1).await;
+        assert_ne!(peer.live_session().unwrap().token, first.session.token);
+        drop(held);
+        ctx.state.socket_pool.stop();
+        server.stop();
+        tokio::join!(ctx.state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test]
     async fn losing_the_only_member_restarts_a_blocked_batch_without_waiting_for_its_deadline() {
         let mut config = small_rdma_config();
         config
@@ -1348,21 +1761,11 @@ mod tests {
         let context = Context::create(&config).unwrap();
         let pool = context.state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peer(&endpoint);
-        let periodic_task = if periodic {
-            let state = context.state.clone();
-            let peer = peer.clone();
-            Some(tokio::spawn(async move {
-                state
-                    .socket_pool
-                    .rdma_pool()
-                    .unwrap()
-                    .replenish_peer(&peer, &state)
-                    .await;
-            }))
+        if periodic {
+            pool.schedule_maintenance(&peer, &context.state, false);
         } else {
             pool.schedule_reconcile(&peer, &context.state);
-            None
-        };
+        }
 
         let first = next_prepare(&mut requests).await;
         assert!(peer.active_snapshot().is_empty());
@@ -1402,13 +1805,6 @@ mod tests {
         })
         .await
         .expect("yielding reconciliation did not finish coverage with maintenance disabled");
-        if let Some(task) = periodic_task {
-            timeout(Duration::from_secs(5), task)
-                .await
-                .unwrap()
-                .unwrap();
-        }
-
         drop(requests);
         context.state.socket_pool.stop();
         server.stop();
@@ -1552,6 +1948,20 @@ mod tests {
         assert!(!pool.apply_placement(&peer, state, plan).await.unwrap());
         assert!(peer.active_snapshot().is_empty());
         assert_eq!(peer.retry_at(), Some(retry_at));
+
+        // A group timer may expire ahead of the independently jittered
+        // NIC delay. The controller must launch a real retry in that case.
+        peer.meta.lock().unwrap().backoff.insert(
+            PEER_BACKOFF_KEY.into(),
+            RetryBackoff {
+                failures: 1,
+                retry_at: Instant::now(),
+            },
+        );
+        assert!(
+            peer.blocked_remotes(std::slice::from_ref(&blocked.path.remote.device))
+                .is_empty()
+        );
 
         // An unblocked remote must win even when it loses the subnet tie-break.
         let mut plan = pool.prepare_connect_plan(&peer, state).await.unwrap();

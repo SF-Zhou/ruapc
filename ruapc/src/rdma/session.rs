@@ -468,8 +468,10 @@ impl RdmaSession {
 
     /// Best-effort notice over a surviving member. Neither side has to
     /// wait for the other side's hardware retry timer to elapse.
-    pub(crate) async fn notify_retired(&self, accepted_id: u64, state: Arc<State>) {
-        let Some(path) = self.select() else { return };
+    pub(crate) async fn notify_retired(&self, accepted_id: u64, state: Arc<State>) -> bool {
+        let Some(path) = self.select() else {
+            return false;
+        };
         let ctx = path.control_context(state, None);
         let client = Client {
             max_retries: 0,
@@ -478,11 +480,13 @@ impl RdmaSession {
         match client.retire_path(&ctx, &accepted_id).await {
             Ok(()) => {
                 self.unconfirmed_retirements.fetch_sub(1, Ordering::Release);
+                true
             }
             Err(err) => {
                 // A lost ACK leaves the ingress preference in effect. This
                 // hint never prevents the receiver using a healthy sibling.
                 tracing::debug!(session_id=self.conn_id, accepted_id, %err, "RDMA path retirement notice failed");
+                false
             }
         }
     }

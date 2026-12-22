@@ -7,7 +7,7 @@ use std::{
     time::Instant,
 };
 
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, watch};
 
 use super::{PeerState, RdmaSocketPool};
 use crate::{Error, ErrorKind, Result, Socket, State};
@@ -27,8 +27,9 @@ enum Command {
         avoided: Vec<String>,
         result: watch::Sender<Option<Result<Socket>>>,
     },
-    Reconcile(oneshot::Sender<()>),
-    Rebalance(oneshot::Sender<()>),
+    Maintain {
+        rebalance: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -39,7 +40,7 @@ pub(super) enum NextPass {
 }
 
 impl NextPass {
-    async fn due(self) {
+    pub(super) async fn due(self) {
         match self {
             Self::Idle => std::future::pending().await,
             Self::Now => {}
@@ -76,47 +77,28 @@ impl RdmaSocketPool {
         peer.retry_wakeup.notify_one();
     }
 
-    /// Periodic work skips a busy group. A failure notification still asks
-    /// the controller for a pass even when the periodic tasks are disabled.
-    pub(super) async fn replenish_peer(&self, peer: &Arc<PeerState>, state: &Arc<State>) {
-        if peer.connect.try_lock().is_ok() {
-            self.controller(peer, state)
-                .maintenance(Command::Reconcile)
-                .await;
-        }
-    }
-
-    pub(super) async fn request_rebalance(&self, peer: &Arc<PeerState>, state: &Arc<State>) {
-        if peer.connect.try_lock().is_ok() {
-            self.controller(peer, state)
-                .maintenance(Command::Rebalance)
-                .await;
+    /// Ticks only enqueue work. A slow handshake or backoff at one peer
+    /// cannot delay port checks or balancing at any other peer.
+    pub(super) fn schedule_maintenance(
+        &self,
+        peer: &Arc<PeerState>,
+        state: &Arc<State>,
+        rebalance: bool,
+    ) {
+        let Ok(_idle) = peer.connect.try_lock() else {
+            return;
+        };
+        let controller = self.controller(peer, state);
+        let Ok(flights) = controller.flights.try_lock() else {
+            return;
+        };
+        if flights.is_empty() && controller.queue.capacity() == controller.queue.max_capacity() {
+            let _ = controller.queue.try_send(Command::Maintain { rebalance });
         }
     }
 }
 
 impl PeerController {
-    async fn maintenance(&self, command: impl FnOnce(oneshot::Sender<()>) -> Command) {
-        // Acquire releases the connect lock during backoff but still owns
-        // the controller, even after its last waiter leaves. Serialize this
-        // check and enqueue with join so an Acquire cannot slip in ahead of
-        // periodic work and stall the entire pool's maintenance loop.
-        let wait = {
-            let Ok(flights) = self.flights.try_lock() else {
-                return;
-            };
-            if !flights.is_empty() {
-                return;
-            }
-            let (done, wait) = oneshot::channel();
-            if self.queue.try_send(command(done)).is_err() {
-                return;
-            }
-            wait
-        };
-        let _ = wait.await;
-    }
-
     pub(super) async fn acquire(
         &self,
         peer: &Arc<PeerState>,
@@ -139,7 +121,16 @@ impl PeerController {
             tokio::pin!(outcome);
             loop {
                 let published = peer.published.notified();
-                if let Some(socket) = peer.pick_stripe(&peer.active_view(), avoided) {
+                let stripes = peer.active_view();
+                let ready = peer.pick_stripe(&stripes, avoided).or_else(|| {
+                    if RdmaSocketPool::all_remotes_avoided(peer, avoided) {
+                        peer.pick_stripe(&stripes, &HashSet::new())
+                    } else {
+                        None
+                    }
+                });
+                drop(stripes);
+                if let Some(socket) = ready {
                     peer.touch(Instant::now());
                     return Ok(socket);
                 }
@@ -197,8 +188,9 @@ async fn run(
 ) {
     let mut next = NextPass::Idle;
     let mut foreground_turn = true;
+    let mut rebalance_due = false;
     loop {
-        // Alternate commands between bounded passes. Publication also wakes
+        // Alternate commands with recovery. Publication also wakes
         // waiting callers directly, independently of the command queue.
         let command = if foreground_turn && let Ok(queued) = commands.try_recv() {
             Some(queued)
@@ -227,13 +219,15 @@ async fn run(
         let Some(pool) = state.socket_pool.rdma_pool() else {
             return;
         };
-        if let Some(Command::Rebalance(done)) = command {
-            pool.rebalance_peer(&peer, &state).await;
-            let _ = done.send(());
-        } else {
-            next = pool.reconcile_step(&peer, &state).await;
-            if let Some(Command::Reconcile(done)) = command {
-                let _ = done.send(());
+        if let Some(Command::Maintain { rebalance }) = command {
+            rebalance_due |= rebalance;
+        }
+        next = pool.reconcile_step(&peer, &state).await;
+        if rebalance_due && !matches!(next, NextPass::Now) {
+            rebalance_due = false;
+            if matches!(next, NextPass::Idle) {
+                peer.until_path_failure(pool.rebalance_peer(&peer, &state))
+                    .await;
             }
         }
     }
@@ -318,9 +312,7 @@ mod tests {
 
         // The sole desired group is also this tick's rebalance target.
         // Neither command should wait for the shared acquisition to finish.
-        timeout(Duration::from_secs(2), pool.run_maintenance(&ctx.state))
-            .await
-            .expect("maintenance waited for foreground backoff");
+        pool.run_maintenance(&ctx.state);
         let controller = peer.controller.get().unwrap();
         assert_eq!(controller.flights.lock().unwrap().len(), 1);
         ctx.state.socket_pool.stop();

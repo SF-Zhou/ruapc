@@ -11,6 +11,7 @@ use super::super::{
     DeviceSelection, RdmaConnectionConfig, RdmaConnectionLimits, RdmaDevice, RdmaPathInfo,
     RdmaQpEndpoint, RdmaQueuePairConfig, RdmaSession, RdmaSocket, RdmaSocketConfig, RegisterConn,
 };
+use super::super::{RdmaService as _, rdma_service::DrainPathRequest};
 use super::{ConnCountGuard, PeerState, RdmaSocketPool};
 use crate::{Buffer, Error, ErrorKind, Result, State};
 
@@ -459,7 +460,7 @@ impl RdmaSocketPool {
         let weak_socket = Arc::downgrade(&socket);
         let weak_state = Arc::downgrade(state);
         let session = Arc::downgrade(&socket.session);
-        let accepted_id = socket.accepted_id;
+        let retirement = DrainPathRequest::for_path(&socket, 0);
         let peer = outbound.map(|(peer, _)| Arc::downgrade(peer));
         let probe = &self.config.probe;
         let recovery = (probe.interval_ms != 0 && probe.stall_timeout_ms != 0)
@@ -489,15 +490,30 @@ impl RdmaSocketPool {
                     let Ok(notify_peer) = result else { return };
                     let Some(state) = weak_state.upgrade() else { return };
                     let Some(pool) = state.socket_pool.rdma_pool() else { return };
-                    if let Some(peer) = peer.and_then(|peer| peer.upgrade())
+                    let peer = peer.and_then(|peer| peer.upgrade());
+                    if let Some(peer) = &peer
                         && (peer.needs_connections()
                             || weak_socket.upgrade().is_some_and(|s| peer.contains_active(&s)))
                     {
-                        pool.schedule_reconcile(&peer, &state);
+                        pool.schedule_reconcile(peer, &state);
                     }
-                    if notify_peer && let Some(session) = session.upgrade() {
+                    if notify_peer {
+                        let client = pool.bootstrap_client.clone();
                         pool.task_supervisor.handle().try_spawn(async move {
-                            session.notify_retired(accepted_id, state).await;
+                            if let Some(session) = session.upgrade()
+                                && session.notify_retired(retirement.accepted_id, state.clone()).await
+                            {
+                                return;
+                            }
+                            // The initiator knows the group's bootstrap addresses.
+                            // Even after the last QP is gone, the old token and
+                            // accepted ID identify only the failed inbound QP.
+                            if let Some(peer) = peer {
+                                let context = peer.bootstrap_context(&state);
+                                if let Err(err) = client.drain_path(&context, &retirement).await {
+                                    tracing::debug!(%err, "RDMA bootstrap retirement failed");
+                                }
+                            }
                         });
                     }
                 }

@@ -1,15 +1,20 @@
 //! Enumerate compatible NIC pairs and collect live inputs for path selection.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 
 use ruapc_rdma::{Gid, GidType, LinkLayer, Port, ibv_gid};
 use ruapc_rdma_policy::{
-    Candidate, Path, PathClass, PathPreference, choose_path, coverage::eligible_remote_nics,
+    Candidate, Path, PathClass, PathPreference,
+    assignment::{AdditionPlan, plan_additions},
+    choose_path,
+    coverage::eligible_remote_nics,
 };
 
 use super::super::rdma_service::RdmaPortInfo;
 use super::super::{DeviceSelection, RdmaConnectionConfig, RdmaPeerAdvertisement};
+use super::connect::ConnectPlan;
 use super::{PeerState, RdmaSocketPool};
 use crate::rdma::{RdmaNicInfo, RdmaPathInfo, RdmaSubnetDomains};
 use crate::{Error, ErrorKind, Result};
@@ -193,15 +198,14 @@ impl RdmaSocketPool {
 
     /// Use the projected session membership, including concurrently assigned
     /// paths. The device counters separately track physically registered QPs.
-    pub(super) fn select_candidate<'a>(
+    fn placement_snapshot<'a>(
         &self,
         peer: &PeerState,
         candidates: &'a [PathCandidate],
-        preference: PathPreference<'_>,
         remote_info: &RdmaPeerAdvertisement,
         session_paths: &[RdmaPathInfo],
-    ) -> Result<&'a PathCandidate> {
-        let views: Vec<Candidate<'_>> = candidates
+    ) -> Vec<Candidate<'a>> {
+        candidates
             .iter()
             .map(|candidate| {
                 let advertised = remote_info
@@ -229,7 +233,62 @@ impl RdmaSocketPool {
                     remote_load: advertised.saturating_add(session_remote_count as u64),
                 }
             })
+            .collect()
+    }
+
+    /// Plan every free handshake slot from the same membership snapshot.
+    /// Active paths and attempts already in flight stay on their assigned NICs.
+    pub(super) fn plan_additions(
+        &self,
+        peer: &PeerState,
+        plan: &ConnectPlan,
+        projected: &[RdmaPathInfo],
+        avoided: &HashSet<String>,
+        limit: usize,
+    ) -> Vec<PathCandidate> {
+        let config = &self.config.peers;
+        if limit == 0 || projected.len() >= config.preconnect_max_per_peer as usize {
+            return Vec::new();
+        }
+        let views = self.placement_snapshot(peer, &plan.candidates, &plan.remote_info, projected);
+        let names: Vec<_> = projected
+            .iter()
+            .map(|path| path.remote.device.clone())
             .collect();
+        let request = AdditionPlan {
+            existing_remotes: &names,
+            avoided_remote_nics: avoided,
+            subnet_policy: self.config.path.subnet_policy,
+            per_remote: config.connections_per_remote_nic as usize,
+            target: config.connections_per_peer as usize,
+            max: config.preconnect_max_per_peer as usize,
+            limit,
+        };
+        plan_additions(
+            &views,
+            request,
+            || [self.pseudo_random(), self.pseudo_random()],
+            |i| {
+                projected
+                    .iter()
+                    .filter(|p| **p == plan.candidates[i].path)
+                    .count()
+            },
+        )
+        .into_iter()
+        .map(|index| plan.candidates[index].clone())
+        .collect()
+    }
+
+    pub(super) fn select_candidate<'a>(
+        &self,
+        peer: &PeerState,
+        candidates: &'a [PathCandidate],
+        preference: PathPreference<'_>,
+        remote_info: &RdmaPeerAdvertisement,
+        session_paths: &[RdmaPathInfo],
+    ) -> Result<&'a PathCandidate> {
+        let views = self.placement_snapshot(peer, candidates, remote_info, session_paths);
         let index = choose_path(
             &views,
             preference,
@@ -344,12 +403,11 @@ fn test_connection_config() -> RdmaConnectionConfig {
 
 #[cfg(test)]
 mod path_selection_tests {
-    use std::collections::HashSet;
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
-    use super::super::connect::{ConnectPlan, PathFailure};
+    use super::super::connect::PathFailure;
     use super::super::{ConnCountGuard, RdmaSocketPool, next_attempt_id};
     use super::*;
     use crate::rdma::RdmaSocketPoolConfig;
@@ -669,6 +727,34 @@ mod path_selection_tests {
             )
             .unwrap();
         assert_eq!(chosen.local_device_index, 1);
+    }
+
+    #[tokio::test]
+    async fn plan_looks_ahead_across_single_path_launches() {
+        let pool = make_pool();
+        let peer = peer();
+        let plan = ConnectPlan {
+            remote_info: Arc::new(remote_info(&[("a", 0), ("b", 0), ("c", 0)])),
+            candidates: vec![
+                candidate(1, "a"),
+                candidate(2, "a"),
+                candidate(0, "b"),
+                candidate(1, "b"),
+                candidate(0, "c"),
+                candidate(1, "c"),
+            ],
+        };
+        let mut reserved = Vec::new();
+        for expected in [2, 0, 1] {
+            let paths = pool.plan_additions(&peer, &plan, &reserved, &HashSet::new(), 1);
+            assert_eq!(paths.len(), 1);
+            assert_eq!(paths[0].local_device_index, expected);
+            reserved.push(paths[0].path.clone());
+        }
+        assert!(
+            pool.plan_additions(&peer, &plan, &reserved, &HashSet::new(), 8)
+                .is_empty()
+        );
     }
 
     #[tokio::test]

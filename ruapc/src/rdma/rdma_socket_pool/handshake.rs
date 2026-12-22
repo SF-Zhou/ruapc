@@ -145,6 +145,14 @@ impl HandshakeBatch {
             .is_some_and(|session| session.is_closed())
     }
 
+    /// New attempts started after the first validated response join by
+    /// token. They need no extension of the temporary opening batch.
+    fn request(&self) -> SessionRequest {
+        self.session
+            .get()
+            .map_or(self.request, |session| SessionRequest::Join(session.token))
+    }
+
     fn bind(&self, token: [u64; 2], state: &State) -> PathResult<Arc<RdmaSession>> {
         let session = self
             .session
@@ -171,7 +179,8 @@ impl RdmaSocketPool {
             .live_session()
             .ok_or_else(|| PathFailure::Local(ErrorKind::ConnectionClosed.into()))?;
         let batch = HandshakeBatch::join(session);
-        self.prepare_stripe(peer, state, candidate, &batch).await
+        self.prepare_stripe(peer, state, candidate, &batch, next_attempt_id())
+            .await
     }
 
     /// Publication remains the controller's responsibility. Each QP has its
@@ -182,8 +191,8 @@ impl RdmaSocketPool {
         state: &Arc<State>,
         candidate: &PathCandidate,
         batch: &HandshakeBatch,
+        attempt_id: u64,
     ) -> PathResult<EstablishedSocket> {
-        let attempt_id = next_attempt_id();
         let started = Instant::now();
         let span = tracing::info_span!(
             "rdma_connect",
@@ -245,7 +254,7 @@ impl RdmaSocketPool {
             })?;
         tracing::Span::current().record("local_qp", local.endpoint.qp_num);
         let request = PrepareConnectionRequest {
-            session: batch.request,
+            session: batch.request(),
             attempt_id,
             endpoint: local.endpoint,
             source_device: candidate.path.local.device.clone(),
@@ -351,7 +360,7 @@ mod tests {
         failed.set_error();
         tokio::task::yield_now().await;
         assert!(matches!(
-            pool.admit_established(&peer, established),
+            pool.admit_established(&peer, established, 1),
             Err(PathFailure::TryNext(_))
         ));
         assert!(!failed.sends_released());

@@ -609,6 +609,7 @@ mod tests {
         // Drive the published-but-unverified state before its first CQE.
         let socket = &replacement.socket;
         peer.lock_stripes().active.push(Stripe {
+            slot: 0,
             socket: socket.clone(),
         });
         peer.finish_recovery(&[], &pool.config.peers);

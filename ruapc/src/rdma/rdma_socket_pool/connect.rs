@@ -72,8 +72,11 @@ impl RdmaSocketPool {
         state: &Arc<State>,
         batch: &HandshakeBatch,
         candidate: &PathCandidate,
+        attempt_id: u64,
     ) -> PathResult<EstablishedSocket> {
-        let established = self.prepare_stripe(peer, state, candidate, batch).await?;
+        let established = self
+            .prepare_stripe(peer, state, candidate, batch, attempt_id)
+            .await?;
         let socket = &established.socket;
         socket.release_sends();
         let budget = self.bootstrap_client.timeout.min(Duration::from_secs(1));
@@ -207,6 +210,7 @@ impl RdmaSocketPool {
         &self,
         peer: &Arc<PeerState>,
         established: EstablishedSocket,
+        slot: usize,
     ) -> PathResult<()> {
         let EstablishedSocket { socket, rollback } = established;
         let mut stripes = peer.lock_stripes();
@@ -215,10 +219,27 @@ impl RdmaSocketPool {
         if !socket.state.is_ok() || !socket.is_path_verified() {
             return Err(PathFailure::TryNext(ErrorKind::ConnectionClosed.into()));
         }
+        // A delayed completion cannot claim an occupied slot or join a
+        // replacement generation. Session identity uses the local Arc.
+        if stripes
+            .active
+            .iter()
+            .chain(&stripes.draining)
+            .any(|member| {
+                member.socket.state.is_ok() && !Arc::ptr_eq(&member.socket.session, &socket.session)
+            })
+            || stripes.active.iter().any(|member| {
+                member.slot == slot
+                    && member.socket.path.remote.device == socket.path.remote.device
+                    && member.socket.state.is_ok()
+            })
+        {
+            return Err(PathFailure::Stop(ErrorKind::ConnectionClosed.into()));
+        }
         let conn_id = socket.conn_id;
         rollback.disarm();
         socket.mark_active();
-        stripes.active.push(Stripe { socket });
+        stripes.active.push(Stripe { socket, slot });
         drop(stripes);
         peer.published.notify_waiters();
         tracing::debug!(peer = %peer.endpoint, conn_id, "RDMA stripe verified and published");
@@ -272,11 +293,24 @@ impl RdmaSocketPool {
             );
             return Ok(false);
         };
+        if !victim.state.is_ok() || !victim.is_active() {
+            return Ok(false);
+        }
+        let slot = if victim.path.remote.device == socket.path.remote.device {
+            stripes.active[position].slot
+        } else {
+            // Swaps run only when the controller has no concurrent additions.
+            super::slots::Reservations::default()
+                .vacant(&stripes.active, &socket.path.remote.device)
+        };
         rollback.disarm();
-        stripes.active.push(Stripe {
-            socket: socket.clone(),
-        });
-        let victim = stripes.active.remove(position);
+        let victim = std::mem::replace(
+            &mut stripes.active[position],
+            Stripe {
+                socket: socket.clone(),
+                slot,
+            },
+        );
         stripes.draining.push(victim.clone());
         // Session selection reads phases independently of the peer snapshot.
         // Enable the verified member before excluding submissions on the old
@@ -295,7 +329,7 @@ impl RdmaSocketPool {
         peer: &PeerState,
         state: &Arc<State>,
     ) -> Result<bool> {
-        if self.get_cached_advertisement(peer).is_some() {
+        if Self::get_cached_advertisement(peer).is_some() {
             return Ok(false);
         }
         self.fetch_peer_advertisement(peer, state).await?;
@@ -307,7 +341,7 @@ impl RdmaSocketPool {
         peer: &PeerState,
         state: &Arc<State>,
     ) -> Result<Arc<RdmaPeerAdvertisement>> {
-        if let Some(info) = self.get_cached_advertisement(peer) {
+        if let Some(info) = Self::get_cached_advertisement(peer) {
             tracing::debug!(peer = %peer.endpoint, devices = info.devices.len(), "using cached RDMA advertisement");
             return Ok(info);
         }
@@ -335,7 +369,7 @@ impl RdmaSocketPool {
         Ok(info)
     }
 
-    fn get_cached_advertisement(&self, peer: &PeerState) -> Option<Arc<RdmaPeerAdvertisement>> {
+    fn get_cached_advertisement(peer: &PeerState) -> Option<Arc<RdmaPeerAdvertisement>> {
         let meta = peer.meta.lock().unwrap();
         let cached = meta.device_cache.as_ref()?;
         if cached.cached_at.elapsed() < Self::ADVERTISEMENT_CACHE_TTL {
@@ -343,6 +377,17 @@ impl RdmaSocketPool {
         } else {
             None
         }
+    }
+
+    /// A send retry can reuse a healthy sibling immediately when discovery
+    /// confirms there is no other remote device to wait for.
+    pub(super) fn all_remotes_avoided(peer: &PeerState, avoided: &HashSet<String>) -> bool {
+        !avoided.is_empty()
+            && Self::get_cached_advertisement(peer).is_some_and(|info| {
+                info.devices
+                    .iter()
+                    .all(|device| avoided.contains(&device.name))
+            })
     }
 
     pub(super) fn invalidate_advertisement_cache(&self, peer: &PeerState) {
@@ -395,6 +440,7 @@ impl PathFailure {
 }
 
 /// Advertised devices and the compatible paths derived from them.
+#[derive(Clone)]
 pub(super) struct ConnectPlan {
     pub(super) remote_info: Arc<RdmaPeerAdvertisement>,
     pub(super) candidates: Vec<PathCandidate>,

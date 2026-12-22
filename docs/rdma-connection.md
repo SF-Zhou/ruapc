@@ -37,7 +37,8 @@ The acceptor coalesces the batch in its pool and issues a distinct nonzero
 128-bit random session token. The initiator binds the batch to one local
 session and requires every successful prepare to return the same token.
 
-Later additions, repairs and migrations use `Join(token)`. A join requires
+As soon as the initiator has bound the session, newly launched prepares
+use `Join(token)`, even during the initial fill. A join requires
 a live inbound member in the accepting pool. A draining member still
 qualifies, as does a prepared member with an unexpired lease. Once the
 acceptor issues the first lease, the same rule applies to later prepares
@@ -93,7 +94,12 @@ of the final lease closes the session.
 The detecting side sends a best-effort `retire_path` on a surviving member
 to stop its peer using the failed path. The notice names the
 acceptor's connection ID within this session, so a late notice cannot retire
-a replacement. A new request can reach the peer ahead of its retirement
+a replacement. If the initiator has no surviving path or the notice fails,
+it also attempts a zero-grace `drain_path` over the bootstrap transport.
+That request names the original session token and accepted connection ID.
+Repair proceeds independently of both notices.
+
+A new request can reach the peer ahead of its retirement
 notice. While any retirement remains unacknowledged, the detecting side
 sets `PreferRdmaIngress` on new session requests and on requests moved
 from a failed QP's software queue. This reduces the chance of sending
@@ -157,11 +163,13 @@ Paths are relative to the repository root.
 | `ruapc/src/rdma/endpoint.rs` | Wire types, endpoint validation, directional negotiation, prepare-response validation. |
 | `ruapc-rdma-policy/src/lib.rs` | Filter and rank paths using load snapshots and caller-supplied random draws. |
 | `ruapc-rdma-policy/src/coverage.rs` | Choose the next action to meet per-NIC coverage and connection targets. |
+| `ruapc-rdma-policy/src/assignment.rs` | Assign new paths across the eligible topology. |
 | `ruapc-rdma-policy/src/rebalance.rs` | Choose a lower-load replacement. |
 | `ruapc/src/rdma/rdma_socket_pool/placement.rs` | Enumerate usable NIC pairs, match GIDs and gather live load and failure information. |
 | `ruapc/src/rdma_report.rs` | Path report and device load types for the runtime and diagnostics. |
 | `ruapc/src/rdma/rdma_socket_pool/report.rs` | Collect live device, CQ and peer information for a report. |
 | `ruapc/src/rdma/rdma_socket_pool/connect.rs` | Discovery cache, physical verification, path failover and publication. |
+| `ruapc/src/rdma/rdma_socket_pool/slots.rs` | Per-NIC slot reservations and attempt identity. |
 | `ruapc/src/rdma/rdma_socket_pool/handshake.rs` | Shared session identity for a batch, individual outbound handshakes and rollback until publication. |
 | `ruapc/src/rdma/rdma_socket_pool/setup.rs` | Shared negotiation, poller/QP creation, endpoint generation, connection and registration. |
 | `ruapc/src/rdma/rdma_socket_pool/accept.rs` | Coalesce opening batches, prepare and activate inbound QPs, cancel and expire leases. |
@@ -244,7 +252,7 @@ Configure the initiating pool through `SocketPoolConfig.rdma`.
 | `peers.connections_per_peer` | 1 | Additional floor on the group's total active count. Must be positive. |
 | `peers.preconnect_max_per_peer` | `u32::MAX` | Active connection cap for the group. Must cover the total floor. |
 | `maintenance.interval_ms` | 5000 | Base interval for periodic upkeep and rebalancing. Zero disables both. |
-| `maintenance.rebalance_threshold` | 2 | Minimum device load improvement for a migration that leaves session balance unchanged. |
+| `maintenance.rebalance_threshold` | 2 | Minimum device load improvement for an optional migration outside a session-balancing sequence. |
 | `maintenance.drain_timeout_ms` | 10000 | Maximum local drain duration, including notice delivery, retries and outstanding work. |
 
 For `N` compatible remote NICs, the desired count when all are reachable is
@@ -289,21 +297,44 @@ pair has usable ports, compatible link layers, negotiable limits and any
 required domain match. Ethernet requires matching GID types on both ends,
 so a RoCE v1 GID cannot pair with a RoCE v2 GID.
 
-1. Among equally covered NICs, start with the remote that has the fewest
-   distinct local NIC choices on its preferred paths. This leaves more
-   choices for the remaining connections. A retry can defer a remote NIC
-   that failed an earlier send.
-2. Reserve each selected pair while its handshake runs. Subsequent decisions
-   count both active and reserved QPs on each NIC. Release the reservation
-   when the attempt fails or the controller publishes the QP.
-3. For a required remote NIC, rank paths to that NIC only. For extra paths
-   to meet the total floor, consider all eligible NICs. Avoid penalized
-   pairs when alternatives exist. Prefer a shared connectivity domain, then
-   InfiniBand, RoCE v2 and other RoCE in that order.
-4. Among equally preferred paths, minimize this session's remote count and
-   then its local count. If multiple remote NICs remain, sample two distinct
-   ones and favor the smaller advertised load plus session count. Break
-   local ties by total device load, including inbound and outbound QPs.
+1. Keep active QPs and in-flight attempts on their assigned NICs. Exclude
+   remote NICs in backoff. For each remaining remote NIC, avoid penalized
+   pairs when alternatives exist. Prefer a shared connectivity domain,
+   then InfiniBand, RoCE v2 and other RoCE in that order.
+2. Fill the least-covered remote NICs first. Break coverage ties by the
+   fewest distinct local NICs among preferred paths. A retry can defer a
+   remote NIC that failed an earlier send. For connections above these
+   targets, consider all eligible NICs to meet the total floor. Among
+   equally preferred paths, minimize the session's remote and then local
+   counts. If multiple remote NICs remain, sample two distinct NICs and
+   favor the lower advertised load plus session count.
+3. Plan the local assignments together. For each new connection, follow
+   eligible paths to local NICs, including those that can be freed by
+   reassigning another planned connection. Choose the least occupied
+   reachable local NIC. Break ties by overall device load, including
+   inbound and outbound QPs, then by the fewest changes to the plan.
+   Among equally preferred port and GID pairs on the chosen NICs,
+   favor the pair with fewer active and reserved paths in this session.
+4. Launch only as many connections as the free handshake slots allow.
+   Reserve each chosen path until its attempt fails or the controller
+   publishes the QP. Each publication can serve requests immediately.
+   Recompute the plan as slots become free.
+
+For example, suppose A can use Y or Z, while B and C can each use X or Y.
+Each remote needs one connection. Choosing Y for A would leave Z idle.
+An **augmenting path** lets the planner move A to Z so C can use Y.
+
+| Remote NIC | Eligible local NICs | One balanced assignment |
+|---|---|---|
+| A | Y, Z | Z |
+| B | X, Y | X |
+| C | X, Y | Y |
+
+For the selected remote demands, this minimizes the sum of squared local
+connection counts within the planning window. The planner looks ahead by
+up to 64 additions or one round across the eligible remote NICs, whichever
+is larger. The active cap still applies. Even a single free handshake slot
+can use the first assignment of a larger plan.
 
 The policy aims to balance connection counts. Actual traffic also depends
 on request sizes, queue pressure and [session routing](#logical-sessions).
@@ -316,13 +347,24 @@ and migration. Requests select an existing QP from a lock-free snapshot.
 After a miss, callers with the same placement preference share a pending
 acquisition. Each successful publication wakes waiting callers, including
 those whose commands are still queued. They can immediately select a
-suitable path. Each caller can leave at its own deadline.
+suitable path. If a retry would avoid every advertised remote NIC, it
+can reuse a healthy path while other handshakes are pending. Each caller
+can leave at its own deadline.
 
-The controller runs up to eight additions concurrently per pass, or a
-single replacement. It continues the remaining handshakes even if all
+Each outbound path has a slot identified by its remote device and a
+zero-based ordinal within the group. An addition reserves one vacant slot
+and one NIC pair. The controller matches completions by `attempt_id` even
+when several slots use the same ports and GIDs. It rechecks the session
+and slot before publication. A migration on the same remote device keeps
+the slot and checks the identity of the incumbent.
+
+The controller keeps up to eight additions in flight or stages a single
+replacement. Completing any attempt frees room to start the next one.
+It continues the remaining handshakes even if all
 original callers leave. A partial fill stays pending while the peer is
 desired. Hard failure closes the QP to new work immediately and wakes the
-controller to recompute the missing paths. If the last member closes
+controller to recompute the missing paths. It interrupts a pending
+replacement so repairs can start immediately. If the last member closes
 while other prepares are still waiting, the controller cancels the stale
 attempts and opens a new generation without waiting for their deadlines.
 Losing a verified path keeps an idle group eligible for repair until the
@@ -330,9 +372,9 @@ targets recover. An unfinished drain also keeps the group eligible.
 
 The acceptor can revoke the last lease while another prepare is in
 flight. If a prepare reports a closed connection before any member is
-available, other outstanding prepares can still publish. After they
-finish, the controller retries setup once in the same pass, joining
-the surviving session or opening a fresh one. This retry applies only
+available, other outstanding prepares can still publish. The controller
+retries setup once in the same pass, joining as soon as a sibling
+publishes or reopening when all outstanding prepares have failed. This retry applies only
 to connection setup.
 
 The controller caches device advertisements for 30 seconds. A prepare RPC
@@ -343,26 +385,34 @@ the cache. Retry scope depends on the failure.
 |---|---|
 | Local CQ reservation refused | Try another device or a pair that may need fewer CQ entries on the same device. |
 | Other local setup or registration failure | Stop starting new attempts in the pass. Pace background retries separately, leaving the remote NIC and foreground acquisition unpenalized. |
-| Acceptor returns `Overloaded` during prepare | Skip further attempts on that remote NIC for the pass. Other NICs may still have capacity. |
-| Local QP connection failure, activation timeout or transport error on an addition | Prefer another pair. A failed pair is removed from this pass and penalized for 30 seconds. Later fills can fall back to it. |
+| Acceptor returns `Overloaded` during prepare | Defer every route to that remote NIC until its retry timer expires. Other NICs may still have capacity. |
+| Local QP connection failure, activation timeout or transport error on an addition | Prefer another pair. A failed pair is removed from this round and penalized for 30 seconds. Later rounds can fall back to it. |
 | Remote target exhausted | Back off that NIC. Both coverage and total-count fills can continue on other NICs. |
 | Discovery failure or exhaustion of remote routes with no surviving path | Back off the group. Existing paths remain available during discovery backoff. |
 
 Backoff starts at 100 ms and doubles to 25.6 s, with up to 50% additional
-jitter. A partial fill counts at most one failure per exhausted NIC per
-pass. Another successful connection to that NIC clears its backoff unless
-the same pass exhausted its routes and left the fill incomplete. Discarding
+jitter. The first exhaustion of a NIC starts its timer immediately.
+Concurrent failures on that NIC count once per round. If another handshake
+is still pending when the timer expires, the controller can retry the
+NIC once in the same pass. It reconsiders every compatible local route
+that still has capacity. A late failure from the previous round cannot
+penalize the new one. When no handshake remains, the pass ends immediately.
+A successful connection clears backoff unless that round exhausted the
+NIC's routes and left the fill incomplete. Discarding
 a replacement because the session or incumbent changed leaves the target's
 retry history intact.
 
 If the last verified path fails while every compatible NIC is in backoff
 from earlier fills, recovery can try the NIC with the earliest retry time
-immediately. Group backoff still applies if recovery fails.
+immediately. Group backoff still applies if recovery fails. When a cold
+retry reaches the end of group backoff before any NIC timer expires,
+the controller also tries the earliest NIC.
 
 Periodic maintenance starts on use with 0.5–1.5× interval jitter. An
 independent task refreshes device properties every 15 seconds. Maintenance
 fails connections on unusable local ports and skips busy groups for
-replenishment and migration. It considers peers with active or draining
+replenishment and migration. It queues work for each idle controller,
+so a slow handshake cannot delay the next port check. It considers peers with active or draining
 connections, recent use within 60 seconds, or pending recovery from verified
 path loss. An incomplete initial fill alone allows idle eviction.
 Initial connection attempts, repairs and the independent
@@ -376,15 +426,23 @@ replacing a path to an ineligible NIC or a NIC with at least two more
 connections than the target. It scores candidates against the paths that
 would remain. A cap below the full target can leave some NICs uncovered.
 
-Each maintenance pass considers one group for rebalancing. The policy
-preserves remote coverage and can move the sole connection to a remote NIC
-onto a different local NIC. It prefers moves that reduce the difference
-between this session's local counts. A difference of at least two can
-justify moving one QP independently of overall device load. A move that
-leaves session balance unchanged must improve the combined device load by
-at least `rebalance_threshold`, discounting the departing QP. Optional
-migration skips penalized pairs. Another planned replacement waits until
-the current drain ends.
+Each maintenance pass considers one group for rebalancing. Optional
+migration skips penalized pairs and preserves remote coverage. A remote
+NIC can keep its only connection while changing the local NIC used to
+reach it. A local count difference of at least two justifies migration
+independently of overall device load.
+
+A series of moves can improve balance even when no single move helps.
+In the [example above](#path-selection), suppose A already uses Y and
+both B and C use X. The controller first moves A to Z. That leaves the
+same imbalance but frees Y for a connection from X. The policy starts
+at the less occupied end of a shortest improving path and recomputes
+after each move. Another planned replacement waits for the current
+drain to end.
+
+When no such improvement is available, a migration must preserve local
+balance and reduce combined device load by at least
+`maintenance.rebalance_threshold`, discounting the departing QP.
 
 In both cases, the incumbent continues serving requests while the candidate
 completes a [nonce probe](builtin-services.md#health-probe), its reverse READ
@@ -414,7 +472,8 @@ Use `State::rdma_path_report()` to check the actual distribution. For the
 endpoint group, count healthy `Active` outbound paths by local and remote
 device. The report includes draining paths and prepared inbound QPs.
 Each entry shows the NIC pair, direction, QP number, local `session_id`,
-phase and `suspect` status.
+phase and `suspect` status. Outbound entries also include `slot`. A draining
+QP can share its slot with its active replacement.
 A healthy QP can be suspect due to a periodic timeout, a progress stall or
 both. `stalled` includes recovery verification. `stall_count` counts separate
 stall episodes over this QP's lifetime, including the current episode.
