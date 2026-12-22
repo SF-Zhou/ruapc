@@ -194,6 +194,13 @@ posted receives, registered the QP with a poller and granted a lease.
 The initiator validates the response, connects and registers its own QP,
 then verifies the path over RDMA. RTS alone provides no delivery evidence.
 
+On the first outbound prepare, a client with an empty buffer pool starts
+one background allocation to register the first 64 MiB block while the
+acceptor prepares its QP. Concurrent attempts share that work. The client
+arms rollback as soon as it receives a valid lease. Waiting for registration
+uses the same setup budget. Receive allocation and posting still run for
+each QP and determine whether it can be activated.
+
 For example, the second of two parallel handshakes can finish first.
 
 ```mermaid

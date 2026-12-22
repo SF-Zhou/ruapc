@@ -6,6 +6,7 @@ use std::{
 };
 
 use foldhash::fast::RandomState;
+use tokio::sync::watch;
 use tokio_util::sync::DropGuard;
 
 use super::{
@@ -114,6 +115,9 @@ pub struct RdmaSocketPool {
     /// Accept leases expire connections awaiting explicit activation.
     accept_leases: dashmap::DashMap<u64, AcceptLease, RandomState>,
     lease_sweeper_started: AtomicBool,
+    /// All outbound attempts share the first block registration. The
+    /// watch channel closes when the blocking allocator returns.
+    first_registration: OnceLock<Option<watch::Receiver<()>>>,
     /// Shared buffer pool (owned by State, kept alive via Arc).
     /// Dropped after QPs → deregisters MRs.
     pub buffer_pool: Arc<BufferPool>,
@@ -184,6 +188,7 @@ impl RdmaSocketPool {
             open_batches: dashmap::DashMap::default(),
             accept_leases: dashmap::DashMap::default(),
             lease_sweeper_started: AtomicBool::new(false),
+            first_registration: OnceLock::new(),
             buffer_pool,
             devices,
             config,
