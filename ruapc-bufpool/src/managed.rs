@@ -139,18 +139,20 @@ impl Drop for Reservation {
 struct Arena {
     // Drop the registrations and mapping before releasing the byte count.
     block: AliasableBox<BuddyBlock>,
+    // A claim may outlive the table. Keep providers alive through deregistration.
+    _registrars: Arc<[Arc<dyn MemoryRegistrar>]>,
     _reservation: Reservation,
     staging: bool,
 }
 
 type Arenas = HashMap<u64, Arc<Arena>>;
 
-/// A single client's mappings and registrations, retained by every claimed
-/// buffer. Registration indices are local to this server and follow the
+/// One session's mappings and registrations. Claims retain the arenas they
+/// use. Registration indices are local to this server and follow the
 /// supplied device order.
 pub struct ArenaServer {
     arenas: RwLock<Arenas>,
-    registrars: Vec<Arc<dyn MemoryRegistrar>>,
+    registrars: Arc<[Arc<dyn MemoryRegistrar>]>,
     application: Arc<ArenaUsage>,
     started: AtomicBool,
     // Exporting a raw borrowed-source key has no local completion witness.
@@ -183,7 +185,7 @@ impl ArenaServer {
     ) -> Arc<Self> {
         Arc::new(Self {
             arenas: RwLock::new(HashMap::new()),
-            registrars,
+            registrars: registrars.into(),
             application,
             started: AtomicBool::new(false),
             staging_exported: AtomicBool::new(false),
@@ -200,12 +202,13 @@ impl ArenaServer {
     fn register(&self, memory: AlignedMemory, staging: Option<Reservation>) -> Result<Arena> {
         let memory = Arc::new(memory);
         let mut registrations = Vec::with_capacity(self.registrars.len());
-        for registrar in &self.registrars {
+        for registrar in self.registrars.iter() {
             registrations.push(registrar.register(&memory)?);
         }
         Ok(Arena {
             staging: staging.is_some(),
             _reservation: staging.unwrap_or_else(|| self.application.track(memory.size())),
+            _registrars: self.registrars.clone(),
             block: BuddyBlock::new(memory, registrations),
         })
     }
@@ -241,6 +244,15 @@ impl ArenaServer {
             sizes[usize::from(arena.staging)] += arena.block.memory.size();
         }
         (sizes[0], sizes[1])
+    }
+
+    /// Detaches all installed arenas at session shutdown. Call on a blocking
+    /// thread after the growth service stops. Outstanding imports keep their
+    /// entire vectors alive even if another task still holds this server.
+    pub fn retire(&self) {
+        let retired = std::mem::take(&mut *self.arenas.write().unwrap());
+        // Deregistration can block. Never hold the table lock across it.
+        drop(retired);
     }
 
     /// Serves a single application pool and refuses staging allocations.
@@ -1044,6 +1056,43 @@ mod tests {
         drop(other);
         drop(pool);
         worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn disconnect_retires_only_unclaimed_arenas_even_with_an_active_peer() {
+        let usage = Arc::new(ArenaUsage::default());
+        let one = ArenaServer::with_usage(vec![Arc::new(Device(1))], usage.clone());
+        let two = ArenaServer::with_usage(vec![Arc::new(Device(2))], usage.clone());
+        let (local, remote) = UnixStream::pair().unwrap();
+        let shutdown = local.try_clone().unwrap();
+        let a = BufferPool::managed(local, 2 * SIZE_4MIB);
+        let (b, w2) = connect(&two);
+        let owner = one.clone();
+        let w1 = thread::spawn(move || owner.serve(remote));
+        let mut grant = WriteGrant::new(vec![a.allocate(SIZE_4MIB).unwrap()]).unwrap();
+        let spare = a.allocate(SIZE_4MIB).unwrap();
+        let keep = b.allocate(SIZE_4MIB).unwrap();
+        assert!(two.claim(grant.regions()).is_err());
+        assert!(two.regions(grant.regions(), 0).is_err());
+        assert!(one.regions(&[keep.managed_region().unwrap()], 0).is_err());
+        let imported = one.claim(grant.regions()).unwrap();
+        assert_eq!(usage.allocated_memory(), 3 * SIZE_4MIB);
+        // The application process disappears while DMA retains one buffer.
+        shutdown.shutdown(std::net::Shutdown::Both).unwrap();
+        w1.join().unwrap().unwrap();
+        one.retire();
+        assert!(one.regions(grant.regions(), 0).is_err());
+        assert!(one.claim(grant.regions()).is_err());
+        drop((spare, a));
+        assert_eq!(usage.allocated_memory(), 2 * SIZE_4MIB);
+        assert!(grant.try_recover().is_none());
+        drop(imported);
+        drop(grant.try_recover().unwrap());
+        assert_eq!(usage.allocated_memory(), SIZE_4MIB);
+        assert!(two.regions(&[keep.managed_region().unwrap()], 0).is_ok());
+        drop((keep, b, two));
+        w2.join().unwrap().unwrap();
+        assert_eq!(usage.allocated_memory(), 0);
     }
 
     #[test]

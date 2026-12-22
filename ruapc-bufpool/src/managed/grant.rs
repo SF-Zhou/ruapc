@@ -12,7 +12,7 @@ use std::{
 };
 
 use super::{Arena, ArenaServer, Region, invalid};
-use crate::{AlignedMemory, Buffer, slab::SLAB_CLASS_SIZES};
+use crate::{AlignedMemory, Buffer, BufferPool, slab::SLAB_CLASS_SIZES};
 
 const DAEMON: u64 = 1;
 const SEALED: u64 = 2;
@@ -169,22 +169,18 @@ impl Drop for WriteGrant {
     }
 }
 
-/// One strong reference per imported buffer. Even failed, partially
-/// posted and cancelled plans retain these until DMA has settled.
+/// Every imported buffer retains the whole vector through DMA settlement.
+/// The session can drop its table and release unrelated arenas meanwhile.
 pub(crate) struct Claim {
-    // The server retains application arenas. A staging retirement requires
-    // every staging head to have no other owners than the server table.
-    // Release this head reference first. When the last imported buffer
-    // outlives the connection, the server must drop all registrations
-    // before dropping its registrars.
     head: Arc<Arena>,
-    server: Arc<ArenaServer>,
+    other_arenas: Vec<Arc<Arena>>,
+    sentinels: Arc<BufferPool>,
     offset: u64,
 }
 
 impl Claim {
-    pub(crate) fn empty_pool(&self) -> &Arc<crate::BufferPool> {
-        &self.server.sentinels
+    pub(crate) fn empty_pool(&self) -> &Arc<BufferPool> {
+        &self.sentinels
     }
 }
 
@@ -202,7 +198,7 @@ impl ArenaServer {
     /// Keep the returned buffers in the owning SEND, READ plan or rendezvous
     /// source until settlement. The final buffer's destruction returns
     /// ownership to the grant.
-    pub fn claim(self: &Arc<Self>, regions: &[Region]) -> Result<Vec<Buffer>> {
+    pub fn claim(&self, regions: &[Region]) -> Result<Vec<Buffer>> {
         let Some(first) = regions.first() else {
             return Ok(Vec::new());
         };
@@ -226,14 +222,20 @@ impl ArenaServer {
                     invalid("expired managed write grant")
                 }
             })?;
-        let claim = Arc::new(Claim {
+        // Arm rollback before any further validation can fail. Single-arena
+        // grants (including staged SENDs) need only the inline head reference.
+        let mut claim = Claim {
             head: arena.clone(),
-            server: self.clone(),
+            other_arenas: Vec::new(),
+            sentinels: self.sentinels.clone(),
             offset: first.offset,
-        });
-        let mut buffers = Vec::with_capacity(regions.len());
+        };
         for (index, region) in regions.iter().enumerate() {
-            let member_arena = region.arena(&arenas)?;
+            let member_arena = if index == 0 {
+                arena
+            } else {
+                region.arena(&arenas)?
+            };
             let block = &member_arena.block;
             if member_arena.staging != arena.staging
                 || region.grant != grant
@@ -250,14 +252,31 @@ impl ArenaServer {
             {
                 return Err(invalid("invalid managed destination vector"));
             }
+            if region.arena != first.arena {
+                if claim.other_arenas.is_empty() {
+                    claim.other_arenas.reserve_exact(regions.len() - index);
+                }
+                claim.other_arenas.push(member_arena.clone());
+            }
+        }
+        let claim = Arc::new(claim);
+        let mut others = claim.other_arenas.iter();
+        let mut buffers = Vec::with_capacity(regions.len());
+        for region in regions {
+            let owner = if region.arena == first.arena {
+                &claim.head
+            } else {
+                others
+                    .next()
+                    .expect("retained arena for each non-head region")
+            };
             // SAFETY: matching this non-reused generation and exact index
             // proves membership in the client's disjoint vector. The single
             // successful claim excludes the client and all other claimants.
-            // A live head excludes retirement of every staging member.
-            // Application blocks remain installed for the server lifetime.
+            // The claim retains each validated block in descriptor order.
             buffers.push(unsafe {
                 Buffer::imported(
-                    block,
+                    &owner.block,
                     region.offset as usize,
                     region.len as usize,
                     claim.clone(),
@@ -265,5 +284,39 @@ impl ArenaServer {
             });
         }
         Ok(buffers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buddy::{SIZE_1MIB, SIZE_4MIB};
+    use std::{os::unix::net::UnixStream, thread};
+
+    #[test]
+    fn a_claim_preserves_interleaved_arena_order() {
+        let (sdk, manager) = UnixStream::pair().unwrap();
+        let server = ArenaServer::new(Vec::new());
+        let owner = server.clone();
+        let worker = thread::spawn(move || owner.serve(manager));
+        let pool = BufferPool::managed(sdk, 3 * SIZE_4MIB);
+        let mut buffers: Vec<_> = (0..9).map(|_| pool.allocate(SIZE_1MIB).unwrap()).collect();
+        // Alternate between the head and two separate non-head arenas.
+        buffers.swap(1, 4);
+        buffers.swap(3, 8);
+        let mut grant = WriteGrant::new(buffers).unwrap();
+        let regions = grant.regions();
+        assert_eq!(regions[0].arena, regions[2].arena);
+        assert_ne!(regions[0].arena, regions[1].arena);
+        assert_ne!(regions[1].arena, regions[3].arena);
+        let imported = server.claim(regions).unwrap();
+        for (index, mut buffer) in imported.into_iter().enumerate() {
+            buffer[0] = (index + 1) as u8;
+        }
+        for (index, buffer) in grant.try_recover().unwrap().into_iter().enumerate() {
+            assert_eq!(buffer[0], (index + 1) as u8);
+        }
+        drop(pool);
+        worker.join().unwrap().unwrap();
     }
 }

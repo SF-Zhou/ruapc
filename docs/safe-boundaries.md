@@ -359,10 +359,16 @@ sealing and atomic grant details.
 Request staging retires as a complete idle pool. The SDK
 must account for every byte in public free nodes. Under its arena table
 write lock the daemon independently checks that it exclusively owns every
-staging arena. Each imported vector belongs to one pool, and its claim
-holds the head arena until even the last non-head buffer drops. A single
-claim therefore excludes retirement of every member. Borrowed application
-sources keep their original mapping lifetime.
+staging arena. Each imported vector belongs to one pool. Its claim holds
+the head and every other arena in that vector, including their registrations
+and providers, until the last imported buffer drops.
+
+After a session closes and growth stops, the daemon detaches the arena
+table. New claims and lookups fail. Unrelated arenas can be released even
+while a task retains the session. Neither lane EOF nor process exit
+authorizes early release of a DMA hold. Borrowed application sources
+continue to follow [read-then-validate](#application-read-source-validation-and-recovery).
+Exporting a key supplies no completion evidence.
 
 - **Serialized requests.** A separate grant owns the shared staging buffer.
   The SDK holds it for the call and seals it on return or drop. Each send

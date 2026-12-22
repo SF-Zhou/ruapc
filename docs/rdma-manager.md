@@ -340,6 +340,12 @@ cannot keep a dead parent's session open indefinitely. Without a pidfd,
 inherited sockets can delay EOF. The SDK marks application mappings
 `MADV_DONTFORK`. Never use inherited SDK state in a child process.
 
+Release is asynchronous. Once growth stops and the session closes, the
+daemon detaches its table and deregisters unused blocks. Each outstanding
+grant claim keeps just the blocks in its vector until the last imported
+buffer can be released under the [DMA rules](safe-boundaries.md#managed-client-ownership).
+Other clients' mappings remain installed.
+
 ### Worker watchdog
 
 `rdma_manager_watchdog_ms` is a daemon setting. The default is 30000 ms.

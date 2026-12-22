@@ -164,6 +164,9 @@ pub(super) async fn serve_client(
     let opening = placement.opening;
     let client = opening.client.clone();
     let (ready, result) = oneshot::channel();
+    // A growth-stream failure alone leaves existing arenas usable. Keep the
+    // arena thread for teardown until this control task also drops its end.
+    let (_session, disconnected) = oneshot::channel::<()>();
     std::thread::Builder::new()
         .name("ruapcd-arenas".into())
         .spawn(move || {
@@ -187,6 +190,11 @@ pub(super) async fn serve_client(
                     {
                         tracing::debug!(%error, "arena allocator stopped");
                     }
+                    // Growth has stopped. Drop the table on this blocking thread
+                    // even if a queued operation still holds a Peer. Only the
+                    // arenas of outstanding claims survive retirement.
+                    let _ = disconnected.blocking_recv();
+                    owner.retire();
                 }
                 Err(error) => {
                     let _ = ready.send(Err(error));

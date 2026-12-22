@@ -140,6 +140,11 @@ Client `Buffer::managed_region` values contain an arena identity, offset and
 logical length. Only the server translates them into addresses and keys.
 Both peers must be trusted and keep the control sockets private.
 
+After the session ends and growth stops, call `ArenaServer::retire` on a
+blocking thread to detach the table if other tasks still hold the server.
+Outstanding claims retain the registrations, providers and mappings of
+their own vectors. Unrelated blocks can be released immediately.
+
 The grant area at the end of each file is outside the data budget and all
 registrations. It uses 2 KiB per MiB of data, one atomic record per possible
 16 KiB allocation start. `WriteGrant::new` moves an entire client vector
