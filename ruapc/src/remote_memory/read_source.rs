@@ -51,13 +51,6 @@ enum Source<'a> {
     Managed(Arc<Attachments>),
 }
 
-#[derive(Debug)]
-enum Validation {
-    Confirmed,
-    #[cfg(all(target_os = "linux", feature = "rdma"))]
-    Forward(Arc<Attachments>),
-}
-
 #[cfg(feature = "rdma")]
 #[derive(Debug)]
 enum RegionExport {
@@ -79,7 +72,7 @@ enum SourceRequest {
     },
     Validate {
         deadline: Instant,
-        reply: oneshot::Sender<Validation>,
+        reply: oneshot::Sender<()>,
     },
     Gather {
         deadline: Instant,
@@ -110,12 +103,8 @@ impl SourceRequest {
                 }
             }
             Self::Validate { deadline, reply } => {
-                if Instant::now() < deadline {
-                    let _ = reply.send(match &service.source {
-                        Source::Borrowed(_) => Validation::Confirmed,
-                        #[cfg(all(target_os = "linux", feature = "rdma"))]
-                        Source::Managed(route) => Validation::Forward(route.clone()),
-                    });
+                if matches!(service.source, Source::Borrowed(_)) && Instant::now() < deadline {
+                    let _ = reply.send(());
                 }
             }
             Self::Gather {
@@ -159,6 +148,10 @@ fn append(
 #[derive(Clone, Debug)]
 pub(crate) struct ReadSourceSender {
     requests: mpsc::Sender<SourceRequest>,
+    // The daemon can forward a probe straight to the borrowing SDK. A
+    // retry can reuse this route, but never the attempt's mailbox.
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    managed: Option<Weak<Attachments>>,
     /// Logical length of the source, which its borrow keeps fixed.
     source_len: u64,
 }
@@ -195,6 +188,11 @@ fn serve_source(source: Source<'_>, source_len: u64) -> (ReadSourceSender, ReadS
     (
         ReadSourceSender {
             requests: sender,
+            #[cfg(all(target_os = "linux", feature = "rdma"))]
+            managed: match &source {
+                Source::Borrowed(_) => None,
+                Source::Managed(route) => Some(Arc::downgrade(route)),
+            },
             source_len,
         },
         ReadSourceService {
@@ -267,19 +265,18 @@ impl ReadSourceSender {
 
     /// A fresh reply validates only READs completed before this probe was sent.
     pub(crate) async fn validate(&self, deadline: Instant) -> Result<()> {
-        let (reply, response) = oneshot::channel();
-        let validation = self
-            .request(
-                SourceRequest::Validate { deadline, reply },
-                response,
-                deadline,
-            )
-            .await?;
-        match validation {
-            Validation::Confirmed => Ok(()),
-            #[cfg(all(target_os = "linux", feature = "rdma"))]
-            Validation::Forward(route) => self.forward(deadline, route.validate(deadline)).await,
+        #[cfg(all(target_os = "linux", feature = "rdma"))]
+        if let Some(route) = &self.managed {
+            let route = route.upgrade().ok_or_else(source_unavailable)?;
+            return self.forward(deadline, route.validate(deadline)).await;
         }
+        let (reply, response) = oneshot::channel();
+        self.request(
+            SourceRequest::Validate { deadline, reply },
+            response,
+            deadline,
+        )
+        .await
     }
 
     /// Wait outside the daemon mailbox so another reverse operation can make
@@ -297,7 +294,7 @@ impl ReadSourceSender {
             biased;
             () = self.requests.closed() => Err(source_unavailable()),
             result = timeout_at(deadline.into(), request) => match result {
-                Ok(result) if Instant::now() < deadline => result,
+                Ok(result) if !self.requests.is_closed() && Instant::now() < deadline => result,
                 _ => Err(source_unavailable()),
             }
         }
@@ -761,6 +758,56 @@ mod tests {
                 .kind,
             ErrorKind::Timeout
         );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    #[tokio::test]
+    async fn forwarded_probes_require_a_live_attempt_and_a_fresh_borrower_reply() {
+        let buffers = buffers();
+        let source = ReadSource::new(&buffers);
+        // Model IPC with a second mailbox driven only by the SDK owner.
+        let (sdk, mut owner) = serve_read_source(&source);
+        let (attempt, guard) = serve_read_source(&source);
+        let by = deadline();
+        let mut first = Box::pin(attempt.forward(by, sdk.validate(by)));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert_eq!(owner.requests.len(), 1);
+        owner.drive(first).await.unwrap();
+
+        // A new probe cannot use the previous confirmation. Even if the
+        // SDK has just replied, retiring this attempt wins the race.
+        let mut second = Box::pin(attempt.forward(by, sdk.validate(by)));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        owner.requests.try_recv().unwrap().handle(&mut owner);
+        drop(guard);
+        assert_eq!(second.await.unwrap_err().kind, ErrorKind::Timeout);
+
+        let (retry, _guard) = serve_read_source(&source);
+        for (sender, end) in [(&attempt, by), (&retry, Instant::now())] {
+            let error = sender.forward(end, sdk.validate(by)).await.unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Timeout);
+            assert!(owner.requests.is_empty());
+        }
+        owner
+            .drive(retry.forward(by, sdk.validate(by)))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    #[tokio::test]
+    async fn a_forwarded_reply_cannot_outlive_its_attempt_during_the_final_poll() {
+        let buffers = buffers();
+        let source = ReadSource::new(&buffers);
+        let (attempt, guard) = serve_read_source(&source);
+        // Closure races after the select's first check but before the
+        // reply future returns success in the very same poll.
+        let reply = async move {
+            drop(guard);
+            Ok(())
+        };
+        let error = attempt.forward(deadline(), reply).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout);
     }
 
     #[tokio::test]

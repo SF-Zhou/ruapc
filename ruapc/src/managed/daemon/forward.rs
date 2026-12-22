@@ -249,6 +249,24 @@ impl fmt::Debug for Attachments {
     }
 }
 
+impl Drop for Attachments {
+    fn drop(&mut self) {
+        if !self.has_writes() {
+            return;
+        }
+        // No further READ can be registered for this route. Retire settled
+        // handles here instead of accumulating a second of writes per sweep.
+        // A cancelled call can still need CloseRead until its batch settles.
+        let mut observation = None;
+        self.peer.reads.remove_if(&self.id, |_, (_, handle)| {
+            observation = handle.observe();
+            !observation.as_ref().is_some_and(|batch| batch.is_pending())
+        });
+        // The last observation can wake a waiter. Release it outside the shard.
+        drop(observation);
+    }
+}
+
 struct Remove<'a, T>(&'a DashMap<u64, T>, u64);
 impl<T> Drop for Remove<'_, T> {
     fn drop(&mut self) {
@@ -479,6 +497,35 @@ mod tests {
             callback_flags(MsgFlags::IsReq, response | routing),
             response
         );
+    }
+
+    #[tokio::test]
+    async fn retiring_a_write_route_only_removes_settled_reads() {
+        use crate::remote_memory::WriteTarget;
+        use ruapc_memory::BufferSet;
+
+        let connection = RdmaConnection::establish().await;
+        let (tx, _stream, _socket, _reader) = test_sender();
+        let peer = test_peer(tx);
+        for (id, settled) in [(1, true), (2, false)] {
+            let mut dest = connection.context.state.buffer_pool.allocate(1).unwrap();
+            dest.set_len(1);
+            let target = WriteTarget::new(BufferSet::new(vec![dest]));
+            let mut posting = Some(connection.hold(&target));
+            let mut owner = route(&peer, id);
+            Arc::get_mut(&mut owner).unwrap().writes = Some(SpaceLayout::from_lens([1]).unwrap());
+            owner.track_read(
+                Arc::downgrade(&connection.socket),
+                posting.as_ref().unwrap().handle(),
+            );
+            if settled {
+                drop(posting.take());
+            }
+            drop(owner);
+            assert_eq!(peer.reads.contains_key(&id), !settled);
+            drop(posting);
+        }
+        connection.shutdown().await;
     }
 
     #[test]
