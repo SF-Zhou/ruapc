@@ -43,6 +43,11 @@ Each guide owns a distinct part of the design. Start at
 | CQ routing, dispatch, bounded drains and shutdown | [Poller](qp-registry.md) |
 | Service declaration rules and generated API | [Service macro](../ruapc-macro/src/lib.rs) |
 
+## Development plans
+
+The [RDMA session roadmap](rdma-roadmap.md) describes proposed changes to
+path ownership, failure recovery and scheduling, with validation criteria.
+
 ## Maintaining the docs
 
 Update the guide that owns a contract; other pages should summarize it and
