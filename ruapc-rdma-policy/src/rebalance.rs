@@ -1,6 +1,8 @@
 //! Select a lower-load replacement while maintaining independent paths.
 
-use std::collections::HashMap;
+use std::{cmp::Reverse, collections::HashMap};
+
+use crate::assignment::{Assigned, Routes, reachable};
 
 /// One healthy connection in the peer's current set of stripes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,9 +45,11 @@ fn load_gain(old: u64, new: u64) -> i128 {
 ///
 /// Preserve remote coverage and minimize local imbalance within this session.
 /// A local count difference of at least two justifies migration on its own.
-/// Moves that leave session balance unchanged must reduce combined device
-/// load by at least `threshold`. Ties prefer keeping the remote NIC, then
-/// the last victim and first replacement in input order.
+/// If this requires several moves, return the last step of a shortest
+/// improving chain and replan after it commits. Otherwise, moves that leave
+/// session balance unchanged must reduce combined device load by at least
+/// `threshold`. Ties prefer keeping the remote NIC, then the last victim
+/// and first replacement in input order.
 pub fn choose_rebalance(
     stripes: &[ExistingStripe<'_>],
     candidates: &[Replacement<'_>],
@@ -105,7 +109,56 @@ pub fn choose_rebalance(
             }
         }
     }
-    best
+    if best_rank.is_some_and(|rank| rank.0 > 0) {
+        return best;
+    }
+    improving_chain(stripes, candidates, &local_counts).or(best)
+}
+
+// No direct move improves local balance. Look for a sequence of same-remote
+// moves carrying one connection from a busy NIC to a less occupied one.
+fn improving_chain(
+    stripes: &[ExistingStripe<'_>],
+    candidates: &[Replacement<'_>],
+    counts: &HashMap<&str, usize>,
+) -> Option<(usize, usize)> {
+    let least = candidates
+        .iter()
+        .map(|c| counts.get(c.local).copied().unwrap_or(0))
+        .min()?;
+    if counts.values().all(|&count| count <= least + 1) {
+        return None;
+    }
+    let mut routes = Routes::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        routes
+            .entry(candidate.remote)
+            .or_default()
+            .push((candidate.local, index));
+    }
+    let mut assigned = Assigned::new();
+    for (index, stripe) in stripes.iter().enumerate() {
+        assigned
+            .entry(stripe.local)
+            .or_default()
+            .push((index, stripe.remote));
+    }
+    let mut best = None;
+    for slots in assigned.values().filter(|slots| slots.len() > least + 1) {
+        for (local, step) in reachable(&routes, &assigned, slots) {
+            if slots.len() <= counts.get(local).copied().unwrap_or(0) + 1 {
+                continue;
+            }
+            // Along a shortest improving chain the counts are n, n-1, ...,
+            // n-1, n-2. Moving the last edge first swaps two adjacent counts,
+            // making a strictly shorter improving chain available next time.
+            let rank = (step.depth, Reverse(step.slot), step.route);
+            if best.is_none_or(|current| rank < current) {
+                best = Some(rank);
+            }
+        }
+    }
+    best.map(|(_, Reverse(slot), route)| (slot, route))
 }
 
 #[cfg(test)]
@@ -218,6 +271,34 @@ mod tests {
         );
         stripes[2].local = "b";
         assert_eq!(choose_rebalance(&stripes, &[to_a, to_b], 4, 2), None);
+    }
+
+    #[test]
+    fn a_three_move_chain_starts_from_the_unused_nic() {
+        let mut stripes =
+            [("a", "r0"), ("a", "r1"), ("b", "r2"), ("c", "r3")].map(|(local, remote)| {
+                ExistingStripe {
+                    local,
+                    remote,
+                    local_load: 1,
+                    remote_load: 1,
+                    remote_advertised: true,
+                }
+            });
+        let candidates =
+            [("b", "r1"), ("c", "r2"), ("d", "r3")].map(|(local, remote)| Replacement {
+                local,
+                remote,
+                local_load: 100,
+                remote_load: 1,
+            });
+        for step in (0..3).rev() {
+            let choice = choose_rebalance(&stripes, &candidates, 1, 2);
+            assert_eq!(choice, Some((step + 1, step)));
+            stripes[step + 1].local = candidates[step].local;
+        }
+        assert_eq!(stripes.map(|s| s.local), ["a", "b", "c", "d"]);
+        assert_eq!(choose_rebalance(&stripes, &candidates, 1, 2), None);
     }
 
     #[test]
