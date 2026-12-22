@@ -58,7 +58,7 @@ pub(super) fn rx_slot(memory: &AlignedMemory, offset: u32) -> (&AtomicU64, &Atom
 
 /// Until the growth handshake completes no client allocation can have
 /// published a grant. Reject any injection through a writable file descriptor
-/// before the client installed its seals.
+/// before the receiving side installed the final seals.
 pub(super) fn check_initial_slots(memory: &AlignedMemory) -> Result<()> {
     for start in (0..memory.size()).step_by(STRIDE) {
         let slot = slot(memory, start as u64);

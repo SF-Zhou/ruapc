@@ -29,7 +29,7 @@ rdma = [
     "dep:libc",
     "dep:tracing-subscriber",
     "rustix/thread",
-    "rustix/process",
+    "rustix/event",
 ]
 # Forward ruapc-rdma's optional libibverbs GID query backend through the core
 # crate. Enabling it also enables RDMA.
@@ -141,7 +141,4 @@ required-features = ["rdma"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true, optional = true }
-rustix = { workspace = true, features = ["time", "net", "rand"] }
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["time", "net", "rand", "process"] }

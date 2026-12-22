@@ -408,7 +408,7 @@ mod tests {
         let socket = &connection.socket;
         let (client, daemon) = UnixStream::pair().unwrap();
         let pool = BufferPool::managed(client, 4 << 20);
-        let server = ArenaServer::new(Vec::new(), 4 << 20);
+        let server = ArenaServer::new(Vec::new());
         let worker = server.clone();
         std::thread::spawn(move || worker.serve(daemon).unwrap());
         let mut meta = MsgMeta {

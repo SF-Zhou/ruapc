@@ -21,8 +21,11 @@ use crate::{
 };
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use ruapc_bufpool::managed::{WriteGrant, recv_stream, ring, rx};
-use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+use ruapc_bufpool::managed::{WriteGrant, recv_stream, ring, rx, send_pidfd};
+use rustix::{
+    net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType},
+    process::{PidfdFlags, getpid, pidfd_open},
+};
 use serde::Serialize;
 use std::{
     io::{Read, Write},
@@ -318,6 +321,9 @@ impl Manager {
         configure(&socket, Some(HANDSHAKE))?;
         let growth = open_growth(&socket)?;
         socket.write_all(&process_nonce()?)?;
+        // Open in the SDK's PID namespace. On older or restricted kernels
+        // the daemon can still detect disconnection through lane EOF.
+        send_pidfd(&socket, pidfd_open(getpid(), PidfdFlags::empty()).ok())?;
         let watchdog = Monitor::accept(&socket)?;
         let limit = max_memory.min(MAX_STAGING);
         socket.write_all(&(limit as u64).to_le_bytes())?;

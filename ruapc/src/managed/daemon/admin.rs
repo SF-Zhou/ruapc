@@ -16,7 +16,7 @@ use std::{
 
 #[cfg(feature = "metrics")]
 pub(super) use recorder::Handles;
-use ruapc_bufpool::managed::{ArenaBudget, ArenaServer};
+use ruapc_bufpool::managed::{ArenaBudget, ArenaServer, ArenaUsage};
 use tokio::io::AsyncWriteExt;
 
 use super::BoundSocket;
@@ -159,7 +159,7 @@ impl Write for Limited {
 pub(super) struct Server {
     pub clients: Clients,
     pub state: Arc<State>,
-    pub budget: Arc<ArenaBudget>,
+    pub application: Arc<ArenaUsage>,
     pub staging: Arc<ArenaBudget>,
     pub rx_budget: Arc<ArenaBudget>,
     pub lanes: usize,
@@ -198,7 +198,7 @@ impl Server {
                         workers: self.workers,
                         watchdog_ms: self.heartbeat.as_ref().map_or(0, |h| h.timeout_ms),
                         last_worker_probe_age_ms: last.map(|t| t.elapsed().as_millis() as u64),
-                        application_bytes: self.budget.allocated_memory(),
+                        application_bytes: self.application.allocated_memory(),
                         staging_bytes: self.staging.allocated_memory(),
                         rx_bytes: self.rx_budget.allocated_memory(),
                         transport_bytes: self.state.buffer_pool.allocated_memory(),

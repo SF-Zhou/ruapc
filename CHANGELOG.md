@@ -22,8 +22,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - **Breaking** `Context::msg_meta()` replaces the public field and returns
   `&MsgMeta`. Read the request ID with `ctx.msg_meta().msgid`.
 - **Breaking** Upgrade the Linux SDK and `ruapcd` together. Local protocol
-  `RUAIPC13` uses [nested RPCs](docs/rdma-manager.md#reverse-calls) for
-  borrowed writes from callbacks. The network wire format is unchanged.
+  `RUAIPC14` lets each SDK allocate and populate its own
+  [application pool](docs/rdma-manager.md#application-memory) before
+  registration. On Linux 5.4 the SDK uses `fallocate` and touches each
+  page when `MADV_POPULATE_WRITE` is unavailable.
+  The daemon no longer caps aggregate application memory.
+  Borrowed writes from callbacks use [nested RPCs](docs/rdma-manager.md#reverse-calls).
+  The network wire format is unchanged.
 
 ## [0.2.0-alpha.10] - 2026-12-21
 

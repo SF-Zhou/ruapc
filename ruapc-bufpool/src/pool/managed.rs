@@ -24,7 +24,8 @@ pub(super) struct Source {
 }
 
 impl BufferPool {
-    /// Creates a CPU-side pool backed by a trusted manager's registered arenas.
+    /// Creates a client pool that allocates and populates shared application
+    /// arenas locally, then sends each one to a trusted manager for registration.
     ///
     /// Give this pool exclusive use of a dedicated, blocking growth stream.
     /// Each new arena requires one growth exchange. Arenas are independent
@@ -172,8 +173,8 @@ impl BufferPool {
         let buffer = if let Some(buffer) = inner.try_allocate_local(level, self, handoffs) {
             buffer
         } else if let Some(max) = growth_level(level, inner.allocated_memory, self.max_memory) {
-            // Reserve the preferred batch. The daemon may have a tighter cap
-            // and return a smaller root, still large enough for this request.
+            // Reserve the preferred batch. For staging the daemon may return
+            // a smaller root that still satisfies the request.
             inner.allocated_memory += LEVEL_SIZES[max];
             drop(inner);
             let result = manager.grow(level, max, staging);
@@ -293,7 +294,7 @@ mod tests {
     #[test]
     fn speculative_managed_allocations_do_not_grow_or_refill_slabs() {
         let limit = SIZE_4MIB * 2;
-        let server = ArenaServer::new(Vec::new(), limit);
+        let server = ArenaServer::new(Vec::new());
         let (local, remote) = UnixStream::pair().unwrap();
         let worker = thread::spawn(move || server.serve(remote));
         let pool = BufferPool::managed(local, limit);
@@ -316,7 +317,7 @@ mod tests {
     fn starving_waiter_drains_only_a_large_enough_mapping() {
         for cancel in [false, true] {
             let limit = SIZE_4MIB + SIZE_16MIB;
-            let server = ArenaServer::new(Vec::new(), limit);
+            let server = ArenaServer::new(Vec::new());
             let (local, remote) = UnixStream::pair().unwrap();
             let worker = thread::spawn(move || server.serve(remote));
             let mut pool = BufferPool::managed(local, limit);

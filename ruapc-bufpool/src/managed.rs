@@ -1,9 +1,9 @@
 //! Shared buffers for a trusted Linux communication manager.
 //!
-//! One [`ArenaServer`] serves [`BufferPool::managed`] or a pair of pools
-//! created by [`BufferPool::managed_with_staging`] over a dedicated
-//! blocking Unix stream. The client suballocates the mapped blocks. Only the
-//! manager registers them. The peers must cooperate and protect their Unix
+//! One [`ArenaServer`] serves a client over a dedicated blocking Unix stream.
+//! The client allocates application blocks. The manager allocates staging
+//! blocks and registers both kinds. The client suballocates the mapped
+//! blocks. The peers must cooperate and protect their Unix
 //! sockets and descriptors from other processes. Writable shared mappings
 //! are not an isolation mechanism against malicious code in either peer.
 //!
@@ -26,7 +26,7 @@ use std::{
 use aliasable::boxed::AliasableBox;
 use serde::{Deserialize, Serialize};
 
-use crate::{BufferPool, MemoryRegistrar, RemoteBufferInfo, buddy::BuddyBlock};
+use crate::{AlignedMemory, BufferPool, MemoryRegistrar, RemoteBufferInfo, buddy::BuddyBlock};
 
 mod ipc;
 #[doc(hidden)]
@@ -34,7 +34,7 @@ pub mod ring;
 #[doc(hidden)]
 pub mod rx;
 pub(crate) use ipc::{Growth, Mapping};
-pub use ipc::{recv_stream, refuse_stream, send_stream};
+pub use ipc::{recv_pidfd, recv_stream, refuse_stream, send_pidfd, send_stream};
 
 mod grant;
 pub(crate) use grant::Claim;
@@ -59,12 +59,34 @@ pub struct Region {
     pub grant: u64,
 }
 
-/// Shared limit for registered client data. An arena's data bytes count
-/// once regardless of the number of NICs it is registered on.
+/// Registered bytes across sessions, including disconnected sessions with
+/// live DMA holds. Each mapping counts once across all NICs.
+#[derive(Debug, Default)]
+pub struct ArenaUsage {
+    bytes: AtomicUsize,
+}
+
+impl ArenaUsage {
+    /// Current capacity for diagnostics. The SDK sizes its own application pool.
+    #[must_use]
+    pub fn allocated_memory(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    fn track(self: &Arc<Self>, size: usize) -> Reservation {
+        self.bytes.fetch_add(size, Ordering::Relaxed);
+        Reservation {
+            usage: self.clone(),
+            size,
+        }
+    }
+}
+
+/// Shared limit for manager-allocated staging or RX storage.
 #[derive(Debug)]
 pub struct ArenaBudget {
     max: usize,
-    used: AtomicUsize,
+    usage: Arc<ArenaUsage>,
 }
 
 impl ArenaBudget {
@@ -73,22 +95,23 @@ impl ArenaBudget {
     pub fn new(max_memory: usize) -> Arc<Self> {
         Arc::new(Self {
             max: max_memory,
-            used: AtomicUsize::new(0),
+            usage: Arc::default(),
         })
     }
 
     /// Bytes reserved or installed, including arenas retained by DMA holds.
     #[must_use]
     pub fn allocated_memory(&self) -> usize {
-        self.used.load(Ordering::Relaxed)
+        self.usage.allocated_memory()
     }
 
-    fn reserve(self: &Arc<Self>, sizes: &[usize], remaining: usize) -> Result<Reservation> {
+    fn reserve(&self, sizes: &[usize], remaining: usize) -> Result<Reservation> {
         // Pick and reserve a single whole root in the same atomic update.
         // A small request can still fit when only the preferred batch is
         // too large for one of the budgets.
         let mut size = 0;
-        self.used
+        self.usage
+            .bytes
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 let limit = remaining.min(self.max - used);
                 size = *sizes.iter().rfind(|&&n| n <= limit)?;
@@ -96,25 +119,25 @@ impl ArenaBudget {
             })
             .map_err(|_| Error::new(ErrorKind::OutOfMemory, "arena limit reached"))?;
         Ok(Reservation {
-            budget: self.clone(),
+            usage: self.usage.clone(),
             size,
         })
     }
 }
 
 struct Reservation {
-    budget: Arc<ArenaBudget>,
+    usage: Arc<ArenaUsage>,
     size: usize,
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.budget.used.fetch_sub(self.size, Ordering::Relaxed);
+        self.usage.bytes.fetch_sub(self.size, Ordering::Relaxed);
     }
 }
 
 struct Arena {
-    // Drop the registrations and mapping before returning their budget.
+    // Drop the registrations and mapping before releasing the byte count.
     block: AliasableBox<BuddyBlock>,
     _reservation: Reservation,
     staging: bool,
@@ -128,8 +151,7 @@ type Arenas = HashMap<u64, Arc<Arena>>;
 pub struct ArenaServer {
     arenas: RwLock<Arenas>,
     registrars: Vec<Arc<dyn MemoryRegistrar>>,
-    max_memory: usize,
-    budget: Arc<ArenaBudget>,
+    application: Arc<ArenaUsage>,
     started: AtomicBool,
     // Exporting a raw borrowed-source key has no local completion witness.
     // Keep staging registered too if an external caller exports it that way.
@@ -141,58 +163,66 @@ pub struct ArenaServer {
 impl std::fmt::Debug for ArenaServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ArenaServer")
-            .field("max_memory", &self.max_memory)
-            .field("budget", &self.budget)
+            .field("application", &self.application)
             .finish_non_exhaustive()
     }
 }
 
 impl ArenaServer {
-    /// Creates an independent per-client budget.
+    /// Creates a private arena table for one SDK session.
     #[must_use]
-    pub fn new(registrars: Vec<Arc<dyn MemoryRegistrar>>, max_memory: usize) -> Arc<Self> {
-        Self::with_budget(registrars, max_memory, ArenaBudget::new(max_memory))
+    pub fn new(registrars: Vec<Arc<dyn MemoryRegistrar>>) -> Arc<Self> {
+        Self::with_usage(registrars, Arc::default())
     }
 
-    /// Charges both the per-client limit and a shared manager-wide budget.
+    /// Shares only the diagnostic counter across independent sessions.
     #[must_use]
-    pub fn with_budget(
+    pub fn with_usage(
         registrars: Vec<Arc<dyn MemoryRegistrar>>,
-        max_memory: usize,
-        budget: Arc<ArenaBudget>,
+        application: Arc<ArenaUsage>,
     ) -> Arc<Self> {
         Arc::new(Self {
             arenas: RwLock::new(HashMap::new()),
             registrars,
-            max_memory,
-            budget,
+            application,
             started: AtomicBool::new(false),
             staging_exported: AtomicBool::new(false),
             sentinels: BufferPool::new(Vec::new()),
         })
     }
 
-    fn allocate(&self, reservation: Reservation, staging: bool) -> Result<(u64, OwnedFd, Arena)> {
+    fn next_id() -> Result<u64> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| Error::other("arena identities exhausted"))?;
-        let (fd, memory) = Mapping::create(id, reservation.size)?;
+        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| Error::other("arena identities exhausted"))
+    }
+
+    fn register(&self, memory: AlignedMemory, staging: Option<Reservation>) -> Result<Arena> {
         let memory = Arc::new(memory);
         let mut registrations = Vec::with_capacity(self.registrars.len());
         for registrar in &self.registrars {
             registrations.push(registrar.register(&memory)?);
         }
-        let block = BuddyBlock::new(memory, registrations);
-        Ok((
-            id,
-            fd,
-            Arena {
-                block,
-                _reservation: reservation,
-                staging,
-            },
-        ))
+        Ok(Arena {
+            staging: staging.is_some(),
+            _reservation: staging.unwrap_or_else(|| self.application.track(memory.size())),
+            block: BuddyBlock::new(memory, registrations),
+        })
+    }
+
+    fn import(&self, fd: OwnedFd) -> Result<u64> {
+        let id = Self::next_id()?;
+        let memory = Mapping::receive_application(id, fd)?;
+        grant::check_initial_slots(&memory)?;
+        let arena = self.register(memory, None)?;
+        self.arenas.write().unwrap().insert(id, Arc::new(arena));
+        Ok(id)
+    }
+
+    fn allocate_staging(&self, reservation: Reservation) -> Result<(u64, OwnedFd, Arena)> {
+        let id = Self::next_id()?;
+        let (fd, memory) = Mapping::create(id, reservation.size)?;
+        Ok((id, fd, self.register(memory, Some(reservation))?))
     }
 
     // A failed final reply leaves the SDK unable to use this arena. The
@@ -202,8 +232,7 @@ impl ArenaServer {
         drop(arena);
     }
 
-    /// Installed application and staging bytes for diagnostics. Capacity
-    /// retained by disconnected clients may still count against the budget.
+    /// Installed application and staging bytes in this session.
     #[must_use]
     pub fn mapped_bytes(&self) -> (usize, usize) {
         let arenas = self.arenas.read().unwrap();
@@ -242,31 +271,36 @@ impl ArenaServer {
         result
     }
 
-    fn serve_requests(&self, stream: &UnixStream, staging_budget: &Arc<ArenaBudget>) -> Result<()> {
-        let mut remaining = self.max_memory;
+    fn serve_requests(&self, stream: &UnixStream, staging_budget: &ArenaBudget) -> Result<()> {
         while let Some(request) = ipc::requested(stream)? {
-            let (sizes, staging) = match request {
-                ipc::Request::Allocate { sizes, staging } => (sizes, staging),
+            match request {
+                ipc::Request::Register(fd) => {
+                    // Zero is reserved for an explicit failure. A failed device
+                    // registration has dropped every earlier MR before the reply.
+                    let result = self.import(fd);
+                    ipc::registration_reply(stream, &result).inspect_err(|_| {
+                        if let Ok(id) = result {
+                            self.remove_unpublished(id);
+                        }
+                    })?;
+                }
                 ipc::Request::ReleaseStaging { bytes } => {
                     ipc::confirm(stream, self.release_staging(bytes))?;
-                    continue;
                 }
-            };
-            let reservation = if staging {
-                staging_budget.reserve(sizes, usize::MAX)
-            } else {
-                self.budget.reserve(sizes, remaining)
-            };
-            match reservation.and_then(|hold| self.allocate(hold, staging)) {
-                Err(e) => ipc::refuse(stream, &e)?,
-                Ok((id, fd, arena)) => {
-                    if ipc::offer(stream, id, fd)? {
-                        grant::check_initial_slots(&arena.block.memory)?;
-                        if !staging {
-                            remaining -= arena.block.memory.size();
+                ipc::Request::Staging(sizes) => {
+                    let result = staging_budget
+                        .reserve(sizes, usize::MAX)
+                        .and_then(|hold| self.allocate_staging(hold));
+                    match result {
+                        Err(e) => ipc::refuse(stream, &e)?,
+                        Ok((id, fd, arena)) => {
+                            if ipc::offer(stream, id, fd)? {
+                                grant::check_initial_slots(&arena.block.memory)?;
+                                self.arenas.write().unwrap().insert(id, Arc::new(arena));
+                                ipc::confirm(stream, true)
+                                    .inspect_err(|_| self.remove_unpublished(id))?;
+                            }
                         }
-                        self.arenas.write().unwrap().insert(id, Arc::new(arena));
-                        ipc::confirm(stream, true).inspect_err(|_| self.remove_unpublished(id))?;
                     }
                 }
             }
@@ -387,7 +421,7 @@ mod tests {
 
     #[test]
     fn application_only_server_refuses_staging_without_losing_the_stream() {
-        let server = ArenaServer::new(Vec::new(), SIZE_4MIB);
+        let server = ArenaServer::new(Vec::new());
         let (local, remote) = UnixStream::pair().unwrap();
         let worker = thread::spawn(move || server.serve(remote));
         let (app, staging) = BufferPool::managed_with_staging(local, SIZE_4MIB, SIZE_4MIB);
@@ -405,7 +439,7 @@ mod tests {
     #[test]
     fn concurrent_growth_shares_one_stream_and_keeps_allocation_domains_separate() {
         let budget = ArenaBudget::new(SIZE_4MIB);
-        let server = ArenaServer::new(vec![Arc::new(Device(7)), Arc::new(Device(9))], SIZE_1MIB);
+        let server = ArenaServer::new(vec![Arc::new(Device(7)), Arc::new(Device(9))]);
         let (local, remote) = UnixStream::pair().unwrap();
         let worker = {
             let server = server.clone();
@@ -446,10 +480,10 @@ mod tests {
 
     #[test]
     fn staging_budget_is_shared_between_clients_and_does_not_charge_the_application() {
-        let apps = ArenaBudget::new(SIZE_4MIB);
+        let apps = Arc::new(ArenaUsage::default());
         let staging = ArenaBudget::new(SIZE_1MIB);
         let connect = || {
-            let server = ArenaServer::with_budget(Vec::new(), SIZE_4MIB, apps.clone());
+            let server = ArenaServer::with_usage(Vec::new(), apps.clone());
             let (local, remote) = UnixStream::pair().unwrap();
             let budget = staging.clone();
             let worker = thread::spawn(move || server.serve_with_staging(remote, budget));
@@ -492,7 +526,7 @@ mod tests {
     fn staging_retirement_requires_an_idle_client_and_every_import_back() {
         let bytes = 2 * SIZE_4MIB;
         let budget = ArenaBudget::new(bytes);
-        let server = ArenaServer::new(vec![Arc::new(Device(7))], SIZE_4MIB);
+        let server = ArenaServer::new(vec![Arc::new(Device(7))]);
         let (app, staging, worker) = staged_pair(&server, &budget);
         let mut live = app.allocate(SIZE_4MIB).unwrap();
         live[0] = 42;
@@ -528,11 +562,11 @@ mod tests {
         assert_eq!(staging.release_idle_staging().unwrap(), 0);
         assert_eq!(staging.allocated_memory(), 0);
         assert_eq!(budget.allocated_memory(), 0);
-        assert_eq!(server.budget.allocated_memory(), SIZE_4MIB);
+        assert_eq!(server.application.allocated_memory(), SIZE_4MIB);
         assert_eq!(live[0], 42);
         assert_eq!(server.regions(&[source], 0).unwrap(), original);
         // A second session can immediately reuse the returned budget.
-        let second = ArenaServer::new(Vec::new(), SIZE_4MIB);
+        let second = ArenaServer::new(Vec::new());
         let (other, stage2, worker2) = staged_pair(&second, &budget);
         drop(stage2.allocate(SIZE_4MIB).unwrap());
         let fresh = staging.allocate(SIZE_4MIB).unwrap();
@@ -549,7 +583,7 @@ mod tests {
     #[test]
     fn raw_key_export_refuses_retirement_and_restores_the_allocator() {
         let budget = ArenaBudget::new(SIZE_1MIB);
-        let server = ArenaServer::new(vec![Arc::new(Device(7))], SIZE_4MIB);
+        let server = ArenaServer::new(vec![Arc::new(Device(7))]);
         let (app, staging, worker) = staged_pair(&server, &budget);
         let block = staging.allocate(SIZE_1MIB).unwrap();
         let old = block.managed_region().unwrap();
@@ -572,7 +606,7 @@ mod tests {
         let worker = thread::spawn(move || {
             assert!(matches!(
                 ipc::requested(&peer).unwrap(),
-                Some(ipc::Request::Allocate { staging: true, .. })
+                Some(ipc::Request::Staging(_))
             ));
             let (fd, server) = Mapping::create(42, SIZE_1MIB).unwrap();
             assert!(ipc::offer(&peer, 42, fd).unwrap());
@@ -599,7 +633,7 @@ mod tests {
     #[test]
     fn retirement_drains_live_thread_caches_before_reusing_the_same_pool() {
         let budget = ArenaBudget::new(SIZE_4MIB);
-        let server = ArenaServer::new(Vec::new(), SIZE_4MIB);
+        let server = ArenaServer::new(Vec::new());
         let (app, staging, worker) = staged_pair(&server, &budget);
         let barrier = Barrier::new(2);
         thread::scope(|scope| {
@@ -631,7 +665,7 @@ mod tests {
     fn staging_retirement_never_steals_a_waiters_handoff() {
         use std::task::{Context, Poll, Waker};
         let budget = ArenaBudget::new(SIZE_1MIB);
-        let server = ArenaServer::new(Vec::new(), SIZE_4MIB);
+        let server = ArenaServer::new(Vec::new());
         let (app, staging, worker) = staged_pair(&server, &budget);
         let root = staging.allocate(SIZE_1MIB).unwrap();
         let arena = root.managed_region().unwrap().arena;
@@ -653,7 +687,7 @@ mod tests {
     #[test]
     fn racing_staging_retirement_and_claims_preserve_bytes() {
         let budget = ArenaBudget::new(SIZE_16MIB);
-        let server = ArenaServer::new(Vec::new(), SIZE_4MIB);
+        let server = ArenaServer::new(Vec::new());
         let (app, staging, worker) = staged_pair(&server, &budget);
         let barrier = Barrier::new(5);
         thread::scope(|scope| {
@@ -691,7 +725,7 @@ mod tests {
 
     #[test]
     fn trimming_an_imported_buffer_preserves_the_claim_and_registration() {
-        let server = ArenaServer::new(vec![Arc::new(Device(7))], SIZE_4MIB);
+        let server = ArenaServer::new(vec![Arc::new(Device(7))]);
         let (pool, worker) = connect(&server);
         let mut local = pool.allocate(8).unwrap();
         local.set_len(8);
@@ -757,10 +791,7 @@ mod tests {
 
     #[test]
     fn translated_regions_use_manager_mappings_and_device_order() {
-        let server = ArenaServer::new(
-            vec![Arc::new(Device(7)), Arc::new(Device(5))],
-            2 * SIZE_64MIB,
-        );
+        let server = ArenaServer::new(vec![Arc::new(Device(7)), Arc::new(Device(5))]);
         let (pool, worker) = connect(&server);
         let mut small = pool.allocate(13).unwrap();
         small.set_len(13);
@@ -829,7 +860,7 @@ mod tests {
     #[test]
     fn concurrent_cold_misses_share_one_registration() {
         for (count, size) in [(4, SIZE_1MIB), (16, 64 * 1024)] {
-            let server = ArenaServer::new(vec![Arc::new(Device(1))], SIZE_64MIB);
+            let server = ArenaServer::new(vec![Arc::new(Device(1))]);
             let (pool, worker) = connect(&server);
             let start = Barrier::new(count);
             let buffers: Vec<_> = thread::scope(|scope| {
@@ -844,7 +875,7 @@ mod tests {
                 tasks.into_iter().map(|t| t.join().unwrap()).collect()
             });
             assert_eq!(server.arenas.read().unwrap().len(), 1);
-            assert_eq!(server.budget.allocated_memory(), SIZE_4MIB);
+            assert_eq!(server.application.allocated_memory(), SIZE_4MIB);
             assert_eq!(pool.allocated_memory(), SIZE_4MIB);
             let mut grant = WriteGrant::new(buffers).unwrap();
             let mut claimed = server.claim(grant.regions()).unwrap();
@@ -864,8 +895,11 @@ mod tests {
 
     #[test]
     fn managed_roots_scale_up_and_coalesce_only_within_each_registration() {
-        let server = ArenaServer::new(Vec::new(), 2 * SIZE_64MIB);
-        let (pool, worker) = connect(&server);
+        let server = ArenaServer::new(Vec::new());
+        let (local, remote) = UnixStream::pair().unwrap();
+        let owner = server.clone();
+        let worker = thread::spawn(move || owner.serve(remote));
+        let pool = BufferPool::managed(local, 2 * SIZE_64MIB);
         let mut held = Vec::new();
         for (count, bytes, roots) in [
             (4, SIZE_4MIB, 1),
@@ -878,7 +912,7 @@ mod tests {
                 held.push(pool.allocate(SIZE_1MIB).unwrap());
             }
             assert_eq!(pool.allocated_memory(), bytes);
-            assert_eq!(server.budget.allocated_memory(), bytes);
+            assert_eq!(server.application.allocated_memory(), bytes);
             assert_eq!(server.arenas.read().unwrap().len(), roots);
         }
         drop(held);
@@ -897,18 +931,26 @@ mod tests {
     }
 
     #[test]
-    fn reduced_root_obeys_both_quotas_and_excludes_grant_metadata() {
-        let budget = ArenaBudget::new(SIZE_4MIB + SIZE_1MIB);
-        let one = ArenaServer::with_budget(Vec::new(), SIZE_4MIB, budget.clone());
-        let two = ArenaServer::with_budget(vec![Arc::new(Device(3))], SIZE_64MIB, budget.clone());
-        let (a, w1) = connect(&one);
-        let (b, w2) = connect(&two);
+    fn sdk_limits_are_independent_and_exclude_grant_metadata() {
+        let usage = Arc::new(ArenaUsage::default());
+        let one = ArenaServer::with_usage(Vec::new(), usage.clone());
+        let two = ArenaServer::with_usage(vec![Arc::new(Device(3))], usage.clone());
+        let connect = |server: &Arc<ArenaServer>, limit| {
+            let (local, remote) = UnixStream::pair().unwrap();
+            let server = server.clone();
+            (
+                BufferPool::managed(local, limit),
+                thread::spawn(move || server.serve(remote)),
+            )
+        };
+        let (a, w1) = connect(&one, SIZE_4MIB);
+        let (b, w2) = connect(&two, SIZE_1MIB);
         let large = a.allocate(SIZE_4MIB).unwrap();
         assert_eq!(a.allocate(1).unwrap_err().kind(), ErrorKind::OutOfMemory);
         let small = b.allocate(SIZE_1MIB).unwrap();
         assert_eq!(b.allocated_memory(), SIZE_1MIB);
         assert_eq!(b.allocate(1).unwrap_err().kind(), ErrorKind::OutOfMemory);
-        assert_eq!(budget.allocated_memory(), SIZE_4MIB + SIZE_1MIB);
+        assert_eq!(usage.allocated_memory(), SIZE_4MIB + SIZE_1MIB);
         let mut grant = WriteGrant::new(vec![small]).unwrap();
         let region = grant.regions()[0];
         for bad in [
@@ -932,13 +974,13 @@ mod tests {
         w1.join().unwrap().unwrap();
         w2.join().unwrap().unwrap();
         drop((one, two));
-        assert_eq!(budget.allocated_memory(), 0);
+        assert_eq!(usage.allocated_memory(), 0);
     }
 
     #[test]
     fn async_waits_only_for_a_root_that_can_return_the_requested_node() {
         use std::task::{Context, Poll, Waker};
-        let server = ArenaServer::new(Vec::new(), SIZE_64MIB);
+        let server = ArenaServer::new(Vec::new());
         let (local, remote) = UnixStream::pair().unwrap();
         let worker = thread::spawn(move || server.serve(remote));
         let pool = BufferPool::managed(local, SIZE_4MIB + SIZE_1MIB);
@@ -963,7 +1005,7 @@ mod tests {
 
     #[test]
     fn claims_require_the_original_complete_vector_and_generation() {
-        let server = ArenaServer::new(Vec::new(), SIZE_64MIB);
+        let server = ArenaServer::new(Vec::new());
         let (pool, worker) = connect(&server);
         let foreign = BufferPool::new(Vec::new());
         let a = pool.allocate(1).unwrap();
@@ -1005,38 +1047,8 @@ mod tests {
     }
 
     #[test]
-    fn global_and_client_limits_rollback_and_follow_imports() {
-        let budget = ArenaBudget::new(2 * SIZE_64MIB);
-        let one = ArenaServer::with_budget(vec![], SIZE_64MIB, budget.clone());
-        let two = ArenaServer::with_budget(vec![], 2 * SIZE_64MIB, budget.clone());
-        let (a, w1) = connect(&one);
-        let (b, w2) = connect(&two);
-        let mut grant = WriteGrant::new(vec![a.allocate(SIZE_64MIB).unwrap()]).unwrap();
-        assert_eq!(a.allocate(1).unwrap_err().kind(), ErrorKind::OutOfMemory);
-        assert_eq!(a.allocated_memory(), SIZE_64MIB);
-        let keep = b.allocate(SIZE_64MIB).unwrap();
-        assert!(two.claim(grant.regions()).is_err());
-        let imported = one.claim(grant.regions()).unwrap();
-        drop(one);
-        assert_eq!(b.allocate(1).unwrap_err().kind(), ErrorKind::OutOfMemory);
-        assert_eq!(b.allocated_memory(), SIZE_64MIB);
-        assert_eq!(budget.allocated_memory(), 2 * SIZE_64MIB);
-        drop(imported);
-        drop(grant.try_recover().unwrap());
-        drop(a);
-        w1.join().unwrap().unwrap();
-        assert_eq!(budget.allocated_memory(), SIZE_64MIB);
-        drop(b.allocate(1).unwrap());
-        drop(keep);
-        drop(b);
-        w2.join().unwrap().unwrap();
-        drop(two);
-        assert_eq!(budget.allocated_memory(), 0);
-    }
-
-    #[test]
     fn seal_and_claim_are_mutually_exclusive() {
-        let server = ArenaServer::new(Vec::new(), SIZE_64MIB);
+        let server = ArenaServer::new(Vec::new());
         let (pool, worker) = connect(&server);
         let mut buffer = pool.allocate(1).unwrap();
         for _ in 0..32 {
@@ -1082,18 +1094,17 @@ mod tests {
             }
         }
 
-        let budget = ArenaBudget::new(SIZE_64MIB);
-        let server = ArenaServer::with_budget(
+        let usage = Arc::new(ArenaUsage::default());
+        let server = ArenaServer::with_usage(
             vec![
                 Arc::new(Device(2)),
                 Arc::new(FailOnce(AtomicBool::new(true))),
             ],
-            SIZE_64MIB,
-            budget.clone(),
+            usage.clone(),
         );
         let (pool, worker) = connect(&server);
         assert!(pool.allocate(1).is_err());
-        assert_eq!(budget.allocated_memory(), 0);
+        assert_eq!(usage.allocated_memory(), 0);
         assert_eq!(pool.allocated_memory(), 0);
         let buffer = pool.allocate(1).unwrap();
         let region = buffer.managed_region().unwrap();
@@ -1128,12 +1139,8 @@ mod tests {
                 Ok(Box::new(Handle(Arc::downgrade(&self.0))))
             }
         }
-        let budget = ArenaBudget::new(4 * SIZE_64MIB);
-        let server = ArenaServer::with_budget(
-            vec![Arc::new(Provider(Arc::new(())))],
-            4 * SIZE_64MIB,
-            budget.clone(),
-        );
+        let usage = Arc::new(ArenaUsage::default());
+        let server = ArenaServer::with_usage(vec![Arc::new(Provider(Arc::new(())))], usage.clone());
         let (local, remote) = UnixStream::pair().unwrap();
         let shutdown = local.try_clone().unwrap();
         let pool = BufferPool::managed(local, 4 * SIZE_64MIB);
@@ -1152,7 +1159,7 @@ mod tests {
         shutdown.shutdown(std::net::Shutdown::Both).unwrap();
         worker.join().unwrap().unwrap();
         drop(server);
-        assert_eq!(budget.allocated_memory(), 4 * SIZE_64MIB);
+        assert_eq!(usage.allocated_memory(), 4 * SIZE_64MIB);
         assert!(grant.try_recover().is_none());
         let mut taken = imported[0].take();
         drop(imported);
@@ -1160,6 +1167,6 @@ mod tests {
         taken[0] = b'R';
         drop(taken);
         assert_eq!(grant.try_recover().unwrap()[0][0], b'R');
-        assert_eq!(budget.allocated_memory(), 0);
+        assert_eq!(usage.allocated_memory(), 0);
     }
 }

@@ -2639,7 +2639,7 @@ mod tests {
 
         let (client, daemon) = UnixStream::pair().unwrap();
         let staging = BufferPool::managed(client, 4 << 20);
-        let arenas = ArenaServer::new(registrars(), 4 << 20);
+        let arenas = ArenaServer::new(registrars());
         let worker = arenas.clone();
         std::thread::spawn(move || worker.serve(daemon).unwrap());
         socket.mark_active();

@@ -474,7 +474,7 @@ mod tests {
                     worker,
                     stop.clone(),
                     tx,
-                    ArenaServer::new(vec![], 0),
+                    ArenaServer::new(vec![]),
                     Admission::default(),
                     crate::managed::daemon::reply::pair().0,
                     #[cfg(feature = "metrics")]

@@ -12,7 +12,7 @@ license.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bytes.workspace = true
-rustix = { workspace = true, features = ["net", "fs", "mm"] }
+rustix = { workspace = true, features = ["net", "fs", "mm", "param"] }
 
 [dependencies]
 aliasable.workspace = true

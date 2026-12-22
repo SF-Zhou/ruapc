@@ -329,8 +329,8 @@ python3 ruapc-demo/bench_rdma.py --device mlx5_0 --numa-node 0 --cpu-base 0 \
 Each trial starts fresh processes with MessagePack payloads and the same
 release client binary. The script alternates the order of direct and managed
 runs each round. `--seconds` specifies the measurement window after warmup.
-The manager has a 1 GiB pool limit to cover four clients at the default
-256 MiB per process.
+The manager uses a 1 GiB pool setting for its own storage. Each client
+sizes its application pool independently (default 256 MiB).
 
 Before the first trial, the script saves each participating binary's SHA-256
 and enabled Cargo features in `manifest.json`. Run `client --build-features`,

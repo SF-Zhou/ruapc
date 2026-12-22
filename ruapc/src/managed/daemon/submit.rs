@@ -596,7 +596,7 @@ mod tests {
         let connection = crate::rdma::test_utils::RdmaConnection::establish().await;
         let base = &connection.context;
         let (tx, _stream, _socket, _reader) = test_sender();
-        let mut peer = peer_with_arenas(tx, ArenaServer::new(vec![], 0));
+        let mut peer = peer_with_arenas(tx, ArenaServer::new(vec![]));
         let pool = Shared::new(1);
         Arc::get_mut(&mut peer).unwrap().slots = pool.client();
         let other = pool.client();
@@ -705,13 +705,13 @@ mod tests {
             .iter()
             .map(|d| d.registrar())
             .collect();
-        let arenas = ArenaServer::new(registrars, 4 << 20);
+        let arenas = ArenaServer::new(registrars);
         let pool = staging(&arenas);
         let mut grants = [request(&pool, 1), request(&pool, 2)];
         let [first, second] = grants.each_ref().map(|g| g.regions()[0]);
         let (tx, _stream, _socket, _reader) = test_sender();
         let peer = peer_with_arenas(tx.clone(), arenas.clone());
-        let foreign = peer_with_arenas(tx, ArenaServer::new(vec![], 0));
+        let foreign = peer_with_arenas(tx, ArenaServer::new(vec![]));
         assert!(spec.direct_frame(&foreign, first, SLOT_BYTES).is_none());
         assert!(spec.direct_frame(&peer, first, SHARE_AT).is_none());
         spec.meta.method = "x".repeat(HEADROOM).into();
@@ -781,7 +781,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_settled_matching_request_can_back_a_medium_send_reply() {
         let (tx, _stream, _socket, mut reader) = test_sender();
-        let arenas = ArenaServer::new(vec![], 4 << 20);
+        let arenas = ArenaServer::new(vec![]);
         let pool = staging(&arenas);
         let peer = peer_with_arenas(tx, arenas.clone());
         let waiter = Waiter::default();

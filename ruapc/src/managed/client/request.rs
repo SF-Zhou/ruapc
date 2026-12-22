@@ -141,7 +141,7 @@ mod tests {
     fn pair(bytes: usize) -> (Arc<BufferPool>, Arc<ArenaServer>) {
         let (client, daemon) = UnixStream::pair().unwrap();
         let pool = BufferPool::managed(client, bytes);
-        let server = ArenaServer::new(Vec::new(), bytes);
+        let server = ArenaServer::new(Vec::new());
         let worker = server.clone();
         thread::spawn(move || worker.serve(daemon).unwrap());
         (pool, server)

@@ -347,8 +347,9 @@ The wakeup bit shares the cursor word so a waiter either observes progress
 or arms the next publication. The socket wakeup itself conveys no ownership
 or DMA completion evidence. IPC never borrows slices into recycled slots.
 
-A managed client suballocates shared blocks. The daemon registers the data
-area in the same device order as its RDMA pool. Attachment descriptors use an
+A managed client allocates and populates each application block before
+sharing it. The daemon registers the data area in the same device order
+as its RDMA pool. Attachment descriptors use an
 arena ID, offset and logical length. The daemon resolves these only in the
 sending connection's arena table and derives keys for the selected path.
 The descriptor alone supplies no CPU access to borrowed sources. The

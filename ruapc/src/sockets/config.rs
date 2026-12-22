@@ -27,10 +27,12 @@ pub struct SocketPoolConfig {
     /// Outbound transport is part of each [`Endpoint`](crate::Endpoint), not
     /// this configuration.
     pub listen_mode: ListenMode,
-    /// Maximum memory of the shared buffer pool in bytes.
+    /// Buffer pool capacity in bytes. Each managed client sizes its own
+    /// application pool. On the daemon this sizes transport, staging and RX.
     pub buffer_pool_memory: usize,
-    /// Linux client-side RDMA manager socket. When configured, RDMA calls
-    /// and buffer allocation use this daemon. No local RDMA device is opened.
+    /// Linux client-side RDMA manager socket. The client allocates shared
+    /// application memory and the daemon registers it and runs RDMA calls.
+    /// No local RDMA device is opened.
     #[cfg(target_os = "linux")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdma_manager_sock: Option<std::path::PathBuf>,

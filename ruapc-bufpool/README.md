@@ -71,9 +71,12 @@ registrars until all blocks have been released.
 `BufferPool::managed(stream, max_memory)` suballocates shared blocks with the
 same local buddy allocator, slab classes and caches. Each client has one
 dedicated blocking Unix stream to an `ArenaServer` for growth and staging
-retirement. Run `ArenaServer::serve` on a separate blocking thread. The optional
-`ArenaBudget` caps aggregate registered data across clients in addition to
-each client's own limit.
+retirement. Call `ArenaServer::new(registrars)` once per session and run
+`ArenaServer::serve` on a separate blocking thread. The client sizes the
+application pool. Use `ArenaServer::with_usage` to share an `ArenaUsage`
+counter across sessions for diagnostics. The counter tracks each registered
+application block once across all devices, including blocks retained by
+outstanding claims.
 
 `BufferPool::managed_with_staging(stream, max_memory, staging_memory)`
 returns an application pool and a staging pool for serialized requests.
@@ -84,15 +87,14 @@ the server. Run `ArenaServer::serve_with_staging` with a dedicated shared
 further requests of that size or larger for 50 ms on budget exhaustion.
 Smaller growth, local reuse and application allocations remain available.
 
-Growth starts at 4 MiB. Once the pool has 16 MiB of backing, the preferred
-growth size is 16 MiB. At 64 MiB it becomes 64 MiB. A larger request raises
-the minimum immediately. Either budget can reduce the chosen size to the
-largest fitting buddy root of 1, 4, 16 or 64 MiB. Each new root is charged
-once at its actual size, independent of the number of devices. Growth is
-serialized per client and rechecks local availability before registering
-another block. For speculative allocations, `try_allocate_managed_spare`
-checks the calling thread's cache and existing slabs or free buddy nodes.
-It never refills a slab or requests a new arena.
+On-demand growth starts at 4 MiB. Once the pool has 16 MiB of backing, the
+preferred growth size is 16 MiB. At 64 MiB it becomes 64 MiB. A larger
+request raises the minimum immediately. The client limit and, for staging,
+the server budget can reduce the size to the largest fitting buddy root
+of 1, 4, 16 or 64 MiB. Growth is serialized per client and rechecks local
+availability before registering another block. For speculative allocations,
+`try_allocate_managed_spare` checks the calling thread's cache and existing
+slabs or free buddy nodes. It never refills a slab or requests a new arena.
 
 While installed, roots cannot merge with each other. Leave space for the
 largest contiguous buffer needed later. For example, a 64 MiB budget with
@@ -109,21 +111,34 @@ allocation either keeps its block or misses and waits for the exchange.
 
 The server checks the byte count and exclusive ownership of all staging
 arenas under the table write lock. Exporting a staging key through
-`ArenaServer::regions` disables retirement for that session because raw
-exports have no claim to track. The server drops the registrations and
-returns their budget before confirming success. An explicit refusal
-reinstalls the original allocator. An ambiguous reply discards it and
-closes the growth stream for both pools. Existing application mappings
-remain valid. A later successful allocation uses fresh arena identities.
+`ArenaServer::regions` disables idle staging retirement for that session
+because raw exports have no claim to track. The server drops the registrations
+and returns their budget before confirming success. The next staging growth
+uses fresh arena identities. An explicit refusal reinstalls the original
+allocator. An ambiguous reply discards it and closes the growth stream for
+both pools. Existing application mappings remain valid.
 
-For each data block the server creates a size-sealed memfd, maps it,
-registers the data in device order and passes the descriptor via
-`SCM_RIGHTS`. The client maps the same file and seals it against future
-writable mappings (Linux 5.1 or newer). The two virtual addresses may
-differ. Client `Buffer::managed_region` values contain an arena identity,
-offset and logical length. Only the server translates them into addresses
-and keys. Both peers must be trusted and keep the control sockets private.
-The mappings remain writable on both sides.
+For application growth the client creates and maps a size-sealed memfd.
+It applies `MADV_DONTFORK` and tries `MADV_POPULATE_WRITE` on the data
+and grant slots. If the kernel returns `EINVAL` or `ENOSYS` for the latter,
+as on Linux 5.4, the client reserves the entire file with `fallocate`
+before touching one byte per system page, including any partial last page.
+Other errors propagate to the caller. The client sends the descriptor
+via `SCM_RIGHTS` only after population succeeds.
+
+The server checks the seals, file size and allocated block
+count, maps the file, seals it against future writable mappings and checks
+for empty grant slots. It registers the data in device order before
+returning an arena ID. The client installs the root only after receiving
+this ID and verifying the final seals. An explicit rejection leaves the
+stream usable. Ambiguous I/O closes the growth stream.
+
+For staging the server creates, maps and registers the block, then sends
+its descriptor to the client for mapping and final sealing. In both
+directions the two writable mappings can have different virtual addresses.
+Client `Buffer::managed_region` values contain an arena identity, offset and
+logical length. Only the server translates them into addresses and keys.
+Both peers must be trusted and keep the control sockets private.
 
 The grant area at the end of each file is outside the data budget and all
 registrations. It uses 2 KiB per MiB of data, one atomic record per possible

@@ -4,12 +4,18 @@
 use std::{
     io::{Read, Write},
     net::Shutdown,
-    os::unix::net::UnixStream,
+    os::{fd::OwnedFd, unix::net::UnixStream},
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use ruapc_bufpool::managed::{ArenaBudget, ArenaServer, refuse_stream, ring, rx, send_stream};
+use ruapc_bufpool::managed::{
+    ArenaBudget, ArenaServer, recv_pidfd, refuse_stream, ring, rx, send_stream,
+};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::retry_on_intr,
+};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -56,7 +62,18 @@ struct Handshake {
     connections: Vec<Lane>,
     monitor: Option<watchdog::Channel>,
     process: ProcessNonce,
+    pidfd: Option<OwnedFd>,
     replies: Arc<reply::Replies>,
+}
+
+// A child process may keep inherited lane sockets open past SDK exit. PID
+// namespaces and numeric PID reuse do not affect the original process handle.
+fn process_exited(fd: &OwnedFd) -> bool {
+    let mut fds = [PollFd::new(fd, PollFlags::IN)];
+    // A zombie signals IN, and a reaped process can also report HUP.
+    // Errors leave the ordinary lane EOF detection in effect.
+    retry_on_intr(|| poll(&mut fds, Some(&Timespec::default())))
+        .is_ok_and(|_| fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP))
 }
 
 fn handshake(
@@ -78,6 +95,7 @@ fn handshake(
     drop(client);
     let mut process = ProcessNonce::default();
     socket.read_exact(&mut process)?;
+    let pidfd = recv_pidfd(&socket)?;
     let monitor = watchdog::offer(&socket, heartbeat)?;
     let mut limit = [0; 8];
     socket.read_exact(&mut limit)?;
@@ -117,6 +135,7 @@ fn handshake(
             connections: result,
             monitor,
             process,
+            pidfd,
             replies,
         },
         growth,
@@ -179,6 +198,7 @@ pub(super) async fn serve_client(
         connections,
         monitor,
         process,
+        pidfd,
         replies,
     } = result.await.map_err(invalid)??;
     let mut slots = slots.for_process(process);
@@ -227,6 +247,9 @@ pub(super) async fn serve_client(
             () = stop.cancelled() => return Ok(()),
             result = &mut publish => return result,
             _ = sweep.tick() => {
+                if pidfd.as_ref().is_some_and(process_exited) {
+                    return Ok(());
+                }
                 for peer in &peers {
                     peer.reads.retain(|_, (_, handle)| handle.is_pending());
                 }
@@ -242,6 +265,32 @@ pub(super) async fn serve_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ruapc_bufpool::managed::send_pidfd;
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn process_exit_is_observed_even_when_the_socket_stays_open() {
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let Ok(fd) = pidfd_open(Pid::from_child(&child), PidfdFlags::empty()) else {
+            // The SDK falls back to lane EOF on restricted kernels.
+            child.wait().unwrap();
+            return;
+        };
+        let (mut client, mut daemon) = UnixStream::pair().unwrap();
+        let process = [1; 16];
+        client.write_all(&process).unwrap();
+        send_pidfd(&client, Some(fd)).unwrap();
+        let mut nonce = ProcessNonce::default();
+        daemon.read_exact(&mut nonce).unwrap();
+        assert_eq!(nonce, process);
+        let pidfd = recv_pidfd(&daemon).unwrap().unwrap();
+        assert!(!process_exited(&pidfd));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(process_exited(&pidfd));
+        client.write_all(&[1]).unwrap();
+    }
 
     #[test]
     fn automatic_lanes_follow_the_pool_and_runtime() {
