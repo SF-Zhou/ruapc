@@ -257,11 +257,14 @@ impl Client {
         } else {
             RdmaSocket::application_binding(method_name)
         };
+        let read_bytes = body.read_charge();
         let socket = acquire_for_attempt(
             ctx,
             reroute_deadline.map_or(connect_deadline, |d| d.min(connect_deadline)),
             remaining_acquire_attempts,
             avoided_remote_nics,
+            #[cfg(feature = "rdma")]
+            read_bytes,
         )
         .await?;
         // Route before exporting regions or reserving bandwidth. On a
@@ -315,7 +318,6 @@ impl Client {
         let Prepared {
             read_regions,
             write_regions,
-            read_bytes,
             #[cfg(all(feature = "rdma", target_os = "linux"))]
             dispatch,
         } = body.prepare(&path, write_target, response_deadline).await?;

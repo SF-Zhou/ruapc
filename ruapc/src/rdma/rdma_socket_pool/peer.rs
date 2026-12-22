@@ -165,6 +165,8 @@ pub(crate) struct PeerState {
     pub(super) last_used: LastUsed,
     pub(super) controller: OnceLock<PeerController>,
     pub(super) retry_wakeup: Arc<tokio::sync::Notify>,
+    /// Wake every acquisition as soon as a member becomes selectable.
+    pub(super) published: tokio::sync::Notify,
 }
 
 impl PeerState {
@@ -183,6 +185,7 @@ impl PeerState {
             last_used: LastUsed::new(),
             controller: OnceLock::new(),
             retry_wakeup: Arc::default(),
+            published: Default::default(),
         }
     }
 
@@ -229,6 +232,15 @@ impl PeerState {
         stripes: &[Stripe],
         avoided_remote_nics: &HashSet<String>,
     ) -> Option<Socket> {
+        self.pick_stripe_for_read(stripes, avoided_remote_nics, 0)
+    }
+
+    pub(super) fn pick_stripe_for_read(
+        &self,
+        stripes: &[Stripe],
+        avoided_remote_nics: &HashSet<String>,
+        read_charge: u64,
+    ) -> Option<Socket> {
         let allowed =
             |socket: &RdmaSocket| !avoided_remote_nics.contains(&socket.path.remote.device);
         let usable =
@@ -244,7 +256,7 @@ impl PeerState {
                     .chain(head)
                     .map(|stripe| &stripe.socket)
                     .filter(|socket| usable(socket));
-                best_route(paths, |socket| socket.route_rank())
+                best_route(paths, |socket, now| socket.route_rank(now, read_charge))
             }
         };
         // Activation makes a new member usable and wakes stalled senders
@@ -256,13 +268,13 @@ impl PeerState {
             return Some(socket.into());
         }
         let session = &stripes[0].socket.session;
-        let path = session.select_where(allowed)?;
+        let path = session.select_where(read_charge, allowed)?;
         // A failed SEND demotes a NIC for this retry. If that leaves only
         // a stalled QP, admission would reject it while a healthy sibling
         // exists. Use that sibling before spending another attempt.
         if !avoided_remote_nics.is_empty()
             && path.state.is_stalled()
-            && let Some(healthy) = session.select_where(|s| !s.state.is_suspect())
+            && let Some(healthy) = session.select_where(read_charge, |s| !s.state.is_suspect())
         {
             return Some(healthy.into());
         }
@@ -405,7 +417,7 @@ impl PeerState {
             remote_names,
             &healthy_remotes,
             &HashSet::new(),
-            config.min_connections_per_remote_nic as usize,
+            config.connections_per_remote_nic as usize,
             config.connections_per_peer as usize,
             config.preconnect_max_per_peer as usize,
         )
@@ -413,8 +425,7 @@ impl PeerState {
         stripes.fill_pending = pending;
     }
 
-    /// Marks an unfinished fill after a failed reconciliation pass. Retries
-    /// follow, but the mark does not keep an idle peer from being evicted.
+    /// A fill in progress or awaiting retry does not keep an idle peer alive.
     pub(super) fn request_fill(&self) {
         self.lock_stripes().fill_pending = true;
     }
@@ -495,6 +506,9 @@ mod tests {
         })
         .await
         .expect("activation on both paths");
+        // The first acquisition can race the controller's final selection.
+        // Wait until both are done before checking either rotation cursor.
+        drop(peer.connect.lock().await);
         let (a, b) = (&stripes[0].socket, &stripes[1].socket);
         let pick = || {
             pool.try_acquire(&endpoint, &avoided)
@@ -502,24 +516,23 @@ mod tests {
                 .conn_id()
                 .unwrap()
         };
-        assert_eq!(a.route_rank(), b.route_rank());
+        assert_eq!(a.route_rank(&mut None, 0), b.route_rank(&mut None, 0));
         let select = || a.session.select().unwrap().conn_id;
-        let first = select();
-        let second = select();
-        assert_ne!(first, second);
+        let pool_order = [pick(), pick()];
+        let session_order = [select(), select()];
+        for order in [pool_order, session_order] {
+            assert!(order == [a.conn_id, b.conn_id] || order == [b.conn_id, a.conn_id]);
+        }
         for _ in 0..3 {
-            assert_eq!(pick(), a.conn_id);
-            assert_eq!(pick(), b.conn_id);
-            assert_eq!(select(), first);
-            assert_eq!(select(), second);
+            assert_eq!([pick(), pick()], pool_order);
+            assert_eq!([select(), select()], session_order);
         }
         let slot = a.pending_sender.try_reserve().unwrap();
         assert_eq!(pick(), b.conn_id);
         assert_eq!(pick(), b.conn_id);
         assert_eq!(select(), b.conn_id);
         assert_eq!(select(), b.conn_id);
-        // Keep the queued path preferred over a newly published path that
-        // has yet to prove its reachability.
+        // A verified path still wins with a queued send.
         b.reset_path_verified();
         assert_eq!(pick(), a.conn_id);
         assert_eq!(pick(), a.conn_id);
@@ -582,7 +595,7 @@ mod tests {
         let connect = peer.connect.lock().await;
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let replacement = pool
-            .connect_stripe(&peer, state, &plan.candidates[0], false)
+            .connect_stripe(&peer, state, &plan.candidates[0])
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -605,6 +618,7 @@ mod tests {
         // Drive the published-but-unverified state before its first CQE.
         let socket = &replacement.socket;
         peer.lock_stripes().active.push(Stripe {
+            slot: 0,
             socket: socket.clone(),
         });
         peer.finish_recovery(&[], &pool.config.peers);
@@ -674,7 +688,7 @@ mod tests {
         let peer = peer();
         peer.lock_stripes().reconnect_requested = true;
         let config = RdmaPeerPoolConfig {
-            min_connections_per_remote_nic: 0,
+            connections_per_remote_nic: 0,
             ..Default::default()
         };
         peer.finish_recovery(&[], &config);
@@ -692,7 +706,7 @@ mod tests {
         // the fill pending, so probes or maintenance retry it.
         let config = RdmaPeerPoolConfig {
             connections_per_peer: 2,
-            min_connections_per_remote_nic: 0,
+            connections_per_remote_nic: 0,
             ..Default::default()
         };
         peer.finish_recovery(&[], &config);
@@ -711,7 +725,7 @@ mod tests {
         // A pass that reaches every target clears both intents.
         let config = RdmaPeerPoolConfig {
             connections_per_peer: 0,
-            min_connections_per_remote_nic: 0,
+            connections_per_remote_nic: 0,
             ..Default::default()
         };
         peer.finish_recovery(&[], &config);

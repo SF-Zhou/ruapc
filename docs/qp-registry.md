@@ -38,6 +38,11 @@ A failed setup can leave no registered owner; its completion is discarded and
 QP ownership handles cleanup. Normal drains and the poll after notification
 arming use this same path. Established-QPN hits avoid the inbox mutex.
 
+While an accepted QP has a prepare lease, the poller checks the lease on
+receive before dispatching frames. A live lease permits physical control
+traffic. The [activation RPC](rdma-connection.md#establishment-and-activation)
+runs through normal DATA dispatch and enables session traffic on success.
+
 ## Bounded drains and maintenance
 
 A drain processes at most 16 batches of 64 CQEs (1024 completions); a short
@@ -61,7 +66,7 @@ The poller disarms idle watches and rechecks for racing posts. These
 observations cannot settle a WR or release a credit.
 
 Every 100 ms a full pass checks keepalives, READ deadlines and teardown that
-became ready without a CQE. Pending-send, activation and error wakeups queue
+became ready without a CQE. Pending-send and error wakeups queue
 their QPN once (a per-socket flag deduplicates them) and only those
 connections join the dirty list, so wake cost does not grow with the number
 of connections on the CQ. The poller clears a socket's flag before

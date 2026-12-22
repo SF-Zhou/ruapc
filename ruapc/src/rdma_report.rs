@@ -71,6 +71,10 @@ pub struct RdmaPathEntry {
     pub direction: RdmaConnDirection,
     /// The NIC pair the connection runs on.
     pub path: RdmaPathInfo,
+    /// Zero-based connection slot on the remote NIC for outbound paths.
+    /// A replacement can share this number with the old draining QP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<usize>,
     /// Local queue pair number.
     pub qp_num: u32,
     /// Whether the connection is usable (not in the error state).
@@ -141,10 +145,10 @@ pub struct RdmaPathReport {
     pub devices: Vec<RdmaDeviceLoad>,
     /// Every live connection with its path.
     pub paths: Vec<RdmaPathEntry>,
-    /// Peers whose last reconciliation pass ended below a connection target:
-    /// the `connections_per_peer` healthy-stripe count or the per-remote-NIC
-    /// coverage (`min_connections_per_remote_nic`). Retried under backoff
-    /// while the peer remains desired; never keeps an idle peer alive.
+    /// Peers filling their connection targets or awaiting another attempt.
+    /// Targets include the total floor (`connections_per_peer`) and per-NIC
+    /// coverage (`connections_per_remote_nic`). A pending fill alone does
+    /// not keep an idle peer alive.
     #[serde(default)]
     pub pending_fill_peers: Vec<Endpoint>,
     /// Peers recovering from health-detected connection failures. Such a peer

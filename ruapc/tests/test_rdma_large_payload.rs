@@ -298,7 +298,7 @@ async fn large_callback_completes_with_capacity_for_transport_rpcs() {
         .as_mut()
         .unwrap()
         .peers
-        .min_connections_per_remote_nic = 0;
+        .connections_per_remote_nic = 0;
     let (_, server, ctx) = setup(&config).await;
     let request = blob(ATTACHMENT_SIZE, 37);
 

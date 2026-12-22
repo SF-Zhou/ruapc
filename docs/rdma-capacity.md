@@ -31,12 +31,19 @@ such reservations. This is an arithmetic credit bound, not a measured limit
 on hardware QPs or application throughput. Receive-ring memory alone costs
 `R * max_msg_size` per connection.
 
+Every candidate in a [parallel connection attempt](rdma-connection.md#establishment-and-activation)
+reserves its own CQ credits and receive ring. Include prepared and draining
+QPs when sizing a pool. A replacement needs capacity while the incumbent
+still serves traffic. The group's active connection cap applies only to the
+published set.
+
 Queue depths cannot bound unpolled CQEs: a provider can reuse a WQE before
 software consumes its completion. The budget therefore follows software
 credits, including error/flush CQEs from unsignaled SENDs:
 
 - Data and standalone ACK credits return only after local completion and
-  peer confirmation. Activation SENDs consume the same capped ACK credits.
+  peer confirmation. The physical `activate_path` request and reply each
+  consume a DATA credit in the sending direction.
 - Receive replacement follows consumption of the previous receive CQE.
 - Posted READ permits return after completion processing while the CQ runs,
   batched per connection once per maintenance pass.
@@ -48,7 +55,7 @@ credits, including error/flush CQEs from unsignaled SENDs:
 Both peers can fill their DATA windows before either processes the other's
 ACKs. The poller reserves the last of its `A` peer credits for a standalone
 ACK that confirms at least one standalone ACK from the opposite direction.
-Activation, empty keepalives and ACKs that confirm only DATA cannot spend
+Empty keepalives and ACKs that confirm only DATA cannot spend
 that reserve. A keepalive carrying a standalone ACK confirmation can use
 it. Local completions still gate all `A` slots. Piggybacking either kind
 of confirmation on a DATA SEND consumes only a DATA slot.

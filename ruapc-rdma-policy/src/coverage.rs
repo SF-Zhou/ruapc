@@ -4,20 +4,31 @@ use std::collections::{HashMap, HashSet};
 
 use super::{Path, RdmaSubnetPolicy};
 
-/// List compatible remote NICs in first-seen order, without duplicates.
-/// Only a required subnet restricts coverage. A preferred subnet, link
-/// class or temporary penalty can affect placement without removing a NIC.
+/// List compatible remote NICs with the least flexible first. Count distinct
+/// local NICs on each remote's preferred paths. Ties retain first-seen order,
+/// and only a required subnet can exclude a remote from coverage.
 pub fn eligible_remote_nics<'a>(
     paths: impl IntoIterator<Item = Path<'a>>,
     subnet_policy: RdmaSubnetPolicy,
 ) -> Vec<String> {
-    let mut seen = HashSet::new();
-    paths
-        .into_iter()
-        .filter(|path| subnet_policy != RdmaSubnetPolicy::Require || path.same_connectivity_domain)
-        .filter(|path| seen.insert(path.remote))
-        .map(|path| path.remote.to_owned())
-        .collect()
+    let mut choices = HashMap::new();
+    let mut remotes = Vec::new();
+    for path in paths.into_iter().filter(|p| p.allowed(subnet_policy)) {
+        let rank = path.preference();
+        let (best, locals) = choices.entry(path.remote).or_insert_with(|| {
+            remotes.push(path.remote);
+            (rank, HashSet::new())
+        });
+        if rank < *best {
+            *best = rank;
+            locals.clear();
+        }
+        if rank == *best {
+            locals.insert(path.local_index);
+        }
+    }
+    remotes.sort_by_key(|remote| choices[remote].1.len());
+    remotes.into_iter().map(str::to_owned).collect()
 }
 
 /// A single action for the peer's connection controller.
@@ -36,8 +47,9 @@ pub enum ReconcileAction {
     ConnectTarget,
 }
 
-/// Choose one action from the current healthy snapshot. The caller must
-/// re-evaluate after each attempt so failed connections never reserve capacity.
+/// Choose one action from the current healthy snapshot. For a parallel fill,
+/// include already assigned paths in the snapshot. Release each reservation
+/// when the connection is committed or its attempt fails.
 ///
 /// Supply the eligible NICs in preference order and one entry in
 /// `healthy_remotes` per live connection, including repeats and retired NICs.
@@ -148,6 +160,32 @@ mod tests {
         assert_eq!(
             eligible_remote_nics(candidates, RdmaSubnetPolicy::Prefer),
             ["a", "b", "c"],
+        );
+    }
+
+    #[test]
+    fn coverage_prioritizes_remotes_with_fewer_distinct_preferred_local_nics() {
+        let route = |local_index, remote, same_domain| Path {
+            local_index,
+            ..path_candidate(remote, same_domain)
+        };
+        let paths = [
+            route(0, "flexible", true),
+            route(1, "flexible", true),
+            route(0, "restricted", true),
+            route(0, "restricted", true), // A second GID on the same NIC.
+            route(1, "restricted", false),
+            route(0, "single", false),
+        ];
+        let remotes = eligible_remote_nics(paths, RdmaSubnetPolicy::Prefer);
+        assert_eq!(remotes, ["restricted", "single", "flexible"]);
+        assert_eq!(
+            next_connection_action(&remotes, &[], &HashSet::new(), 1, 1, 3),
+            Some(ReconcileAction::ConnectCoverage("restricted".into())),
+        );
+        assert_eq!(
+            eligible_remote_nics(paths, RdmaSubnetPolicy::Require),
+            ["restricted", "flexible"],
         );
     }
 

@@ -102,18 +102,20 @@ impl Members {
 }
 
 /// Prefer the first minimum in the caller's rotated order. A verified,
-/// idle path is unbeatable, so leave later weak members untouched.
+/// idle path has the minimum (default) rank. Leave later weak members
+/// untouched and share one lazy clock sample among all busy paths.
 #[inline]
-pub(super) fn best_route<T>(
+pub(super) fn best_route<T, R: Ord + Default>(
     mut paths: impl Iterator<Item = T>,
-    rank: impl Fn(&T) -> (u8, usize, u64, u64),
+    rank: impl Fn(&T, &mut Option<Instant>) -> R,
 ) -> Option<T> {
     let mut best = paths.next()?;
-    let mut best_rank = rank(&best);
-    while best_rank != (0, 0, 0, 0)
+    let mut now = None;
+    let mut best_rank = rank(&best, &mut now);
+    while best_rank != R::default()
         && let Some(path) = paths.next()
     {
-        let candidate = rank(&path);
+        let candidate = rank(&path, &mut now);
         if candidate < best_rank {
             best = path;
             best_rank = candidate;
@@ -193,8 +195,11 @@ pub(crate) struct RdmaSession {
     members: ArcSwap<Members>,
     /// Serializes membership changes. Closure is irreversible.
     closed: Mutex<bool>,
-    /// Skip scanning and upgrading the sole member when replying on it.
+    /// Skip balancing and READ load accounting when there is no choice.
     multiple: AtomicBool,
+    /// Until the peer acknowledges retirement it may still send replies
+    /// over a failed QP. Concurrent losses each require their own ACK.
+    unconfirmed_retirements: AtomicUsize,
     cursor: AtomicUsize,
     changed: Notify,
     // Bound detached queue storage even across repeated replacement failures.
@@ -219,6 +224,7 @@ impl RdmaSession {
             members: ArcSwap::from_pointee(Members::default()),
             closed: Mutex::new(false),
             multiple: AtomicBool::new(false),
+            unconfirmed_retirements: AtomicUsize::new(0),
             cursor: AtomicUsize::new(0),
             changed: Notify::new(),
             recovery: Default::default(),
@@ -233,6 +239,15 @@ impl RdmaSession {
     #[cfg(test)]
     pub(super) fn available_recovery_permits(&self) -> Option<usize> {
         self.recovery.get().map(|slots| slots.available_permits())
+    }
+
+    pub(super) fn has_multiple_members(&self) -> bool {
+        self.multiple.load(Ordering::Relaxed)
+    }
+
+    /// The last detach is final, even if a prepare RPC is still in flight.
+    pub(super) fn is_closed(&self) -> bool {
+        *self.closed.lock().unwrap()
     }
 
     pub(crate) fn attach(&self, socket: &Arc<RdmaSocket>) -> Result<()> {
@@ -295,8 +310,7 @@ impl RdmaSession {
         acquired: &RdmaSocket,
         traffic: ManagedTraffic,
     ) -> Option<Arc<RdmaSocket>> {
-        if !self.multiple.load(Ordering::Relaxed) || !std::ptr::eq(self, acquired.session.as_ref())
-        {
+        if !self.has_multiple_members() || !std::ptr::eq(self, acquired.session.as_ref()) {
             return None;
         }
         let members = self.members.load();
@@ -321,7 +335,7 @@ impl RdmaSession {
             .filter_map(|(_, p)| p.upgrade())
             .filter(|p| healthy(p))
             .map(|p| (p.managed_qp_rank(inbound), p));
-        let (rank, preferred) = best_route(paths, |(rank, _)| *rank)?;
+        let (rank, preferred) = best_route(paths, |(rank, _), _| *rank)?;
         // Defer to the pool's selection when it avoids a local queue. A
         // single busy QP must not throttle unrelated paths on this NIC.
         if rank.0 != 0
@@ -366,6 +380,10 @@ impl RdmaSession {
     /// Rank the published load signals first. Upgrading every weak socket
     /// writes to each QP's reference count on every response.
     pub(crate) fn select(&self) -> Option<Arc<RdmaSocket>> {
+        self.select_for_read(0)
+    }
+
+    fn select_for_read(&self, read_charge: u64) -> Option<Arc<RdmaSocket>> {
         let members = &self.members.load().all;
         if let [only] = members.as_slice() {
             return only.live();
@@ -374,16 +392,21 @@ impl RdmaSession {
         let usable = paths
             .clone()
             .filter(|m| m.state.is_active() && m.state.is_ok());
-        let chosen = best_route(usable, |m| m.state.route_rank(&m.pending, &m.limiter))?;
+        let chosen = best_route(usable, |m, now| {
+            m.state.route_rank(&m.pending, &m.limiter, now, read_charge)
+        })?;
         // A concurrent close or drain can invalidate the winner. Recheck
         // live sockets in the same order without rotating the cursor twice.
-        chosen
-            .live()
-            .or_else(|| best_route(paths.filter_map(Member::live), |p| p.route_rank()))
+        chosen.live().or_else(|| {
+            best_route(paths.filter_map(Member::live), |p, now| {
+                p.route_rank(now, read_charge)
+            })
+        })
     }
 
     pub(super) fn select_where(
         &self,
+        read_charge: u64,
         allowed: impl Fn(&RdmaSocket) -> bool,
     ) -> Option<Arc<RdmaSocket>> {
         let members = &self.members.load().all;
@@ -394,14 +417,14 @@ impl RdmaSession {
             .rotated(members)
             .filter_map(Member::live)
             .filter(|p| allowed(p));
-        best_route(paths, |p| p.route_rank())
+        best_route(paths, |p, now| p.route_rank(now, read_charge))
     }
 
     pub(crate) fn activated(&self) {
         self.changed.notify_waiters();
         // A stalled QP may have been the only usable member when it
         // initially woke its senders. Recheck them on activation or recovery.
-        if self.multiple.load(Ordering::Relaxed) {
+        if self.has_multiple_members() {
             for member in &self.members.load().all {
                 if let Some(path) = member.socket.upgrade()
                     && path.state.is_stalled()
@@ -415,19 +438,31 @@ impl RdmaSession {
     /// An accepted sibling may still be awaiting its first receive. Give it
     /// until the original deadline or lease expiry, whichever comes first.
     pub(crate) async fn acquire(&self, deadline: Option<Instant>) -> Result<Arc<RdmaSocket>> {
-        if let Some(path) = self.select() {
-            return Ok(path);
-        }
-        Box::pin(self.wait_for_activation(deadline)).await
+        self.acquire_for_read(deadline, 0).await
     }
 
-    async fn wait_for_activation(&self, deadline: Option<Instant>) -> Result<Arc<RdmaSocket>> {
+    pub(crate) async fn acquire_for_read(
+        &self,
+        deadline: Option<Instant>,
+        read_charge: u64,
+    ) -> Result<Arc<RdmaSocket>> {
+        if let Some(path) = self.select_for_read(read_charge) {
+            return Ok(path);
+        }
+        Box::pin(self.wait_for_activation(deadline, read_charge)).await
+    }
+
+    async fn wait_for_activation(
+        &self,
+        deadline: Option<Instant>,
+        read_charge: u64,
+    ) -> Result<Arc<RdmaSocket>> {
         let deadline = deadline.ok_or_else(|| Error::kind(ErrorKind::ConnectionClosed))?;
         loop {
             // Subscribe before checking again to avoid missing a concurrent
             // activation or the final detach.
             let changed = self.changed.notified();
-            if let Some(path) = self.select() {
+            if let Some(path) = self.select_for_read(read_charge) {
                 return Ok(path);
             }
             if self.members.load().all.is_empty() {
@@ -449,17 +484,36 @@ impl RdmaSession {
             .find(|path| path.accepted_id == accepted_id)
     }
 
+    pub(super) fn begin_retirement(&self) {
+        self.unconfirmed_retirements.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn has_unconfirmed_retirement(&self) -> bool {
+        self.unconfirmed_retirements.load(Ordering::Acquire) != 0
+    }
+
     /// Best-effort notice over a surviving member. Neither side has to
     /// wait for the other side's hardware retry timer to elapse.
-    pub(crate) async fn notify_retired(&self, accepted_id: u64, state: Arc<State>) {
-        let Some(path) = self.select() else { return };
+    pub(crate) async fn notify_retired(&self, accepted_id: u64, state: Arc<State>) -> bool {
+        let Some(path) = self.select() else {
+            return false;
+        };
         let ctx = path.control_context(state, None);
         let client = Client {
             max_retries: 0,
             ..Client::default()
         };
-        if let Err(err) = client.retire_path(&ctx, &accepted_id).await {
-            tracing::debug!(session_id=self.conn_id, accepted_id, %err, "RDMA path retirement notice failed");
+        match client.retire_path(&ctx, &accepted_id).await {
+            Ok(()) => {
+                self.unconfirmed_retirements.fetch_sub(1, Ordering::Release);
+                true
+            }
+            Err(err) => {
+                // A lost ACK leaves the ingress preference in effect. This
+                // hint never prevents the receiver using a healthy sibling.
+                tracing::debug!(session_id=self.conn_id, accepted_id, %err, "RDMA path retirement notice failed");
+                false
+            }
         }
     }
 
@@ -537,11 +591,15 @@ mod tests {
         let [member] = snapshot.all.as_slice() else {
             panic!()
         };
-        let rank = || member.state.route_rank(&member.pending, &member.limiter);
+        let rank = || {
+            member
+                .state
+                .route_rank(&member.pending, &member.limiter, &mut None, 0)
+        };
         let held = conn.socket.pending_sender.try_reserve().unwrap();
-        assert_eq!(rank().1, 1);
+        assert_eq!(rank().queued, 1);
         drop(held);
-        assert_eq!(rank().1, 0);
+        assert_eq!(rank().queued, 0);
 
         // Model a reader that loaded membership before the best socket dropped.
         let id = next_conn_id();
@@ -682,7 +740,7 @@ mod tests {
             visited += 1;
             member.upgrade()
         });
-        let chosen = best_route(paths, |load| (0, 0, 0, **load)).unwrap();
+        let chosen = best_route(paths, |load, _| (0, 0, 0, **load)).unwrap();
         assert!(Arc::ptr_eq(&chosen, &idle));
         assert_eq!(visited, 3);
     }
@@ -700,8 +758,11 @@ mod tests {
         for start in 0..ranks.len() {
             let paths = (start..ranks.len()).chain(0..start);
             let expected = paths.clone().min_by_key(|&i| ranks[i]);
-            assert_eq!(best_route(paths, |&i| ranks[i]), expected);
+            assert_eq!(best_route(paths, |&i, _| ranks[i]), expected);
         }
-        assert_eq!(best_route(std::iter::empty::<usize>(), |&i| ranks[i]), None);
+        assert_eq!(
+            best_route(std::iter::empty::<usize>(), |&i, _| ranks[i]),
+            None
+        );
     }
 }

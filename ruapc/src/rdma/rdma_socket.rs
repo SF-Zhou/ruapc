@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use ruapc_wire::RdmaBinding;
 use tokio::sync::{Notify, mpsc::Sender, oneshot};
 
+use super::rdma_state::{RouteLoad, RouteRank};
 use super::{RdmaBandwidthLimiter, RdmaConnDirection, RdmaPathInfo, RdmaSession, RdmaState};
 use crate::{
     Buffer, BufferPool, Context, Error, State,
@@ -27,6 +28,7 @@ use crate::{
 
 pub(crate) struct RdmaSocketConfig {
     pub(crate) remote_domain: u64,
+    pub(crate) remote_bandwidth_bps: Option<u64>,
     pub(crate) accepted_id: Option<u64>,
     pub(crate) failure: Option<oneshot::Sender<bool>>,
     pub(crate) session: Arc<RdmaSession>,
@@ -80,18 +82,14 @@ pub struct RdmaSocket {
     failure: Mutex<Option<oneshot::Sender<bool>>>,
     pub(crate) session: Arc<RdmaSession>,
     pub(crate) ingress: Arc<RdmaIngress>,
-    /// Initiator asks the poll thread to send one accounted immediate-only
-    /// SEND after publication.
-    activation_requested: AtomicBool,
     /// A drain acknowledges exclusion of new logical sends. Readers hold
     /// this guard only across the synchronous transport acceptance point.
     session_submission: RwLock<()>,
     session_send_closed: Notify,
-    /// Gates autonomous ACKs and keepalives. Ordinary initiators release at
-    /// publication, staged initiators release for physical verification, and
-    /// acceptors release after a receive authorized by their lease.
+    /// Initiators release keepalives for physical verification. Acceptors
+    /// release them after a receive authorized by their lease.
     send_released: AtomicBool,
-    /// Server-side accept lease notified by the first successful receive.
+    /// Server-side prepare lease held until explicit activation.
     accept_lease_id: AtomicU64,
     /// Shared bandwidth shaper for the local RDMA port.
     pub(crate) bandwidth_limiter: Arc<RdmaBandwidthLimiter>,
@@ -109,13 +107,23 @@ impl RdmaSocket {
         config: RdmaSocketConfig,
     ) -> Arc<Self> {
         let conn_id = next_conn_id();
+        let large = large::LargeTransfers::new(config.max_inflight_large_bytes);
+        let read_credits = ReadCredits::new(config.read_permits.clone(), config.sq_read_cap);
+        let load = RouteLoad {
+            send_bytes: large.send_bytes.clone(),
+            send_limit: config.max_inflight_large_bytes,
+            read_device: config.read_permits,
+            read_sq: read_credits.sq.clone(),
+            read_limit: config.sq_read_cap.max(1) as usize,
+            remote_rate: config.remote_bandwidth_bps.unwrap_or(0) / 8,
+        };
         Arc::new_cyclic(|path| Self {
             queue_pair,
-            large: large::LargeTransfers::new(config.max_inflight_large_bytes),
-            read_credits: ReadCredits::new(config.read_permits, config.sq_read_cap),
+            large,
+            read_credits,
             pending_reads: read::PendingReads::default(),
             rdmabuf_pool,
-            state: Arc::new(RdmaState::new(config.send_window.max(1))),
+            state: Arc::new(RdmaState::with_load(config.send_window, load)),
             progress: config.progress,
             pending_sender,
             maintenance_queued: AtomicBool::new(false),
@@ -138,7 +146,6 @@ impl RdmaSocket {
             },
             failure: Mutex::new(config.failure),
             session: config.session,
-            activation_requested: AtomicBool::new(false),
             session_submission: RwLock::new(()),
             session_send_closed: Notify::new(),
             send_released: AtomicBool::new(false),
@@ -165,18 +172,20 @@ impl Drop for RdmaSocket {
 impl RdmaSocket {
     /// Compare verified siblings on the same port. They already share
     /// link pacing and device READ credits. Demote busy QPs first, then
-    /// prefer free READ SQ space, a shorter SEND queue and a lighter window.
+    /// prefer free READ SQ space, a shorter SEND queue and lower load.
     #[cfg(target_os = "linux")]
-    pub(super) fn managed_qp_rank(&self, inbound: bool) -> (u8, usize, u64, u64) {
-        let read_full = inbound && self.read_credits.sq_exhausted();
+    pub(super) fn managed_qp_rank(&self, inbound: bool) -> (u8, bool, usize, u64, u64) {
+        let (bytes, read_pressure) = self.state.managed_load(inbound);
+        let read_full = read_pressure == 1 << 32;
         let queued = self.pending_sender.max_capacity() - self.pending_sender.capacity();
         let window = self.state.window_pressure();
         let busy = read_full || queued != 0 || window >= (7 << 29);
         (
             u8::from(busy),
-            usize::from(read_full),
-            queued as u64,
-            window,
+            read_full,
+            queued,
+            bytes,
+            window.max(read_pressure),
         )
     }
 
@@ -190,9 +199,13 @@ impl RdmaSocket {
         self.read_credits.device_exhausted()
     }
 
-    pub(crate) fn route_rank(&self) -> (u8, usize, u64, u64) {
-        self.state
-            .route_rank(&self.pending_sender, &self.bandwidth_limiter)
+    pub(super) fn route_rank(&self, now: &mut Option<Instant>, read_charge: u64) -> RouteRank {
+        self.state.route_rank(
+            &self.pending_sender,
+            &self.bandwidth_limiter,
+            now,
+            read_charge,
+        )
     }
 
     /// Physical control RPCs, including their responses and nested probes,
@@ -272,6 +285,24 @@ impl RdmaSocket {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn managed_qp_load_tracks_the_selected_direction() {
+        let connection = crate::rdma::test_utils::RdmaConnection::establish().await;
+        let path = &connection.socket;
+        let idle = path.managed_qp_rank(false);
+        let send = path.large.send_bytes.try_acquire_many(64 << 10).unwrap();
+        assert!(path.managed_qp_rank(false) > idle);
+        assert_eq!(path.managed_qp_rank(true), idle);
+        drop(send);
+        let read = path.state.estimate_read(1024);
+        let sq = path.read_credits.sq.try_acquire().unwrap();
+        assert!(path.managed_qp_rank(true) > idle);
+        assert_eq!(path.managed_qp_rank(false), idle);
+        drop((sq, read));
+        connection.shutdown().await;
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn pending_send_demotes_only_the_qp() {

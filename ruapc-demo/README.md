@@ -246,11 +246,34 @@ devices. The client enables direct RDMA only for a `<bootstrap>+rdma://`
 endpoint. A Linux client without the feature can use these endpoints
 through `ruapcd`.
 
-Feature-enabled server/client builds also expose `--rdma-devices` (a
-comma-separated local allowlist), `--poll-threads`, `--conns-per-peer`,
-`--poll-spin-us`, `--dispatch-workers`, `--recv-queue-len` and
-`--traffic-class`. Inspect `--help` with `--features rdma` for their defaults.
-Device names are local to each peer; omit the allowlist for automatic selection.
+The direct client targets one connection per eligible server NIC by default.
+With two eligible server NICs, `--conns-per-remote-nic 2` targets four
+connections in one session. The client distributes them across its available
+NICs. `--conns-per-peer` sets a separate minimum for the total. For example,
+adding `--conns-per-peer 5` raises that target to five. Set
+`--conns-per-remote-nic 0` to use only the total.
+
+For two independent networks, use `--rdma-subnets` on the client to require
+both ends of each path to belong to the same connectivity domain. Separate
+domains with semicolons and CIDRs within one domain with commas. Replace the
+example addresses and local device names on each host. Omit `--rdma-devices`
+for automatic local device selection.
+
+```bash
+# Server
+cargo run -p ruapc-demo --release --features rdma --bin server -- \
+  192.0.2.10:8000 --rdma-devices mlx5_0,mlx5_1
+
+# Client
+cargo run -p ruapc-demo --release --features rdma --bin client -- \
+  tcp+rdma://192.0.2.10:8000 --rdma-devices mlx5_0,mlx5_1 \
+  --rdma-subnets '192.0.2.0/24;198.51.100.0/24' --conns-per-remote-nic 2 \
+  --bench --coroutines 8 --secs 5 --warmup-secs 1
+```
+
+Feature-enabled builds also expose `--poll-threads`, `--poll-spin-us`,
+`--dispatch-workers`, `--recv-queue-len` and `--traffic-class`.
+Inspect `--help` with `--features rdma` for their defaults.
 See [RDMA connection setup](../docs/rdma-connection.md) for path selection and
 configuration details.
 
@@ -285,7 +308,9 @@ cargo run --release -p ruapc-demo --bin client -- tcp+rdma://127.0.0.1:8000 \
 
 For small echo calls, start with the [four-QP example](ruapcd-throughput.json).
 For mixed workloads, try the [eight-QP example](ruapcd-mixed.json).
-Set the device filter to match your host.
+Set the device filter to match your host. The manager sets
+`rdma.peers.connections_per_remote_nic` for all its SDKs. These examples
+assume one eligible remote NIC.
 
 Run [bench_rdma.py](bench_rdma.py) from the workspace root on one Linux RDMA
 host with Python 3, `numactl` and access to the child processes' `/proc` files.
@@ -321,13 +346,14 @@ in each of four processes.
 ```bash
 python3 ruapc-demo/bench_rdma.py --device mlx5_0 --numa-node 0 --cpu-base 0 \
   --output target/managed-bench/run2 --cores-per-process 4 --worker-threads 3 \
-  --conns-per-peer 4 --manager-lanes 2 --poll-threads 2 --dispatch-workers 32 \
+  --conns-per-remote-nic 4 --manager-lanes 2 --poll-threads 2 --dispatch-workers 32 \
   --recv-queue-len 16 --case echo16-c256 --case echo16-c2048 --case echo16-p4-c256
 ```
 
-- `--conns-per-peer` sets the RDMA stripe target per direct client or per
-  shared manager (default 1). With four clients, the example targets 16 QPs
-  in direct mode and 4 in managed mode.
+- `--conns-per-remote-nic` and `--conns-per-peer` set the same targets for
+  direct clients and for the shared manager. This script selects one NIC
+  on each side. With four clients, the example targets 16 QPs in direct
+  mode and 4 in managed mode.
 - `--manager-lanes` sets the top-level `rdma_manager_lanes` field in
   `daemon.json`. Choose 1–16 submission/completion ring pairs between each
   client and the manager. Omitting the option or passing 0 lets `ruapcd` choose.

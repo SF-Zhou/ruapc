@@ -1,8 +1,12 @@
 //! One outbound connection attempt. Pool placement and publication live in
 //! `connect`; local verbs/resource setup is shared with the acceptor in `setup`.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 
+use tokio::sync::watch;
 use tracing::Instrument as _;
 
 use super::super::{
@@ -22,7 +26,6 @@ use crate::{Client, Context, Error, ErrorKind, State, TaskSupervisorHandle};
 pub(super) struct BootstrapRollback {
     socket: Option<Arc<RdmaSocket>>,
     lease: Option<ConnectionLease>,
-    staged: Option<DrainPathRequest>,
     supervisor: TaskSupervisorHandle,
     client: Client,
     context: Context,
@@ -38,7 +41,6 @@ impl BootstrapRollback {
         Self {
             socket: None,
             lease: Some(lease),
-            staged: None,
             supervisor: pool.task_supervisor.handle(),
             client: pool.bootstrap_client.clone(),
             context: peer.bootstrap_context(state),
@@ -55,10 +57,12 @@ impl Drop for BootstrapRollback {
         let Some(lease) = self.lease.take() else {
             return;
         };
-        if let Some(socket) = &self.socket {
+        // Once registered, activation can have retired the lease even if
+        // the ACK was lost. A zero-grace drain covers either state.
+        let staged = self.socket.as_ref().map(|socket| {
             socket.set_error();
-        }
-        let staged = self.staged.take();
+            DrainPathRequest::for_path(socket, 0)
+        });
         let client = self.client.clone();
         let context = self.context.clone();
         let span = tracing::debug_span!(
@@ -96,18 +100,132 @@ pub(super) struct EstablishedSocket {
     pub(super) rollback: BootstrapRollback,
 }
 
+/// Every prepare in a cold batch carries the same open ID. The first valid
+/// response binds the entire batch to one server token and one local session.
+/// A late response cannot silently start a different generation.
+pub(super) struct HandshakeBatch {
+    request: SessionRequest,
+    session: OnceLock<Arc<RdmaSession>>,
+}
+
+impl HandshakeBatch {
+    pub(super) fn new(peer: &PeerState) -> PathResult<Self> {
+        if let Some(session) = peer.live_session() {
+            return Ok(Self::join(session));
+        }
+        let random = || {
+            getrandom::u64().map_err(|err| {
+                PathFailure::Local(Error::new(
+                    ErrorKind::ConnectionClosed,
+                    format!("cannot allocate RDMA batch ID: {err}"),
+                ))
+            })
+        };
+        let id = loop {
+            let id = [random()?, random()?];
+            if id != [0; 2] {
+                break id;
+            }
+        };
+        Ok(Self {
+            request: SessionRequest::OpenBatch(id),
+            session: OnceLock::new(),
+        })
+    }
+
+    fn join(session: Arc<RdmaSession>) -> Self {
+        Self {
+            request: SessionRequest::Join(session.token),
+            session: OnceLock::from(session),
+        }
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.session
+            .get()
+            .is_some_and(|session| session.is_closed())
+    }
+
+    /// New attempts started after the first validated response join by
+    /// token. They need no extension of the temporary opening batch.
+    fn request(&self) -> SessionRequest {
+        self.session
+            .get()
+            .map_or(self.request, |session| SessionRequest::Join(session.token))
+    }
+
+    fn bind(&self, token: [u64; 2], state: &State) -> PathResult<Arc<RdmaSession>> {
+        let session = self
+            .session
+            .get_or_init(|| RdmaSession::new(token, Arc::downgrade(&state.waiter)));
+        if session.token != token {
+            return Err(PathFailure::Stop(Error::new(
+                ErrorKind::ConnectionClosed,
+                "RDMA batch returned a different session token".into(),
+            )));
+        }
+        Ok(session.clone())
+    }
+}
+
 impl RdmaSocketPool {
-    /// Prepare -> exchange -> connect/register. Publication and the first
-    /// data-plane activation, which retires the acceptor's lease, are the
-    /// caller's responsibility.
+    /// Overlap the first client-side allocation and MR registration with
+    /// remote prepare. Keep the task independent of any one caller or QP.
+    /// A cold pool grows in 64 MiB blocks. A 1 MiB buddy allocation avoids
+    /// leaving a slab in the blocking thread's small-buffer cache.
+    fn start_registration(&self) -> Option<watch::Receiver<()>> {
+        let ready = self.first_registration.get_or_init(|| {
+            // A budgeted block may still be growing elsewhere. In that case
+            // skip this optimization and let ordinary allocation decide.
+            if self.buffer_pool.allocated_memory() != 0 {
+                return None;
+            }
+            let supervisor = self.task_supervisor.handle();
+            let pool = Arc::downgrade(&self.buffer_pool);
+            let (done, ready) = watch::channel(());
+            tokio::task::spawn_blocking(move || {
+                // Queued work cannot keep a stopping pool alive. Track the
+                // actual registration once a blocking thread is available.
+                let Some(guard) = supervisor.try_start_async_task() else { return };
+                let Some(pool) = pool.upgrade() else { return };
+                // Only the actual receive allocation can report a failure
+                // for a particular QP. This operation reserves no ring space.
+                if pool.allocated_memory() == 0 && let Err(err) = pool.allocate(1 << 20) {
+                    tracing::debug!(%err, "RDMA initial registration deferred to receive setup");
+                }
+                drop(done);
+                drop(guard);
+            });
+            Some(ready)
+        }).as_ref()?;
+        ready.has_changed().is_ok().then(|| ready.clone())
+    }
+
+    /// Prepare a single candidate on an existing session for migration.
     pub(super) async fn connect_stripe(
         &self,
         peer: &Arc<PeerState>,
         state: &Arc<State>,
         candidate: &PathCandidate,
-        replacement: bool,
     ) -> PathResult<EstablishedSocket> {
-        let attempt_id = next_attempt_id();
+        let session = peer
+            .live_session()
+            .ok_or_else(|| PathFailure::Local(ErrorKind::ConnectionClosed.into()))?;
+        let batch = HandshakeBatch::join(session);
+        self.prepare_stripe(peer, state, candidate, &batch, next_attempt_id())
+            .await
+    }
+
+    /// Publication remains the controller's responsibility. Each QP has its
+    /// own attempt ID, resource reservations, prepare lease and rollback.
+    pub(super) async fn prepare_stripe(
+        &self,
+        peer: &Arc<PeerState>,
+        state: &Arc<State>,
+        candidate: &PathCandidate,
+        batch: &HandshakeBatch,
+        attempt_id: u64,
+    ) -> PathResult<EstablishedSocket> {
         let started = Instant::now();
         let span = tracing::info_span!(
             "rdma_connect",
@@ -126,7 +244,7 @@ impl RdmaSocketPool {
         );
         async {
             tracing::debug!("RDMA connection attempt started");
-            let result = self.establish_connection(peer, state, candidate, attempt_id, replacement).await;
+            let result = self.establish_connection(peer, state, candidate, attempt_id, batch).await;
             match result {
                 Ok(established) => {
                     tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64, "RDMA connection established; awaiting publication");
@@ -151,7 +269,7 @@ impl RdmaSocketPool {
         state: &Arc<State>,
         candidate: &PathCandidate,
         attempt_id: u64,
-        replacement: bool,
+        batch: &HandshakeBatch,
     ) -> PathResult<EstablishedSocket> {
         let local = self
             .prepare_local_connection(
@@ -168,18 +286,8 @@ impl RdmaSocketPool {
                 _ => PathFailure::Local(err),
             })?;
         tracing::Span::current().record("local_qp", local.endpoint.qp_num);
-        // The peer's connect lock serializes handshakes. Take a fresh view
-        // here because an earlier candidate or the last live path could
-        // have failed since discovery. Never join via another address group.
-        let session = peer.live_session();
-        let membership = match (&session, replacement) {
-            (Some(s), true) => SessionRequest::StageReplacement(s.token),
-            (Some(s), false) => SessionRequest::Join(s.token),
-            (None, true) => return Err(PathFailure::Local(ErrorKind::ConnectionClosed.into())),
-            (None, false) => SessionRequest::Open,
-        };
         let request = PrepareConnectionRequest {
-            session: membership,
+            session: batch.request(),
             attempt_id,
             endpoint: local.endpoint,
             source_device: candidate.path.local.device.clone(),
@@ -189,6 +297,7 @@ impl RdmaSocketPool {
             traffic_class: local.config.traffic_class,
         };
         let ctx = peer.bootstrap_context(state);
+        let registration = self.start_registration();
         let prepared_at = Instant::now();
         let response = self
             .bootstrap_client
@@ -226,31 +335,40 @@ impl RdmaSocketPool {
             self.blacklist_path(peer, &candidate.path);
             PathFailure::TryNext(err)
         })?;
-        let session = session.unwrap_or_else(|| {
-            RdmaSession::new(response.session_token, Arc::downgrade(&state.waiter))
-        });
+        let lease_budget = std::time::Duration::from_millis(self.config.peers.connect_lease_ms) / 2;
+        if let Some(mut ready) = registration {
+            // The rollback guard already owns the lease. Cancelling this
+            // wait cannot leak it or interrupt another attempt's warmup.
+            if tokio::time::timeout(
+                lease_budget.saturating_sub(prepared_at.elapsed()),
+                ready.changed(),
+            )
+            .await
+            .is_err()
+            {
+                return Err(PathFailure::Local(Error::new(
+                    ErrorKind::Timeout,
+                    "initial RDMA registration exceeded the prepare budget".into(),
+                )));
+            }
+        }
+        let session = batch.bind(response.session_token, state)?;
         tracing::Span::current().record("session_id", session.conn_id);
         let socket = local
             .register(
                 self,
                 state,
                 candidate.path.clone(),
-                response.endpoint.registration_domain,
+                &response.endpoint,
                 session,
                 Some((peer, response.lease.accepted_connection_id)),
             )
             .map_err(PathFailure::Local)?;
-        if replacement {
-            // An activation reply can be lost after the acceptor already
-            // published the candidate. Its original prepare lease is then gone.
-            rollback.staged = Some(DrainPathRequest::for_path(&socket, 0));
-        }
         rollback.socket = Some(socket.clone());
         tracing::Span::current().record("conn_id", socket.conn_id);
         // The acceptor closes the connection unless activation arrives within
         // its lease, which started no earlier than our prepare request. Keep
         // half the lease for publication and the activation round trip.
-        let lease_budget = std::time::Duration::from_millis(self.config.peers.connect_lease_ms) / 2;
         if prepared_at.elapsed() > lease_budget {
             return Err(PathFailure::Stop(Error::new(
                 ErrorKind::Timeout,
@@ -276,6 +394,76 @@ mod tests {
     use super::*;
     use crate::rdma::test_utils::RdmaConnection;
 
+    #[test]
+    fn shutdown_does_not_wait_for_a_queued_registration() {
+        use crate::BufferPool;
+        use crate::rdma::RdmaSocketPoolConfig;
+        use std::{sync::mpsc, time::Duration};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Hold the sole blocking worker until shutdown has completed.
+            let (release, wait) = mpsc::channel::<()>();
+            let (started, running) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            running.await.unwrap();
+            let buffers = BufferPool::new(Vec::new());
+            let pool = RdmaSocketPool::new(
+                Arc::from([]),
+                buffers.clone(),
+                RdmaSocketPoolConfig::default(),
+            )
+            .unwrap();
+            let mut registration = pool.start_registration().unwrap();
+            drop(pool.drop_guard());
+            tokio::time::timeout(Duration::from_secs(2), pool.join())
+                .await
+                .unwrap();
+            drop(release);
+            worker.await.unwrap();
+            assert!(registration.changed().await.is_err());
+            assert_eq!(buffers.allocated_memory(), 0);
+        });
+    }
+
+    #[tokio::test]
+    async fn the_pool_shares_one_initial_registration_even_if_an_attempt_leaves() {
+        use crate::BufferPool;
+        use crate::rdma::RdmaSocketPoolConfig;
+        let buffers = BufferPool::new(Vec::new());
+        let pool = RdmaSocketPool::new(
+            Arc::from([]),
+            buffers.clone(),
+            RdmaSocketPoolConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(buffers.allocated_memory(), 0);
+        drop(pool.start_registration());
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            if let Some(receiver) = pool.start_registration() {
+                joins.push(receiver);
+            }
+        }
+        for mut receiver in joins {
+            assert!(receiver.changed().await.is_err());
+        }
+        assert!(pool.start_registration().is_none());
+        assert_eq!(buffers.allocated_memory(), 64 << 20);
+        // The registration task leaves the full block available for use.
+        drop(buffers.allocate(64 << 20).unwrap());
+        assert_eq!(buffers.allocated_memory(), 64 << 20);
+        drop(pool.drop_guard());
+        pool.join().await;
+    }
+
     #[tokio::test]
     async fn failure_between_registration_and_publication_rolls_back() {
         let connection = RdmaConnection::establish().await;
@@ -285,14 +473,14 @@ mod tests {
         let guard = peer.connect.lock().await;
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let established = pool
-            .connect_stripe(&peer, state, &plan.candidates[0], false)
+            .connect_stripe(&peer, state, &plan.candidates[0])
             .await
             .unwrap();
         let failed = established.socket.clone();
         failed.set_error();
         tokio::task::yield_now().await;
         assert!(matches!(
-            pool.admit_established(&peer, established),
+            pool.admit_established(&peer, established, 1),
             Err(PathFailure::TryNext(_))
         ));
         assert!(!failed.sends_released());
@@ -311,7 +499,7 @@ mod tests {
         let peer = pool.peers.iter().next().unwrap().value().clone();
         let connect = peer.connect.lock().await;
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
-        let new_path = || pool.connect_stripe(&peer, state, &plan.candidates[0], true);
+        let new_path = || pool.connect_stripe(&peer, state, &plan.candidates[0]);
         let first_replacement = new_path().await.unwrap();
         let failed = first_replacement.socket.clone();
         assert!(

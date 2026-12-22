@@ -136,7 +136,7 @@ async fn test_rdma_concurrent() {
         ..Default::default()
     };
     let rdma = config.rdma.as_mut().unwrap();
-    rdma.peers.min_connections_per_remote_nic = 0;
+    rdma.peers.connections_per_remote_nic = 0;
     rdma.peers.preconnect_max_per_peer = 1;
     let server = ruapc::Server::create(router, &config).unwrap();
     let addr = std::net::SocketAddr::from_str("0.0.0.0:0").unwrap();

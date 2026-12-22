@@ -39,7 +39,7 @@ pub(crate) struct RdmaBandwidthLimiter {
     send: GcraRateLimiter,
     recv: GcraRateLimiter,
     // Raw port speed, independent of the shaping ratio (even when disabled).
-    // Zero means unavailable. Only the READ stall check needs this value.
+    // Zero means unavailable. Used for routing and the READ stall check.
     link_bps: AtomicU64,
 }
 
@@ -123,6 +123,17 @@ impl Default for GcraRateLimiter {
 }
 
 impl GcraRateLimiter {
+    /// Use one lazy clock sample across both directions and every QP in
+    /// this scan. Sampling separately would favor the last QP on a port.
+    fn debt_ns(&self, now: &mut Option<Instant>) -> u64 {
+        let tat = self.tat_nanos.load(Ordering::Relaxed);
+        if tat == 0 {
+            return 0;
+        }
+        let now = *now.get_or_insert_with(Instant::now);
+        tat.saturating_sub(duration_nanos(now.saturating_duration_since(self.start)))
+    }
+
     /// A Tokio timer can turn a few microseconds of debt into a full tick.
     /// Allow one short waiter per port and direction to yield until due.
     /// Keep each waiter's timer as a fallback even if the active request
@@ -244,14 +255,54 @@ impl RdmaBandwidthLimiter {
         (rate != RATE_UNAVAILABLE).then_some(rate)
     }
 
-    /// Approximate outstanding port reservations in microseconds of link
-    /// time. Sampling never spends a budget and skips the clock on idle ports.
+    #[cfg(test)]
     pub(super) fn send_debt_us(&self) -> u64 {
-        let tat = self.send.tat_nanos.load(Ordering::Relaxed);
-        if tat == 0 {
-            return 0;
+        self.send.debt_ns(&mut None) / 1_000
+    }
+
+    /// The QP's active transfers and the port's reservations can describe
+    /// the same work. Compare their larger serialization time, using the
+    /// QP's own estimate to break ties on a shared port.
+    pub(super) fn route_cost(
+        &self,
+        bytes: u64,
+        remote_rate: u64,
+        now: &mut Option<Instant>,
+        read_charge: u64,
+    ) -> (u64, u64) {
+        let rate = self.bytes_per_sec.load(Ordering::Relaxed);
+        if rate == RATE_UNAVAILABLE {
+            return (u64::MAX, bytes);
         }
-        tat.saturating_sub(duration_nanos(self.send.start.elapsed())) / 1_000
+        let (qp_ns, extra_ns) = if bytes == 0 && read_charge == 0 {
+            (0, 0)
+        } else {
+            let local = if rate == 0 {
+                self.link_bps.load(Ordering::Relaxed) / 8
+            } else {
+                rate
+            };
+            // Zero denotes an unknown speed. With neither speed available,
+            // compare occupied bytes among the unmeasured paths.
+            let effective = match (local, remote_rate) {
+                (0, 0) => return (u64::MAX - 1, bytes),
+                (a, 0) | (0, a) => a,
+                (a, b) => a.min(b),
+            };
+            // Ordinary byte budgets fit in u32. Use the wide path only for
+            // unusually large concurrent READ plans.
+            let estimate = |bytes: u64| match bytes.checked_mul(NANOS_PER_SEC) {
+                Some(ns) => ns.div_ceil(effective),
+                None => cost_nanos(bytes, effective).unwrap_or(u64::MAX),
+            };
+            // Compare the expected arrival time of the average byte of
+            // the next attachment. This includes half its serialization
+            // time on top of the current backlog. Admission still charges
+            // the full transfer on the selected port.
+            (estimate(bytes), estimate(read_charge).div_ceil(2))
+        };
+        let port_ns = self.send.debt_ns(now).max(self.recv.debt_ns(now));
+        (port_ns.max(qp_ns).saturating_add(extra_ns), qp_ns)
     }
 
     /// Advisory only. A recovery check can defer before local SEND pacing
@@ -451,6 +502,50 @@ mod tests {
             grants.reserve(&port, 1200, None).unwrap_err().kind,
             ErrorKind::RdmaRateLimited
         );
+    }
+
+    #[test]
+    fn route_cost_uses_the_slower_port_and_tracks_local_rate_changes() {
+        let port = RdmaBandwidthLimiter::new("nic".into(), 1, 0, Duration::ZERO, Duration::ZERO);
+        let mut now = None;
+        let mut cost = |remote| port.route_cost(1_000_000, remote, &mut now, 0);
+        let slow = 25_000_000_000 / 8;
+        assert_eq!(cost(slow), (320_000, 320_000));
+        port.set_link_bps(Some(200_000_000_000));
+        assert_eq!(cost(0), (40_000, 40_000));
+        assert_eq!(cost(slow), (320_000, 320_000));
+        port.update_rate(Some(10_000_000_000));
+        assert_eq!(cost(0), (100_000, 100_000));
+        assert_eq!(cost(1_000_000_000), (1_000_000, 1_000_000));
+        port.update_rate(None);
+        assert_eq!(cost(slow).0, u64::MAX);
+        assert!(now.is_none());
+    }
+
+    #[test]
+    fn route_cost_samples_both_directions_once_without_double_counting() {
+        let port =
+            RdmaBandwidthLimiter::new("nic".into(), 1, 1_000, Duration::ZERO, Duration::ZERO);
+        let mut now = None;
+        assert_eq!(port.route_cost(0, 0, &mut now, 0), (0, 0));
+        assert!(now.is_none());
+        for (limiter, bytes) in [(&port.send, 2_000), (&port.recv, 3_000)] {
+            limiter.reserve_within_at(bytes, 1_000, 0, 0, 0).unwrap();
+        }
+        let first = port.route_cost(1_000, 0, &mut now, 0);
+        assert!(now.is_some());
+        assert_eq!(first, port.route_cost(1_000, 0, &mut now, 0));
+        let mut start = Some(port.send.start.min(port.recv.start));
+        assert_eq!(
+            port.route_cost(1_000, 0, &mut start, 0),
+            (3_000_000_000, 1_000_000_000)
+        );
+        assert_eq!(
+            port.route_cost(4_000, 0, &mut start, 0),
+            (4_000_000_000, 4_000_000_000)
+        );
+        assert_eq!(port.send.tat_nanos.load(Ordering::Relaxed), 2_000_000_000);
+        assert_eq!(port.recv.tat_nanos.load(Ordering::Relaxed), 3_000_000_000);
     }
 
     #[test]

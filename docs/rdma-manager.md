@@ -181,13 +181,19 @@ TOKIO_WORKER_THREADS=16 numactl -C 0-19 -m 0 target/release/ruapcd \
 Run the application on CPUs 20–27 with eight Tokio workers. The application
 still configures only `rdma_manager_sock`. Give the server its own cores and
 CQ pollers. For the demo server and direct client use
-`--worker-threads 22 --conns-per-peer 4 --poll-threads 4 --dispatch-workers 16 --recv-queue-len 8 --poll-spin-us 50`.
+`--worker-threads 22 --conns-per-remote-nic 4 --poll-threads 4 --dispatch-workers 16 --recv-queue-len 8 --poll-spin-us 50`.
 For a fair comparison give the direct client the combined client-side CPU
 set. Include the daemon in CPU and memory measurements. Twelve lanes
 map 3 MiB plus 6 KiB of shared ring storage per client. The two processes
 map the same pages. Private slot tables and buffers consume additional memory.
 The [two-host benchmarks](benchmark-results.md) use this CPU split to compare
 one client process with and without `ruapcd` for both echo and remote memory.
+
+Before endpoint discovery the daemon sizes its lanes and workers for one
+eligible remote NIC. It uses the larger of the [per-NIC target and the total
+minimum](rdma-connection.md#path-policy-and-maintenance), subject to the
+configured cap. Additional NICs increase the number of paths at runtime
+without changing this startup estimate.
 
 The daemon chooses the number of lanes per client. Set `rdma_manager_lanes`
 to 1–16 to override it. With zero or an omitted field, one QP uses one lane.
@@ -205,10 +211,10 @@ The [mixed traffic example](../ruapc-demo/ruapcd-mixed.json) keeps one
 session per endpoint group and targets eight QPs on one NIC. It uses eight
 pollers, 32 receive slots per QP and twelve IPC lanes. With 16 Tokio threads
 the daemon selects twelve data workers. Change the device filter on each
-host. For a multi-NIC host, review the per-NIC minimum before starting.
+host. For a multi-NIC host, review the per-NIC target before starting.
 
 Use the same launch command as above with `ruapcd-mixed.json`. Give the
-server the matching `--conns-per-peer 8 --poll-threads 8 --recv-queue-len 32`.
+server the matching `--conns-per-remote-nic 8 --poll-threads 8 --recv-queue-len 32`.
 Start with this profile when small RPCs compete with bulk reads and writes.
 The [session routing policy](rdma-connection.md) lets a single active class
 reuse all paths. The extra QPs and deeper RQs increase receive storage

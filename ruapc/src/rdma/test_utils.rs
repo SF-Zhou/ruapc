@@ -49,7 +49,7 @@ pub(crate) fn small_rdma_config() -> SocketPoolConfig {
     rdma.connection.max_msg_size = 16 * 1024;
     rdma.polling.poll_threads_per_device = 1;
     rdma.polling.dispatch_workers = 1;
-    rdma.peers.min_connections_per_remote_nic = 0;
+    rdma.peers.connections_per_remote_nic = 0;
     rdma.maintenance.interval_ms = 0;
     rdma.probe.interval_ms = 0;
     config

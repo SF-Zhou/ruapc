@@ -226,9 +226,10 @@ impl Prepared {
         };
         let preferred = path.session.managed_path(path, first.traffic);
         // Each template is reused, including after mixed traffic stops.
-        self.meta
-            .flags
-            .set(MsgFlags::PreferRdmaIngress, preferred.is_some());
+        self.meta.flags.set(
+            MsgFlags::PreferRdmaIngress,
+            preferred.is_some() || path.session.has_unconfirmed_retirement(),
+        );
         let path = preferred.as_deref().unwrap_or(path);
         let direct = first.mode == Mode::Gather;
         let limit = SHARE_AT.min(path.max_msg_size);

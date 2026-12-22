@@ -10,7 +10,9 @@ use std::{
 };
 
 use ruapc::rdma::{RdmaConnDirection, RdmaPathReport, RdmaSubnetPolicy, StripePhase};
-use ruapc::{Client, Context, Endpoint, ListenMode, Router, Server, SocketPoolConfig, Transport};
+use ruapc::{
+    Client, Context, Endpoint, ListenMode, Router, Server, SocketPoolConfig, State, Transport,
+};
 use ruapc_rdma::{ActiveDevice, GidType};
 use tokio::{sync::Barrier, task::JoinSet, time::timeout};
 
@@ -73,7 +75,7 @@ fn nics() -> Vec<Nic> {
     nics
 }
 
-fn config(nics: &[Nic], minimum: u32, maximum: u32) -> SocketPoolConfig {
+fn config(nics: &[Nic]) -> SocketPoolConfig {
     let mut config = SocketPoolConfig {
         listen_mode: ListenMode::UNIFIED,
         buffer_pool_memory: 128 << 20,
@@ -99,9 +101,6 @@ fn config(nics: &[Nic], minimum: u32, maximum: u32) -> SocketPoolConfig {
     rdma.connection.qp.max_send_sge = 1;
     rdma.connection.recv_queue_len = 4;
     rdma.connection.max_msg_size = 16 * 1024;
-    rdma.peers.connections_per_peer = 1;
-    rdma.peers.min_connections_per_remote_nic = minimum;
-    rdma.peers.preconnect_max_per_peer = maximum;
     rdma.polling.poll_threads_per_device = 1;
     rdma.polling.dispatch_workers = 1;
     rdma.maintenance.interval_ms = 0;
@@ -131,31 +130,47 @@ fn client() -> Client {
     }
 }
 
-fn counts(report: &RdmaPathReport) -> BTreeMap<String, usize> {
+fn counts(report: &RdmaPathReport, direction: RdmaConnDirection) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for path in &report.paths {
-        if path.direction == RdmaConnDirection::Outbound
-            && path.phase == StripePhase::Active
-            && path.healthy
-        {
+        if path.direction == direction && path.phase == StripePhase::Active && path.healthy {
             *counts.entry(path.path.remote.device.clone()).or_default() += 1;
         }
     }
     counts
 }
 
-async fn wait_for_counts(context: &Context, expected: &BTreeMap<String, usize>) -> RdmaPathReport {
+async fn wait_for_counts(
+    state: &State,
+    direction: RdmaConnDirection,
+    expected: &BTreeMap<String, usize>,
+) -> RdmaPathReport {
     let completed = timeout(Duration::from_secs(10), async {
         loop {
-            let report = context.state.rdma_path_report().await.unwrap();
-            let actual = counts(&report);
+            let report = state.rdma_path_report().await.unwrap();
+            let actual = counts(&report, direction);
             assert!(
                 actual
                     .iter()
                     .all(|(nic, count)| *count <= expected.get(nic).copied().unwrap_or(0)),
                 "unexpected preconnect stripes: expected={expected:?}, report={report:?}"
             );
-            if actual == *expected {
+            if actual == *expected
+                && report.pending_fill_peers.is_empty()
+                && report.recovering_peers.is_empty()
+            {
+                let session = report.paths[0].session_id;
+                assert_eq!(
+                    report.paths.len(),
+                    expected.values().sum::<usize>(),
+                    "{report:?}"
+                );
+                assert!(
+                    report.paths.iter().all(|path| {
+                        path.session_id == session && path.path.same_connectivity_domain
+                    }),
+                    "{report:?}"
+                );
                 return report;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -166,7 +181,7 @@ async fn wait_for_counts(context: &Context, expected: &BTreeMap<String, usize>) 
         Ok(report) => report,
         Err(_) => panic!(
             "background coverage did not finish with maintenance disabled: expected={expected:?}, report={:?}",
-            context.state.rdma_path_report().await.unwrap()
+            state.rdma_path_report().await.unwrap()
         ),
     }
 }
@@ -176,7 +191,11 @@ async fn assert_counts_stay(context: &Context, expected: &BTreeMap<String, usize
     let until = tokio::time::Instant::now() + Duration::from_millis(500);
     loop {
         let report = context.state.rdma_path_report().await.unwrap();
-        assert_eq!(counts(&report), *expected, "{report:?}");
+        assert_eq!(
+            counts(&report, RdmaConnDirection::Outbound),
+            *expected,
+            "{report:?}"
+        );
         if tokio::time::Instant::now() >= until {
             break;
         }
@@ -193,13 +212,29 @@ async fn stop(server: Server, context: Context) {
 }
 
 #[tokio::test]
+async fn default_target_connects_once_per_matching_nic_in_one_session() {
+    let nics = nics();
+    let config = config(&nics);
+    let expected: BTreeMap<_, _> = nics.iter().map(|nic| (nic.name.clone(), 1)).collect();
+    let (server, context) = start(&config, &config).await;
+    assert_eq!(client().ping(&context, &1).await.unwrap(), 1);
+    wait_for_counts(&context.state, RdmaConnDirection::Outbound, &expected).await;
+    // The server's remote NICs are the client's local NICs. Each side
+    // independently assigns the single session ID in its own report.
+    wait_for_counts(server.state(), RdmaConnDirection::Inbound, &expected).await;
+    stop(server, context).await;
+}
+
+#[tokio::test]
 async fn first_acquires_cover_every_matching_remote_nic_without_maintenance() {
     let nics = nics();
+    let mut config = config(&nics);
+    let peers = &mut config.rdma.as_mut().unwrap().peers;
+    peers.connections_per_remote_nic = 2;
     let expected: BTreeMap<_, _> = nics.iter().map(|nic| (nic.name.clone(), 2)).collect();
     // Leave room above the desired count so the cap cannot hide duplicate
     // background tasks overfilling coverage after concurrent first acquires.
-    let maximum = u32::try_from(nics.len() * 2 + 2).unwrap();
-    let config = config(&nics, 2, maximum);
+    peers.preconnect_max_per_peer = u32::try_from(nics.len() * 2 + 2).unwrap();
     let (server, context) = start(&config, &config).await;
     let barrier = Arc::new(Barrier::new(16));
     let mut calls = JoinSet::new();
@@ -215,26 +250,23 @@ async fn first_acquires_cover_every_matching_remote_nic_without_maintenance() {
         call.unwrap();
     }
 
-    // No further RPCs trigger connection acquisition. Even one-NIC hosts
-    // need background work because initial=1 and minimum-per-remote=2.
-    let report = wait_for_counts(&context, &expected).await;
-    assert!(
-        report
-            .paths
-            .iter()
-            .all(|path| path.path.same_connectivity_domain)
-    );
+    // No further RPCs trigger connection acquisition.
+    wait_for_counts(&context.state, RdmaConnDirection::Outbound, &expected).await;
+    wait_for_counts(server.state(), RdmaConnDirection::Inbound, &expected).await;
     assert_counts_stay(&context, &expected).await;
     stop(server, context).await;
 }
 
 #[tokio::test]
-async fn coverage_respects_disabled_minimum_and_connection_cap() {
+async fn coverage_respects_disabled_target_and_connection_cap() {
     let nics = nics();
     let one = &nics[..1];
     let expected = BTreeMap::from([(one[0].name.clone(), 1)]);
-    for (minimum, maximum) in [(0, 4), (2, 1)] {
-        let config = config(one, minimum, maximum);
+    for (target, maximum) in [(0, 4), (2, 1)] {
+        let mut config = config(one);
+        let peers = &mut config.rdma.as_mut().unwrap().peers;
+        peers.connections_per_remote_nic = target;
+        peers.preconnect_max_per_peer = maximum;
         let (server, context) = start(&config, &config).await;
         assert_eq!(client().ping(&context, &7).await.unwrap(), 7);
         assert_counts_stay(&context, &expected).await;
@@ -260,15 +292,20 @@ async fn coverage_skips_remote_nics_without_a_local_domain_match() {
         .filter(|remote| !local.ips.is_disjoint(&remote.ips))
         .map(|remote| (remote.name.clone(), 2))
         .collect();
-    let maximum = u32::try_from(nics.len() * 2 + 2).unwrap();
-    let server_config = config(&nics, 2, maximum);
-    let client_config = config(&nics[local_index..=local_index], 2, maximum);
+    let server_config = config(&nics);
+    let mut client_config = config(std::slice::from_ref(local));
+    let peers = &mut client_config.rdma.as_mut().unwrap().peers;
+    peers.connections_per_remote_nic = 2;
+    peers.preconnect_max_per_peer = u32::try_from(nics.len() * 2 + 2).unwrap();
     let (server, context) = start(&server_config, &client_config).await;
     assert_eq!(client().ping(&context, &9).await.unwrap(), 9);
-    let report = wait_for_counts(&context, &expected).await;
-    assert!(report.paths.iter().all(|path| {
-        path.path.local.device == local.name && path.path.same_connectivity_domain
-    }));
+    let report = wait_for_counts(&context.state, RdmaConnDirection::Outbound, &expected).await;
+    assert!(
+        report
+            .paths
+            .iter()
+            .all(|path| path.path.local.device == local.name)
+    );
     assert_counts_stay(&context, &expected).await;
 
     let server_report = server.state().rdma_path_report().await.unwrap();

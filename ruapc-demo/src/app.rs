@@ -1,6 +1,8 @@
 //! Shared process and transport setup for the demo binaries.
 
 use ruapc::SocketPoolConfig;
+#[cfg(feature = "rdma")]
+use ruapc::rdma::{RdmaSocketPoolConfig, RdmaSubnetDomains, RdmaSubnetPolicy};
 
 pub fn init_tracing() {
     tracing_subscriber::fmt()
@@ -96,13 +98,21 @@ struct RdmaOptions {
     #[arg(long, default_value = "1")]
     poll_threads: u32,
 
-    /// RDMA: connections per peer; requests are striped across them.
+    /// Target connections to each eligible remote RDMA NIC (0 disables this target).
+    #[arg(long, default_value = "1")]
+    conns_per_remote_nic: u32,
+
+    /// Minimum total RDMA connections across all NICs for a peer.
     #[arg(long, default_value = "1")]
     conns_per_peer: u32,
 
     /// RDMA: comma-separated device allowlist (e.g. "mlx5_0").
     #[arg(long, value_delimiter = ',')]
     rdma_devices: Vec<String>,
+
+    /// Require matching RDMA connectivity domains (e.g. "192.0.2.0/24;198.51.100.0/24").
+    #[arg(long)]
+    rdma_subnets: Option<RdmaSubnetDomains>,
 
     /// RDMA: poll-thread busy-poll window in microseconds.
     #[arg(long, default_value = "50")]
@@ -123,13 +133,18 @@ struct RdmaOptions {
 
 #[cfg(feature = "rdma")]
 impl RdmaOptions {
-    fn config(&self) -> ruapc::rdma::RdmaSocketPoolConfig {
-        let mut config = ruapc::rdma::RdmaSocketPoolConfig::default();
+    fn config(&self) -> RdmaSocketPoolConfig {
+        let mut config = RdmaSocketPoolConfig::default();
         config.polling.poll_threads_per_device = self.poll_threads;
         config.polling.poll_spin_us = self.poll_spin_us;
         config.polling.dispatch_workers = self.dispatch_workers;
+        config.peers.connections_per_remote_nic = self.conns_per_remote_nic;
         config.peers.connections_per_peer = self.conns_per_peer;
         config.path.device_filter = self.rdma_devices.clone();
+        if let Some(domains) = &self.rdma_subnets {
+            config.path.subnets.clone_from(domains);
+            config.path.subnet_policy = RdmaSubnetPolicy::Require;
+        }
         config.connection.recv_queue_len = self.recv_queue_len;
         config.connection.traffic_class = self.traffic_class;
         config

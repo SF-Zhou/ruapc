@@ -229,7 +229,7 @@ impl Recovery {
             let path = self.session.acquire(Some(deadline)).await?;
             let path = if device_bound && path.queue_pair.device_index != self.device {
                 self.session
-                    .select_where(|s| {
+                    .select_where(0, |s| {
                         s.queue_pair.device_index == self.device
                             && !s.should_reroute(RdmaBinding::Session)
                     })

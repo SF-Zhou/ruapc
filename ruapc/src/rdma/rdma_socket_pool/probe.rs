@@ -607,8 +607,7 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(client.ping(&context, &19).await.unwrap(), 19);
-            // The first call publishes one stripe; reconciliation adds the
-            // second in the background.
+            // The first call can complete before the second QP is ready.
             let (outbound, inbound) = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     let outbound = healthy_qps(&context.state, RdmaConnDirection::Outbound).await;
@@ -1091,7 +1090,7 @@ mod tests {
         for stripe in peer.active_snapshot() {
             stripe.socket.set_error();
         }
-        pool.run_maintenance(&fixture.context.state).await;
+        pool.run_maintenance(&fixture.context.state);
         assert!(pool.try_acquire(&peer.endpoint, &HashSet::new()).is_none());
         assert!(peer.is_desired(Instant::now(), super::RdmaSocketPool::DESIRED_PEER_IDLE_TTL));
         let endpoint = peer.endpoint.clone();
@@ -1112,7 +1111,7 @@ mod tests {
         pool.schedule_reconcile(&peer, &fixture.context.state);
         wait_until(|| peer.active_snapshot().is_empty() && peer.needs_connections()).await;
         drop(peer);
-        pool.run_maintenance(&fixture.context.state).await;
+        pool.run_maintenance(&fixture.context.state);
         let retained = pool
             .existing_peer(&endpoint)
             .expect("an idle desired peer must survive maintenance eviction");
@@ -1170,7 +1169,8 @@ mod tests {
         peer.finish_recovery(&[], &pool.config.peers);
         assert!(peer.needs_connections());
 
-        pool.replenish_peer(&peer, &fixture.context.state).await;
+        pool.schedule_maintenance(&peer, &fixture.context.state, false);
+        wait_until(|| peer.healthy_count() == 2 && !peer.needs_connections()).await;
         let restored = peer.active_snapshot();
         assert_eq!(restored.len(), 2);
         assert!(restored.iter().all(|stripe| stripe.socket.state.is_ok()));

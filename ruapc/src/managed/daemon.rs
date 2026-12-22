@@ -91,17 +91,15 @@ pub async fn serve_with_admin(
         return Err(invalid("ruapcd cannot connect to another manager"));
     }
     let threads = tokio::runtime::Handle::current().metrics().num_workers();
-    let lanes = lane_count(
-        config.rdma_manager_lanes,
-        rdma.peers.connections_per_peer,
-        threads,
-    )?;
-    let count = worker::worker_count(
-        config.rdma_manager_workers,
-        lanes,
-        threads,
-        rdma.peers.connections_per_peer,
-    )?;
+    // Discovery happens per endpoint after startup. Size fixed workers for
+    // the minimum placement with one eligible remote NIC.
+    let qps = rdma
+        .peers
+        .connections_per_peer
+        .max(rdma.peers.connections_per_remote_nic)
+        .min(rdma.peers.preconnect_max_per_peer);
+    let lanes = lane_count(config.rdma_manager_lanes, qps, threads)?;
+    let count = worker::worker_count(config.rdma_manager_workers, lanes, threads, qps)?;
     let mut incoming = connections::Connections::new(config)?;
     let base = Context::create(config)?;
     if base.state.rdma_devices.is_empty() {

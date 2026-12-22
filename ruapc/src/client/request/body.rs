@@ -45,13 +45,16 @@ impl<'a> SendPath<'a> {
 pub(super) struct Prepared {
     pub(super) read_regions: ThinVec<RemoteBufferInfo>,
     pub(super) write_regions: ThinVec<RemoteBufferInfo>,
-    pub(super) read_bytes: u64,
     #[cfg(all(feature = "rdma", target_os = "linux"))]
     pub(super) dispatch: Option<Box<managed::Reservation>>,
 }
 
 pub(super) trait RequestBody {
     type Response;
+
+    /// Bytes the peer may READ from this attempt. Use the same value for
+    /// path selection and subsequent per-port bandwidth admission.
+    fn read_charge(&self) -> u64;
 
     fn previous_failure(&self) -> Option<AttemptFailure> {
         None
@@ -89,6 +92,10 @@ pub(super) struct Direct<'a, Req> {
 impl<Req: Serialize> RequestBody for Direct<'_, Req> {
     type Response = Message;
 
+    fn read_charge(&self) -> u64 {
+        self.read.charge_bytes
+    }
+
     async fn prepare(
         &self,
         path: &SendPath<'_>,
@@ -100,7 +107,6 @@ impl<Req: Serialize> RequestBody for Direct<'_, Req> {
         Ok(Prepared {
             read_regions,
             write_regions,
-            read_bytes: self.read.charge_bytes,
             #[cfg(all(feature = "rdma", target_os = "linux"))]
             dispatch: None,
         })
@@ -138,6 +144,10 @@ impl<Req: Serialize> RequestBody for Direct<'_, Req> {
 impl RequestBody for managed::Forward {
     type Response = managed::Completion;
 
+    fn read_charge(&self) -> u64 {
+        self.charge
+    }
+
     // A failed synchronous SEND already consumed a pre-acceptance attempt.
     fn previous_failure(&self) -> Option<AttemptFailure> {
         let (error, nic) = self.failed.as_ref()?;
@@ -164,7 +174,6 @@ impl RequestBody for managed::Forward {
                 .attachments
                 .initial_regions(rdma.queue_pair.device_index)?,
             write_regions: self.attachments.write_regions(),
-            read_bytes: self.charge,
             dispatch,
         })
     }

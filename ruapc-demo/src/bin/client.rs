@@ -540,6 +540,32 @@ async fn async_main(args: Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "rdma")]
+    use ruapc::rdma::RdmaSubnetPolicy;
+
+    #[cfg(feature = "rdma")]
+    #[test]
+    fn rdma_targets_and_connectivity_domains_are_independent() {
+        let defaults = Args::try_parse_from(["client"]).unwrap();
+        let pool = defaults.pool.config(true).rdma.unwrap();
+        assert_eq!(pool.peers.connections_per_remote_nic, 1);
+        assert_eq!(pool.peers.connections_per_peer, 1);
+        assert_eq!(pool.path.subnet_policy, RdmaSubnetPolicy::Prefer);
+
+        let args = Args::try_parse_from([
+            "client",
+            "--conns-per-remote-nic=2",
+            "--conns-per-peer=5",
+            "--rdma-subnets=192.0.2.0/24;198.51.100.0/24",
+        ])
+        .unwrap();
+        let pool = args.pool.config(true).rdma.unwrap();
+        assert_eq!(pool.peers.connections_per_remote_nic, 2);
+        assert_eq!(pool.peers.connections_per_peer, 5);
+        assert_eq!(pool.path.subnet_policy, RdmaSubnetPolicy::Require);
+        assert_eq!(pool.path.subnets.domains().len(), 2);
+        assert!(Args::try_parse_from(["client", "--rdma-subnets=invalid"]).is_err());
+    }
 
     #[test]
     fn paced_workers_split_arrivals_without_rounding_drift() {

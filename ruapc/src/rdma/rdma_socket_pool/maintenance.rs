@@ -10,10 +10,12 @@ use std::{
 
 use ruapc_rdma_policy::{
     rebalance::{ExistingStripe, Replacement, choose_rebalance},
-    retain_preferred_paths,
+    retain_preferred_paths_per_remote,
 };
 
 use super::super::{RdmaNicInfo, RdmaSocket};
+use super::connect::ConnectPlan;
+use super::placement::PathCandidate;
 use super::reconcile::RetryBackoff;
 use super::{PeerState, RdmaSocketPool, Stripe, pseudo_random};
 use crate::{
@@ -48,14 +50,14 @@ impl RdmaSocketPool {
                 let Some(pool) = state.socket_pool.rdma_pool() else {
                     break;
                 };
-                pool.run_maintenance(&state).await;
+                pool.run_maintenance(&state);
             }
         });
     }
 
     /// One maintenance tick: fail connections on dead local ports, prune
-    /// dead stripes, and replenish peers below `connections_per_peer`.
-    pub(crate) async fn run_maintenance(&self, state: &Arc<State>) {
+    /// dead stripes, and replenish peers below their connection targets.
+    pub(crate) fn run_maintenance(&self, state: &Arc<State>) {
         self.fail_paths_on_dead_ports();
         self.prune_inbound();
         let now = Instant::now();
@@ -81,13 +83,10 @@ impl RdmaSocketPool {
         if peers.is_empty() {
             return;
         }
-        // Replenish concurrently: one unreachable peer's bootstrap timeouts
-        // must not delay every other peer's recovery in this tick.
-        futures_util::future::join_all(peers.iter().map(|peer| self.replenish_peer(peer, state)))
-            .await;
-        let target =
-            peers[self.rebalance_cursor.fetch_add(1, Ordering::Relaxed) % peers.len()].clone();
-        self.request_rebalance(&target, state).await;
+        let target = self.rebalance_cursor.fetch_add(1, Ordering::Relaxed) % peers.len();
+        for (index, peer) in peers.iter().enumerate() {
+            self.schedule_maintenance(peer, state, index == target);
+        }
     }
 
     /// Whether the local NIC of `nic` can no longer carry traffic
@@ -155,6 +154,33 @@ impl RdmaSocketPool {
         let Ok(plan) = self.prepare_connect_plan(peer, state).await else {
             return;
         };
+        let Some((victim, best)) = self.rebalance_target(peer, &plan) else {
+            return;
+        };
+        let result = async {
+            let established = self.connect_stripe(peer, state, &best).await?;
+            self.admit_replacing(peer, state, &victim, established)
+                .await
+        }
+        .await;
+        let remote = &best.path.remote.device;
+        match result {
+            Ok(true) => self.clear_reconnect_failure(peer, remote),
+            Ok(false) => {}
+            Err(failure) => {
+                if !failure.is_local() {
+                    self.record_reconnect_failure(peer, remote);
+                }
+                tracing::debug!(peer = %peer.endpoint, remote, ?failure, "RDMA rebalance failed");
+            }
+        }
+    }
+
+    fn rebalance_target(
+        &self,
+        peer: &PeerState,
+        plan: &ConnectPlan,
+    ) -> Option<(Arc<RdmaSocket>, PathCandidate)> {
         let advertised_remotes: HashSet<&str> = plan
             .remote_info
             .devices
@@ -167,7 +193,7 @@ impl RdmaSocketPool {
             .filter(|stripe| stripe.socket.state.is_ok())
             .collect();
         if stripes.is_empty() {
-            return;
+            return None;
         }
 
         let remote_info = &plan.remote_info;
@@ -180,11 +206,13 @@ impl RdmaSocketPool {
                     && self.reconnect_ready(peer, &candidate.path.remote.device)
             })
             .collect();
-        retain_preferred_paths(&mut eligible, self.config.path.subnet_policy, |candidate| {
-            candidate.policy_path()
-        });
-        if eligible.is_empty() || self.pseudo_random().is_multiple_of(2) {
-            return;
+        retain_preferred_paths_per_remote(
+            &mut eligible,
+            self.config.path.subnet_policy,
+            |candidate| candidate.policy_path(),
+        );
+        if eligible.is_empty() {
+            return None;
         }
 
         const GONE: u64 = u64::MAX / 4;
@@ -227,34 +255,16 @@ impl RdmaSocketPool {
                 remote_load: remote_count(&candidate.path.remote.device),
             })
             .collect();
-        let Some((victim_index, best_index)) = choose_rebalance(
+        let (victim_index, best_index) = choose_rebalance(
             &stripe_views,
             &replacements,
-            self.config.peers.min_connections_per_remote_nic as usize,
+            self.config.peers.connections_per_remote_nic as usize,
             u64::from(self.config.maintenance.rebalance_threshold),
-        ) else {
-            return;
-        };
-        let victim = &stripes[victim_index];
-        let best = eligible[best_index];
-
-        let result = async {
-            let established = self.connect_stripe(peer, state, best, true).await?;
-            self.admit_replacing(peer, state, &victim.socket, established)
-                .await
-        }
-        .await;
-        let remote = &best.path.remote.device;
-        match result {
-            Ok(true) => self.clear_reconnect_failure(peer, remote),
-            Ok(false) => {}
-            Err(failure) => {
-                if !failure.is_local() {
-                    self.record_reconnect_failure(peer, remote);
-                }
-                tracing::debug!(peer = %peer.endpoint, remote, ?failure, "RDMA rebalance failed");
-            }
-        }
+        )?;
+        Some((
+            stripes[victim_index].socket.clone(),
+            eligible[best_index].clone(),
+        ))
     }
 
     pub(super) fn drain_then_close(

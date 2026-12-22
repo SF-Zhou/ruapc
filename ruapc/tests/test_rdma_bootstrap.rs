@@ -47,9 +47,8 @@ fn config() -> SocketPoolConfig {
     rdma.peers.connections_per_peer = 2;
     rdma.polling.poll_threads_per_device = 1;
     rdma.polling.dispatch_workers = 1;
-    // Disable periodic replenishment so it cannot hide a lost stripe. The
-    // first acquisition still establishes one stripe synchronously; the
-    // second one comes from the first-use background preconnection.
+    // The first acquisition starts both handshakes. Disable periodic
+    // replenishment so it cannot hide a lost stripe.
     rdma.maintenance.interval_ms = 0;
     config
 }
@@ -78,8 +77,8 @@ fn healthy_qps(report: &RdmaPathReport, direction: RdmaConnDirection) -> BTreeSe
         .collect()
 }
 
-/// The first call publishes one stripe; background reconciliation adds the
-/// rest. Waits until both ends report `count` healthy connections.
+/// The first call can return before all handshakes finish. Wait until
+/// both ends report `count` healthy connections.
 async fn wait_for_stripes(client: &Context, server: &Server, count: usize) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -169,8 +168,8 @@ async fn bootstrap_group_reuses_stripes_after_listeners_stop() {
     stop_server(&server).await;
 }
 
-/// The first call returns on one published stripe. The background attempt for
-/// the second stripe fails while reserving completion capacity, before the peer
+/// Only one concurrent handshake can reserve completion capacity. The
+/// other fails before the peer
 /// prepare RPC creates a lease. The published stripe must stay healthy and no
 /// half-prepared connection may leak.
 #[tokio::test]
@@ -190,14 +189,11 @@ async fn background_stripe_failure_keeps_the_published_stripe_healthy() {
         max_retries: 0,
         ..Default::default()
     };
-    // The first call succeeds on the one stripe that fits the CQ budget; the
-    // scheduled background attempt fails without disturbing it.
+    // The first call succeeds on the one stripe that fits the CQ budget.
     assert_eq!(client.ping(&context, &7).await.unwrap(), 7);
 
-    // Wait until the background attempt has failed and left its fill pending.
-    // With periodic maintenance disabled nothing retries it here; this test
-    // checks that the failed fill neither leaks a connection nor loses the
-    // published stripe, and that the pending fill is reported.
+    // The controller can retry even without periodic maintenance. Each
+    // attempt must leave the published stripe usable and the fill pending.
     let client_report = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let report = context.state.rdma_path_report().await.unwrap();

@@ -1177,6 +1177,7 @@ mod tests {
             pending_sender,
             RdmaSocketConfig {
                 remote_domain: 1,
+                remote_bandwidth_bps: None,
                 accepted_id: None,
                 failure: None,
                 session: pending.session,
@@ -3075,6 +3076,7 @@ mod tests {
             pending_sender,
             RdmaSocketConfig {
                 remote_domain: 1,
+                remote_bandwidth_bps: None,
                 accepted_id: None,
                 failure: None,
                 session: crate::rdma::RdmaSession::isolated(),

@@ -31,6 +31,9 @@ pub(crate) struct AcquireOptions<'a> {
     /// connection (soft constraint; only the RDMA pool reads it).
     #[cfg_attr(not(feature = "rdma"), expect(dead_code))]
     pub(crate) avoided_remote_nics: Option<&'a std::collections::HashSet<String>>,
+    /// Estimated outbound bytes the peer may READ from this request.
+    #[cfg(feature = "rdma")]
+    pub(crate) read_charge: u64,
     /// Deadline for establishing a new connection. All transports honor
     /// it; the RDMA pool additionally threads it through its multi-step
     /// bootstrap handshake.
@@ -147,11 +150,12 @@ impl SocketPool {
             #[cfg(feature = "rdma")]
             Transport::RDMA => match &self.rdma {
                 Some(pool) => {
-                    pool.acquire_with_options(
+                    pool.acquire_for_read(
                         endpoint,
                         options.avoided_nics(),
                         options.deadline,
                         state,
+                        options.read_charge,
                     )
                     .await
                 }
@@ -179,7 +183,9 @@ impl SocketPool {
             Transport::HTTP => self.http.try_acquire(endpoint).map(Ok),
             #[cfg(feature = "rdma")]
             Transport::RDMA => match &self.rdma {
-                Some(pool) => pool.try_acquire(endpoint, options.avoided_nics()).map(Ok),
+                Some(pool) => pool
+                    .try_acquire_for_read(endpoint, options.avoided_nics(), options.read_charge)
+                    .map(Ok),
                 None => Some(Err(Error::new(
                     ErrorKind::InvalidArgument,
                     "RDMA endpoint requires SocketPoolConfig.rdma = Some(...)".into(),
@@ -205,7 +211,7 @@ impl SocketPool {
             #[cfg(feature = "rdma")]
             Transport::RDMA => match &self.rdma {
                 Some(pool) => pool
-                    .acquire_existing(endpoint, options.avoided_nics())
+                    .try_acquire_for_read(endpoint, options.avoided_nics(), options.read_charge)
                     .map(Ok),
                 None => Some(Err(Error::new(
                     ErrorKind::InvalidArgument,

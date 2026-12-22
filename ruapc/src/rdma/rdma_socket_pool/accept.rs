@@ -15,12 +15,18 @@ use super::placement::gid_ip;
 use super::{RdmaSocket, RdmaSocketPool};
 use crate::{Error, ErrorKind, Result, State};
 
-/// An accepted connection awaiting its first data-plane receive. The
-/// first receive activates ordinary connections. A staged replacement keeps
-/// the lease through physical verification until the explicit activation RPC.
+/// Parallel opens can race before registration of the first member. Once a
+/// lease has been issued, further opens in this batch need a live anchor
+/// just like joins. A handler retaining a closed session cannot revive it.
+pub(super) struct OpenBatch {
+    session: Weak<RdmaSession>,
+    expires_at: Instant,
+    issued: bool,
+}
+
+/// A prepared path keeps its lease until the explicit activation RPC.
 pub(super) struct AcceptLease {
     socket: Weak<RdmaSocket>,
-    staged: bool,
     accepted_connection_id: u64,
     expires_at: Instant,
 }
@@ -50,6 +56,23 @@ impl AcceptLease {
 }
 
 impl RdmaSocketPool {
+    fn new_session(state: &Arc<State>, batch_id: [u64; 2]) -> Result<Arc<RdmaSession>> {
+        let random = || {
+            getrandom::u64().map_err(|err| {
+                Error::new(
+                    ErrorKind::ConnectionClosed,
+                    format!("cannot allocate RDMA session token: {err}"),
+                )
+            })
+        };
+        loop {
+            let token = [random()?, random()?];
+            if token != [0; 2] && token != batch_id {
+                return Ok(RdmaSession::new(token, Arc::downgrade(&state.waiter)));
+            }
+        }
+    }
+
     /// A prepare can race the first member's data-plane activation: the
     /// initiator already has its token and may be preconnecting more QPs.
     /// Only sockets accepted by this pool can introduce another member.
@@ -59,25 +82,34 @@ impl RdmaSocketPool {
         state: &Arc<State>,
     ) -> Result<Arc<RdmaSession>> {
         match request {
-            SessionRequest::Open => {
-                let random = || {
-                    getrandom::u64().map_err(|err| {
-                        Error::new(
-                            ErrorKind::ConnectionClosed,
-                            format!("cannot allocate RDMA session token: {err}"),
-                        )
-                    })
-                };
-                loop {
-                    let token = [random()?, random()?];
-                    if token != [0; 2] {
-                        return Ok(RdmaSession::new(token, Arc::downgrade(&state.waiter)));
-                    }
+            SessionRequest::OpenBatch(id) => {
+                if id == [0; 2] {
+                    return Err(Error::new(
+                        ErrorKind::InvalidArgument,
+                        "zero RDMA open batch ID".into(),
+                    ));
                 }
+                // Even if every QP fails setup, reclaim the batch entry.
+                self.ensure_accept_lease_sweeper(state);
+                let entry = self.open_batches.entry(id);
+                if let dashmap::mapref::entry::Entry::Occupied(batch) = &entry
+                    && batch.get().expires_at > Instant::now()
+                    && let Some(session) = batch.get().session.upgrade()
+                {
+                    if batch.get().issued {
+                        self.join_session(&self.inbound.lock().unwrap(), session.token)?;
+                    }
+                    return Ok(session);
+                }
+                let session = Self::new_session(state, id)?;
+                entry.insert(OpenBatch {
+                    session: Arc::downgrade(&session),
+                    expires_at: Instant::now() + self.accept_lease_duration(),
+                    issued: false,
+                });
+                Ok(session)
             }
-            SessionRequest::Join(token) | SessionRequest::StageReplacement(token) => {
-                self.join_session(&self.inbound.lock().unwrap(), token)
-            }
+            SessionRequest::Join(token) => self.join_session(&self.inbound.lock().unwrap(), token),
         }
     }
 
@@ -215,50 +247,13 @@ impl RdmaSocketPool {
             },
             same_connectivity_domain: request.same_connectivity_domain,
         };
-        let socket = local.register(
-            self,
-            state,
-            path,
-            request.endpoint.registration_domain,
-            session,
-            None,
-        )?;
+        let socket = local.register(self, state, path, &request.endpoint, session, None)?;
         let lease = ConnectionLease {
             attempt_id: request.attempt_id,
             accepted_connection_id: socket.conn_id,
         };
-        let mut inbound = self.inbound.lock().unwrap();
-        // Setup and receive-ring registration can outlive the introducing
-        // lease. Serialize the final check with inbound publication so two
-        // uncommitted joins cannot introduce one another.
-        if let SessionRequest::Join(token) | SessionRequest::StageReplacement(token) =
-            request.session
-            && let Err(err) = self.join_session(&inbound, token)
-        {
-            socket.set_error();
-            return Err(err);
-        }
-        match self.accept_leases.entry(request.attempt_id) {
-            dashmap::mapref::entry::Entry::Vacant(entry) => {
-                entry.insert(AcceptLease {
-                    staged: matches!(request.session, SessionRequest::StageReplacement(_)),
-                    socket: Arc::downgrade(&socket),
-                    accepted_connection_id: socket.conn_id,
-                    expires_at: Instant::now() + self.accept_lease_duration(),
-                });
-            }
-            dashmap::mapref::entry::Entry::Occupied(_) => {
-                socket.set_error();
-                return Err(Error::new(
-                    ErrorKind::InvalidArgument,
-                    format!("duplicate RDMA bootstrap attempt id {}", request.attempt_id),
-                ));
-            }
-        }
-        socket.set_accept_lease(request.attempt_id);
-        inbound.retain(|conn| conn.strong_count() > 0);
-        inbound.push(Arc::downgrade(&socket));
-        drop(inbound);
+        self.issue_lease(request.session, request.attempt_id, &socket)
+            .inspect_err(|_| socket.set_error())?;
         self.ensure_accept_lease_sweeper(state);
         self.ensure_maintenance_task(state);
         self.ensure_probe_task(state);
@@ -276,6 +271,56 @@ impl RdmaSocketPool {
             lease,
             limits,
         })
+    }
+
+    /// Lock order is batch, inbound, then lease. Setup runs outside these
+    /// locks and can outlive a batch or its introducing member. Check again
+    /// here so two uncommitted members cannot introduce one another.
+    fn issue_lease(
+        &self,
+        request: SessionRequest,
+        attempt_id: u64,
+        socket: &Arc<RdmaSocket>,
+    ) -> Result<()> {
+        let mut opening = match request {
+            SessionRequest::OpenBatch(id) => Some(
+                self.open_batches
+                    .get_mut(&id)
+                    .ok_or(ErrorKind::ConnectionClosed)?,
+            ),
+            _ => None,
+        };
+        let mut inbound = self.inbound.lock().unwrap();
+        if !socket.state.is_ok()
+            || opening.as_ref().is_some_and(|batch| {
+                batch.expires_at <= Instant::now()
+                    || batch.session.as_ptr() != Arc::as_ptr(&socket.session)
+            })
+        {
+            return Err(ErrorKind::ConnectionClosed.into());
+        }
+        if opening.as_ref().is_none_or(|batch| batch.issued) {
+            self.join_session(&inbound, socket.session.token)?;
+        }
+        let dashmap::mapref::entry::Entry::Vacant(entry) = self.accept_leases.entry(attempt_id)
+        else {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!("duplicate RDMA bootstrap attempt id {attempt_id}"),
+            ));
+        };
+        entry.insert(AcceptLease {
+            socket: Arc::downgrade(socket),
+            accepted_connection_id: socket.conn_id,
+            expires_at: Instant::now() + self.accept_lease_duration(),
+        });
+        socket.set_accept_lease(attempt_id);
+        inbound.retain(|conn| conn.strong_count() > 0);
+        inbound.push(Arc::downgrade(socket));
+        if let Some(batch) = &mut opening {
+            batch.issued = true;
+        }
+        Ok(())
     }
 
     pub(crate) fn rdma_cancel_connection(&self, requested: &ConnectionLease) {
@@ -317,17 +362,7 @@ impl RdmaSocketPool {
             entry.remove().expire(attempt_id);
             return false;
         }
-        if lease.staged {
-            socket.release_sends();
-        } else {
-            socket.activate_accepted();
-            let lease = entry.remove();
-            tracing::debug!(
-                attempt_id,
-                conn_id = lease.accepted_connection_id,
-                "RDMA accepted connection activated by its first data-plane receive"
-            );
-        }
+        socket.release_sends();
         true
     }
 
@@ -343,7 +378,7 @@ impl RdmaSocketPool {
             return Err(ErrorKind::ConnectionClosed.into());
         };
         let lease = entry.get();
-        if !lease.staged || !lease.socket.ptr_eq(&Arc::downgrade(socket)) {
+        if !lease.socket.ptr_eq(&Arc::downgrade(socket)) {
             return Err(ErrorKind::InvalidArgument.into());
         }
         if lease.is_expired(Instant::now()) {
@@ -355,6 +390,11 @@ impl RdmaSocketPool {
         }
         socket.activate_accepted();
         entry.remove();
+        tracing::debug!(
+            attempt_id = id,
+            conn_id = socket.conn_id,
+            "RDMA accepted connection activated after verification"
+        );
         Ok(())
     }
 
@@ -381,9 +421,7 @@ impl RdmaSocketPool {
             .grace_ms
             .min(self.config.maintenance.drain_timeout_ms);
         if let Some(id) = socket.accept_lease_id() {
-            // Bootstrap can overtake an ordinary path's first data frame.
-            // Let that receive activate the path before the initiator retries
-            // its bounded drain. A leased path must never enter a grace period.
+            // Only a verified and activated path can enter a grace period.
             if grace != 0 {
                 return Err(Error::new(
                     ErrorKind::NotConnected,
@@ -416,6 +454,8 @@ impl RdmaSocketPool {
     }
 
     fn sweep_accept_leases(&self, now: Instant) {
+        self.open_batches
+            .retain(|_, batch| batch.expires_at > now && batch.session.strong_count() > 0);
         self.accept_leases.retain(|attempt_id, lease| {
             if lease.socket.strong_count() == 0 {
                 return false;
@@ -468,7 +508,6 @@ mod tests {
     fn pending_lease(now: Instant) -> AcceptLease {
         AcceptLease {
             socket: Weak::new(),
-            staged: false,
             accepted_connection_id: 7,
             expires_at: now + LEASE_DURATION,
         }
@@ -496,6 +535,15 @@ mod tests {
             .unwrap()
     }
 
+    fn opening_for(pool: &RdmaSocketPool, session: &Arc<RdmaSession>) -> SessionRequest {
+        let entry = pool
+            .open_batches
+            .iter()
+            .find(|batch| batch.session.as_ptr() == Arc::as_ptr(session))
+            .unwrap();
+        SessionRequest::OpenBatch(*entry.key())
+    }
+
     #[tokio::test]
     async fn open_issues_a_new_generation_and_join_requires_a_live_inbound_member() {
         let pool = make_pool();
@@ -505,10 +553,10 @@ mod tests {
         })
         .unwrap();
         let first = pool
-            .accept_session(SessionRequest::Open, &ctx.state)
+            .accept_session(SessionRequest::OpenBatch([11, 22]), &ctx.state)
             .unwrap();
         let second = pool
-            .accept_session(SessionRequest::Open, &ctx.state)
+            .accept_session(SessionRequest::OpenBatch([33, 44]), &ctx.state)
             .unwrap();
         assert_ne!(first.token, [0; 2]);
         assert_ne!(first.token, second.token);
@@ -521,6 +569,111 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parallel_opens_share_a_temporary_batch_but_cannot_authorize_joins() {
+        let pool = Arc::new(make_pool());
+        let ctx = Context::create(&SocketPoolConfig {
+            rdma: None,
+            ..Default::default()
+        })
+        .unwrap();
+        let id = [111, 222];
+        let request = SessionRequest::OpenBatch(id);
+        let invalid = pool
+            .accept_session(SessionRequest::OpenBatch([0; 2]), &ctx.state)
+            .unwrap_err();
+        assert_eq!(invalid.kind, ErrorKind::InvalidArgument);
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut calls = Vec::new();
+        for _ in 0..8 {
+            let pool = pool.clone();
+            let state = ctx.state.clone();
+            let barrier = barrier.clone();
+            calls.push(tokio::spawn(async move {
+                barrier.wait().await;
+                pool.accept_session(request, &state).unwrap()
+            }));
+        }
+        let first = calls.pop().unwrap().await.unwrap();
+        for call in calls {
+            let other = call.await.unwrap();
+            assert!(Arc::ptr_eq(&first, &other));
+        }
+        assert_ne!(first.token, [0; 2]);
+        assert_ne!(first.token, id);
+        for token in [id, first.token] {
+            assert_eq!(
+                pool.accept_session(SessionRequest::Join(token), &ctx.state)
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::ConnectionClosed
+            );
+        }
+
+        let other = pool
+            .accept_session(SessionRequest::OpenBatch([333, 444]), &ctx.state)
+            .unwrap();
+        assert_ne!(first.token, other.token);
+        drop(other);
+        pool.sweep_accept_leases(Instant::now());
+        assert_eq!(pool.open_batches.len(), 1);
+        pool.sweep_accept_leases(Instant::now() + pool.accept_lease_duration());
+        assert!(pool.open_batches.is_empty());
+        let fresh = pool.accept_session(request, &ctx.state).unwrap();
+        assert_ne!(first.token, fresh.token);
+        assert_ne!(first.conn_id, fresh.conn_id);
+    }
+
+    #[tokio::test]
+    async fn first_batch_member_requires_a_physical_activation_round_trip() {
+        use crate::rdma::{RdmaService as _, test_utils::small_rdma_config};
+        use crate::{Endpoint, Router, Server, Socket, Transport};
+
+        let config = small_rdma_config();
+        let mut router = Router::default();
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        router.wrap_method("RdmaService/activate_path", move |_| {
+            Box::new(move |ctx, _| {
+                sent.send(ctx).unwrap();
+                Ok(())
+            })
+        });
+        let server = Server::create(router, &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        let client = Context::create(&config).unwrap();
+        let pool = client.state.socket_pool.rdma_pool().unwrap();
+        let acceptor = server.state().socket_pool.rdma_pool().unwrap();
+        let avoid = std::collections::HashSet::new();
+        let mut acquire =
+            Box::pin(pool.acquire_with_options(&endpoint, &avoid, None, &client.state));
+        let mut activate = tokio::select! {
+            result = &mut acquire => panic!("acquired before physical activation: {result:?}"),
+            ctx = tokio::time::timeout(Duration::from_secs(5), received.recv()) => ctx.unwrap().unwrap(),
+        };
+        let path = activate.rdma_control_path().unwrap().clone();
+        let id = path.accept_lease_id().unwrap();
+        assert!(acceptor.accept_leases.contains_key(&id));
+        assert!(path.sends_released());
+        assert_eq!(path.phase(), StripePhase::Prepared);
+        assert!(pool.try_acquire(&endpoint, &avoid).is_none());
+        ().activate_path(&activate, &()).await.unwrap();
+        assert!(path.is_active());
+        assert!(!acceptor.accept_leases.contains_key(&id));
+        assert!(futures_util::poll!(&mut acquire).is_pending());
+        activate.send_rsp::<(), crate::Error>(Ok(())).await;
+        let Socket::RDMA(outbound) = acquire.await.unwrap() else {
+            panic!("expected an RDMA socket");
+        };
+        assert!(outbound.is_active() && outbound.is_path_verified());
+        assert_eq!(outbound.session.token, path.session.token);
+        drop((activate, path, outbound));
+        client.state.socket_pool.stop();
+        server.stop();
+        tokio::join!(client.state.socket_pool.join(), server.join());
+    }
+
     #[tokio::test]
     async fn join_is_local_to_the_accepting_pool_and_expires_on_last_member_loss() {
         let connection = RdmaConnection::establish().await;
@@ -530,6 +683,11 @@ mod tests {
         let initiator = client.socket_pool.rdma_pool().unwrap();
         let request = SessionRequest::Join(connection.socket.session.token);
         let session = acceptor.accept_session(request, server).unwrap();
+        let batch = opening_for(acceptor, &session);
+        assert!(Arc::ptr_eq(
+            &session,
+            &acceptor.accept_session(batch, server).unwrap()
+        ));
         let inbound = acceptor.inbound.lock().unwrap()[0].upgrade().unwrap();
         assert!(Arc::ptr_eq(&inbound.session, &session));
         assert!(initiator.accept_session(request, client).is_err());
@@ -546,6 +704,7 @@ mod tests {
         // a new prepare once the last physical member has failed.
         inbound.set_error();
         assert!(acceptor.accept_session(request, server).is_err());
+        assert!(acceptor.accept_session(batch, server).is_err());
         drop(inbound);
         connection.shutdown().await;
     }
@@ -559,7 +718,7 @@ mod tests {
         let connect = peer.connect.lock().await;
         let plan = initiator.prepare_connect_plan(&peer, state).await.unwrap();
         let prepared = initiator
-            .connect_stripe(&peer, state, &plan.candidates[0], false)
+            .connect_stripe(&peer, state, &plan.candidates[0])
             .await
             .unwrap();
         let server = connection.server.state();
@@ -567,7 +726,9 @@ mod tests {
         let first = inbound_for(acceptor, &connection.socket);
         first.retire_from_peer();
         let join = SessionRequest::Join(prepared.socket.session.token);
+        let batch = opening_for(acceptor, &first.session);
         assert!(acceptor.accept_session(join, server).is_ok());
+        assert!(acceptor.accept_session(batch, server).is_ok());
         {
             let mut lease = acceptor
                 .accept_leases
@@ -578,6 +739,7 @@ mod tests {
         }
         let error = acceptor.accept_session(join, server).unwrap_err();
         assert_eq!(error.kind, ErrorKind::ConnectionClosed);
+        assert!(acceptor.accept_session(batch, server).is_err());
         drop(prepared);
         drop(connect);
         connection.shutdown().await;
@@ -609,19 +771,21 @@ mod tests {
         let peer = initiator.peers.iter().next().unwrap().value().clone();
         let connect = peer.connect.lock().await;
         let plan = initiator.prepare_connect_plan(&peer, state).await.unwrap();
-        let prepare = |staged| initiator.connect_stripe(&peer, state, &plan.candidates[0], staged);
+        let prepare = || initiator.connect_stripe(&peer, state, &plan.candidates[0]);
         let acceptor = connection.server.state().socket_pool.rdma_pool().unwrap();
 
-        // The notice arrives before the first receive on an ordinary path.
-        let ordinary = prepare(false).await.unwrap();
-        let path = inbound_for(acceptor, &ordinary.socket);
+        // The notice arrives before the first receive on a prepared path.
+        let prepared = prepare().await.unwrap();
+        let path = inbound_for(acceptor, &prepared.socket);
         let id = path.accept_lease_id().unwrap();
-        let notice = DrainPathRequest::for_path(&ordinary.socket, 10_000);
+        let notice = DrainPathRequest::for_path(&prepared.socket, 10_000);
         let err = acceptor.drain_accepted(&notice).unwrap_err();
         assert_eq!(err.kind, ErrorKind::NotConnected);
         assert_eq!(path.phase(), StripePhase::Prepared);
         assert!(!path.sends_released());
         assert!(acceptor.rdma_receive_observed(id, &path));
+        assert!(!path.is_active());
+        acceptor.activate_candidate(&path).unwrap();
         assert!(path.is_active());
         acceptor.drain_accepted(&notice).unwrap();
         assert_eq!(path.phase(), StripePhase::Draining);
@@ -629,7 +793,7 @@ mod tests {
 
         // A staged path can already send physical controls when rollback
         // arrives. A queued receive must still fail lease authorization.
-        let staged = prepare(true).await.unwrap();
+        let staged = prepare().await.unwrap();
         let candidate = inbound_for(acceptor, &staged.socket);
         let id = candidate.accept_lease_id().unwrap();
         assert!(acceptor.rdma_receive_observed(id, &candidate));
@@ -639,7 +803,7 @@ mod tests {
         assert!(!acceptor.accept_leases.contains_key(&id));
         assert!(!acceptor.rdma_receive_observed(id, &candidate));
         acceptor.drain_accepted(&rollback).unwrap();
-        drop((candidate, staged, path, ordinary, connect));
+        drop((candidate, staged, path, prepared, connect));
         connection.shutdown().await;
     }
 
@@ -652,7 +816,7 @@ mod tests {
         let connect = peer.connect.lock().await;
         let plan = initiator.prepare_connect_plan(&peer, state).await.unwrap();
         let staged = initiator
-            .connect_stripe(&peer, state, &plan.candidates[0], true)
+            .connect_stripe(&peer, state, &plan.candidates[0])
             .await
             .unwrap();
         let acceptor = connection.server.state().socket_pool.rdma_pool().unwrap();

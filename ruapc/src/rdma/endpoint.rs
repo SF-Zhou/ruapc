@@ -14,6 +14,9 @@ pub struct RdmaQpEndpoint {
     pub qp_num: u32,
     /// Local port number used by this QP.
     pub port_num: u8,
+    /// Physical port speed at bootstrap. Only a hint for route selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_bps: Option<u64>,
     /// Local GID index used by this QP.
     pub gid_index: u8,
     /// Local Identifier for InfiniBand routing.
@@ -248,10 +251,11 @@ impl From<RdmaConnectionConfig> for RdmaConnectionLimits {
 /// never implicitly open a new session using a caller-supplied token.
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
 pub enum SessionRequest {
-    Open,
+    /// Parallel prepares for a new session share a short-lived random batch
+    /// ID. The acceptor issues the session token and stages each member.
+    OpenBatch([u64; 2]),
+    /// Add a leased path to a live session using the server-issued token.
     Join([u64; 2]),
-    /// Lease a candidate for physical verification before publishing it.
-    StageReplacement([u64; 2]),
 }
 
 /// RDMA bootstrap request sent after the initiator selects an acceptor port.
@@ -299,9 +303,11 @@ impl PrepareConnectionResponse {
     /// A stale discovery result must fail bootstrap instead of producing peers
     /// with different receive rings, send windows, or message-size limits.
     pub(crate) fn validate_for(&self, request: &PrepareConnectionRequest) -> Result<()> {
-        if self.session_token == [0; 2]
-            || matches!(request.session, SessionRequest::Join(token) | SessionRequest::StageReplacement(token) if token != self.session_token)
-        {
+        let matches_session = match request.session {
+            SessionRequest::OpenBatch(id) => id != [0; 2] && id != self.session_token,
+            SessionRequest::Join(token) => token == self.session_token,
+        };
+        if self.session_token == [0; 2] || !matches_session {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
                 "RDMA prepare response has a missing or mismatched session token".into(),
@@ -373,6 +379,7 @@ mod tests {
         RdmaQpEndpoint {
             registration_domain: 1,
             qp_num: 42,
+            bandwidth_bps: None,
             port_num: 1,
             gid_index: 0,
             lid: 1,
@@ -384,9 +391,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn endpoint_speed_is_optional_in_named_messagepack() {
+        let mut endpoint = valid_endpoint();
+        for speed in [None, Some(100_000_000_000)] {
+            endpoint.bandwidth_bps = speed;
+            let wire = rmp_serde::to_vec_named(&endpoint).unwrap();
+            let key = b"bandwidth_bps";
+            assert_eq!(wire.windows(key.len()).any(|w| w == key), speed.is_some());
+            let decoded: RdmaQpEndpoint = rmp_serde::from_slice(&wire).unwrap();
+            assert_eq!(decoded.bandwidth_bps, speed);
+        }
+    }
+
     fn prepared_connection() -> (PrepareConnectionRequest, PrepareConnectionResponse) {
         let request = PrepareConnectionRequest {
-            session: SessionRequest::Open,
+            session: SessionRequest::OpenBatch([7, 11]),
             attempt_id: 11,
             endpoint: valid_endpoint(),
             source_device: "initiator_0".into(),
@@ -570,7 +590,7 @@ mod tests {
             .unwrap_err();
             assert!(err.msg.contains("session"), "{err}");
         }
-        request.session = SessionRequest::Open;
+        request.session = SessionRequest::OpenBatch([7, 11]);
         assert!(
             PrepareConnectionResponse {
                 session_token: [0; 2],
@@ -579,6 +599,25 @@ mod tests {
             .validate_for(&request)
             .is_err()
         );
+    }
+
+    #[test]
+    fn batch_open_requires_a_distinct_server_token() {
+        let (mut request, response) = prepared_connection();
+        request.session = SessionRequest::OpenBatch([11, 22]);
+        let bytes = rmp_serde::to_vec_named(&request).unwrap();
+        let decoded: PrepareConnectionRequest = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.session, request.session);
+        response.validate_for(&decoded).unwrap();
+        for session_token in [[0; 2], [11, 22]] {
+            let invalid = PrepareConnectionResponse {
+                session_token,
+                ..response
+            };
+            assert!(invalid.validate_for(&request).is_err());
+        }
+        request.session = SessionRequest::OpenBatch([0; 2]);
+        assert!(response.validate_for(&request).is_err());
     }
 
     #[test]

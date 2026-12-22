@@ -15,7 +15,7 @@ use crate::Result;
 #[derive(Debug)]
 pub(crate) struct ReadCredits {
     pub(super) device: Arc<Semaphore>,
-    sq: Semaphore,
+    pub(in crate::rdma::rdma_socket) sq: Arc<Semaphore>,
     cap: usize,
     closed: Notify,
     /// Captured from the QP during exclusive socket destruction. SQ occupancy
@@ -42,7 +42,7 @@ impl ReadCredits {
         let cap = cap.max(1) as usize;
         Self {
             device,
-            sq: Semaphore::new(cap),
+            sq: Arc::new(Semaphore::new(cap)),
             cap,
             closed: Notify::new(),
             unpolled_on_drop: 0,
@@ -157,8 +157,8 @@ impl ReadCredits {
         self.unpolled_on_drop = count;
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn sq_exhausted(&self) -> bool {
+    #[cfg(all(test, target_os = "linux"))]
+    fn sq_exhausted(&self) -> bool {
         self.sq.available_permits() == 0
     }
 

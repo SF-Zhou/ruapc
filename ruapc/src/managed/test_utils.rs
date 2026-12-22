@@ -43,7 +43,7 @@ pub fn config() -> SocketPoolConfig {
     rdma.connection.qp.max_send_sge = 1;
     rdma.polling.poll_threads_per_device = 1;
     rdma.polling.dispatch_workers = 2;
-    rdma.peers.min_connections_per_remote_nic = 0;
+    rdma.peers.connections_per_remote_nic = 0;
     rdma.probe.interval_ms = 0;
     rdma.maintenance.interval_ms = 0;
     config

@@ -967,7 +967,7 @@ mod lifecycle_tests {
             .as_mut()
             .unwrap()
             .peers
-            .min_connections_per_remote_nic = 0;
+            .connections_per_remote_nic = 0;
         let mut router = Router::default();
         AckOrderingService::ruapc_export(Arc::new(()), &mut router);
         let server = Server::create(router, &config).unwrap();
@@ -1114,6 +1114,7 @@ mod lifecycle_tests {
                 pending_sender,
                 RdmaSocketConfig {
                     remote_domain: 1,
+                    remote_bandwidth_bps: None,
                     accepted_id: None,
                     failure: None,
                     session: crate::rdma::RdmaSession::isolated(),

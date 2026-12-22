@@ -264,10 +264,14 @@ impl RdmaSocket {
         local: Vec<Buffer>,
         admission: &mut ReadAdmission,
     ) -> std::result::Result<Vec<Buffer>, RemoteIoError> {
-        let _bytes = match self.admit_reads(&reads, admission).await {
+        let bytes = match self.admit_reads(&reads, admission).await {
             Ok(bytes) => bytes,
             Err(error) => return Err(RemoteIoError::new(error, Some(local))),
         };
+        let _load = self
+            .session
+            .has_multiple_members()
+            .then(|| self.state.estimate_read(bytes));
         let (mut posting, receiver) = self
             .queue_pair
             .prepare_reads(local, reads)
@@ -277,7 +281,7 @@ impl RdmaSocket {
             // otherwise it accounts the suffix and preserves posted DMA.
             return Err(RemoteIoError::new(error, posting.cancel()));
         }
-        let result = self.finish_reads(receiver, _bytes).await;
+        let result = self.finish_reads(receiver, bytes).await;
         // Retain the posting owner's Arc until notification so the runtime
         // task, rather than the CQ poller, normally destroys the batch.
         drop(posting);
@@ -504,6 +508,10 @@ impl RdmaSocket {
             build_planned_reads(source, layout, ops, self.queue_pair.gather_limit())
         })?;
         let bytes = self.admit_reads(&reads, admission).await?;
+        let _load = self
+            .session
+            .has_multiple_members()
+            .then(|| self.state.estimate_read(bytes));
         let (mut posting, status) = target.start_read(Arc::downgrade(self), |destinations| {
             self.queue_pair
                 .prepare_recoverable_reads(destinations, reads)
@@ -879,7 +887,7 @@ mod timeout_tests {
             rdma.remote_memory.bandwidth_limit_ratio = 0.0;
             rdma.peers.connections_per_peer = 1;
             rdma.peers.preconnect_max_per_peer = 1;
-            assert_eq!(rdma.peers.min_connections_per_remote_nic, 0);
+            assert_eq!(rdma.peers.connections_per_remote_nic, 0);
             assert_eq!(rdma.maintenance.interval_ms, 0);
             assert_eq!(rdma.probe.interval_ms, 0);
             let (completed, receiver) = mpsc::unbounded_channel();

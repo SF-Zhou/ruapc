@@ -2,7 +2,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
-use tokio::sync::{Mutex, Notify, mpsc::Sender};
+use std::time::Instant;
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc::Sender};
 
 use super::{RdmaBandwidthLimiter, StripePhase};
 use crate::Buffer;
@@ -27,6 +28,42 @@ pub enum SendPermit {
     Full,
     /// Connection is in the error state.
     Error,
+}
+
+/// Routing compares healthy paths before looking at congestion. The all-zero
+/// rank is an idle verified path, so a rotated scan can stop immediately.
+#[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct RouteRank {
+    health: u8,
+    pub(super) queued: usize,
+    read_exhausted: bool,
+    service: (u64, u64),
+    pressure: u64,
+}
+
+/// Observations shared with weak session members. Holding these handles
+/// owns no permits, buffers or QP and does not authorize any submission.
+#[derive(Debug)]
+pub(super) struct RouteLoad {
+    pub(super) send_bytes: Arc<Semaphore>,
+    pub(super) send_limit: usize,
+    pub(super) read_device: Arc<Semaphore>,
+    pub(super) read_sq: Arc<Semaphore>,
+    pub(super) read_limit: usize,
+    pub(super) remote_rate: u64,
+}
+
+/// Estimate the bytes in live READ plans. Cancellation drops only the
+/// estimate. Posted WRs keep their SQ and device permits through settlement.
+pub(super) struct ReadEstimate<'a> {
+    total: &'a AtomicU64,
+    bytes: u64,
+}
+
+impl Drop for ReadEstimate<'_> {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 /// Per-connection send window accounted in *work requests* (credits).
@@ -65,11 +102,28 @@ pub struct RdmaState {
     confirmed: AtomicU64,
     changed: Arc<Notify>,
     pub(super) probe: Mutex<()>,
+    load: RouteLoad,
+    read_bytes: AtomicU64,
 }
 
 impl RdmaState {
+    #[cfg(test)]
+    pub(super) fn new(limit: u32) -> Self {
+        Self::with_load(
+            limit,
+            RouteLoad {
+                send_bytes: Arc::new(Semaphore::new(0)),
+                send_limit: 0,
+                read_device: Arc::new(Semaphore::new(1)),
+                read_sq: Arc::new(Semaphore::new(1)),
+                read_limit: 1,
+                remote_rate: 0,
+            },
+        )
+    }
+
     /// Creates a new send window allowing `limit` in-flight data WRs.
-    pub fn new(limit: u32) -> Self {
+    pub(super) fn with_load(limit: u32, load: RouteLoad) -> Self {
         Self {
             phase: AtomicU8::new(StripePhase::Prepared as u8),
             path_verified: AtomicBool::new(false),
@@ -81,6 +135,8 @@ impl RdmaState {
             confirmed: AtomicU64::new(0),
             changed: Arc::default(),
             probe: Mutex::default(),
+            load,
+            read_bytes: AtomicU64::new(0),
         }
     }
 
@@ -88,26 +144,70 @@ impl RdmaState {
         self.phase.load(Ordering::Acquire) == StripePhase::Active as u8
     }
 
-    /// Lower is better. Prefer paths verified by traffic, demote a timed-out
-    /// probe even before its close threshold, then compare local backpressure.
-    /// This is advisory: ranking never reserves a queue entry or a credit.
+    pub(super) fn estimate_read(&self, bytes: u64) -> ReadEstimate<'_> {
+        self.read_bytes.fetch_add(bytes, Ordering::Relaxed);
+        ReadEstimate {
+            total: &self.read_bytes,
+            bytes,
+        }
+    }
+
+    /// SQ occupancy remains authoritative for pressure even when the
+    /// original future has been dropped. An idle SQ also suppresses stale
+    /// byte estimates from completed plans with forgotten receivers.
+    fn read_load(&self) -> (u64, u64) {
+        let free = self.load.read_sq.available_permits();
+        if free >= self.load.read_limit {
+            return (0, 0);
+        }
+        let used = self.load.read_limit - free;
+        let pressure = ((used as u64) << 32) / self.load.read_limit as u64;
+        (self.read_bytes.load(Ordering::Relaxed), pressure)
+    }
+
+    // The send budget covers storage held until finish. A receive budget
+    // can outlive the READ, so use the executing plans for that direction.
+    fn sending_bytes(&self) -> u64 {
+        self.load
+            .send_limit
+            .saturating_sub(self.load.send_bytes.available_permits()) as u64
+    }
+
+    /// No port clock, bandwidth conversion or device pressure comparison
+    /// is needed to break ties within a managed NIC pair.
+    #[cfg(target_os = "linux")]
+    pub(super) fn managed_load(&self, inbound: bool) -> (u64, u64) {
+        if inbound {
+            self.read_load()
+        } else {
+            (self.sending_bytes(), 0)
+        }
+    }
+
+    /// This is advisory. Ranking never reserves a queue entry or a credit.
     pub(super) fn route_rank(
         &self,
         pending: &Sender<Buffer>,
         limiter: &RdmaBandwidthLimiter,
-    ) -> (u8, usize, u64, u64) {
+        now: &mut Option<Instant>,
+        read_charge: u64,
+    ) -> RouteRank {
         let health = if self.is_suspect() {
             2
         } else {
             u8::from(!self.path_verified.load(Ordering::Acquire))
         };
         let queued = pending.max_capacity() - pending.capacity();
-        (
+        let (reading, read_pressure) = self.read_load();
+        let bytes = self.sending_bytes().max(reading);
+        RouteRank {
             health,
             queued,
-            limiter.send_debt_us(),
-            self.window_pressure(),
-        )
+            read_exhausted: read_pressure == 1 << 32
+                || self.load.read_device.available_permits() == 0,
+            service: limiter.route_cost(bytes, self.load.remote_rate, now, read_charge),
+            pressure: self.window_pressure().max(read_pressure),
+        }
     }
 
     /// Tries to acquire one send credit against the published window.
@@ -172,7 +272,11 @@ impl RdmaState {
         let submitted = self.submitted.load(Ordering::Relaxed) & !ERROR;
         let finished = self.finished.load(Ordering::Relaxed);
         let used = submitted.saturating_sub(finished).min(self.limit);
-        (used << 32) / self.limit
+        if used == 0 {
+            0
+        } else {
+            (used << 32) / self.limit
+        }
     }
 
     pub(super) fn set_suspect(&self, suspect: bool) {
@@ -266,6 +370,105 @@ impl RdmaState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn verified_path(remote_rate: u64) -> RdmaState {
+        let state = RdmaState::with_load(
+            4,
+            RouteLoad {
+                send_limit: 32 << 20,
+                send_bytes: Arc::new(Semaphore::new(32 << 20)),
+                read_device: Arc::new(Semaphore::new(8)),
+                read_sq: Arc::new(Semaphore::new(4)),
+                read_limit: 4,
+                remote_rate,
+            },
+        );
+        state.path_verified.store(true, Ordering::Release);
+        state
+    }
+
+    #[test]
+    fn compare_200g_and_25g_paths_by_occupied_link_time() {
+        let fast = verified_path(200_000_000_000 / 8);
+        let slow = verified_path(25_000_000_000 / 8);
+        let port = RdmaBandwidthLimiter::new(
+            "nic".into(),
+            1,
+            200_000_000_000 / 8,
+            Default::default(),
+            Default::default(),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let rank = |state: &RdmaState| state.route_rank(&tx, &port, &mut None, 0);
+        assert_eq!(rank(&fast), RouteRank::default());
+        assert_eq!(rank(&fast), rank(&slow));
+        let _slow = slow.load.send_bytes.try_acquire_many(1 << 20).unwrap();
+        let _fast = fast.load.send_bytes.try_acquire_many(7 << 20).unwrap();
+        assert!(rank(&fast) < rank(&slow));
+        let _more = fast.load.send_bytes.try_acquire_many(1 << 20).unwrap();
+        assert_eq!(rank(&fast), rank(&slow));
+        let _last = fast.load.send_bytes.try_acquire_many(1 << 20).unwrap();
+        assert!(rank(&fast) > rank(&slow));
+        slow.set_suspect(true);
+        assert!(rank(&fast) < rank(&slow));
+    }
+
+    #[test]
+    fn attachment_size_can_change_the_winner_without_charging_either_path() {
+        let fast = verified_path(200_000_000_000 / 8);
+        let slow = verified_path(25_000_000_000 / 8);
+        let port = RdmaBandwidthLimiter::new(
+            "nic".into(),
+            1,
+            200_000_000_000 / 8,
+            Default::default(),
+            Default::default(),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let rank = |state: &RdmaState, bytes| state.route_rank(&tx, &port, &mut None, bytes);
+        assert_eq!(rank(&fast, 0), rank(&slow, 0));
+        assert!(rank(&fast, 1 << 20) < rank(&slow, 1 << 20));
+        let load = fast.load.send_bytes.try_acquire_many(2 << 20).unwrap();
+        // The slow path can finish a small transfer before the fast QP
+        // clears its backlog. A larger transfer benefits from waiting.
+        assert!(rank(&slow, 4096) < rank(&fast, 4096));
+        assert!(rank(&fast, 1 << 20) < rank(&slow, 1 << 20));
+        fast.set_suspect(true);
+        assert!(rank(&slow, 1 << 20) < rank(&fast, 1 << 20));
+        fast.set_suspect(false);
+        drop(load);
+        assert_eq!(rank(&fast, 0), RouteRank::default());
+        assert_eq!(rank(&slow, 0), RouteRank::default());
+    }
+
+    #[test]
+    fn read_bytes_and_credits_have_independent_lifetimes() {
+        let state = verified_path(1_000_000_000);
+        let port =
+            RdmaBandwidthLimiter::new("nic".into(), 1, 0, Default::default(), Default::default());
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let rank = || state.route_rank(&tx, &port, &mut None, 0);
+        let first = state.estimate_read(8_192);
+        let second = state.estimate_read(1_024);
+        let sq = state.load.read_sq.try_acquire().unwrap();
+        assert_eq!(rank().service, (9_216, 9_216));
+        assert_eq!(rank().pressure, 1 << 30);
+        drop(first);
+        assert_eq!(rank().service, (1_024, 1_024));
+        drop(second);
+        assert_eq!(rank().service, (0, 0));
+        assert_eq!(rank().pressure, 1 << 30);
+        assert!(!rank().read_exhausted);
+        let all = state.load.read_sq.try_acquire_many(3).unwrap();
+        assert!(rank().read_exhausted);
+        let stale = state.estimate_read(64);
+        drop((sq, all));
+        assert_eq!(rank(), RouteRank::default());
+        let device = state.load.read_device.try_acquire_many(8).unwrap();
+        assert!(rank().read_exhausted);
+        drop((device, stale));
+        assert_eq!(rank(), RouteRank::default());
+    }
 
     #[test]
     fn test_credit_window() {
