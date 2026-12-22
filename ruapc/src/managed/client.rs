@@ -17,10 +17,7 @@ use crate::{
     RemoteIoError, Result, State,
     client::ReadAttachment,
     core::ContextEndpoint,
-    remote_memory::{
-        ReadSourceSender, ReadSourceService, WriteTarget, WriteTargetOwner, serve_read_source,
-        transfer::PreparedRead,
-    },
+    remote_memory::{ReadSource, WriteTarget, WriteTargetOwner, transfer::PreparedRead},
 };
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -38,10 +35,65 @@ use std::{
     },
     time::Instant,
 };
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 struct Pending {
-    source: Option<ReadSourceSender>,
+    source: Option<mpsc::Sender<Probe>>,
+}
+
+const PROBE_CAPACITY: usize = 32;
+
+// The SDK only needs to confirm a borrow. The lane can route a probe but
+// never answer positively. No source pointer crosses this mailbox.
+struct Probe {
+    token: u64,
+    by: Instant,
+    reply: Option<Sender>,
+}
+
+impl Probe {
+    fn answer(&mut self, ok: bool) {
+        if let Some(tx) = self.reply.take() {
+            tx.notify(Op(Descriptor::Confirm {
+                token: self.token,
+                ok,
+            }));
+        }
+    }
+
+    fn confirm(mut self, _source: &ReadSource<'_>, end: Instant) {
+        self.answer(Instant::now() < end.min(self.by));
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        // Includes a stale ID, a closed mailbox or a cancelled owner.
+        self.answer(false);
+    }
+}
+
+async fn drive_probes<T>(
+    source: &ReadSource<'_>,
+    end: Instant,
+    mut probes: mpsc::Receiver<Probe>,
+    response: impl Future<Output = T>,
+) -> T {
+    let mut response = pin!(response);
+    loop {
+        for _ in 0..PROBE_CAPACITY {
+            tokio::select! {
+                biased;
+                result = &mut response => return result,
+                probe = probes.recv() => match probe {
+                    Some(probe) => probe.confirm(source, end),
+                    None => return response.await,
+                }
+            }
+        }
+        tokio::task::yield_now().await;
+    }
 }
 
 // Callback tokens belong to the lane that accepted the parent. All
@@ -70,7 +122,7 @@ pub(crate) struct Manager {
     watchdog: Option<Monitor>,
     links: Box<[Arc<Link>]>,
     streams: Mutex<Vec<Stream>>,
-    cursor: AtomicUsize,
+    rotation: LaneRotation,
     slots: Admission,
     stop: CancellationToken,
 }
@@ -127,10 +179,35 @@ impl Drop for Cancel<'_> {
 // Keep a lightly loaded client on a small number of warm lanes. Use the
 // existing admission estimate, so a large transfer adds pressure just like
 // multiple small RPCs. This hint never reserves work or pins a physical QP.
-fn active_lanes(limit: usize, occupied: usize) -> usize {
+fn active_lanes(limit: usize, occupied: usize, read: bool) -> usize {
     // Even one SDK thread benefits from distributing concurrent calls
     // over multiple daemon workers.
-    (1 + occupied / 8).min(limit)
+    // Read sources also exchange a probe and confirmation on the same
+    // lane after a READ. Spread that extra round trip over more workers.
+    let per_lane = if read { 4 } else { 8 };
+    (1 + occupied / per_lane).min(limit)
+}
+
+// A shared counter can skip lanes indefinitely when a repeating mix of
+// reads and writes takes successive values modulo different lane counts.
+struct LaneRotation {
+    cursors: Box<[AtomicUsize]>,
+}
+
+impl LaneRotation {
+    fn new(limit: usize) -> Self {
+        Self {
+            cursors: (0..limit).map(|_| AtomicUsize::new(0)).collect(),
+        }
+    }
+
+    fn next(&self, occupied: usize, read: bool) -> usize {
+        let count = active_lanes(self.cursors.len(), occupied, read);
+        if count == 1 {
+            return 0;
+        }
+        self.cursors[count - 1].fetch_add(1, Ordering::Relaxed) % count
+    }
 }
 
 // Keep lane zero's serial wakeup direct. Spread the other lanes over a
@@ -290,9 +367,9 @@ impl Manager {
         Ok((
             Self {
                 watchdog,
+                rotation: LaneRotation::new(links.len()),
                 links,
                 streams: Mutex::new(streams),
-                cursor: AtomicUsize::new(0),
                 slots: Admission::default(),
                 stop: CancellationToken::new(),
             },
@@ -332,16 +409,12 @@ impl Manager {
         Ok(())
     }
 
-    fn choose(&self, endpoint: &ContextEndpoint) -> &Link {
+    fn choose(&self, endpoint: &ContextEndpoint, read: bool) -> &Link {
         if let ContextEndpoint::ManagedCallback(route) = endpoint {
             return &self.links[route.lane];
         }
-        let count = active_lanes(self.links.len(), MAX_CALLS - self.slots.available());
-        if count == 1 {
-            &self.links[0]
-        } else {
-            &self.links[self.cursor.fetch_add(1, Ordering::Relaxed) % count]
-        }
+        let occupied = MAX_CALLS - self.slots.available();
+        &self.links[self.rotation.next(occupied, read)]
     }
 
     pub(crate) async fn call(
@@ -356,7 +429,7 @@ impl Manager {
         let connect = Instant::now() + client.connect_timeout;
         let end = connect + client.timeout;
         let end = ctx.deadline.map_or(end, |d| d.min(end));
-        let link = self.choose(&ctx.endpoint);
+        let link = self.choose(&ctx.endpoint, !attachment.buffers().is_empty());
         let pool = &ctx.state.buffer_pool;
         let buffers = attachment.buffers();
         let mut read = Vec::with_capacity(buffers.len());
@@ -413,9 +486,7 @@ impl Manager {
             connect_by: Deadline::new(connect).0,
             parent_deadline: ctx.deadline.map(|by| Deadline::new(by).0),
         };
-        let (source, mut driver) = attachment.source.map(serve_read_source).unzip();
-        // Pin each layer in the borrowing task so the read driver and deadline
-        // wrapper only move a reference to the future they poll.
+        let source = attachment.source.map(|source| (source, end));
         let exchange = pin!(async {
             let control = if let ContextEndpoint::Endpoint(peer) = &ctx.endpoint
                 && let Some(template) = link.templates.get(&link.tx, peer, method, client).await?
@@ -440,8 +511,7 @@ impl Manager {
         });
         // The grant remains live across connection setup and any safe retry.
         // Dropping this future seals it even if Cancel is delayed in the ring.
-        let work = pin!(ReadSourceService::drive_optional(driver.as_mut(), exchange));
-        let response = link.deadlines.run(&ticket, end.into(), work).await?;
+        let response = link.deadlines.run(&ticket, end.into(), exchange).await?;
         #[cfg(all(feature = "rdma", feature = "test-support"))]
         let from_shared = !matches!(response, reply::Response::Inline(..));
         let (flags, body) = match response {
@@ -548,11 +618,17 @@ impl Link {
     async fn exchange(
         &self,
         ticket: &slots::Ticket<'_>,
-        source: Option<ReadSourceSender>,
+        borrow: Option<(&ReadSource<'_>, Instant)>,
         control: Control,
         data: Bytes,
     ) -> Result<reply::Response> {
         let id = ticket.id();
+        let (source, driver) = borrow
+            .map(|(source, end)| {
+                let (tx, rx) = mpsc::channel(PROBE_CAPACITY);
+                (tx, (source, end, rx))
+            })
+            .unzip();
         ticket.insert(Pending { source });
         let mut cancel = Cancel {
             link: Some(self),
@@ -561,7 +637,10 @@ impl Link {
         };
         self.tx.send(control, data).await?;
         cancel.published = true;
-        let result = ticket.response().await;
+        let result = match driver {
+            Some((source, end, rx)) => drive_probes(source, end, rx, ticket.response()).await,
+            None => ticket.response().await,
+        };
         // Collecting a reply already retired the ID, even for an RPC error.
         cancel.link = None;
         result
@@ -610,14 +689,19 @@ impl Link {
                     .calls
                     .with_mut(id, |call| call.source.clone())
                     .flatten();
-                let tx = self.tx.clone();
-                tokio::spawn(async move {
-                    let ok = match source {
-                        Some(mailbox) => mailbox.validate(Deadline(by).instant()).await.is_ok(),
-                        None => false,
-                    };
-                    tx.notify(Op(Descriptor::Confirm { token, ok }));
-                });
+                let probe = Probe {
+                    token,
+                    by: Deadline(by).instant(),
+                    reply: Some(self.tx.clone()),
+                };
+                if let Some(mailbox) = source
+                    && let Err(mpsc::error::TrySendError::Full(probe)) = mailbox.try_send(probe)
+                {
+                    // A burst of concurrent READs must not block the lane.
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout_at(probe.by.into(), mailbox.send(probe)).await;
+                    });
+                }
             }
             Control::Callback {
                 id,
@@ -655,13 +739,56 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn late_and_unread_rx_replies_both_return_their_storage() {
-        use crate::managed::{ids::ID_ALIGN, stream::test_sender};
+    async fn only_the_borrower_confirms_live_probes_and_drop_refuses_the_rest() {
+        use crate::managed::stream::test_sender;
+        use std::{future::pending, time::Duration};
+
+        let (tx, _stream, _socket, mut reader) = test_sender();
+        let mut buf = bytes::BytesMut::new();
+        let mut replies = || {
+            reader.read(&mut buf, ring::CAPACITY).unwrap();
+            let mut results = Vec::new();
+            while let Some((control, _)) = ruapc_wire::ipc::decode_frame(&mut buf).unwrap() {
+                let Op(Descriptor::Confirm { token, ok }) = control else {
+                    panic!("unexpected response");
+                };
+                results.push((token, ok));
+            }
+            results
+        };
+        let probe = |token, by| Probe {
+            token,
+            by,
+            reply: Some(tx.clone()),
+        };
+        let source = ReadSource::new(&[]);
+        let by = Instant::now() + Duration::from_secs(5);
+        let (sender, rx) = mpsc::channel(PROBE_CAPACITY);
+        let mut owner = Box::pin(drive_probes(&source, by, rx, pending::<()>()));
+        sender.try_send(probe(1, by)).unwrap();
+        sender.try_send(probe(2, Instant::now())).unwrap();
+        assert!(replies().is_empty());
+        assert!(futures_util::poll!(&mut owner).is_pending());
+        assert_eq!(replies(), [(1, true), (2, false)]);
+        sender.try_send(probe(3, by)).unwrap();
+        assert!(replies().is_empty());
+        drop(owner);
+        assert_eq!(replies(), [(3, false)]);
+
+        let (sender, rx) = mpsc::channel(PROBE_CAPACITY);
+        sender.try_send(probe(4, by)).unwrap();
+        drop(sender);
+        let mut expired = Box::pin(drive_probes(&source, Instant::now(), rx, pending::<()>()));
+        assert!(futures_util::poll!(&mut expired).is_pending());
+        assert_eq!(replies(), [(4, false)]);
+    }
+
+    fn test_link(tx: Sender) -> (Arc<Link>, Arc<rx::Pool>) {
+        use crate::managed::ids::ID_ALIGN;
         use ruapc_bufpool::managed::ArenaBudget;
         let (a, b) = UnixStream::pair().unwrap();
         let reader = std::thread::spawn(move || rx::Reader::accept(&b).unwrap());
         let pool = rx::Pool::offer(&a, vec![], 1 << 20, ArenaBudget::new(1 << 20)).unwrap();
-        let (tx, _stream, _socket, _reader) = test_sender();
         let link = Arc::new(Link {
             lane: 0,
             templates: Default::default(),
@@ -675,6 +802,65 @@ mod tests {
             calls: slots::Calls::new(ID_ALIGN).unwrap(),
             deadlines: Default::default(),
         });
+        (link, pool)
+    }
+
+    #[tokio::test]
+    async fn a_full_probe_queue_never_confirms_on_timeout_or_cancellation() {
+        use std::time::Duration;
+        let (tx, _stream, _socket, mut reader) = crate::managed::stream::test_sender();
+        let (link, _pool) = test_link(tx);
+        let ticket = link.reserve().unwrap();
+        let id = ticket.id();
+        let (sender, rx) = mpsc::channel(1);
+        ticket.insert(Pending {
+            source: Some(sender),
+        });
+        let route = |token, end| {
+            let probe = Descriptor::Probe {
+                id,
+                token,
+                by: Deadline::new(end).0,
+            };
+            link.receive(&Weak::new(), Op(probe), Bytes::new()).unwrap();
+        };
+        let by = Instant::now() + Duration::from_secs(5);
+        route(1, by);
+        route(2, Instant::now());
+        route(3, by);
+        let mut buf = bytes::BytesMut::new();
+        let mut refused = Vec::new();
+        let mut collect = || {
+            reader.read(&mut buf, ring::CAPACITY).unwrap();
+            while let Some((control, _)) = ruapc_wire::ipc::decode_frame(&mut buf).unwrap() {
+                let Op(Descriptor::Confirm { token, ok: false }) = control else {
+                    panic!("no borrower polled");
+                };
+                refused.push(token);
+            }
+            refused.len()
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while collect() == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(rx.len(), 1);
+            drop(rx);
+            while collect() < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(refused[0], 2);
+        refused.sort_unstable();
+        assert_eq!(refused, [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn late_and_unread_rx_replies_both_return_their_storage() {
+        let (tx, _stream, _socket, _reader) = crate::managed::stream::test_sender();
+        let (link, pool) = test_link(tx);
         for cancel_first in [true, false] {
             let ticket = link.reserve().unwrap();
             let id = ticket.id();
@@ -799,14 +985,37 @@ mod tests {
     }
 
     #[test]
+    fn mixed_submissions_rotate_once_per_active_lane_count() {
+        let lanes = |limit, occupied, pattern: &[u8]| {
+            let rotation = LaneRotation::new(limit);
+            pattern
+                .iter()
+                .map(|&op| rotation.next(occupied, op == b'R'))
+                .collect::<Vec<_>>()
+        };
+
+        // Reads cycle over three or four lanes while writes cycle over two.
+        assert_eq!(lanes(4, 8, b"RWWRWWRWW"), [0, 0, 1, 1, 0, 1, 2, 0, 1]);
+        assert_eq!(lanes(4, 15, b"RRWWRRWW"), [0, 1, 0, 1, 2, 3, 0, 1]);
+        assert_eq!(lanes(4, 15, b"RWRWRWRW"), [0, 0, 1, 1, 2, 0, 3, 1]);
+        // When both hit the same cap they share a single rotation.
+        assert_eq!(lanes(2, 15, b"RWRW"), [0, 1, 0, 1]);
+        assert_eq!(lanes(1, 15, b"RWRW"), [0, 0, 0, 0]);
+    }
+
+    #[test]
     fn submission_width_follows_current_admission_pressure() {
         for limit in 1..=ring::MAX_LANES {
-            assert_eq!(active_lanes(limit, 0), 1);
-            assert_eq!(active_lanes(limit, 7), 1);
-            assert_eq!(active_lanes(limit, 8), limit.min(2));
-            assert_eq!(active_lanes(limit, 63), limit.min(8));
-            assert_eq!(active_lanes(limit, MAX_CALLS), limit);
-            assert_eq!(active_lanes(limit, 1), 1);
+            assert_eq!(active_lanes(limit, 3, true), 1);
+            assert_eq!(active_lanes(limit, 4, true), limit.min(2));
+            assert_eq!(active_lanes(limit, 15, true), limit.min(4));
+            assert_eq!(active_lanes(limit, MAX_CALLS, true), limit);
+            assert_eq!(active_lanes(limit, 0, false), 1);
+            assert_eq!(active_lanes(limit, 7, false), 1);
+            assert_eq!(active_lanes(limit, 8, false), limit.min(2));
+            assert_eq!(active_lanes(limit, 63, false), limit.min(8));
+            assert_eq!(active_lanes(limit, MAX_CALLS, false), limit);
+            assert_eq!(active_lanes(limit, 1, false), 1);
         }
     }
 }

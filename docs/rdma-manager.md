@@ -328,8 +328,13 @@ Unix stream for wakeups and EOF detection. Lane zero reuses the original
 stream. Loss of any lane closes the whole link. The rings consume no NIC
 registration or pool credit.
 
-A lightly loaded application reuses lane zero. The SDK includes another
-lane in the submission rotation for every eight occupied admission slots.
+A lightly loaded application reuses lane zero. For requests advertising
+read regions, the SDK includes another lane in the submission rotation
+for every four occupied admission slots. These requests also exchange
+validation probes and confirmations on their lane. Other requests add
+a lane for every eight occupied slots. The SDK keeps a separate round-robin
+cursor for each active lane count so repeating read/write patterns cannot
+skip lanes when the two request types use different counts.
 This applies even on a single Tokio worker because the daemon can process
 other lanes concurrently. The configured lane count caps this rotation.
 The active set shrinks as pressure falls. The SDK
@@ -421,6 +426,10 @@ calling task arms an exact Tokio timer for the remaining
 wait, including any delay publishing to a full ring. Short budgets use the
 exact timer immediately. All paths keep the original absolute deadline.
 Only the original task can service a borrowed read source.
+The daemon forwards validation probes directly to the SDK while the
+network attempt is live. The SDK routes each probe to the original
+borrowing future, which checks both deadlines before replying. The lane
+reader cannot confirm a borrow. See [source validation](safe-boundaries.md#application-read-source-validation-and-recovery).
 
 The daemon keeps one starting ID per previous block, up to 65,536 entries
 (512 KiB) per lane. At the limit it retires only blocks that all slots have

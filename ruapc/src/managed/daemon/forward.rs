@@ -249,6 +249,24 @@ impl fmt::Debug for Attachments {
     }
 }
 
+impl Drop for Attachments {
+    fn drop(&mut self) {
+        if !self.has_writes() {
+            return;
+        }
+        // No further READ can be registered for this route. Retire settled
+        // handles here instead of accumulating a second of writes per sweep.
+        // A cancelled call can still need CloseRead until its batch settles.
+        let mut observation = None;
+        self.peer.reads.remove_if(&self.id, |_, (_, handle)| {
+            observation = handle.observe();
+            !observation.as_ref().is_some_and(|batch| batch.is_pending())
+        });
+        // The last observation can wake a waiter. Release it outside the shard.
+        drop(observation);
+    }
+}
+
 struct Remove<'a, T>(&'a DashMap<u64, T>, u64);
 impl<T> Drop for Remove<'_, T> {
     fn drop(&mut self) {
@@ -479,6 +497,94 @@ mod tests {
             callback_flags(MsgFlags::IsReq, response | routing),
             response
         );
+    }
+
+    #[tokio::test]
+    async fn managed_validation_forwards_without_polling_the_guard_and_isolates_retries() {
+        use crate::remote_memory::serve_managed_source;
+
+        let base = Context::create(&crate::SocketPoolConfig::stream_only()).unwrap();
+        let (tx, _stream, _socket, mut reader) = test_sender();
+        let peer = test_peer(tx);
+        let owner = route(&peer, 7);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut next_probe = || {
+            let mut buf = bytes::BytesMut::new();
+            reader.read(&mut buf, ring::CAPACITY).unwrap();
+            let (Op(Descriptor::Probe { id, token, .. }), _) =
+                decode_frame(&mut buf).unwrap().expect("missing SDK probe")
+            else {
+                panic!("expected SDK probe");
+            };
+            assert_eq!(id, owner.id());
+            assert!(peer.probes.contains_key(&token));
+            token
+        };
+        let confirm = |token| {
+            peer.receive(
+                &base,
+                Op(Descriptor::Confirm { token, ok: true }),
+                Bytes::new(),
+            )
+            .unwrap();
+        };
+
+        // Only poll validation. The request future that owns the guard is idle.
+        let (attempt, guard) = serve_managed_source(owner.clone(), 1);
+        let mut first = Box::pin(attempt.validate(deadline));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let stale = next_probe();
+        drop(guard);
+        let std::task::Poll::Ready(Err(error)) = futures_util::poll!(&mut first) else {
+            panic!("retiring the attempt must cancel its probe immediately");
+        };
+        assert_eq!(error.kind, ErrorKind::Timeout);
+        assert!(peer.probes.is_empty());
+
+        // A retry shares the SDK request ID but needs its own confirmation.
+        let (retry, _guard) = serve_managed_source(owner.clone(), 1);
+        let mut second = Box::pin(retry.validate(deadline));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let fresh = next_probe();
+        assert_ne!(fresh, stale);
+        confirm(stale);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        confirm(fresh);
+        second.await.unwrap();
+        assert!(peer.probes.is_empty());
+        base.state.socket_pool.stop();
+        base.state.socket_pool.join().await;
+    }
+
+    #[tokio::test]
+    async fn retiring_a_write_route_only_removes_settled_reads() {
+        use crate::remote_memory::WriteTarget;
+        use ruapc_memory::BufferSet;
+
+        let connection = RdmaConnection::establish().await;
+        let (tx, _stream, _socket, _reader) = test_sender();
+        let peer = test_peer(tx);
+        for (id, settled, observed) in [(1, true, false), (2, true, true), (3, false, false)] {
+            let mut dest = connection.context.state.buffer_pool.allocate(1).unwrap();
+            dest.set_len(1);
+            let target = WriteTarget::new(BufferSet::new(vec![dest]));
+            let posting = connection.hold(&target);
+            let handle = posting.handle();
+            // A settled batch can still be alive during a concurrent observation.
+            let observation = observed.then(|| handle.observe().unwrap());
+            let mut owner = route(&peer, id);
+            Arc::get_mut(&mut owner).unwrap().writes = Some(SpaceLayout::from_lens([1]).unwrap());
+            owner.track_read(Arc::downgrade(&connection.socket), handle);
+            if settled {
+                drop(posting);
+            }
+            drop(owner);
+            assert_eq!(peer.reads.contains_key(&id), !settled);
+            if let Some(batch) = observation {
+                assert!(!batch.is_pending());
+            }
+        }
+        connection.shutdown().await;
     }
 
     #[test]
