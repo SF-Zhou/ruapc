@@ -60,7 +60,8 @@ pub(super) fn send_fd(socket: &UnixStream, tag: u8, fd: impl AsFd) -> Result<()>
     Ok(())
 }
 
-pub(super) fn recv_fd(socket: &UnixStream, expected: u8) -> Result<OwnedFd> {
+// A plain read of the tag would discard an attached descriptor.
+fn recv_packet(socket: &UnixStream) -> Result<Option<(u8, Option<OwnedFd>)>> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
     let mut tag = [0];
@@ -73,36 +74,33 @@ pub(super) fn recv_fd(socket: &UnixStream, expected: u8) -> Result<OwnedFd> {
         )
     })?;
     if msg.bytes == 0 {
-        return Err(ErrorKind::UnexpectedEof.into());
+        return Ok(None);
     }
     if msg.flags.contains(ReturnFlags::CTRUNC) {
         return Err(invalid("truncated ancillary data"));
     }
-    if expected == STREAM && tag[0] == LIMIT {
+    let mut messages = control.drain();
+    let fd = match messages.next() {
+        None => None,
+        Some(RecvAncillaryMessage::ScmRights(mut rights)) => {
+            let fd = rights.next().ok_or_else(|| invalid("empty rights"))?;
+            if rights.next().is_some() || messages.next().is_some() {
+                return Err(invalid("too many descriptors"));
+            }
+            Some(fd)
+        }
+        Some(_) => return Err(invalid("unexpected ancillary data")),
+    };
+    Ok(Some((tag[0], fd)))
+}
+
+pub(super) fn recv_fd(socket: &UnixStream, expected: u8) -> Result<OwnedFd> {
+    let (tag, fd) = recv_packet(socket)?.ok_or(ErrorKind::UnexpectedEof)?;
+    if expected == STREAM && tag == LIMIT && fd.is_none() {
         return Err(ErrorKind::ResourceBusy.into());
     }
-    if expected == ARENA {
-        match tag[0] {
-            LIMIT => {
-                return Err(Error::new(
-                    ErrorKind::OutOfMemory,
-                    "managed arena budget exhausted",
-                ));
-            }
-            FAILED => {
-                return Err(Error::other(
-                    "managed arena allocation or registration failed",
-                ));
-            }
-            _ => {}
-        }
-    }
-    let mut messages = control.drain();
-    if tag[0] == expected
-        && let Some(RecvAncillaryMessage::ScmRights(mut rights)) = messages.next()
-        && let Some(fd) = rights.next()
-        && rights.next().is_none()
-        && messages.next().is_none()
+    if tag == expected
+        && let Some(fd) = fd
     {
         return Ok(fd);
     }
@@ -274,28 +272,32 @@ impl Growth {
         }
     }
 
-    pub(crate) fn release_staging(&mut self, bytes: usize) -> Result<bool> {
-        let mut request = [RELEASE_STAGING; 9];
-        request[1..].copy_from_slice(&(bytes as u64).to_le_bytes());
-        let mut response = [0];
-        let result = self
-            .socket
-            .write_all(&request)
-            .and_then(|()| self.socket.read_exact(&mut response))
-            .and_then(|()| match response[0] {
-                ACCEPT => {
-                    self.staging_refused = None;
-                    Ok(true)
-                }
-                REJECT => Ok(false),
-                _ => Err(invalid("invalid staging release response")),
-            });
-        if result.is_err() {
-            // The server may already have deregistered the mappings. Never
-            // reuse the stream or treat an ambiguous result as a refusal.
+    // Only a complete response authorizes the next operation. An interrupted
+    // exchange could leave a delayed ID or an outstanding staging handshake.
+    // Inner errors are explicit refusals, outer errors poison the stream.
+    fn exchange<T>(&self, run: impl FnOnce(&UnixStream) -> Result<Result<T>>) -> Result<T> {
+        run(&self.socket).inspect_err(|_| {
             let _ = self.socket.shutdown(Shutdown::Both);
+        })?
+    }
+
+    pub(crate) fn release_staging(&mut self, bytes: usize) -> Result<bool> {
+        let released = self.exchange(|mut socket| {
+            let mut request = [RELEASE_STAGING; 9];
+            request[1..].copy_from_slice(&(bytes as u64).to_le_bytes());
+            socket.write_all(&request)?;
+            let mut response = [0];
+            socket.read_exact(&mut response)?;
+            match response[0] {
+                ACCEPT => Ok(Ok(true)),
+                REJECT => Ok(Ok(false)),
+                _ => Err(invalid("invalid staging release response")),
+            }
+        })?;
+        if released {
+            self.staging_refused = None;
         }
-        result
+        Ok(released)
     }
 
     pub(crate) fn grow(&mut self, min: usize, max: usize, staging: bool) -> Result<AlignedMemory> {
@@ -308,27 +310,42 @@ impl Growth {
         {
             return Err(ErrorKind::OutOfMemory.into());
         }
-        let sizes = &LEVEL_SIZES[min..=max];
-        let socket = &mut self.socket;
-        let tag = if staging { STAGING } else { ARENA };
-        socket.write_all(&[tag, min as u8, max as u8])?;
-        let fd = recv_fd(socket, ARENA).inspect_err(|error| {
+        self.exchange(|mut socket| {
+            let tag = if staging { STAGING } else { ARENA };
+            socket.write_all(&[tag, min as u8, max as u8])?;
+            let fd = match recv_packet(socket)?.ok_or(ErrorKind::UnexpectedEof)? {
+                (ARENA, Some(fd)) => fd,
+                (LIMIT, None) => {
+                    return Ok(Err(Error::new(
+                        ErrorKind::OutOfMemory,
+                        "managed arena budget exhausted",
+                    )));
+                }
+                (FAILED, None) => {
+                    return Ok(Err(Error::other(
+                        "managed arena allocation or registration failed",
+                    )));
+                }
+                _ => return Err(invalid("invalid arena offer")),
+            };
+            let mut id = [0; 8];
+            socket.read_exact(&mut id)?;
+            let memory = Mapping::receive(u64::from_le_bytes(id), fd, &LEVEL_SIZES[min..=max]);
+            confirm(socket, memory.is_ok())?;
+            if memory.is_ok() {
+                let mut ready = [0];
+                socket.read_exact(&mut ready)?;
+                if ready != [ACCEPT] {
+                    return Err(invalid("missing arena confirmation"));
+                }
+            }
+            Ok(memory)
+        })
+        .inspect_err(|error| {
             if staging && error.kind() == ErrorKind::OutOfMemory {
                 self.staging_refused = Some((min, Instant::now() + STAGING_BACKOFF));
             }
-        })?;
-        let mut id = [0; 8];
-        socket.read_exact(&mut id)?;
-        let memory = Mapping::receive(u64::from_le_bytes(id), fd, sizes);
-        socket.write_all(&[if memory.is_ok() { ACCEPT } else { REJECT }])?;
-        if memory.is_ok() {
-            let mut ready = [0];
-            socket.read_exact(&mut ready)?;
-            if ready != [ACCEPT] {
-                return Err(invalid("missing arena confirmation"));
-            }
-        }
-        memory
+        })
     }
 }
 
@@ -345,35 +362,30 @@ pub(super) enum Request {
 
 /// Returns only protocol-supported sizes, or None on a clean disconnect.
 pub(super) fn requested(mut socket: &UnixStream) -> Result<Option<Request>> {
-    let mut tag = [0];
-    loop {
-        match socket.read(&mut tag) {
-            Ok(0) => return Ok(None),
-            Ok(_) if tag[0] == RELEASE_STAGING => {
-                let mut bytes = [0; 8];
-                socket.read_exact(&mut bytes)?;
-                return Ok(Some(Request::ReleaseStaging {
-                    bytes: u64::from_le_bytes(bytes),
-                }));
-            }
-            Ok(_) if matches!(tag[0], ARENA | STAGING) => {
-                let mut levels = [0; 2];
-                socket.read_exact(&mut levels)?;
-                return LEVEL_SIZES
-                    .get(levels[0] as usize..=levels[1] as usize)
-                    .filter(|sizes| !sizes.is_empty())
-                    .map(|sizes| {
-                        Some(Request::Allocate {
-                            staging: tag[0] == STAGING,
-                            sizes,
-                        })
-                    })
-                    .ok_or_else(|| invalid("invalid arena size range"));
-            }
-            Ok(_) => return Err(invalid("invalid growth request")),
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+    match recv_packet(socket)? {
+        None => Ok(None),
+        Some((RELEASE_STAGING, None)) => {
+            let mut bytes = [0; 8];
+            socket.read_exact(&mut bytes)?;
+            Ok(Some(Request::ReleaseStaging {
+                bytes: u64::from_le_bytes(bytes),
+            }))
         }
+        Some((tag @ (ARENA | STAGING), None)) => {
+            let mut levels = [0; 2];
+            socket.read_exact(&mut levels)?;
+            LEVEL_SIZES
+                .get(levels[0] as usize..=levels[1] as usize)
+                .filter(|sizes| !sizes.is_empty())
+                .map(|sizes| {
+                    Some(Request::Allocate {
+                        staging: tag == STAGING,
+                        sizes,
+                    })
+                })
+                .ok_or_else(|| invalid("invalid arena size range"))
+        }
+        _ => Err(invalid("invalid growth request")),
     }
 }
 
@@ -407,6 +419,56 @@ pub(super) fn confirm(mut socket: &UnixStream, accepted: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::managed::ArenaServer;
+
+    #[test]
+    fn failed_staging_confirmation_returns_budget_while_the_session_is_live() {
+        let server = ArenaServer::new(vec![], LEVEL_SIZES[0]);
+        let owner = server.clone();
+        let budget = crate::managed::ArenaBudget::new(LEVEL_SIZES[0]);
+        let shared = budget.clone();
+        let (mut sdk, daemon) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || owner.serve_with_staging(daemon, shared));
+        let mut growth = Growth::new(sdk.try_clone().unwrap());
+        let _app = growth.grow(0, 0, false).unwrap();
+        sdk.write_all(&[STAGING, 0, 0]).unwrap();
+        let fd = recv_fd(&sdk, ARENA).unwrap();
+        let mut id = [0; 8];
+        sdk.read_exact(&mut id).unwrap();
+        let _stage = Mapping::receive(u64::from_le_bytes(id), fd, &LEVEL_SIZES[..1]).unwrap();
+        // The manager receives acceptance but cannot confirm installation.
+        sdk.shutdown(Shutdown::Read).unwrap();
+        confirm(&sdk, true).unwrap();
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
+        assert_eq!(budget.allocated_memory(), 0);
+        assert_eq!(server.mapped_bytes(), (LEVEL_SIZES[0], 0));
+    }
+
+    #[test]
+    fn malformed_growth_wakes_the_peer_even_with_a_control_duplicate() {
+        let (mut sdk, daemon) = UnixStream::pair().unwrap();
+        let _control = daemon.try_clone().unwrap();
+        sdk.write_all(&[0xff]).unwrap(); // unknown tag
+        let result = ArenaServer::new(vec![], LEVEL_SIZES[0]).serve(daemon);
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+        sdk.set_nonblocking(true).unwrap();
+        assert_eq!(sdk.read(&mut [0]).unwrap(), 0);
+
+        let (sdk, mut daemon) = UnixStream::pair().unwrap();
+        let mut growth = Growth::new(sdk);
+        daemon.write_all(&[ARENA]).unwrap(); // no descriptor
+        let result = growth.grow(0, 0, true);
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+        daemon.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            requested(&daemon).unwrap(),
+            Some(Request::Allocate { staging: true, .. })
+        ));
+        assert!(requested(&daemon).unwrap().is_none());
+    }
 
     #[test]
     fn staging_refusal_only_suppresses_growth_of_the_same_or_larger_roots() {

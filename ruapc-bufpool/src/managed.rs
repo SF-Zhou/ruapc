@@ -195,6 +195,13 @@ impl ArenaServer {
         ))
     }
 
+    // A failed final reply leaves the SDK unable to use this arena. The
+    // session can outlive growth, so roll back now and deregister unlocked.
+    fn remove_unpublished(&self, id: u64) {
+        let arena = self.arenas.write().unwrap().remove(&id);
+        drop(arena);
+    }
+
     /// Installed application and staging bytes for diagnostics. Capacity
     /// retained by disconnected clients may still count against the budget.
     #[must_use]
@@ -228,12 +235,20 @@ impl ArenaServer {
                 "arena server already started",
             ));
         }
+        let result = self.serve_requests(&stream, &staging_budget);
+        // The control task owns a duplicate used to interrupt this thread.
+        // On protocol failure wake the SDK even while that fd remains open.
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        result
+    }
+
+    fn serve_requests(&self, stream: &UnixStream, staging_budget: &Arc<ArenaBudget>) -> Result<()> {
         let mut remaining = self.max_memory;
-        while let Some(request) = ipc::requested(&stream)? {
+        while let Some(request) = ipc::requested(stream)? {
             let (sizes, staging) = match request {
                 ipc::Request::Allocate { sizes, staging } => (sizes, staging),
                 ipc::Request::ReleaseStaging { bytes } => {
-                    ipc::confirm(&stream, self.release_staging(bytes))?;
+                    ipc::confirm(stream, self.release_staging(bytes))?;
                     continue;
                 }
             };
@@ -243,15 +258,15 @@ impl ArenaServer {
                 self.budget.reserve(sizes, remaining)
             };
             match reservation.and_then(|hold| self.allocate(hold, staging)) {
-                Err(e) => ipc::refuse(&stream, &e)?,
+                Err(e) => ipc::refuse(stream, &e)?,
                 Ok((id, fd, arena)) => {
-                    if ipc::offer(&stream, id, fd)? {
+                    if ipc::offer(stream, id, fd)? {
                         grant::check_initial_slots(&arena.block.memory)?;
                         if !staging {
                             remaining -= arena.block.memory.size();
                         }
                         self.arenas.write().unwrap().insert(id, Arc::new(arena));
-                        ipc::confirm(&stream, true)?;
+                        ipc::confirm(stream, true).inspect_err(|_| self.remove_unpublished(id))?;
                     }
                 }
             }

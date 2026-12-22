@@ -287,8 +287,11 @@ operations in flight. Their admission limits apply across all workers.
   The daemon refuses to overwrite an existing path. After a crash, the
   supervisor should remove a stale socket only after confirming the old
   instance is gone.
-- Losing an established manager stream while state is live terminates the
-  client process with exit code 70. Restart the daemon and clients together.
+- Losing a data lane or an enabled watchdog stream while state is live
+  terminates the client process with exit code 70. Restart the daemon and
+  clients together. Losing only the growth stream prevents further growth
+  of the application and staging pools. Existing application blocks remain
+  usable.
   A remote RPC or RDMA connection failure remains an ordinary RPC error.
   The manager never replays an accepted request after an ambiguous failure.
 
