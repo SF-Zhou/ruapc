@@ -332,7 +332,9 @@ A lightly loaded application reuses lane zero. For requests advertising
 read regions, the SDK includes another lane in the submission rotation
 for every four occupied admission slots. These requests also exchange
 validation probes and confirmations on their lane. Other requests add
-a lane for every eight occupied slots.
+a lane for every eight occupied slots. The SDK keeps a separate round-robin
+cursor for each active lane count so repeating read/write patterns cannot
+skip lanes when the two request types use different counts.
 This applies even on a single Tokio worker because the daemon can process
 other lanes concurrently. The configured lane count caps this rotation.
 The active set shrinks as pressure falls. The SDK

@@ -122,7 +122,7 @@ pub(crate) struct Manager {
     watchdog: Option<Monitor>,
     links: Box<[Arc<Link>]>,
     streams: Mutex<Vec<Stream>>,
-    cursor: AtomicUsize,
+    rotation: LaneRotation,
     slots: Admission,
     stop: CancellationToken,
 }
@@ -186,6 +186,28 @@ fn active_lanes(limit: usize, occupied: usize, read: bool) -> usize {
     // lane after a READ. Spread that extra round trip over more workers.
     let per_lane = if read { 4 } else { 8 };
     (1 + occupied / per_lane).min(limit)
+}
+
+// A shared counter can skip lanes indefinitely when a repeating mix of
+// reads and writes takes successive values modulo different lane counts.
+struct LaneRotation {
+    cursors: Box<[AtomicUsize]>,
+}
+
+impl LaneRotation {
+    fn new(limit: usize) -> Self {
+        Self {
+            cursors: (0..limit).map(|_| AtomicUsize::new(0)).collect(),
+        }
+    }
+
+    fn next(&self, occupied: usize, read: bool) -> usize {
+        let count = active_lanes(self.cursors.len(), occupied, read);
+        if count == 1 {
+            return 0;
+        }
+        self.cursors[count - 1].fetch_add(1, Ordering::Relaxed) % count
+    }
 }
 
 // Keep lane zero's serial wakeup direct. Spread the other lanes over a
@@ -345,9 +367,9 @@ impl Manager {
         Ok((
             Self {
                 watchdog,
+                rotation: LaneRotation::new(links.len()),
                 links,
                 streams: Mutex::new(streams),
-                cursor: AtomicUsize::new(0),
                 slots: Admission::default(),
                 stop: CancellationToken::new(),
             },
@@ -391,12 +413,8 @@ impl Manager {
         if let ContextEndpoint::ManagedCallback(route) = endpoint {
             return &self.links[route.lane];
         }
-        let count = active_lanes(self.links.len(), MAX_CALLS - self.slots.available(), read);
-        if count == 1 {
-            &self.links[0]
-        } else {
-            &self.links[self.cursor.fetch_add(1, Ordering::Relaxed) % count]
-        }
+        let occupied = MAX_CALLS - self.slots.available();
+        &self.links[self.rotation.next(occupied, read)]
     }
 
     pub(crate) async fn call(
@@ -964,6 +982,25 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[test]
+    fn mixed_submissions_rotate_once_per_active_lane_count() {
+        let lanes = |limit, occupied, pattern: &[u8]| {
+            let rotation = LaneRotation::new(limit);
+            pattern
+                .iter()
+                .map(|&op| rotation.next(occupied, op == b'R'))
+                .collect::<Vec<_>>()
+        };
+
+        // Reads cycle over three or four lanes while writes cycle over two.
+        assert_eq!(lanes(4, 8, b"RWWRWWRWW"), [0, 0, 1, 1, 0, 1, 2, 0, 1]);
+        assert_eq!(lanes(4, 15, b"RRWWRRWW"), [0, 1, 0, 1, 2, 3, 0, 1]);
+        assert_eq!(lanes(4, 15, b"RWRWRWRW"), [0, 0, 1, 1, 2, 0, 3, 1]);
+        // When both hit the same cap they share a single rotation.
+        assert_eq!(lanes(2, 15, b"RWRW"), [0, 1, 0, 1]);
+        assert_eq!(lanes(1, 15, b"RWRW"), [0, 0, 0, 0]);
     }
 
     #[test]
