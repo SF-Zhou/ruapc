@@ -278,6 +278,10 @@ impl RdmaSocket {
         if !self.state.set_error() {
             return;
         }
+        let notify_peer = notify_peer && self.sends_released();
+        if notify_peer {
+            self.session.begin_retirement();
+        }
         self.session_send_closed.notify_waiters();
         self.read_credits.close();
         // Notify callers even if the provider never produces flush CQEs.
@@ -286,7 +290,7 @@ impl RdmaSocket {
         self.large.close();
         self.session.detach(self.conn_id);
         if let Some(failed) = self.failure.lock().unwrap().take() {
-            let _ = failed.send(notify_peer && self.sends_released());
+            let _ = failed.send(notify_peer);
         }
         // The poll thread moves the QP to ERR, serialized with receive
         // reposting. A receive posted after the provider's ERR flush can

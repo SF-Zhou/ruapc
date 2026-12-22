@@ -195,6 +195,9 @@ pub(crate) struct RdmaSession {
     closed: Mutex<bool>,
     /// Skip scanning and upgrading the sole member when replying on it.
     multiple: AtomicBool,
+    /// Until the peer acknowledges retirement it may still send replies
+    /// over a failed QP. Concurrent losses each require their own ACK.
+    unconfirmed_retirements: AtomicUsize,
     cursor: AtomicUsize,
     changed: Notify,
     // Bound detached queue storage even across repeated replacement failures.
@@ -219,6 +222,7 @@ impl RdmaSession {
             members: ArcSwap::from_pointee(Members::default()),
             closed: Mutex::new(false),
             multiple: AtomicBool::new(false),
+            unconfirmed_retirements: AtomicUsize::new(0),
             cursor: AtomicUsize::new(0),
             changed: Notify::new(),
             recovery: Default::default(),
@@ -449,6 +453,14 @@ impl RdmaSession {
             .find(|path| path.accepted_id == accepted_id)
     }
 
+    pub(super) fn begin_retirement(&self) {
+        self.unconfirmed_retirements.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn has_unconfirmed_retirement(&self) -> bool {
+        self.unconfirmed_retirements.load(Ordering::Acquire) != 0
+    }
+
     /// Best-effort notice over a surviving member. Neither side has to
     /// wait for the other side's hardware retry timer to elapse.
     pub(crate) async fn notify_retired(&self, accepted_id: u64, state: Arc<State>) {
@@ -458,8 +470,15 @@ impl RdmaSession {
             max_retries: 0,
             ..Client::default()
         };
-        if let Err(err) = client.retire_path(&ctx, &accepted_id).await {
-            tracing::debug!(session_id=self.conn_id, accepted_id, %err, "RDMA path retirement notice failed");
+        match client.retire_path(&ctx, &accepted_id).await {
+            Ok(()) => {
+                self.unconfirmed_retirements.fetch_sub(1, Ordering::Release);
+            }
+            Err(err) => {
+                // A lost ACK leaves the ingress preference in effect. This
+                // hint never prevents the receiver using a healthy sibling.
+                tracing::debug!(session_id=self.conn_id, accepted_id, %err, "RDMA path retirement notice failed");
+            }
         }
     }
 

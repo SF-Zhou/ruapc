@@ -823,6 +823,62 @@ mod session_tests {
         fixture.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn a_request_overtaking_retirement_uses_its_healthy_return_path() {
+        let (sender, mut retirements) = mpsc::unbounded_channel();
+        let mut router = Router::default();
+        router.wrap_method("RdmaService/retire_path", move |original| {
+            let original = Arc::new(original);
+            Box::new(move |ctx, payload| {
+                sender.send((original.clone(), ctx, payload)).unwrap();
+                Ok(())
+            })
+        });
+        let mut fixture = Fixture::with_routers(manual_stalls(), Router::default(), router).await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+        let peer = fixture
+            .context
+            .state
+            .socket_pool
+            .rdma_pool()
+            .unwrap()
+            .peer(&fixture.endpoint);
+        let connecting = peer.connect.lock().await;
+        let (failed, stale) = &paths[0];
+        failed.set_error();
+        let (retire, ctx, payload) = timeout(WAIT, retirements.recv()).await.unwrap().unwrap();
+        // From the acceptor's perspective both paths are still healthy.
+        // Do not release the notice until the next request has completed.
+        assert!(stale.state.is_ok());
+        let (call, gate) = fixture.start(11).await;
+        assert_eq!(gate.inbound, paths[1].1.conn_id);
+        assert!(gate.request.flags.contains(MsgFlags::PreferRdmaIngress));
+        gate.resume.send(()).unwrap();
+        assert_eq!(
+            timeout(WAIT, call).await.unwrap().unwrap().unwrap(),
+            "x".repeat(11)
+        );
+        retire(ctx, payload).unwrap();
+        timeout(WAIT, async {
+            while failed.session.has_unconfirmed_retirement() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!stale.state.is_ok());
+        let (call, gate) = fixture.start(7).await;
+        assert!(!gate.request.flags.contains(MsgFlags::PreferRdmaIngress));
+        gate.resume.send(()).unwrap();
+        assert_eq!(
+            timeout(WAIT, call).await.unwrap().unwrap().unwrap(),
+            "x".repeat(7)
+        );
+        assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 2);
+        drop(connecting);
+        fixture.shutdown().await;
+    }
+
     async fn reply_after_path_loss(len: u32) {
         let mut fixture = Fixture::new().await;
         let paths = fixture.connect(&fixture.endpoint).await;

@@ -86,8 +86,16 @@ of the final lease closes the session.
 The detecting side sends a best-effort `retire_path` on a surviving member
 to stop its peer using the failed path. The notice names the
 acceptor's connection ID within this session, so a late notice cannot retire
-a replacement. The initiator schedules background repair even with both
-periodic tasks disabled. Failed attempts and failed activations use backoff.
+a replacement. A new request can reach the peer ahead of its retirement
+notice. While any retirement remains unacknowledged, the detecting side
+sets `PreferRdmaIngress` on new session requests and on requests moved
+from a failed QP's software queue. This reduces the chance of sending
+the response down a path that only the requester knows has failed.
+A lost acknowledgement leaves the preference in effect for that session.
+An unhealthy ingress still allows another path.
+
+The initiator schedules background repair even with both periodic tasks
+disabled. Failed attempts and failed activations use backoff.
 
 For example, a handler that received a request on QP A can continue after A
 fails and return the result on B. Both ends must learn of the failure in
