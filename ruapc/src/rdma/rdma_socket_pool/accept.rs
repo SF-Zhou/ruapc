@@ -247,14 +247,7 @@ impl RdmaSocketPool {
             },
             same_connectivity_domain: request.same_connectivity_domain,
         };
-        let socket = local.register(
-            self,
-            state,
-            path,
-            request.endpoint.registration_domain,
-            session,
-            None,
-        )?;
+        let socket = local.register(self, state, path, &request.endpoint, session, None)?;
         let lease = ConnectionLease {
             attempt_id: request.attempt_id,
             accepted_connection_id: socket.conn_id,

@@ -543,6 +543,7 @@ mod tests {
             registration_domain: 1,
             qp_num: 0,
             port_num: 1,
+            bandwidth_bps: None,
             gid_index: 0,
             gid: ruapc_rdma::ibv_gid::default(),
             lid: 0,

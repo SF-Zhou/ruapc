@@ -359,7 +359,7 @@ impl RdmaSocketPool {
                 self,
                 state,
                 candidate.path.clone(),
-                response.endpoint.registration_domain,
+                &response.endpoint,
                 session,
                 Some((peer, response.lease.accepted_connection_id)),
             )

@@ -49,11 +49,11 @@ impl LocalConnection {
         pool: &RdmaSocketPool,
         state: &Arc<State>,
         path: RdmaPathInfo,
-        remote_domain: u64,
+        remote: &RdmaQpEndpoint,
         session: Arc<RdmaSession>,
         outbound: Option<(&Arc<PeerState>, u64)>,
     ) -> Result<Arc<RdmaSocket>> {
-        pool.register_socket(*self, state, path, remote_domain, session, outbound)
+        pool.register_socket(*self, state, path, remote, session, outbound)
             .map_err(|err| at_stage("register socket", err))
     }
 }
@@ -252,6 +252,7 @@ impl RdmaSocketPool {
             registration_domain: device.registration_domain,
             qp_num: qp.qp_num(),
             port_num,
+            bandwidth_bps: port.bandwidth_bps(),
             gid_index,
             lid: port.port_attr.lid,
             gid: gid.unwrap_or_default(),
@@ -344,7 +345,7 @@ impl RdmaSocketPool {
         local: LocalConnection,
         state: &Arc<State>,
         path: RdmaPathInfo,
-        remote_domain: u64,
+        remote: &RdmaQpEndpoint,
         session: Arc<RdmaSession>,
         outbound: Option<(&Arc<PeerState>, u64)>,
     ) -> Result<Arc<RdmaSocket>> {
@@ -390,7 +391,8 @@ impl RdmaSocketPool {
             self.buffer_pool.clone(),
             tx,
             RdmaSocketConfig {
-                remote_domain,
+                remote_domain: remote.registration_domain,
+                remote_bandwidth_bps: remote.bandwidth_bps,
                 accepted_id: outbound.map(|(_, id)| id),
                 failure: Some(failure),
                 session,

@@ -196,6 +196,7 @@ pub(super) async fn acquire_for_attempt(
     connect_deadline: std::time::Instant,
     remaining_acquire_attempts: u64,
     avoided_remote_nics: Option<&HashSet<String>>,
+    #[cfg(feature = "rdma")] read_charge: u64,
 ) -> std::result::Result<Socket, AttemptFailure> {
     let state = &ctx.state;
     let endpoint = match &ctx.endpoint {
@@ -206,7 +207,7 @@ pub(super) async fn acquire_for_attempt(
         ContextEndpoint::RdmaSession(ingress) => {
             return ingress
                 .session
-                .acquire(Some(connect_deadline))
+                .acquire_for_read(Some(connect_deadline), read_charge)
                 .await
                 .map(Socket::RDMA)
                 .map_err(AttemptFailure::acquire);
@@ -226,6 +227,8 @@ pub(super) async fn acquire_for_attempt(
     };
     let mut options = AcquireOptions {
         avoided_remote_nics,
+        #[cfg(feature = "rdma")]
+        read_charge,
         deadline: None,
     };
     if let Some(result) = state.socket_pool.try_acquire(endpoint, options) {

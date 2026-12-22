@@ -61,9 +61,35 @@ the local identity associated with that binding. See
 
 An application request, its reverse calls and its response can use different
 active QPs. Both directions prefer paths without recent probe timeouts or
-progress stalls. They compare queued messages, local port bandwidth already
-reserved for sends, and the fraction of the SEND window in use.
-Ties rotate. A new QP can return a response for an older request in its session.
+progress stalls. Among paths of equal health, selection compares the
+number of queued SENDs, whether the QP or device has run out of READ
+credits, estimated transfer time, then the higher of SEND window and
+READ queue utilization. Ties rotate. A verified idle path can win without
+examining the remaining members.
+
+For the time estimate, the sender counts bytes held by large payload
+offers. The reader estimates bytes in active READ plans while its READ
+queue is occupied. The slower of the local rate and the remote port
+speed advertised at bootstrap sets the conversion from bytes to time.
+If shaping is off, the local physical speed supplies the local rate.
+When only one speed is known, the estimate uses it. With neither speed
+known, busy paths compare by byte count behind paths with known rates.
+
+The estimate takes the maximum across directions and the local port's
+outstanding bandwidth reservations. This avoids counting the same bytes
+twice. The per-QP estimate breaks ties on a shared port.
+
+When choosing among active QPs for a request with a read source, the
+client adds half the time to transmit the attached bytes. This estimates
+when the average byte would arrive given the backlog. A small transfer
+can use an idle slower path while a larger transfer benefits from waiting
+for the faster one. Reverse calls for remote writes use the copy plan's
+byte count. Sampling consumes no credits or bandwidth. Admission still
+charges the full transfer on the selected port. Cancelling a READ can remove its byte estimate,
+while its posted WRs still retain credits until settlement. See
+[capacity](rdma-capacity.md) for the admission and completion rules.
+
+A new QP can return a response for an older request in its session.
 [Progress monitoring](#fast-stall-detection) can move new work away from a
 stalled member before a transport failure or a periodic probe timeout.
 
@@ -74,7 +100,8 @@ in the last four milliseconds. The classes are ordinary RPCs, requests with
 read sources and requests with write targets. A request with both belongs
 to the last class. Four matching QPs and three active classes give a
 1 / 1 / 2 split. The manager selects verified healthy members using SEND
-queue depth, window pressure and, for write targets, READ queue availability.
+queue depth, directional bytes in flight and window pressure. Write
+targets also consider READ queue availability.
 If the preferred class is busy and the pool chose a healthy idle path, it
 keeps the pool's choice. A single class, too few members, an unavailable
 group or a retry avoiding a failed NIC also preserves ordinary selection.

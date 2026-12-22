@@ -14,6 +14,9 @@ pub struct RdmaQpEndpoint {
     pub qp_num: u32,
     /// Local port number used by this QP.
     pub port_num: u8,
+    /// Physical port speed at bootstrap. Only a hint for route selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_bps: Option<u64>,
     /// Local GID index used by this QP.
     pub gid_index: u8,
     /// Local Identifier for InfiniBand routing.
@@ -376,6 +379,7 @@ mod tests {
         RdmaQpEndpoint {
             registration_domain: 1,
             qp_num: 42,
+            bandwidth_bps: None,
             port_num: 1,
             gid_index: 0,
             lid: 1,
@@ -384,6 +388,19 @@ mod tests {
             active_mtu: ibv_mtu::IBV_MTU_1024,
             psn: 0,
             rd_atomic_cap: 16,
+        }
+    }
+
+    #[test]
+    fn endpoint_speed_is_optional_in_named_messagepack() {
+        let mut endpoint = valid_endpoint();
+        for speed in [None, Some(100_000_000_000)] {
+            endpoint.bandwidth_bps = speed;
+            let wire = rmp_serde::to_vec_named(&endpoint).unwrap();
+            let key = b"bandwidth_bps";
+            assert_eq!(wire.windows(key.len()).any(|w| w == key), speed.is_some());
+            let decoded: RdmaQpEndpoint = rmp_serde::from_slice(&wire).unwrap();
+            assert_eq!(decoded.bandwidth_bps, speed);
         }
     }
 

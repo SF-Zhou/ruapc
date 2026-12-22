@@ -201,6 +201,7 @@ impl RdmaSocketPool {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn acquire_with_options(
         &self,
         endpoint: &Endpoint,
@@ -208,36 +209,52 @@ impl RdmaSocketPool {
         deadline: Option<Instant>,
         state: &Arc<State>,
     ) -> Result<Socket> {
-        if let Some(socket) = self.try_acquire(endpoint, avoided_remote_nics) {
+        self.acquire_for_read(endpoint, avoided_remote_nics, deadline, state, 0)
+            .await
+    }
+
+    pub(crate) async fn acquire_for_read(
+        &self,
+        endpoint: &Endpoint,
+        avoided_remote_nics: &HashSet<String>,
+        deadline: Option<Instant>,
+        state: &Arc<State>,
+        read_charge: u64,
+    ) -> Result<Socket> {
+        if let Some(socket) = self.try_acquire_for_read(endpoint, avoided_remote_nics, read_charge)
+        {
             return Ok(socket);
         }
 
         let peer = self.peer(endpoint);
         self.controller(&peer, state)
-            .acquire(&peer, avoided_remote_nics, deadline)
+            .acquire(&peer, avoided_remote_nics, deadline, read_charge)
             .await
     }
 
+    #[cfg(test)]
     pub(crate) fn try_acquire(
         &self,
         endpoint: &Endpoint,
         avoided_remote_nics: &HashSet<String>,
     ) -> Option<Socket> {
+        self.try_acquire_for_read(endpoint, avoided_remote_nics, 0)
+    }
+
+    pub(crate) fn try_acquire_for_read(
+        &self,
+        endpoint: &Endpoint,
+        avoided_remote_nics: &HashSet<String>,
+        read_charge: u64,
+    ) -> Option<Socket> {
         let peer = self.existing_peer(endpoint)?;
         // A lock-free snapshot: requests neither contend with each other nor
         // wait for stripe writers or the peer's connect lock, which background
         // handshakes hold for whole round trips.
-        let socket = peer.pick_stripe(&peer.active_view(), avoided_remote_nics)?;
+        let socket =
+            peer.pick_stripe_for_read(&peer.active_view(), avoided_remote_nics, read_charge)?;
         peer.touch(Instant::now());
         Some(socket)
-    }
-
-    pub(crate) fn acquire_existing(
-        &self,
-        endpoint: &Endpoint,
-        avoided_remote_nics: &HashSet<String>,
-    ) -> Option<Socket> {
-        self.try_acquire(endpoint, avoided_remote_nics)
     }
 
     fn peer(&self, endpoint: &Endpoint) -> Arc<PeerState> {

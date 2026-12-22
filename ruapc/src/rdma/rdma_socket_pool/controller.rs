@@ -104,6 +104,7 @@ impl PeerController {
         peer: &Arc<PeerState>,
         avoided: &HashSet<String>,
         deadline: Option<Instant>,
+        read_charge: u64,
     ) -> Result<Socket> {
         let mut key: Vec<_> = avoided.iter().cloned().collect();
         key.sort_unstable();
@@ -119,23 +120,27 @@ impl PeerController {
                 result.clone().expect("published outcome")
             };
             tokio::pin!(outcome);
+            // Each waiter can have a different attachment size. Share the
+            // setup result, then rank the live snapshot for this request.
+            let ready = || {
+                let stripes = peer.active_view();
+                peer.pick_stripe_for_read(&stripes, avoided, read_charge)
+                    .or_else(|| {
+                        if RdmaSocketPool::all_remotes_avoided(peer, avoided) {
+                            peer.pick_stripe_for_read(&stripes, &HashSet::new(), read_charge)
+                        } else {
+                            None
+                        }
+                    })
+            };
             loop {
                 let published = peer.published.notified();
-                let stripes = peer.active_view();
-                let ready = peer.pick_stripe(&stripes, avoided).or_else(|| {
-                    if RdmaSocketPool::all_remotes_avoided(peer, avoided) {
-                        peer.pick_stripe(&stripes, &HashSet::new())
-                    } else {
-                        None
-                    }
-                });
-                drop(stripes);
-                if let Some(socket) = ready {
+                if let Some(socket) = ready() {
                     peer.touch(Instant::now());
                     return Ok(socket);
                 }
                 tokio::select! {
-                    result = &mut outcome => return result,
+                    result = &mut outcome => return result.map(|socket| ready().unwrap_or(socket)),
                     () = published => {}
                 }
             }

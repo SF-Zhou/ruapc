@@ -232,6 +232,15 @@ impl PeerState {
         stripes: &[Stripe],
         avoided_remote_nics: &HashSet<String>,
     ) -> Option<Socket> {
+        self.pick_stripe_for_read(stripes, avoided_remote_nics, 0)
+    }
+
+    pub(super) fn pick_stripe_for_read(
+        &self,
+        stripes: &[Stripe],
+        avoided_remote_nics: &HashSet<String>,
+        read_charge: u64,
+    ) -> Option<Socket> {
         let allowed =
             |socket: &RdmaSocket| !avoided_remote_nics.contains(&socket.path.remote.device);
         let usable =
@@ -247,7 +256,7 @@ impl PeerState {
                     .chain(head)
                     .map(|stripe| &stripe.socket)
                     .filter(|socket| usable(socket));
-                best_route(paths, |socket| socket.route_rank())
+                best_route(paths, |socket, now| socket.route_rank(now, read_charge))
             }
         };
         // Activation makes a new member usable and wakes stalled senders
@@ -259,13 +268,13 @@ impl PeerState {
             return Some(socket.into());
         }
         let session = &stripes[0].socket.session;
-        let path = session.select_where(allowed)?;
+        let path = session.select_where(read_charge, allowed)?;
         // A failed SEND demotes a NIC for this retry. If that leaves only
         // a stalled QP, admission would reject it while a healthy sibling
         // exists. Use that sibling before spending another attempt.
         if !avoided_remote_nics.is_empty()
             && path.state.is_stalled()
-            && let Some(healthy) = session.select_where(|s| !s.state.is_suspect())
+            && let Some(healthy) = session.select_where(read_charge, |s| !s.state.is_suspect())
         {
             return Some(healthy.into());
         }
@@ -507,7 +516,7 @@ mod tests {
                 .conn_id()
                 .unwrap()
         };
-        assert_eq!(a.route_rank(), b.route_rank());
+        assert_eq!(a.route_rank(&mut None, 0), b.route_rank(&mut None, 0));
         let select = || a.session.select().unwrap().conn_id;
         let pool_order = [pick(), pick()];
         let session_order = [select(), select()];
