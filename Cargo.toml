@@ -38,6 +38,11 @@ indexmap = "2.15"
 ipnet = { version = "2.12", features = ["serde"] }
 libc = "0.2"
 metrics = "0.25"
+# Keep the summary recorder and its collector transport on the same pre-release.
+metrics-exporter-summary = "=0.1.0-rc.3"
+metrics-summary-protocol = "=0.1.0-rc.3"
+metrics-summary-sink-remote = "=0.1.0-rc.3"
+metrics-util = { version = "0.21", default-features = false }
 openapiv3 = "2.2"
 pkg-config = "0.3"
 prettyplease = "0.3"

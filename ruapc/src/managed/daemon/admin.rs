@@ -40,17 +40,25 @@ pub struct Config {
 }
 
 impl Config {
+    /// Return the recorder separately so the daemon can combine it with an
+    /// exporter before installing the single process-wide recorder.
+    #[cfg(feature = "metrics")]
+    pub fn with_recorder(path: PathBuf) -> (Self, impl metrics::Recorder + Sync + 'static) {
+        let recorder = recorder::Diagnostics::default();
+        let local = recorder.clone();
+        (Self { path, recorder }, local)
+    }
+
     /// Called once at binary startup, before the first device is opened.
     pub fn install(path: PathBuf) -> Result<Self> {
         #[cfg(feature = "metrics")]
-        let recorder = recorder::Diagnostics::default();
-        #[cfg(feature = "metrics")]
-        metrics::set_global_recorder(recorder.clone()).map_err(invalid)?;
-        Ok(Self {
-            path,
-            #[cfg(feature = "metrics")]
-            recorder,
-        })
+        {
+            let (config, recorder) = Self::with_recorder(path);
+            metrics::set_global_recorder(recorder).map_err(invalid)?;
+            Ok(config)
+        }
+        #[cfg(not(feature = "metrics"))]
+        Ok(Self { path })
     }
 }
 

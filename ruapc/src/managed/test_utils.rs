@@ -56,14 +56,19 @@ pub struct Daemon {
 
 impl Daemon {
     pub async fn start(binary: &str, config: &SocketPoolConfig) -> Self {
-        Self::spawn(binary, config, false).await
+        Self::spawn(binary, config, false, None).await
     }
 
     pub async fn with_admin(binary: &str, config: &SocketPoolConfig) -> Self {
-        Self::spawn(binary, config, true).await
+        Self::spawn(binary, config, true, None).await
     }
 
-    async fn spawn(binary: &str, config: &SocketPoolConfig, admin: bool) -> Self {
+    pub async fn spawn(
+        binary: &str,
+        config: &SocketPoolConfig,
+        admin: bool,
+        collector: Option<(&str, &str)>,
+    ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let directory = std::env::temp_dir().join(format!("ruapcd-{}-{id}", process::id()));
@@ -76,6 +81,13 @@ impl Daemon {
         fs::write(&path, serde_json::to_vec(config).unwrap()).unwrap();
         let admin_path = directory.join("admin.sock");
         let mut cmd = Command::new(binary);
+        // Never send test traffic to a collector inherited from the shell.
+        cmd.env_remove("METRICS_COLLECTOR_URL")
+            .env_remove("METRICS_COLLECTOR_TOKEN");
+        if let Some((url, token)) = collector {
+            cmd.env("METRICS_COLLECTOR_URL", url)
+                .env("METRICS_COLLECTOR_TOKEN", token);
+        }
         if admin {
             cmd.arg("--admin-sock").arg(&admin_path);
         }

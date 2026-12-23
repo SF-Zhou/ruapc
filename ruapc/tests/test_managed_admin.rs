@@ -61,6 +61,94 @@ async fn daemon_reports_build_features_without_a_socket() {
     );
 }
 
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn daemon_exports_requests_with_and_without_admin_socket() {
+    use std::cell::Cell;
+
+    use http_body_util::{BodyExt, Full};
+    use hyper::{
+        Method, Request, Response,
+        body::{Bytes, Incoming},
+        server::conn::http1,
+        service::service_fn,
+    };
+    use hyper_util::rt::TokioIo;
+    use metrics_exporter_summary::MetricValue;
+    use metrics_summary_protocol::{
+        CONTENT_TYPE, ProtocolLimits, Status, ack, decode_request, encode_ack,
+    };
+    use tokio::net::TcpListener;
+
+    const REQUESTS: &str = "ruapc.managed.requests.total";
+
+    async fn collect(listener: TcpListener, pid: u32) {
+        // The first collection window can close before the RPC is admitted.
+        let seen = &Cell::new(false);
+        let service = service_fn(|req: Request<Incoming>| async move {
+            assert_eq!(req.method(), Method::POST);
+            assert_eq!(req.uri().path(), "/v1/batches");
+            assert_eq!(req.headers()["authorization"], "Bearer test-token");
+            assert_eq!(req.headers()["content-type"], CONTENT_TYPE);
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let (batch, policy) = decode_request(&body, &ProtocolLimits::default()).unwrap();
+            assert_eq!(batch.source.application, "ruapcd");
+            assert_eq!(batch.source.instance, format!("pid-{pid}"));
+            seen.set(batch.rows.iter().any(|row| {
+                row.name.as_ref() == REQUESTS
+                    && matches!(row.value, MetricValue::CounterDelta { delta_value: 1.. })
+            }));
+            let reply = encode_ack(&ack(Some(batch.id), policy, Status::Ok, "")).unwrap();
+            Response::builder()
+                .header("content-type", CONTENT_TYPE)
+                .body(Full::new(Bytes::from(reply)))
+        });
+        while !seen.get() {
+            let (socket, _) = listener.accept().await.unwrap();
+            http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(socket), service)
+                .await
+                .unwrap();
+        }
+    }
+
+    let config = config();
+    let mut router = Router::default();
+    Arc::new(Service).ruapc_export(&mut router);
+    let server = Server::create(router, &config).unwrap();
+    let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    for admin in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/batches", listener.local_addr().unwrap());
+        let daemon = Daemon::spawn(
+            env!("CARGO_BIN_EXE_ruapcd"),
+            &config,
+            admin,
+            Some((&url, "test-token")),
+        )
+        .await;
+        let ctx = Context::create(&daemon.client_config())
+            .unwrap()
+            .with_endpoint(Endpoint::rdma(Transport::TCP, [address]).unwrap());
+        Client::default().block(&ctx, &()).await.unwrap();
+        timeout(Duration::from_secs(5), collect(listener, daemon.child.id()))
+            .await
+            .expect("collector did not receive the daemon request count");
+        if admin {
+            let rows = inspect(&daemon.sock.with_file_name("admin.sock"), "metrics").await;
+            assert!(
+                rows.as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["name"] == REQUESTS && row["value"].as_u64().unwrap() > 0)
+            );
+        }
+    }
+    server.stop();
+    server.join().await;
+}
+
 #[tokio::test]
 async fn operator_sees_live_clients_physical_reads_and_disconnects() {
     let mut config = config();

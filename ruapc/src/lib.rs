@@ -99,6 +99,9 @@ pub use remote_memory::{
 mod metrics;
 #[cfg(feature = "metrics")]
 #[doc(hidden)]
+pub mod metrics_export;
+#[cfg(feature = "metrics")]
+#[doc(hidden)]
 pub use metrics::CallStatus;
 #[cfg(not(feature = "metrics"))]
 #[doc(hidden)]
