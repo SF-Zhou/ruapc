@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+- With the default `metrics` feature, `ruapcd` and the demo `client` and `server`
+  [export metrics to a collector](docs/metrics.md#collector-export) every second
+  when both `METRICS_COLLECTOR_URL` and `METRICS_COLLECTOR_TOKEN` are set.
+
 ### Changed
 - **Breaking** RDMA bootstrap v6 requires upgrading the server and all
   initiators, including `ruapcd`, together. Rename `min_connections_per_remote_nic`

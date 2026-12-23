@@ -11,7 +11,7 @@ license.workspace = true
 
 [features]
 default = ["metrics"]
-metrics = ["ruapc/metrics"]
+metrics = ["ruapc/metrics", "dep:metrics-exporter-summary", "dep:metrics-summary-protocol"]
 rdma = ["ruapc/rdma"]
 # Internal fixtures enabled by the self dev-dependency for integration tests.
 test-support = []
@@ -22,6 +22,9 @@ ruapc.workspace = true
 clap.workspace = true
 crc-fast.workspace = true
 hdrhistogram.workspace = true
+metrics-exporter-summary = { workspace = true, optional = true }
+# The test collector decodes and acknowledges the remote sink's batches.
+metrics-summary-protocol = { workspace = true, optional = true }
 schemars.workspace = true
 serde.workspace = true
 tokio.workspace = true

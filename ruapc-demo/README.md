@@ -10,6 +10,10 @@ build.
 | `server` | Hosts `EchoService`, `GreetService` and `MemBenchService`. |
 | `client` | Makes individual calls or runs fixed-concurrency echo/read/write workloads. |
 
+Both binaries enable `metrics` by default. Set the [collector environment
+variables](../docs/metrics.md#collector-export) in each process you want to
+monitor. A one-shot client flushes its metrics before returning.
+
 ## Quick start
 
 Start a server, then run the client in a second terminal:

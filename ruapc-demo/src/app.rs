@@ -1,10 +1,12 @@
 //! Shared process and transport setup for the demo binaries.
 
 use ruapc::SocketPoolConfig;
+#[cfg(feature = "metrics")]
+use ruapc::metrics_export;
 #[cfg(feature = "rdma")]
 use ruapc::rdma::{RdmaSocketPoolConfig, RdmaSubnetDomains, RdmaSubnetPolicy};
 
-pub fn init_tracing() {
+fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -13,7 +15,7 @@ pub fn init_tracing() {
         .init();
 }
 
-#[derive(clap::Args, Debug, Clone)]
+#[derive(clap::Args, Debug, Clone, Copy)]
 pub struct RuntimeOptions {
     /// Print enabled Cargo features for the demo and linked RuaPC library, then exit.
     #[arg(long, exclusive = true)]
@@ -48,13 +50,34 @@ impl RuntimeOptions {
         true
     }
 
-    pub fn build(&self) -> std::io::Result<tokio::runtime::Runtime> {
+    pub fn run(
+        self,
+        _application: &str,
+        main: impl Future<Output = ruapc::Result<()>>,
+    ) -> ruapc::Result<()> {
+        init_tracing();
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         builder.enable_all();
         if self.worker_threads > 0 {
             builder.worker_threads(self.worker_threads);
         }
-        builder.build()
+        let runtime = builder.build()?;
+        #[cfg(feature = "metrics")]
+        let exporter = if let Some((recorder, control)) = metrics_export::from_env(_application) {
+            recorder.install().map_err(std::io::Error::other)?;
+            tracing::info!("{_application} metrics export enabled");
+            Some(control)
+        } else {
+            None
+        };
+        let result = runtime.block_on(main);
+        drop(runtime);
+        // A one-shot client can finish before the first periodic collection.
+        #[cfg(feature = "metrics")]
+        if let Some(control) = exporter {
+            metrics_export::shutdown(control);
+        }
+        result
     }
 }
 

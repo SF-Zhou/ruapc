@@ -58,6 +58,8 @@ default RDMA settings when supplying a file. Omitting the file selects
 `SocketPoolConfig::default()`. An empty device set or a recursive manager
 configuration fails startup. `TOKIO_WORKER_THREADS` selects the daemon's
 runtime worker count. Tune this separately from CQ polling.
+To send metrics to a collector, set the [collector environment variables](metrics.md#collector-export)
+before starting the daemon. Export works independently of `--admin-sock`.
 
 ```rust
 use ruapc::{Context, Result, SocketPoolConfig};

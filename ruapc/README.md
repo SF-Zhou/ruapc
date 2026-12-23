@@ -144,8 +144,11 @@ Set `Client::use_msgpack` to `false` to use JSON payloads. Set
 `SocketPoolConfig::max_inflight_requests` to limit concurrent server handlers;
 excess requests receive an overload error. The `metrics` feature is enabled by
 default. Install a recorder compatible with [`metrics` 0.25](https://docs.rs/metrics/0.25/metrics/)
-before traffic. Set `default-features = false` on the `ruapc` dependency
-to build without instrumentation.
+before traffic. The standalone `ruapcd` and the demo `client` and `server`
+support [collector export](https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md#collector-export)
+through the same feature. The library leaves recorder installation to the
+application. Set `default-features = false` on the `ruapc` dependency to omit
+instrumentation and collector dependencies.
 See the [RPC metrics guide](https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md)
 for throughput, latency and failure queries.
 See the API documentation for

@@ -17,7 +17,13 @@ apt_packages = ["libibverbs-dev", "libclang-dev", "clang", "pkg-config"]
 
 [features]
 default = ["metrics"]
-metrics = ["dep:metrics"]
+metrics = [
+    "dep:metrics",
+    "dep:metrics-exporter-summary",
+    "dep:metrics-summary-protocol",
+    "dep:metrics-summary-sink-remote",
+    "dep:metrics-util",
+]
 # Internal fixtures for integration tests.
 test-support = []
 rdma = [
@@ -60,6 +66,8 @@ hyper-tungstenite.workspace = true
 hyper-util.workspace = true
 ipnet = { workspace = true, optional = true }
 metrics = { workspace = true, optional = true }
+metrics-exporter-summary = { workspace = true, optional = true }
+metrics-summary-sink-remote = { workspace = true, optional = true }
 openapiv3.workspace = true
 rmp-serde.workspace = true
 schemars.workspace = true
@@ -141,4 +149,7 @@ required-features = ["rdma"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true, optional = true }
+# The collector test decodes and acknowledges batches using the sink's protocol.
+metrics-summary-protocol = { workspace = true, optional = true }
+metrics-util = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["time", "net", "rand", "process"] }

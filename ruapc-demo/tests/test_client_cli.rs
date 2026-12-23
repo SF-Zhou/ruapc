@@ -1,9 +1,9 @@
 use std::{process::Output, sync::Arc};
 
 use ruapc::{BufferReply, Context, Result, Router, Server};
-use ruapc_demo::test_support::{TEST_TIMEOUT, TestServer, config};
+use ruapc_demo::test_support::{TEST_TIMEOUT, TestServer, config, demo_command};
 use ruapc_demo::{EchoService, MemBenchService, ReadCrcReq, Request, WriteCrcReq};
-use tokio::{process::Command, time::timeout};
+use tokio::time::timeout;
 
 async fn client(args: &[&str]) -> Output {
     client_with_log(args, "off").await
@@ -12,11 +12,10 @@ async fn client(args: &[&str]) -> Output {
 async fn client_with_log(args: &[&str], level: &str) -> Output {
     timeout(
         TEST_TIMEOUT,
-        Command::new(env!("CARGO_BIN_EXE_client"))
+        demo_command(env!("CARGO_BIN_EXE_client"))
             .args(args)
             .args(["--worker-threads", "2"])
             .env("RUST_LOG", level)
-            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -39,10 +38,7 @@ async fn binaries_report_demo_and_linked_core_features_separately() {
     for binary in [env!("CARGO_BIN_EXE_client"), env!("CARGO_BIN_EXE_server")] {
         let output = timeout(
             TEST_TIMEOUT,
-            Command::new(binary)
-                .arg("--build-features")
-                .kill_on_drop(true)
-                .output(),
+            demo_command(binary).arg("--build-features").output(),
         )
         .await
         .unwrap()
@@ -63,6 +59,151 @@ async fn binaries_report_demo_and_linked_core_features_separately() {
             cfg!(feature = "metrics")
         );
     }
+}
+
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn client_and_server_export_completed_calls() {
+    use std::process::Stdio;
+
+    use metrics_exporter_summary::MetricValue;
+    use metrics_summary_protocol::{
+        ProtocolLimits, Status, TCP_MAGIC, ack, decode_request, encode_ack,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        process::Command,
+    };
+
+    const TOKEN: &str = "test-token";
+
+    async fn with_collector(binary: &str) -> (Command, TcpListener) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut command = demo_command(binary);
+        command
+            .env(
+                "METRICS_COLLECTOR_URL",
+                format!("tcp://{}", listener.local_addr().unwrap()),
+            )
+            .env("METRICS_COLLECTOR_TOKEN", TOKEN);
+        (command, listener)
+    }
+
+    async fn collect(listener: TcpListener, side: &str, pid: u32) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut magic = [0; 4];
+        stream.read_exact(&mut magic).await.unwrap();
+        assert_eq!(&magic, TCP_MAGIC);
+        assert_eq!(stream.read_u16().await.unwrap() as usize, TOKEN.len());
+        let mut token = [0; TOKEN.len()];
+        stream.read_exact(&mut token).await.unwrap();
+        assert_eq!(token, TOKEN.as_bytes());
+        stream.write_all(TCP_MAGIC).await.unwrap();
+
+        let limits = ProtocolLimits::default();
+        let calls = format!("ruapc.{side}.calls.total");
+        // The two RPCs can land in separate one-second collection windows.
+        let mut echo = 0;
+        let mut greet = 0;
+        while stream.peek(&mut [0]).await.unwrap() != 0 {
+            let len = stream.read_u32().await.unwrap() as usize;
+            assert!(len <= limits.max_encoded_bytes);
+            let mut body = vec![0; len];
+            stream.read_exact(&mut body).await.unwrap();
+            let (batch, policy) = decode_request(&body, &limits).unwrap();
+            assert_eq!(batch.source.application, format!("ruapc-demo-{side}"));
+            assert_eq!(batch.source.instance, format!("pid-{pid}"));
+            let reply = encode_ack(&ack(Some(batch.id), policy, Status::Ok, "")).unwrap();
+            stream.write_u32(reply.len() as u32).await.unwrap();
+            stream.write_all(&reply).await.unwrap();
+            for row in &batch.rows {
+                if row.name.as_ref() != calls {
+                    continue;
+                }
+                assert_eq!(row.labels["status"], "ok");
+                assert_eq!(row.labels["transport"], "TCP");
+                let MetricValue::CounterDelta { delta_value } = row.value else {
+                    panic!("expected a counter delta for {calls}");
+                };
+                match row.labels["method"].as_str() {
+                    "EchoService/echo" => echo += delta_value,
+                    "GreetService/greet" => greet += delta_value,
+                    _ => continue,
+                }
+            }
+            // The server stays up until the test stops it. Keep acknowledging
+            // the one-shot client's final batches until it closes the stream.
+            if side == "server" && echo > 0 && greet > 0 {
+                break;
+            }
+        }
+        assert_eq!(echo, 1, "{side} EchoService/echo");
+        assert_eq!(greet, 1, "{side} GreetService/greet");
+    }
+
+    let (command, server_sink) = with_collector(env!("CARGO_BIN_EXE_server")).await;
+    let server = TestServer::spawn(command, "").await;
+    let (mut command, client_sink) = with_collector(env!("CARGO_BIN_EXE_client")).await;
+    // The one-shot client normally exits before its first periodic collection.
+    let client = command
+        .arg(format!("tcp://{}", server.addr))
+        .args(["--worker-threads", "2"])
+        .env("RUST_LOG", "warn")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let client_pid = client.id().unwrap();
+    timeout(TEST_TIMEOUT, async {
+        let (output, (), ()) = tokio::join!(
+            client.wait_with_output(),
+            collect(client_sink, "client", client_pid),
+            collect(server_sink, "server", server.pid()),
+        );
+        let output = output.unwrap();
+        assert!(output.status.success(), "{output:?}");
+        for stream in [&output.stdout, &output.stderr] {
+            let log = String::from_utf8_lossy(stream);
+            assert!(!log.contains("metrics delivery incomplete"), "{log}");
+            assert!(!log.contains("metrics shutdown failed"), "{log}");
+        }
+    })
+    .await
+    .expect("demo binaries should export completed RPCs");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn client_continues_without_a_valid_collector() {
+    let server = TestServer::start(env!("CARGO_BIN_EXE_server"), "").await;
+    for (url, token) in [
+        ("tcp://127.0.0.1:1", None),
+        (" ", Some("test-secret")),
+        ("tcp://invalid", Some("test-secret")),
+    ] {
+        let mut command = demo_command(env!("CARGO_BIN_EXE_client"));
+        command
+            .arg(format!("tcp://{}", server.addr))
+            .args(["--worker-threads", "2"])
+            .env("RUST_LOG", "info")
+            .env("METRICS_COLLECTOR_URL", url);
+        if let Some(token) = token {
+            command.env("METRICS_COLLECTOR_TOKEN", token);
+        }
+        let output = timeout(TEST_TIMEOUT, command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success());
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            log.contains("metrics export disabled"),
+            cfg!(feature = "metrics")
+        );
+        assert!(!log.contains("test-secret"));
+    }
+    server.stop().await;
 }
 
 #[tokio::test]

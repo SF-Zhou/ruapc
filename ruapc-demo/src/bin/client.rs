@@ -3,7 +3,7 @@ use hdrhistogram::Histogram;
 use ruapc::{Buffer, Client, Context, Endpoint, Error, ErrorKind, Result};
 use ruapc_demo::{
     EchoService, GreetService, MemBenchService, ReadCrcReq, Request, WriteCrcReq,
-    app::{PoolOptions, RuntimeOptions, init_tracing},
+    app::{PoolOptions, RuntimeOptions},
     crc32c_of, fill_pattern,
 };
 #[cfg(target_os = "linux")]
@@ -510,8 +510,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     args.validate()?;
-    init_tracing();
-    args.runtime.build()?.block_on(async_main(args))
+    args.runtime.run("ruapc-demo-client", async_main(args))
 }
 
 async fn async_main(args: Args) -> Result<()> {

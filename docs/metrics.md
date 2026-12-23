@@ -6,7 +6,8 @@ on the `ruapc` dependency to build without the `metrics` facade or instrumentati
 Install a [`metrics` 0.25 recorder](https://docs.rs/metrics/0.25/metrics/)
 before making or serving calls. RuaPC caches metric handles per `State` on
 first use. A recorder installed through `metrics` 0.24 cannot receive
-events emitted through 0.25.
+events emitted through 0.25. The bundled `ruapcd`, `client` and `server` can
+[install a recorder from the environment](#collector-export) at startup.
 
 The recorder collects and exports the metrics. The monitoring backend computes
 rates and percentiles. Completion metrics use the client/server split and duration
@@ -73,9 +74,11 @@ request records `method_not_found` on the server and returns
 
 The SDK's recorder covers the client RPC. Applications embedding
 `ruapc::managed::serve` install their own recorder in the daemon process.
-With the default `metrics` feature, the bundled `ruapcd` installs a recorder
-only when [the admin socket](rdma-manager.md#read-only-diagnostics) is enabled.
-It tracks the manager and RDMA READ series below. In `ruapcctl stats --json`,
+The bundled `ruapcd` can [export to a collector](#collector-export) with or
+without [the admin socket](rdma-manager.md#read-only-diagnostics).
+
+With the `metrics` feature, the admin socket reports cumulative manager
+and RDMA READ series independently of export. In `ruapcctl stats --json`,
 `value` holds the counter value or histogram sum. Histograms include a
 `count` and encode duration sums as integer nanoseconds. The text `metrics`
 view displays durations in seconds. Per-SDK counts disappear on disconnect.
@@ -115,6 +118,43 @@ Use the SDK's completed-call metrics to measure outcomes.
 The poller can combine pending SENDs again. A completion group can split
 when the reply ring is full. Count actual WRs and CQEs separately when
 profiling the device.
+
+## Collector export
+
+With the default `metrics` feature, `ruapcd` and the demo `client` and `server`
+check their own environments before handling RPCs. Set both variables to enable the
+[`metrics-exporter-summary` recorder](https://docs.rs/metrics-exporter-summary/0.1.0-rc.3/metrics_exporter_summary/).
+Applications using RuaPC as a library still install their own recorder.
+
+| Environment variable | Value |
+|---|---|
+| `METRICS_COLLECTOR_URL` | Full HTTP or HTTPS ingestion URL such as `https://collector.example.com/v1/batches`, or `tcp://127.0.0.1:9091` for framed TCP with a numeric address |
+| `METRICS_COLLECTOR_TOKEN` | Raw bearer token without the `Bearer ` prefix |
+
+If either value is missing or blank, or local configuration validation fails,
+the process logs a warning and continues without export. The daemon can still
+serve local metrics on `--admin-sock`. HTTP and TCP send the token in clear
+text. Use HTTPS for encrypted transport.
+
+Each source includes the OS hostname, instance `pid-<pid>` and an application
+name identifying the process.
+
+| Binary | Source application |
+|---|---|
+| Linux RDMA manager | `ruapcd` |
+| Demo `client` | `ruapc-demo-client` |
+| Demo `server` | `ruapc-demo-server` |
+
+The recorder collects every second and sends batches on a background thread.
+Counters report increments per window and histograms summarize samples in
+that window. Acknowledgements confirm admission to the collector queue.
+For ClickHouse, provision matching string columns for each label in the
+tables receiving those metrics, including `method`, `transport`, `status`,
+`direction`, `path`, `device` and `stage` where applicable.
+
+On normal shutdown each process waits up to two seconds to deliver the
+final batch. This includes one-shot client calls and a server stopped with
+Ctrl-C. A fatal daemon exit, including a watchdog failure, skips this wait.
 
 ## Prometheus
 

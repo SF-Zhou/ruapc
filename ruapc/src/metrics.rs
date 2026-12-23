@@ -1,9 +1,7 @@
 //! Metric instrumentation via the [`metrics`] facade, enabled by default.
 //!
-//! RuaPC only *emits* metrics; it never renders or exports them. Install
-//! any [`metrics::Recorder`] (e.g. `metrics-exporter-prometheus`,
-//! `metrics-exporter-statsd`, ...) to collect them — without one, every
-//! emission is a no-op.
+//! The library emits metrics through the facade. Applications install a
+//! [`metrics::Recorder`] to collect them. Without one, every emission is a no-op.
 //!
 //! Per-method handles are cached in each [`State`](crate::State). Install the
 //! recorder before traffic so newly registered handles bind to it. See the

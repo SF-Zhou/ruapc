@@ -9,7 +9,7 @@ use std::sync::{
 use ruapc::{BufferReply, Context, Error, ErrorKind, ListenMode, Result, Router, Server};
 use ruapc_demo::{
     EchoService, GreetService, MemBenchService, ReadCrcReq, Request, WriteCrcReq,
-    app::{PoolOptions, RuntimeOptions, init_tracing},
+    app::{PoolOptions, RuntimeOptions},
     crc32c_of, fill_pattern,
 };
 
@@ -98,8 +98,7 @@ fn main() -> Result<()> {
     if args.runtime.print_build_features_if_requested() {
         return Ok(());
     }
-    init_tracing();
-    args.runtime.build()?.block_on(run(args))
+    args.runtime.run("ruapc-demo-server", run(args))
 }
 
 async fn run(args: Args) -> Result<()> {

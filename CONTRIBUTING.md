@@ -9,7 +9,7 @@ Read [DESIGN.md](DESIGN.md) for module boundaries and use the
 |---|---|
 | Standalone schema and RDMA policy tests | Stable Rust. No RDMA libraries or device required |
 | Standalone buffer, memory, wire and default core tests or benchmarks | Stable Rust and a C compiler for the jemalloc dev-dependency. No RDMA libraries or device required |
-| Downstream TCP/WS/HTTP application | Stable Rust; RDMA disabled by default |
+| Downstream TCP/WS/HTTP application | Stable Rust. Default builds also need a C compiler for the collector's TLS dependency. RDMA is disabled by default |
 | Whole workspace, `ruapc-rdma` or direct RDMA builds | Stable Rust, C compiler, `pkg-config`, libclang and libibverbs development files (`libibverbs-dev` on Debian/Ubuntu) |
 | Tests that open RDMA devices | Usable RDMA NIC or Soft-RoCE and sufficient locked-memory allowance |
 
@@ -20,10 +20,12 @@ requires libibverbs headers and a runtime library from rdma-core v32 or later.
 ## Choosing features
 
 The root workspace includes `ruapc-rdma` as an independent package. Select
-packages with `-p` to build without verbs. Each of `ruapc` and `ruapc-demo`
-defaults to `metrics` and enables only its own `test-support` through a self
-dev-dependency. For a single package, `--no-default-features` removes
-instrumentation and `--features rdma` adds direct RDMA independently.
+packages with `-p` to build without verbs. Both `ruapc` and `ruapc-demo`
+enable `metrics` by default and only their own `test-support` through a self
+dev-dependency. The `metrics` feature includes [collector export](docs/metrics.md#collector-export)
+for the demo binaries and `ruapcd`. For a single package, `--no-default-features`
+removes instrumentation and collector dependencies. The `rdma` feature adds
+direct RDMA independently.
 
 | Target | Default | With `--features rdma` |
 |---|---|---|
@@ -52,6 +54,7 @@ cargo test -p ruapc-rdma-policy
 cargo test -p ruapc-wire
 cargo test -p ruapc
 cargo test -p ruapc --no-default-features
+cargo test -p ruapc-demo
 cargo test -p ruapc-demo --no-default-features
 ```
 
@@ -83,6 +86,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo clippy -p ruapc-rdma --all-targets --no-default-features -- -D warnings
 cargo test -p ruapc-rdma --no-default-features
 cargo test -p ruapc --features rdma
+cargo test -p ruapc --no-default-features --features rdma,metrics --test test_managed_admin
 cargo test -p ruapc --no-default-features --features rdma
 cargo test --workspace --all-features
 ```
