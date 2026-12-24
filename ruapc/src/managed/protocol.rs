@@ -11,7 +11,7 @@ pub(super) use ruapc_wire::ipc::{Descriptor, Submission};
 use ruapc_wire::{EncodePayload, MethodName, MsgFlags};
 use serde::{Deserialize, Serialize};
 
-pub(super) const HELLO: &[u8; 8] = b"RUAIPC14";
+pub(super) const HELLO: &[u8; 8] = b"RUAIPC15";
 pub(super) type ProcessNonce = [u8; 16];
 pub(super) const HANDSHAKE: Duration = Duration::from_secs(5);
 pub(super) const MAX_CALLS: usize = 4096;

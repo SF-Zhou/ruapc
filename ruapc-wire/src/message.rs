@@ -47,7 +47,7 @@ pub fn parse_body_with(
         msgid: meta.msgid,
         parent_msgid: meta.parent_msgid,
         read_regions: meta.read_regions,
-        write_regions: meta.write_regions,
+        write_len: meta.write_len,
         timeout_ms: meta.timeout_ms,
     };
     Ok((meta, offset))
@@ -130,7 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn test_meta_roundtrip_with_regions() {
+    fn test_meta_roundtrip_with_read_regions_and_write_len() {
         let region = ruapc_bufpool::RemoteBufferInfo {
             key: ruapc_bufpool::MemoryKey {
                 lkey: 0x1122_3344,
@@ -145,7 +145,7 @@ mod tests {
             flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
             msgid: u64::MAX - 1,
             read_regions: [region, region].into(),
-            write_regions: [region].into(),
+            write_len: 1 << 41,
             timeout_ms: 1500,
         };
         let buf = serialize_to_bytes(&meta, &serde_json::json!({"x": 1}));
@@ -214,7 +214,7 @@ mod tests {
     }
 
     #[test]
-    fn test_meta_omits_absent_parent_and_zero_timeout() {
+    fn test_meta_omits_absent_parent_zero_write_len_and_zero_timeout() {
         #[derive(Serialize)]
         struct MinimalRequest {
             method: String,
@@ -230,6 +230,7 @@ mod tests {
         .unwrap();
         let meta = MsgMeta::decode(&encoded).unwrap();
         assert_eq!(meta.parent_msgid, None);
+        assert_eq!(meta.write_len, 0);
         assert_eq!(meta.timeout_ms, 0);
         let mut bytes = Vec::new();
         meta.encode_to(&mut bytes).unwrap();

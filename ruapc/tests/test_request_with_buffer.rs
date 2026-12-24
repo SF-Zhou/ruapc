@@ -57,11 +57,8 @@ struct PingServiceImpl;
 
 impl PingService for PingServiceImpl {
     async fn ping(&self, ctx: &Context, _req: &String) -> Result<String> {
-        // Normal requests should NOT carry memory regions.
-        assert!(
-            ctx.msg_meta().read_regions.is_empty() && ctx.msg_meta().write_regions.is_empty(),
-            "regions should be empty for normal requests"
-        );
+        assert!(ctx.msg_meta().read_regions.is_empty());
+        assert_eq!(ctx.msg_meta().write_len, 0);
         Ok("pong".to_string())
     }
 }

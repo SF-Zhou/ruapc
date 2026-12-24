@@ -573,7 +573,7 @@ mod session_tests {
 
     use super::{connect::PathFailure, placement::gid_ip};
     use crate::{
-        Client, Context, Endpoint, ErrorKind, Message, MsgFlags, MsgMeta, Result,
+        BufferPool, Client, Context, Endpoint, ErrorKind, Message, MsgFlags, MsgMeta, Result,
         ResultBufferReply, Router, Server, Socket, SocketPoolConfig, Transport,
         core::ContextEndpoint,
         rdma::{
@@ -1419,7 +1419,7 @@ mod session_tests {
             };
             (path.remote_domain, path.path.remote.port_num)
         };
-        // Queued requests re-export locally before the first SEND. The peer
+        // Queued requests re-export read keys before the first SEND. The peer
         // sees the new ingress and should never have to refresh those keys.
         let expected_exports = usize::from(
             stage != FaultStage::Queued && export_domain(&paths[0]) != export_domain(&paths[1]),
@@ -1445,17 +1445,17 @@ mod session_tests {
         {
             *byte = (i % 251) as u8;
         }
-        let mut destination = make_buffer(1927 + 4009);
-        destination.fill(0xff);
-        let ptr = destination.as_ptr() as usize;
-        let expected_regions = (stage == FaultStage::Queued).then(|| {
+        let mut destinations = [make_buffer(2048), make_buffer(3888)];
+        for buffer in &mut destinations {
+            buffer.fill(0xff);
+        }
+        let pointers = destinations.each_ref().map(|b| b.as_ptr() as usize);
+        let write_len = destinations.iter().map(|b| b.len() as u64).sum::<u64>();
+        let expected_reads = (stage == FaultStage::Queued).then(|| {
             let device = paths[1].0.queue_pair.device_index;
-            (
-                sources
-                    .each_ref()
-                    .map(|b| b.remote_buffer_info(device).unwrap()),
-                [destination.remote_buffer_info(device).unwrap()],
-            )
+            sources
+                .each_ref()
+                .map(|b| b.remote_buffer_info(device).unwrap())
         });
         let request = EchoAttachment {
             tag: "y".repeat(tag_size),
@@ -1467,7 +1467,7 @@ mod session_tests {
         };
         let attached = client
             .with_read_buffers(&sources)
-            .with_write_buffers(vec![destination]);
+            .with_write_buffers(destinations.into());
         let mut call = Box::pin(attached.echo_attachment(&fixture.context, &request));
         if stage == FaultStage::Queued {
             // Publish the inline request to the first QP's full window.
@@ -1484,6 +1484,7 @@ mod session_tests {
         let fault = async {
             let gate = fixture.started.recv().await.unwrap();
             assert!(gate.request.rdma_binding() == RdmaBinding::Session);
+            assert_eq!(gate.request.write_len, write_len);
             let close = |accepted_id| {
                 let (client, server) = paths
                     .iter()
@@ -1496,9 +1497,7 @@ mod session_tests {
             match stage {
                 FaultStage::Queued => {
                     assert_eq!(gate.inbound, paths[1].1.conn_id);
-                    let (reads, writes) = expected_regions.unwrap();
-                    assert_eq!(&gate.request.read_regions[..], &reads);
-                    assert_eq!(&gate.request.write_regions[..], &writes);
+                    assert_eq!(&gate.request.read_regions[..], &expected_reads.unwrap());
                     assert!(paths[1].0.bandwidth_limiter.send_debt_us() > 0);
                     gate.resume.send(()).unwrap();
                 }
@@ -1609,11 +1608,11 @@ mod session_tests {
         assert!(pending.try_recv().is_err(), "reverse request was replayed");
         assert_eq!(tag, request.tag);
         let buffers = recovered.into_available().unwrap();
-        assert_eq!(buffers.len(), 1);
-        assert_eq!(buffers[0].as_ptr() as usize, ptr);
+        assert!(buffers.iter().map(|b| b.as_ptr() as usize).eq(pointers));
         assert!(
-            buffers[0]
+            buffers
                 .iter()
+                .flat_map(|buffer| buffer.iter())
                 .eq(sources.iter().flat_map(|buffer| buffer.iter()))
         );
         assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 1);
@@ -1636,11 +1635,65 @@ mod session_tests {
     }
 
     #[tokio::test]
-    async fn hard_failure_reexports_queued_attachments_across_nics_when_available() {
+    async fn hard_failure_moves_queued_attachments_across_nics_when_available() {
         let config = attachment_config();
         if config.rdma.as_ref().unwrap().path.device_filter.len() == 2 {
             queued_attachments(config).await;
         }
+    }
+
+    #[tokio::test]
+    async fn queued_write_rejects_an_unregistered_replacement_nic() {
+        let config = attachment_config();
+        if config.rdma.as_ref().unwrap().path.device_filter.len() != 2 {
+            return;
+        }
+        let fixture = Fixture::with_config(queued_sends(config), Router::default()).await;
+        let mut paths = fixture.connect(&fixture.endpoint).await;
+        paths.sort_by_key(|(path, _)| path.queue_pair.device_index);
+        let (out, incoming) = &paths[0];
+        let other = &paths[1].0;
+        assert_eq!(out.queue_pair.device_index, 0);
+        assert_eq!(other.queue_pair.device_index, 1);
+        let state = &fixture.context.state;
+        let peer = state
+            .socket_pool
+            .rdma_pool()
+            .unwrap()
+            .peer(&fixture.endpoint);
+        let connecting = peer.connect.lock().await;
+
+        // Only the original QP can use this destination. The handler would
+        // never issue a READ, so the replacement must reject it before SEND.
+        let pool = BufferPool::new(vec![state.rdma_devices[0].registrar()]);
+        let mut target = pool.allocate(4).unwrap();
+        target.set_len(4);
+        target.copy_from_slice(b"keep");
+        let ptr = target.as_ptr();
+        let client = Client {
+            timeout: WAIT * 6,
+            max_retries: 0,
+            ..Client::default()
+        };
+        let attached = client.with_write_buffers(vec![target]);
+        fill_send_window(out).await;
+        other.state.set_suspect(true);
+        let mut call = Box::pin(attached.gated_reply(&fixture.context, &7));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        assert_eq!(state.waiter.pending_count(), 1);
+        other.state.set_suspect(false);
+        out.set_error();
+        incoming.set_error();
+
+        let error = timeout(WAIT, call).await.unwrap().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 0);
+        let returned = attached.take_write_buffers().into_available().unwrap();
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned[0].as_ptr(), ptr);
+        assert_eq!(returned[0].as_slice(), b"keep");
+        drop(connecting);
+        fixture.shutdown().await;
     }
 
     #[tokio::test]

@@ -94,7 +94,7 @@ impl Socket {
 }
 
 impl Socket {
-    /// Exports attachment lengths for streams, or registered addresses and keys
+    /// Exports read-source lengths for streams, or registered addresses and keys
     /// for the RDMA connection's local NIC. Stream copies use the request's
     /// source mailbox or owned write target, never addresses or registration keys.
     pub(crate) fn export_regions(&self, buffers: &[Buffer]) -> Result<ThinVec<RemoteBufferInfo>> {

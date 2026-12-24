@@ -2,14 +2,10 @@ use ruapc::{Context, CopyOp, Error, ErrorKind, RemoteSpace, Result, SocketPoolCo
 use ruapc_memory::{MemoryError, MemoryErrorKind};
 use schemars::JsonSchema;
 
-// Direct returns verify that Context keeps RPC errors while exposing the same
+// The read space keeps RPC errors while exposing the same
 // space type as the standalone crate, without a wrapper or conversion.
 fn read_space(ctx: &Context) -> Result<ruapc_memory::RemoteSpace<'_>> {
     ctx.remote_read_space()
-}
-
-fn write_space(ctx: &Context) -> Result<ruapc_memory::RemoteSpace<'_>> {
-    ctx.remote_write_space()
 }
 
 #[tokio::test]
@@ -20,10 +16,10 @@ async fn public_memory_types_are_shared_and_context_keeps_rpc_errors() {
     assert_eq!(ruapc::MAX_REGIONS, ruapc_memory::MAX_REGIONS);
 
     let ctx = Context::create(&SocketPoolConfig::default()).unwrap();
-    for result in [read_space(&ctx), write_space(&ctx)] {
-        let space: Result<RemoteSpace<'_>> = result;
-        assert_eq!(space.unwrap_err().kind, ErrorKind::MissingBufferInfo);
-    }
+    let space: Result<RemoteSpace<'_>> = read_space(&ctx);
+    assert_eq!(space.unwrap_err().kind, ErrorKind::MissingBufferInfo);
+    let len: Result<u64> = ctx.remote_write_len();
+    assert_eq!(len.unwrap_err().kind, ErrorKind::MissingBufferInfo);
 }
 
 #[test]

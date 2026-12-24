@@ -184,7 +184,7 @@ pub(crate) struct LargePayloadOffer {
 
 // Schema-only projection: wire metadata has no dependency on schema generation.
 // Keep these wire shapes and defaults aligned with ruapc_wire::MsgMeta;
-// Vec projects the array representation of its ThinVec region containers.
+// Vec projects the array representation of its ThinVec of read regions.
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct PayloadMetadataSchema {
@@ -199,7 +199,7 @@ struct PayloadMetadataSchema {
     #[schemars(default)]
     read_regions: Vec<RemoteBufferInfo>,
     #[schemars(default)]
-    write_regions: Vec<RemoteBufferInfo>,
+    write_len: u64,
     #[schemars(default)]
     timeout_ms: u32,
 }
@@ -595,6 +595,23 @@ mod payload_tests {
             schema.as_value()["required"]
                 .as_array()
                 .is_none_or(|fields| fields.iter().all(|field| field != "parent_msgid"))
+        );
+    }
+
+    #[test]
+    fn payload_metadata_schema_advertises_an_optional_write_length() {
+        let schema = schemars::schema_for!(PayloadMetadataSchema);
+        let fields = &schema.as_value()["properties"];
+        let write_len = &fields["write_len"];
+        assert_eq!(write_len["type"], "integer");
+        assert_eq!(write_len["format"], "uint64");
+        assert_eq!(write_len["minimum"], 0);
+        assert_eq!(write_len["default"], 0);
+        assert!(fields.get("write_regions").is_none());
+        assert!(
+            schema.as_value()["required"]
+                .as_array()
+                .is_none_or(|fields| fields.iter().all(|field| field != "write_len"))
         );
     }
 

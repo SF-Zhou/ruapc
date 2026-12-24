@@ -142,7 +142,7 @@ impl Peer {
             return Err(ErrorKind::Timeout.into());
         }
         let source_len = layout(&read)?.map_or(0, |layout| layout.total());
-        let writes = layout(&write)?;
+        let writes = layout(&write)?.filter(|layout| layout.total() != 0);
         let demand = plan.demand(source_len, writes.as_ref(), charge);
         let attachments = Arc::new(Attachments {
             first: AtomicBool::new(first),
@@ -171,8 +171,8 @@ impl Peer {
 }
 
 fn layout(regions: &[Region]) -> Result<Option<SpaceLayout>> {
-    // A zero-length region still identifies an attachment. Only a missing
-    // region list can skip constructing the checked prefix sums.
+    // IPC grants preserve every member, including zero-length buffers.
+    // Only a missing region list can skip the checked prefix sums.
     if regions.is_empty() {
         return Ok(None);
     }
@@ -319,15 +319,6 @@ impl Attachments {
             .as_ref()
             .expect("only calls with write regions create a managed write target")
     }
-    pub(crate) fn write_regions(&self) -> ThinVec<RemoteBufferInfo> {
-        self.write
-            .iter()
-            .map(|r| RemoteBufferInfo {
-                len: r.len,
-                ..Default::default()
-            })
-            .collect()
-    }
     pub(crate) fn claim(&self) -> Result<Vec<Buffer>> {
         self.peer
             .arenas
@@ -414,7 +405,7 @@ impl Attachments {
         // The application needs only logical lengths. Keep server keys
         // and registration addresses on the trusted verbs path.
         let mut meta = ctx.msg_meta().clone();
-        for region in meta.read_regions.iter_mut().chain(&mut meta.write_regions) {
+        for region in &mut meta.read_regions {
             region.addr = 0;
             region.key = Default::default();
         }

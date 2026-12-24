@@ -496,7 +496,7 @@ impl RdmaSocket {
         target: &WriteTarget,
         admission: &mut ReadAdmission,
     ) -> std::result::Result<(), TargetError> {
-        ops.check_bounds(source.total_len(), target.total_len())
+        ops.check_bounds(source.total_len(), target.write_len())
             .map_err(Error::from)?;
         if ops.byte_count() == 0 {
             return Ok(());
@@ -732,7 +732,7 @@ mod timeout_tests {
     use super::super::RdmaSocket;
     use crate::{
         Buffer, Client, Context, CopyOp, Endpoint, ErrorKind, Result, ResultBufferReply, Router,
-        Server, Socket, SocketPoolConfig, Transport,
+        Server, SocketPoolConfig, Transport,
         rdma::test_utils::small_rdma_config,
         remote_memory::{ReadIntoTargetRequest, WriteTarget},
         service,
@@ -1050,7 +1050,7 @@ mod timeout_tests {
                 if let Some(target) = target
                     && let Some(held) = blocked.lock().unwrap().as_ref()
                     && target
-                        .export_regions(&Socket::RDMA(held.socket.clone()))
+                        .check_registration(held.socket.queue_pair.device_index)
                         .is_err_and(|e| e.kind == ErrorKind::BuffersInUse)
                 {
                     break;

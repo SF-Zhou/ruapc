@@ -39,9 +39,19 @@ Coordinate separate writes to the same destination space.
 Set each buffer's logical length with `Buffer::set_len` before attaching or
 transferring it: allocations initially expose their full size class
 (`len() == capacity()`), and reused bytes are not cleared.
-Stream transports accept unregistered buffers, including buffers from a separate
-pool created with `BufferPool::new(Vec::new())`. Their metadata preserves each
-buffer's length with zero addresses and keys. RDMA requires registration on the
+
+`ctx.remote_write_len()?` gives the sum of the destination lengths in bytes.
+The request advertises only this sum in `MsgMeta.write_len`. The client keeps
+the destination layout and resolves each logical offset locally. A zero total
+omits the field and means there is no write space. In that case
+`remote_write_len`, `remote_write` and `remote_write_all` return
+`MissingBufferInfo`. Use `sent_nothing()` to reply without a transfer.
+The client still recovers its empty buffers as usual.
+
+`ctx.remote_read_space()?` exposes the individual source regions. Stream
+transports accept unregistered buffers, including buffers from a separate
+pool created with `BufferPool::new(Vec::new())`. Each read region carries its
+logical length with zero address and keys. RDMA requires registration on the
 selected path's device. Allocating from the context's pool supplies
 registrations for all of its NICs. The request describes its read attachment
 with keys for the selected QP. Before the first WR is posted, a READ can move
@@ -58,9 +68,8 @@ charges the bytes in its copy operations, including repeated source ranges.
 Transfers require a connected context and the corresponding advertised remote
 space. They validate operation structure, overflow, region/op limits, destination
 overlap and bounds against the actual spaces. Empty or all-zero batches follow
-these same checks, then return without destination checkout or I/O. Use
-`sent_nothing()` for an intentional no-transfer reply that does not access remote
-memory. Only the requested destination ranges are filled.
+these same checks, then return without destination checkout or I/O. Only the
+requested destination ranges are filled.
 
 On TCP, WebSocket and HTTP/2 the bytes travel as
 [data frames](#stream-transports-data-frames) of at most 1 MiB each, so no

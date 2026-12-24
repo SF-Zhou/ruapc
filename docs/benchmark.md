@@ -125,14 +125,14 @@ are exercised by the RPC harnesses.
 |---|---|
 | `encode/{msgpack,json}/{16,4096}B` | Metadata and string payload serialized into a complete stream frame; includes final allocation, growth and destruction |
 | `decode/{msgpack,json}/{16,4096}B` | Pre-encoded body cloned, metadata parsed and string payload decoded; includes owned allocations and destruction, excludes stream-header parsing |
-| `regions/{encode,decode}/{0+0,1+1,16+16}` | The same encoding/decoding operations with a 16 B MessagePack string and 0, 1 or 16 descriptors in each of the read and write region lists; decoding includes region allocation and destruction |
+| `regions/{encode,decode}/{0+0B,1+4096B,16+65536B}` | Encode or decode a 16 B MessagePack string with the indicated read region count and total write length. Decoding includes read region allocation and destruction. |
 | `chunks/{whole,header_split,body_split}/4096B` | A fresh stream decoder per operation; input chunks share storage, only fragmented frames need assembly allocation/copying |
 | `frame/decode/4_frames` | Four aggregated ordinary frames delivered to a `black_box` callback; excludes metadata parsing, verbs and RPC dispatch |
 
 Fixtures and correctness checks are outside timing. Results are amortized wall
 time in `ns/op`, not latency distributions or end-to-end RPC costs. Use the RPC
 harnesses to verify effects on actual transports.
-The harness also prints inline sizes for `MsgMeta`, both region containers and
+The harness also prints inline sizes for `MsgMeta`, `read_regions`, `write_len` and
 `RemoteBufferInfo`. These sizes exclude heap allocations, including container
 headers stored alongside nonempty region arrays.
 

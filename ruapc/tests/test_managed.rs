@@ -104,11 +104,12 @@ impl Reverse for Local {
     async fn revise(&self, ctx: &Context, parent: &u64) -> Result<()> {
         let meta = ctx.msg_meta();
         assert_eq!(meta.parent_msgid.unwrap().get(), *parent);
-        for region in meta.read_regions.iter().chain(&meta.write_regions) {
-            assert_eq!(region.addr, 0);
-            assert_eq!(region.key, Default::default());
-            assert_eq!(region.len, 8);
-        }
+        assert_eq!(meta.write_len, 16);
+        assert_eq!(meta.read_regions.len(), 1);
+        let region = &meta.read_regions[0];
+        assert_eq!(region.addr, 0);
+        assert_eq!(region.key, Default::default());
+        assert_eq!(region.len, 8);
         let mut bytes = ctx.remote_read_all().await?;
         let n = u64::from_le_bytes(bytes[0].as_slice().try_into().unwrap());
         bytes[0].copy_from_slice(&(n + self.0).to_le_bytes());

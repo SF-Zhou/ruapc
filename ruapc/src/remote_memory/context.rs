@@ -25,25 +25,25 @@ impl Context {
         Ok(RemoteSpace::new(&self.msg_meta().read_regions)?)
     }
 
-    /// Returns the *write space* the client attached to the current request
-    /// via [`Client::with_write_buffers`](crate::Client::with_write_buffers):
-    /// the logical concatenation of the pinned destination regions,
-    /// writable with [`remote_write`](Self::remote_write).
+    /// Returns the total logical length in bytes available to
+    /// [`remote_write`](Self::remote_write). The client keeps the layout of
+    /// its [write buffers](crate::Client::with_write_buffers) locally.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::MissingBufferInfo`](crate::ErrorKind::MissingBufferInfo)
-    /// if the request carries no write regions.
-    pub fn remote_write_space(&self) -> Result<RemoteSpace<'_>> {
-        if self.msg_meta().write_regions.is_empty() {
+    /// Returns [`ErrorKind::MissingBufferInfo`] if the client attached no
+    /// destinations or their logical lengths sum to zero.
+    pub fn remote_write_len(&self) -> Result<u64> {
+        let len = self.msg_meta().write_len;
+        if len == 0 {
             return Err(Error::new(
                 ErrorKind::MissingBufferInfo,
-                "request carries no write regions; client must attach buffers \
-                 via with_write_buffers()"
+                "request carries no writable bytes; client must attach nonempty \
+                 buffers via with_write_buffers()"
                     .into(),
             ));
         }
-        Ok(RemoteSpace::new(&self.msg_meta().write_regions)?)
+        Ok(len)
     }
 
     /// Executes a batch of reads from the client's read space into `local`.
@@ -99,7 +99,7 @@ impl Context {
     }
 
     /// Copies ranges from borrowed buffers into the client's
-    /// [write space](Self::remote_write_space).
+    /// [write space](Self::remote_write_len).
     ///
     /// Each [`CopyOp`] addresses the concatenated logical lengths of `local`
     /// and the client's destinations. Multiple requests can borrow the same
@@ -273,7 +273,7 @@ mod tests {
     async fn oversized_local_spaces_fail_before_io_and_preserve_all_buffers() {
         let (ctx, mut queue) = connected_context(MsgMeta {
             read_regions: [region(4)].into(),
-            write_regions: [region(4)].into(),
+            write_len: 4,
             ..Default::default()
         });
         for ops in [
@@ -322,7 +322,7 @@ mod tests {
         let (missing, mut missing_queue) = connected_context(MsgMeta::default());
         let (connected, mut queue) = connected_context(MsgMeta {
             read_regions: [region(8)].into(),
-            write_regions: [region(8)].into(),
+            write_len: 8,
             ..Default::default()
         });
         for ops in [vec![], vec![CopyOp::new(u64::MAX, u64::MAX, 0)]] {
@@ -384,9 +384,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_remote_write_zero_total_short_circuits() {
+    async fn empty_source_skips_io_with_a_nonempty_write_space() {
         let (ctx, mut queue) = connected_context(MsgMeta {
-            write_regions: [region(0)].into(),
+            write_len: 1,
             ..Default::default()
         });
         let sent = ctx.remote_write_all(&[]).await.unwrap();
@@ -404,7 +404,7 @@ mod tests {
             ErrorKind::MissingBufferInfo
         );
         assert_eq!(
-            ctx.remote_write_space().unwrap_err().kind,
+            ctx.remote_write_len().unwrap_err().kind,
             ErrorKind::MissingBufferInfo
         );
         // remote_read_all surfaces the same error.
@@ -542,7 +542,7 @@ mod tests {
         let peer = async {
             let request = Sent::decode(queue.recv().await.unwrap()).message();
             assert_eq!(request.meta.method, "MemoryService/read_inline");
-            assert!(request.meta.write_regions.is_empty());
+            assert_eq!(request.meta.write_len, 0);
             assert_eq!(
                 request
                     .payload

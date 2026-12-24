@@ -157,7 +157,7 @@ impl MemoryService for () {
         let target = write_target(ctx, req.request_id, "read_into_target")?;
         let source = RemoteSpace::new(regions)?;
         let batch = CopyBatch::new(&req.ops)?;
-        batch.check_bounds(source.total_len(), target.total_len())?;
+        batch.check_bounds(source.total_len(), target.write_len())?;
 
         // The RDMA path moves destinations from this target into the QP.
         // Request expiry or handler cancellation cannot release posted DMA

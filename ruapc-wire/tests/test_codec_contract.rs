@@ -1,5 +1,5 @@
-// Fixed wire vectors were encoded by the implementation at bd7088a before
-// extraction, so simultaneous encoder/decoder changes cannot hide drift.
+// Fixed vectors from bd7088a, updated for the write_len field, keep
+// simultaneous encoder and decoder changes from hiding wire format drift.
 
 use std::{cell::Cell, io::Write};
 

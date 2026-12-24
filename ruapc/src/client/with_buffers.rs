@@ -782,6 +782,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zero_length_destinations_stay_local_without_a_waiter_route() {
+        let (ctx, mut queue) = queued_context();
+        let client = Client::default();
+        let mut slot = lent_buffer(&ctx, b"keep");
+        let ptr = slot.as_ptr();
+        slot.set_len(0);
+        {
+            let wrapper = client.with_write_buffer_mut(&mut slot);
+            let serve = async {
+                let msgid = next_request(&mut queue).await;
+                assert!(
+                    ctx.state
+                        .waiter
+                        .write_target(msgid, ctx.conn_id().unwrap())
+                        .is_none()
+                );
+                respond(&ctx, msgid, &Ok(7_u32));
+            };
+            let (reply, ()) = tokio::join!(wrapper.buffered(&ctx, &()), serve);
+            reply.unwrap();
+        }
+        assert_eq!(slot.as_ptr(), ptr);
+        assert_eq!(slot.len(), 0);
+    }
+
+    #[tokio::test]
     async fn lent_slots_are_restored_and_lent_again_after_every_result() {
         let (ctx, mut queue) = queued_context();
         let client = Client::default();

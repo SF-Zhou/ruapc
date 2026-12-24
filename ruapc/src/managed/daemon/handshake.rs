@@ -276,9 +276,34 @@ pub(super) async fn serve_client(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ruapc_bufpool::managed::send_pidfd;
+    use crate::SocketPoolConfig;
+    use ruapc_bufpool::managed::{recv_stream, send_pidfd};
     use rustix::process::{Pid, PidfdFlags, pidfd_open};
     use std::process::{Command, Stdio};
+
+    #[tokio::test]
+    async fn ipc14_is_rejected_before_sending_the_growth_descriptor() {
+        let ctx = Context::create(&SocketPoolConfig::stream_only()).unwrap();
+        let (mut client, daemon) = UnixStream::pair().unwrap();
+        client.write_all(b"RUAIPC14").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+
+        let Err(error) = handshake(
+            daemon,
+            ctx.state.clone(),
+            ArenaBudget::new(MAX_STAGING),
+            ArenaOptions::default(),
+            1,
+            None,
+        ) else {
+            panic!("accepted an SDK with the old callback metadata");
+        };
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        assert_eq!(
+            recv_stream(&client).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
 
     #[test]
     fn process_exit_is_observed_even_when_the_socket_stays_open() {
