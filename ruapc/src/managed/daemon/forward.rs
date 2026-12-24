@@ -548,6 +548,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_write_registration_is_deferred_only_while_the_target_is_live() {
+        use crate::remote_memory::WriteTarget;
+
+        let (tx, _stream, _socket, _reader) = test_sender();
+        let peer = test_peer(tx);
+        let mut owner = route(&peer, 1);
+        Arc::get_mut(&mut owner).unwrap().writes = Some(SpaceLayout::from_lens([2, 0, 3]).unwrap());
+        let target = WriteTarget::managed(owner);
+
+        // A replacement QP can forward the length before the daemon claims the grant.
+        assert_eq!(target.write_len(), 5);
+        target.check_registration(1).unwrap();
+        assert!(target.seal_now().is_none());
+        assert_eq!(
+            target.check_registration(1).unwrap_err().kind,
+            ErrorKind::BuffersInUse
+        );
+    }
+
+    #[tokio::test]
     async fn retiring_a_write_route_only_removes_settled_reads() {
         use crate::remote_memory::WriteTarget;
         use ruapc_memory::BufferSet;

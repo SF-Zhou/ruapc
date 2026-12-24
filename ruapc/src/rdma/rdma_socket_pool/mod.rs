@@ -1643,18 +1643,26 @@ mod session_tests {
     }
 
     #[tokio::test]
+    async fn queued_write_reuses_registration_on_a_sibling_qp() {
+        queued_write_after_path_loss(small_rdma_config(), false).await;
+    }
+
+    #[tokio::test]
     async fn queued_write_rejects_an_unregistered_replacement_nic() {
         let config = attachment_config();
-        if config.rdma.as_ref().unwrap().path.device_filter.len() != 2 {
-            return;
+        if config.rdma.as_ref().unwrap().path.device_filter.len() == 2 {
+            queued_write_after_path_loss(config, true).await;
         }
-        let fixture = Fixture::with_config(queued_sends(config), Router::default()).await;
+    }
+
+    async fn queued_write_after_path_loss(config: SocketPoolConfig, cross_nic: bool) {
+        let mut fixture = Fixture::with_config(queued_sends(config), Router::default()).await;
         let mut paths = fixture.connect(&fixture.endpoint).await;
         paths.sort_by_key(|(path, _)| path.queue_pair.device_index);
         let (out, incoming) = &paths[0];
-        let other = &paths[1].0;
+        let (other, sibling) = &paths[1];
         assert_eq!(out.queue_pair.device_index, 0);
-        assert_eq!(other.queue_pair.device_index, 1);
+        assert_eq!(other.queue_pair.device_index, usize::from(cross_nic));
         let state = &fixture.context.state;
         let peer = state
             .socket_pool
@@ -1663,8 +1671,9 @@ mod session_tests {
             .peer(&fixture.endpoint);
         let connecting = peer.connect.lock().await;
 
-        // Only the original QP can use this destination. The handler would
-        // never issue a READ, so the replacement must reject it before SEND.
+        // Two QPs on the same NIC share this registration. A second NIC
+        // must reject the request before SEND even though the handler
+        // never issues a READ.
         let pool = BufferPool::new(vec![state.rdma_devices[0].registrar()]);
         let mut target = pool.allocate(4).unwrap();
         target.set_len(4);
@@ -1681,13 +1690,28 @@ mod session_tests {
         let mut call = Box::pin(attached.gated_reply(&fixture.context, &7));
         assert!(futures_util::poll!(&mut call).is_pending());
         assert_eq!(state.waiter.pending_count(), 1);
+        assert!(out.session.available_recovery_permits().is_none());
         other.state.set_suspect(false);
         out.set_error();
         incoming.set_error();
 
-        let error = timeout(WAIT, call).await.unwrap().unwrap_err();
-        assert_eq!(error.kind, ErrorKind::InvalidArgument);
-        assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 0);
+        if cross_nic {
+            let error = timeout(WAIT, call).await.unwrap().unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidArgument);
+            assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 0);
+        } else {
+            let gate = timeout(WAIT, fixture.started.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(gate.inbound, sibling.conn_id);
+            assert_eq!(gate.request.write_len, 4);
+            gate.resume.send(()).unwrap();
+            assert_eq!(timeout(WAIT, call).await.unwrap().unwrap(), "xxxxxxx");
+            assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 1);
+        }
+        // A call routed directly to the sibling would never have queued for recovery.
+        assert!(out.session.available_recovery_permits().is_some());
         let returned = attached.take_write_buffers().into_available().unwrap();
         assert_eq!(returned.len(), 1);
         assert_eq!(returned[0].as_ptr(), ptr);
