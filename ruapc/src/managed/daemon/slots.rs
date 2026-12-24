@@ -440,7 +440,7 @@ impl Completions {
         let mut removed = Vec::new();
         for bucket in &self.buckets {
             for slot in bucket.lock().unwrap().iter_mut() {
-                if slot.as_ref().is_some_and(&owned) {
+                if slot.as_ref().is_some_and(owned) {
                     removed.push(slot.take().unwrap());
                 }
             }

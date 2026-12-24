@@ -241,6 +241,7 @@ impl std::fmt::Debug for WebSocketPool {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
     use std::time::Duration;
 
     use futures_util::FutureExt;
@@ -281,7 +282,7 @@ mod tests {
         let (local, peer) = duplex(OutboundQueue::MAX_BYTES);
         let stream = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
         let mut peer = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
-        let mut send = Box::pin(WebSocketPool::start_send_loop(stream.split().0, rx));
+        let mut send = pin!(WebSocketPool::start_send_loop(stream.split().0, rx));
         assert!(send.as_mut().now_or_never().is_none());
         let msg = peer.next().now_or_never().unwrap().unwrap().unwrap();
         WebSocketPool::handle_binary(msg.into_data(), &socket, &state).unwrap();

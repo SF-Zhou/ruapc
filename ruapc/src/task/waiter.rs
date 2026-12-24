@@ -553,6 +553,7 @@ mod tests {
     use crate::ErrorKind;
     use crate::remote_memory::serve_read_source;
     use ruapc_memory::{BufferSet, ReadSource};
+    use std::pin::pin;
     use std::sync::Arc;
 
     #[cfg(all(feature = "rdma", target_os = "linux"))]
@@ -660,7 +661,7 @@ mod tests {
             });
             let waker = Waker::from(observation.clone());
             let mut context = Context::from_waker(&waker);
-            let mut receiving = Box::pin(receiver.recv());
+            let mut receiving = pin!(receiver.recv());
             assert!(receiving.as_mut().poll(&mut context).is_pending());
 
             match completion {

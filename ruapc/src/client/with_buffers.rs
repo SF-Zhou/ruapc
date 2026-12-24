@@ -360,6 +360,7 @@ mod tests {
     };
     use bytes::{Bytes, BytesMut};
     use ruapc_memory::MAX_REGIONS;
+    use std::pin::pin;
 
     #[tokio::test]
     async fn test_write_buffers_recoverable_after_failed_call() {
@@ -897,7 +898,7 @@ mod tests {
             assert!(futures_util::poll!(call.as_mut()).is_pending());
             next_request(&mut queue).await;
             std::mem::forget(call);
-            let mut call = Box::pin(wrapper.test_call(&ctx, &()));
+            let mut call = pin!(wrapper.test_call(&ctx, &()));
             assert!(futures_util::poll!(call.as_mut()).is_pending());
             let msgid = next_request(&mut queue).await;
             assert!(
