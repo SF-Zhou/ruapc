@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::{AlignedMemory, BufferPool, MemoryRegistrar, RemoteBufferInfo, buddy::BuddyBlock};
 
 mod ipc;
+mod mapping;
 #[doc(hidden)]
 pub mod ring;
 #[doc(hidden)]
@@ -42,6 +43,23 @@ pub use grant::WriteGrant;
 
 fn invalid(msg: &'static str) -> Error {
     Error::new(ErrorKind::InvalidData, msg)
+}
+
+/// Local policy for shared buffer mappings. The SDK and manager configure
+/// their own mappings independently, even when they share physical pages.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ArenaOptions {
+    /// Request transparent huge pages for complete 2 MiB data spans on
+    /// 64-bit Linux. Disabled by default. The kernel may ignore the hint.
+    pub transparent_huge_pages: bool,
+}
+
+impl ArenaOptions {
+    fn advise(self, memory: &AlignedMemory) {
+        if self.transparent_huge_pages {
+            memory.advise_shared_thp();
+        }
+    }
 }
 
 /// An offset into a client arena. The allocator exports logical lengths.
@@ -151,6 +169,7 @@ type Arenas = HashMap<u64, Arc<Arena>>;
 /// use. Registration indices are local to this server and follow the
 /// supplied device order.
 pub struct ArenaServer {
+    options: ArenaOptions,
     arenas: RwLock<Arenas>,
     registrars: Arc<[Arc<dyn MemoryRegistrar>]>,
     application: Arc<ArenaUsage>,
@@ -183,7 +202,18 @@ impl ArenaServer {
         registrars: Vec<Arc<dyn MemoryRegistrar>>,
         application: Arc<ArenaUsage>,
     ) -> Arc<Self> {
+        Self::with_options(registrars, application, ArenaOptions::default())
+    }
+
+    /// Like [Self::with_usage], with an explicit local mapping policy.
+    #[must_use]
+    pub fn with_options(
+        registrars: Vec<Arc<dyn MemoryRegistrar>>,
+        application: Arc<ArenaUsage>,
+        options: ArenaOptions,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            options,
             arenas: RwLock::new(HashMap::new()),
             registrars: registrars.into(),
             application,
@@ -216,6 +246,7 @@ impl ArenaServer {
     fn import(&self, fd: OwnedFd) -> Result<u64> {
         let id = Self::next_id()?;
         let memory = Mapping::receive_application(id, fd)?;
+        self.options.advise(&memory);
         grant::check_initial_slots(&memory)?;
         let arena = self.register(memory, None)?;
         self.arenas.write().unwrap().insert(id, Arc::new(arena));
@@ -225,6 +256,7 @@ impl ArenaServer {
     fn allocate_staging(&self, reservation: Reservation) -> Result<(u64, OwnedFd, Arena)> {
         let id = Self::next_id()?;
         let (fd, memory) = Mapping::create(id, reservation.size)?;
+        self.options.advise(&memory);
         Ok((id, fd, self.register(memory, Some(reservation))?))
     }
 
@@ -429,6 +461,46 @@ mod tests {
         let server = server.clone();
         let worker = thread::spawn(move || server.serve(remote));
         (BufferPool::managed(local, 4 * SIZE_64MIB), worker)
+    }
+
+    #[test]
+    fn shared_thp_settings_preserve_data_and_grants_across_page_boundaries() {
+        let off = ArenaOptions::default();
+        assert!(!off.transparent_huge_pages);
+        let on = ArenaOptions {
+            transparent_huge_pages: true,
+        };
+        for (sdk, daemon) in [(on, off), (off, on)] {
+            let server =
+                ArenaServer::with_options(vec![Arc::new(Device(7))], Arc::default(), daemon);
+            let (local, remote) = UnixStream::pair().unwrap();
+            let owner = server.clone();
+            let worker = thread::spawn(move || {
+                owner.serve_with_staging(remote, ArenaBudget::new(SIZE_4MIB))
+            });
+            let (app, stage) = if sdk.transparent_huge_pages {
+                BufferPool::managed_with_options(local, SIZE_4MIB, SIZE_4MIB, sdk)
+            } else {
+                BufferPool::managed_preallocated_with_options(local, SIZE_4MIB, SIZE_4MIB, sdk)
+                    .unwrap()
+            };
+            for pool in [&app, &stage] {
+                let mut buffer = pool.allocate(SIZE_4MIB).unwrap();
+                assert!(buffer.as_ptr().addr().is_multiple_of(ALIGN));
+                let mid = SIZE_4MIB / 2;
+                assert_eq!(&buffer[mid - 1..=mid], &[0, 0]);
+                buffer[mid - 1] = 17;
+                let mut grant = WriteGrant::new(vec![buffer]).unwrap();
+                let mut view = server.claim(grant.regions()).unwrap().pop().unwrap();
+                assert_eq!(view[mid - 1], 17);
+                view[mid] = 23;
+                drop(view);
+                let returned = grant.try_recover().unwrap();
+                assert_eq!(&returned[0][mid - 1..=mid], &[17, 23]);
+            }
+            drop((app, stage));
+            worker.join().unwrap().unwrap();
+        }
     }
 
     #[test]

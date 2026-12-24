@@ -124,6 +124,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pool_thp_defaults_off_and_can_be_enabled() {
+        let args = Args::try_parse_from(["server"]).unwrap();
+        assert!(!args.pool.config(false).buffer_pool_thp);
+        let args = Args::try_parse_from(["server", "--pool-thp"]).unwrap();
+        assert!(args.pool.config(false).buffer_pool_thp);
+    }
+
+    #[test]
     fn cli_accepts_listener_combinations() {
         assert_eq!(
             Args::try_parse_from(["server"]).unwrap().listen_mode,

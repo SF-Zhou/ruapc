@@ -30,9 +30,27 @@ smallest-request-first.
 
 Buffers initially have `len() == capacity()`. Use `set_len` to select the logical
 data length; `extend_from_slice` appends at that length. Dropping a buffer returns
-its allocation to the pool. Reused bytes retain their contents. The default
-pool uses the process global allocator to zero-initialize new blocks, with 2 MiB alignment on
-64-bit targets and 4 KiB otherwise.
+its allocation to the pool. Reused bytes retain their contents. Ordinary
+blocks come from the process global allocator with 2 MiB alignment on 64-bit
+targets and 4 KiB otherwise.
+
+`AlignedMemory::new` and ordinary pools with default settings use
+`allocate_zeroed`. This preserves lazy allocation where the allocator
+supports it. Allocator and system transparent huge page (THP) policies
+still apply.
+
+On 64-bit Linux, call `.transparent_huge_pages(true)` on `BufferPoolBuilder`
+or set `SocketPoolConfig::buffer_pool_thp` to `true` in RuaPC to request THP.
+The pool issues `MADV_HUGEPAGE` before zeroing each new block. This touches
+all 64 MiB even with jemalloc and no device registration, whether or not
+the kernel grants the request.
+
+For RDMA deployments, measure pool growth, registration time and tail
+latency under representative memory pressure before enabling THP. With
+fragmented memory and Linux
+[`defrag=madvise`](https://docs.kernel.org/admin-guide/mm/transhuge.html),
+the first write can block on memory compaction. For short RPC deadlines,
+warm the pool before serving requests or leave the hint disabled.
 
 ## Usage
 
@@ -77,6 +95,16 @@ application pool. Use `ArenaServer::with_usage` to share an `ArenaUsage`
 counter across sessions for diagnostics. The counter tracks each registered
 application block once across all devices, including blocks retained by
 outstanding claims.
+
+Both peers skip THP hints by default. On 64-bit Linux, pass
+`managed::ArenaOptions { transparent_huge_pages: true }` to
+`BufferPool::managed_with_options`, `BufferPool::managed_preallocated_with_options`
+or `ArenaServer::with_options` to request THP for local application and
+staging mappings. RuaPC also passes the same settings to the RX and IPC
+ring constructors. The pool issues `MADV_HUGEPAGE` for complete 2 MiB
+ranges, skipping standalone 1 MiB arenas and grant slots. The hint adds
+no zeroing pass, and a failed hint does not prevent mapping.
+See [THP settings for managed clients](../docs/rdma-manager.md#transparent-huge-pages).
 
 `BufferPool::managed_with_staging(stream, max_memory, staging_memory)`
 returns an application pool and a staging pool for serialized requests.

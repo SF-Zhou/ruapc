@@ -20,7 +20,7 @@ use rustix::{
 };
 
 use super::{
-    ArenaBudget, Mapping,
+    ArenaBudget, ArenaOptions, Mapping,
     grant::{STRIDE, check_initial_slots, rx_slot},
     invalid,
     ipc::{recv_fd, send_fd},
@@ -55,10 +55,21 @@ impl Pool {
     /// same order as the daemon's transport pool. Enforces both budgets,
     /// up to 64 MiB of registered data per reader.
     pub fn offer(
+        socket: &UnixStream,
+        registrars: Vec<Arc<dyn MemoryRegistrar>>,
+        limit: usize,
+        budget: Arc<ArenaBudget>,
+    ) -> Result<Arc<Self>> {
+        Self::offer_with_options(socket, registrars, limit, budget, ArenaOptions::default())
+    }
+
+    /// Like [Self::offer], with the daemon's local mapping policy.
+    pub fn offer_with_options(
         mut socket: &UnixStream,
         registrars: Vec<Arc<dyn MemoryRegistrar>>,
         limit: usize,
         budget: Arc<ArenaBudget>,
+        options: ArenaOptions,
     ) -> Result<Arc<Self>> {
         let (fd, memory) = Mapping::create(0, MAPPING_SIZE)?;
         send_fd(socket, RX, &fd)?;
@@ -74,6 +85,7 @@ impl Pool {
         Ok(Arc::new(Self {
             buffers: BufferPoolBuilder::new(registrars)
                 .max_memory(limit.min(SIZE_64MIB))
+                .transparent_huge_pages(options.transparent_huge_pages)
                 .thread_cache(false)
                 .slab_empty_watermark(0)
                 .build(),
@@ -212,9 +224,17 @@ pub struct Reader(Arc<AlignedMemory>);
 
 impl Reader {
     /// Blocking peer of [Pool::offer]. Only the slot sidecar is writable.
-    pub fn accept(mut socket: &UnixStream) -> Result<Self> {
+    pub fn accept(socket: &UnixStream) -> Result<Self> {
+        Self::accept_with_options(socket, ArenaOptions::default())
+    }
+
+    /// Like [Self::accept], with the SDK's local mapping policy.
+    pub fn accept_with_options(mut socket: &UnixStream, options: ArenaOptions) -> Result<Self> {
         let fd = recv_fd(socket, RX)?;
         let memory = Mapping::receive(0, fd, &[MAPPING_SIZE])?;
+        // This read-only view can span any published window. Advising it
+        // does not populate the sparse file.
+        options.advise(&memory);
         // SAFETY: this is the fresh aligned data prefix, with no outstanding
         // references. The slot sidecar begins on the following page.
         unsafe {
@@ -353,6 +373,41 @@ mod tests {
             .unwrap();
             (pool, reader.join().unwrap())
         })
+    }
+
+    #[test]
+    fn shared_thp_keeps_rx_registration_lazy_and_replies_readable() {
+        let off = ArenaOptions::default();
+        let on = ArenaOptions {
+            transparent_huge_pages: true,
+        };
+        for (daemon, sdk) in [(on, off), (off, on)] {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            let budget = ArenaBudget::new(SIZE_4MIB);
+            let reader = thread::spawn(move || Reader::accept_with_options(&peer, sdk).unwrap());
+            let pool = Pool::offer_with_options(
+                &socket,
+                vec![Arc::new(Device(3, false.into()))],
+                SIZE_4MIB,
+                budget.clone(),
+                daemon,
+            )
+            .unwrap();
+            let reader = reader.join().unwrap();
+            assert_eq!(budget.allocated_memory(), 0);
+            let mut reply = pool.allocate(SIZE_4MIB).unwrap();
+            assert_eq!(budget.allocated_memory(), SIZE_4MIB);
+            reply[SIZE_4MIB - 1] = 42;
+            let published = pool.publish(reply).unwrap();
+            let (generation, offset, len) = published.descriptor();
+            published.commit();
+            let bytes = reader.take(generation, offset, len).unwrap();
+            assert_eq!(bytes[SIZE_4MIB - 1], 42);
+            assert!(!pool.release_idle());
+            drop(bytes);
+            assert!(pool.release_idle());
+            assert_eq!(budget.allocated_memory(), 0);
+        }
     }
 
     #[test]

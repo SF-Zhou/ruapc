@@ -46,6 +46,7 @@ pub struct BufferPool {
     /// Whether the per-thread chunk cache is enabled.
     /// See [`BufferPoolBuilder::thread_cache`].
     thread_cache: bool,
+    transparent_huge_pages: bool,
     /// Hint that the buddy pool has pending demand (async waiters or an
     /// active reservation). Read lock-free by the slab layer to bypass the
     /// empty-slab watermark, so that cached slabs cannot stall waiters or
@@ -315,7 +316,10 @@ impl BufferPool {
     /// milliseconds and must not stall concurrent allocations and frees.
     fn create_block_or_release(&self) -> Result<AliasableBox<BuddyBlock>> {
         let create = || -> Result<AliasableBox<BuddyBlock>> {
-            let aligned = Arc::new(AlignedMemory::new(SIZE_64MIB)?);
+            let aligned = Arc::new(AlignedMemory::with_thp(
+                SIZE_64MIB,
+                self.transparent_huge_pages,
+            )?);
             let mut registrations = Vec::with_capacity(self.registrars.len());
             for registrar in &self.registrars {
                 registrations.push(registrar.register(&aligned)?);
@@ -414,13 +418,24 @@ mod tests {
     #[test]
     fn test_pool_builder_defaults() {
         let pool = test_pool();
-        drop(pool);
+        assert!(!pool.transparent_huge_pages);
     }
 
     #[test]
-    fn test_pool_builder_custom() {
-        let pool = test_pool_with_max(128 * 1024 * 1024);
-        drop(pool);
+    fn pool_thp_opt_in_zeroes_new_blocks_and_preserves_reused_bytes() {
+        let pool = BufferPoolBuilder::new(Vec::new())
+            .max_memory(SIZE_64MIB)
+            .transparent_huge_pages(true)
+            .build();
+        assert!(pool.transparent_huge_pages);
+        let mut block = pool.allocate(SIZE_64MIB).unwrap();
+        assert_eq!(block.len(), SIZE_64MIB);
+        assert_eq!(block[SIZE_64MIB - 1], 0);
+        block[SIZE_64MIB - 1] = 42;
+        drop(block);
+        let reused = pool.allocate(SIZE_64MIB).unwrap();
+        assert_eq!(reused[SIZE_64MIB - 1], 42);
+        assert_eq!(pool.allocated_memory(), SIZE_64MIB);
     }
 
     #[test]

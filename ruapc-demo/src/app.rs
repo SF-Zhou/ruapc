@@ -87,6 +87,10 @@ pub struct PoolOptions {
     #[arg(long = "pool-mem-mb", default_value = "0", value_parser = parse_memory_limit)]
     memory_limit: usize,
 
+    /// Request transparent huge pages for local and shared buffers on 64-bit Linux.
+    #[arg(long)]
+    pool_thp: bool,
+
     #[cfg(feature = "rdma")]
     #[command(flatten)]
     rdma: RdmaOptions,
@@ -95,6 +99,7 @@ pub struct PoolOptions {
 impl PoolOptions {
     pub fn config(&self, _enable_rdma: bool) -> SocketPoolConfig {
         let mut config = SocketPoolConfig {
+            buffer_pool_thp: self.pool_thp,
             #[cfg(feature = "rdma")]
             rdma: _enable_rdma.then(|| self.rdma.config()),
             ..SocketPoolConfig::stream_only()

@@ -4,12 +4,35 @@ use std::alloc::{Allocator, Global, Layout};
 use std::io::{Error, ErrorKind, Result};
 use std::ptr::NonNull;
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
+use rustix::mm::{Advice, madvise};
+
 /// Alignment size: 2 MiB for huge page compatibility on 64-bit platforms.
 #[cfg(target_pointer_width = "64")]
 pub(crate) const ALIGN: usize = 2 * 1024 * 1024;
 
 #[cfg(not(target_pointer_width = "64"))]
 pub(crate) const ALIGN: usize = 4096;
+
+/// Request huge pages only for complete 2 MiB spans. A kernel that declines
+/// the hint must not prevent normal allocation or registration.
+///
+/// # Safety
+///
+/// On 64-bit Linux, `ptr` must start a live, 2 MiB-aligned range of at least
+/// `size` bytes. The hint neither reads nor modifies its contents.
+#[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
+pub(crate) unsafe fn advise_thp(ptr: NonNull<u8>, size: usize) {
+    debug_assert!(ptr.as_ptr().addr().is_multiple_of(ALIGN));
+    let len = size & !(ALIGN - 1);
+    if len != 0 {
+        // SAFETY: the caller supplies the aligned range. Exclude partial pages.
+        let _ = unsafe { madvise(ptr.as_ptr().cast(), len, Advice::LinuxHugepage) };
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64", not(miri))))]
+pub(crate) unsafe fn advise_thp(_ptr: NonNull<u8>, _size: usize) {}
 
 /// An owned, zero-initialized, aligned memory block.
 ///
@@ -36,9 +59,14 @@ unsafe impl Sync for AlignedMemory {}
 impl AlignedMemory {
     /// Allocates a new zero-initialized, aligned memory block of the given size.
     ///
-    /// The size is rounded up to a multiple of the alignment.
+    /// The size is rounded up to a multiple of the alignment. The global
+    /// allocator handles zeroing and page policy.
     /// Returns an error if size is zero or allocation fails.
     pub fn new(size: usize) -> Result<Self> {
+        Self::with_thp(size, false)
+    }
+
+    pub(crate) fn with_thp(size: usize, enabled: bool) -> Result<Self> {
         if size == 0 {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -52,10 +80,24 @@ impl AlignedMemory {
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "aligned size overflow"))?;
         let layout = Layout::from_size_align(size, ALIGN)
             .map_err(|e| Error::new(ErrorKind::InvalidInput, format!("bad layout: {e}")))?;
-        let ptr = Global
-            .allocate_zeroed(layout)
-            .map_err(|_| Error::new(ErrorKind::OutOfMemory, "aligned allocation failed"))?
-            .cast();
+        let out_of_memory = |_| Error::new(ErrorKind::OutOfMemory, "aligned allocation failed");
+        let ptr = if enabled && cfg!(all(target_os = "linux", target_pointer_width = "64")) {
+            // System can fault in every page during allocate_zeroed. Advise
+            // first so both System and jemalloc can use THP on first write.
+            let ptr = Global.allocate(layout).map_err(out_of_memory)?.cast::<u8>();
+            // SAFETY: the 2 MiB-aligned range covers whole, exclusively owned
+            // pages. The hint does not read the bytes and may be refused.
+            unsafe { advise_thp(ptr, size) };
+            // SAFETY: the allocation has size writable bytes. Initialize all
+            // of them before constructing Self, even if the hint failed.
+            unsafe { ptr.write_bytes(0, size) };
+            ptr
+        } else {
+            Global
+                .allocate_zeroed(layout)
+                .map_err(out_of_memory)?
+                .cast()
+        };
 
         Ok(Self {
             ptr,
@@ -72,6 +114,13 @@ impl AlignedMemory {
             size: mapping.size,
             mapping: Some(mapping),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn advise_shared_thp(&self) {
+        // SAFETY: shared arenas and RX windows start at ALIGN boundaries.
+        // The data length excludes the unregistered grant slots.
+        unsafe { advise_thp(self.ptr, self.size) };
     }
 
     /// Returns the size of the allocation in bytes.
@@ -117,7 +166,7 @@ impl Drop for AlignedMemory {
         // SAFETY: `new` rounded `size` to `ALIGN` and validated the layout
         // before allocating the block.
         let layout = unsafe { Layout::from_size_align_unchecked(self.size, ALIGN) };
-        // SAFETY: `ptr` was allocated by `Global.allocate_zeroed` with that layout.
+        // SAFETY: both allocation paths use Global with that exact layout.
         unsafe {
             Global.deallocate(self.ptr, layout);
         }
@@ -152,10 +201,15 @@ mod tests {
 
     #[test]
     fn fresh_aligned_memory_is_zero_initialized() {
-        let memory = AlignedMemory::new(1).unwrap();
-        let bytes = memory.as_slice();
-        assert_eq!(bytes[0], 0);
-        assert_eq!(bytes[bytes.len() - 1], 0);
+        for enabled in [true, false] {
+            let memory = AlignedMemory::with_thp(ALIGN + 1, enabled).unwrap();
+            assert_eq!(memory.size(), 2 * ALIGN);
+            assert!(memory.as_ptr().addr().is_multiple_of(ALIGN));
+            let bytes = memory.as_slice();
+            for i in [0, ALIGN - 1, ALIGN, bytes.len() - 1] {
+                assert_eq!(bytes[i], 0);
+            }
+        }
     }
 
     #[test]

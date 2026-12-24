@@ -13,7 +13,7 @@ use super::{AllocationStep, BufferPool, BufferPoolBuilder, Handoffs, invalid_siz
 use crate::{
     AlignedMemory, Buffer,
     buddy::{BuddyBlock, LEVEL_SIZES, SIZE_1MIB, SIZE_4MIB, SIZE_16MIB, SIZE_64MIB, size_to_level},
-    managed::Growth,
+    managed::{ArenaOptions, Growth},
     slab::size_to_class,
     thread_cache,
 };
@@ -34,7 +34,11 @@ impl BufferPool {
     /// See [`crate::managed`].
     #[must_use]
     pub fn managed(stream: UnixStream, max_memory: usize) -> Arc<Self> {
-        Self::from_growth(Arc::new(Mutex::new(Growth::new(stream))), max_memory, false)
+        Self::from_growth(
+            Arc::new(Mutex::new(Growth::new(stream, ArenaOptions::default()))),
+            max_memory,
+            false,
+        )
     }
 
     /// Creates an application pool and a separate staging pool, in that order.
@@ -48,7 +52,18 @@ impl BufferPool {
         max_memory: usize,
         staging_memory: usize,
     ) -> (Arc<Self>, Arc<Self>) {
-        let growth = Arc::new(Mutex::new(Growth::new(stream)));
+        Self::managed_with_options(stream, max_memory, staging_memory, ArenaOptions::default())
+    }
+
+    /// Like [Self::managed_with_staging], with an explicit local mapping policy.
+    #[must_use]
+    pub fn managed_with_options(
+        stream: UnixStream,
+        max_memory: usize,
+        staging_memory: usize,
+        options: ArenaOptions,
+    ) -> (Arc<Self>, Arc<Self>) {
+        let growth = Arc::new(Mutex::new(Growth::new(stream, options)));
         (
             Self::from_growth(growth.clone(), max_memory, false),
             Self::from_growth(growth, staging_memory, true),
@@ -66,13 +81,29 @@ impl BufferPool {
         max_memory: usize,
         staging_memory: usize,
     ) -> Result<(Arc<Self>, Arc<Self>)> {
+        Self::managed_preallocated_with_options(
+            stream,
+            max_memory,
+            staging_memory,
+            ArenaOptions::default(),
+        )
+    }
+
+    /// Like [Self::managed_preallocated_with_staging], with an explicit local mapping policy.
+    pub fn managed_preallocated_with_options(
+        stream: UnixStream,
+        max_memory: usize,
+        staging_memory: usize,
+        options: ArenaOptions,
+    ) -> Result<(Arc<Self>, Arc<Self>)> {
         if max_memory == 0 || !max_memory.is_multiple_of(SIZE_1MIB) {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 "managed preallocation requires a positive multiple of 1 MiB",
             ));
         }
-        let (mut app, staging) = Self::managed_with_staging(stream, max_memory, staging_memory);
+        let (mut app, staging) =
+            Self::managed_with_options(stream, max_memory, staging_memory, options);
         // Neither pool is visible yet. Install roots directly with no
         // allocator lock held across IPC and no temporary live buffers.
         let pool = Arc::get_mut(&mut app).expect("fresh pool");
@@ -277,6 +308,11 @@ impl BufferPool {
         let max = growth_level(level, self.allocated_memory(), self.max_memory)
             .ok_or_else(|| Error::from(ErrorKind::OutOfMemory))?;
         let memory = Arc::new(create(&LEVEL_SIZES[level..=max])?);
+        // Hint only the new window before registration. A 1 MiB root must
+        // not request a huge page covering its unused alignment gap.
+        if self.transparent_huge_pages {
+            memory.advise_shared_thp();
+        }
         let mut registrations = Vec::with_capacity(self.registrars.len());
         for registrar in &self.registrars {
             registrations.push(registrar.register(&memory)?);

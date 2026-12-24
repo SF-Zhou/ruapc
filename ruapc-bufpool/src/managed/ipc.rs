@@ -1,7 +1,6 @@
 //! Blocking descriptor transfer and aligned shared mappings.
 
 use std::{
-    ffi::c_void,
     io::{Error, ErrorKind, IoSlice, IoSliceMut, Read, Result, Write},
     mem::MaybeUninit,
     net::Shutdown,
@@ -18,7 +17,7 @@ use std::{
 use rustix::{
     fs::{self, FallocateFlags, MemfdFlags, SealFlags},
     io::{Errno, retry_on_intr},
-    mm::{self, Advice, MapFlags, ProtFlags},
+    mm::{self, Advice},
     net::{
         self, AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
         SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketType, sockopt,
@@ -26,7 +25,7 @@ use rustix::{
     param::page_size,
 };
 
-use super::{grant::slots_bytes, invalid};
+use super::{ArenaOptions, grant::slots_bytes, invalid, mapping::SharedMapping};
 use crate::{AlignedMemory, aligned::ALIGN, buddy::LEVEL_SIZES};
 
 const STREAM: u8 = 1;
@@ -156,7 +155,9 @@ pub fn recv_stream(control: &UnixStream) -> Result<UnixStream> {
 enum Backing {
     // Owns the entire reservation, including alignment padding. Registration
     // covers only the data prefix. The unregistered tail holds grant slots.
-    Mapping(*mut c_void),
+    Mapping {
+        _mapping: SharedMapping,
+    },
     // An aligned RX buddy root retains its parent mapping and registration
     // budget through the last Buffer, including a buffer owned by the SQ.
     Window {
@@ -175,37 +176,13 @@ pub(crate) struct Mapping {
 impl Mapping {
     fn map(id: u64, fd: &OwnedFd, size: usize) -> Result<AlignedMemory> {
         assert!(LEVEL_SIZES.contains(&size) || size == super::rx::MAPPING_SIZE);
-        // SAFETY: let Linux choose a fresh, inaccessible reservation.
-        let reservation = unsafe {
-            mm::mmap_anonymous(
-                ptr::null_mut(),
-                map_len(size) + ALIGN,
-                ProtFlags::empty(),
-                MapFlags::PRIVATE,
-            )?
-        };
-        let mut mapping = Self {
+        let mapping = SharedMapping::new(fd, map_len(size))?;
+        Ok(AlignedMemory::shared(Self {
             id,
             size,
-            backing: Backing::Mapping(reservation),
-            data: NonNull::dangling(),
-        };
-        let address = reservation.map_addr(|addr| addr.next_multiple_of(ALIGN));
-        // SAFETY: the fixed range lies entirely inside our private reservation.
-        // This size-sealed memfd belongs to one cooperating client and manager.
-        // No byte slices are created here. The pool and grants serialize access.
-        let data = unsafe {
-            mm::mmap(
-                address,
-                map_len(size),
-                ProtFlags::READ | ProtFlags::WRITE,
-                MapFlags::SHARED | MapFlags::FIXED,
-                fd,
-                0,
-            )?
-        };
-        mapping.data = NonNull::new(data.cast()).ok_or_else(|| invalid("null arena mapping"))?;
-        Ok(AlignedMemory::shared(mapping))
+            data: mapping.data(),
+            backing: Backing::Mapping { _mapping: mapping },
+        }))
     }
 
     pub(crate) fn data(&self) -> NonNull<u8> {
@@ -250,8 +227,9 @@ impl Mapping {
         Ok((fd, memory))
     }
 
-    fn application(size: usize) -> Result<(OwnedFd, AlignedMemory)> {
+    fn application(size: usize, options: ArenaOptions) -> Result<(OwnedFd, AlignedMemory)> {
         let (fd, memory) = Self::create(0, size)?;
+        options.advise(&memory);
         let len = map_len(size);
         // SAFETY: this fresh writable mapping includes the unregistered grant
         // slots. It has not yet been shared, registered or used by the pool.
@@ -301,27 +279,17 @@ impl Mapping {
     }
 }
 
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        // SAFETY: we own this whole reservation, including the overlay.
-        // No registrations, buffers or grant slot references survive its owner.
-        if let Backing::Mapping(base) = self.backing {
-            unsafe {
-                let _ = mm::munmap(base, map_len(self.size) + ALIGN);
-            }
-        }
-    }
-}
-
 /// In-order growth and retirement, shared by both allocation pools.
 pub(crate) struct Growth {
+    options: ArenaOptions,
     socket: UnixStream,
     staging_refused: Option<(usize, Instant)>,
 }
 
 impl Growth {
-    pub(crate) fn new(stream: UnixStream) -> Self {
+    pub(crate) fn new(stream: UnixStream, options: ArenaOptions) -> Self {
         Self {
+            options,
             socket: stream,
             staging_refused: None,
         }
@@ -386,7 +354,8 @@ impl Growth {
             };
             let mut id = [0; 8];
             socket.read_exact(&mut id)?;
-            let memory = Mapping::receive(u64::from_le_bytes(id), fd, &LEVEL_SIZES[min..=max]);
+            let memory = Mapping::receive(u64::from_le_bytes(id), fd, &LEVEL_SIZES[min..=max])
+                .inspect(|memory| self.options.advise(memory));
             confirm(socket, memory.is_ok())?;
             if memory.is_ok() {
                 let mut ready = [0];
@@ -405,7 +374,7 @@ impl Growth {
     }
 
     fn register(&self, size: usize) -> Result<AlignedMemory> {
-        let (fd, mut memory) = Mapping::application(size)?;
+        let (fd, mut memory) = Mapping::application(size, self.options)?;
         let id = self.exchange(|socket| {
             send_fd(socket, REGISTER, &fd)?;
             let result = read_registration(socket)?;
@@ -600,7 +569,7 @@ mod tests {
             ErrorKind::InvalidData
         );
 
-        let (dirty, _) = Mapping::application(size).unwrap();
+        let (dirty, _) = Mapping::application(size, ArenaOptions::default()).unwrap();
         // A grant published before acceptance must never become claimable.
         rustix::io::pwrite(&dirty, &4u64.to_ne_bytes(), size as u64).unwrap();
         assert_eq!(
@@ -609,7 +578,7 @@ mod tests {
         );
         assert_eq!(server.mapped_bytes(), (0, 0));
 
-        let (fd, _sdk) = Mapping::application(size).unwrap();
+        let (fd, _sdk) = Mapping::application(size, ArenaOptions::default()).unwrap();
         let stat = fs::fstat(&fd).unwrap();
         assert!(stat.st_blocks * 512 >= stat.st_size);
         let duplicate = fd.try_clone().unwrap();
@@ -624,7 +593,7 @@ mod tests {
     fn application_registration_rolls_back_if_the_reply_cannot_be_delivered() {
         let server = ArenaServer::new(vec![]);
         let (sdk, daemon) = UnixStream::pair().unwrap();
-        let (fd, _mapping) = Mapping::application(LEVEL_SIZES[0]).unwrap();
+        let (fd, _mapping) = Mapping::application(LEVEL_SIZES[0], ArenaOptions::default()).unwrap();
         send_fd(&sdk, REGISTER, fd).unwrap();
         sdk.shutdown(Shutdown::Both).unwrap();
         assert_eq!(
@@ -643,7 +612,7 @@ mod tests {
         let shared = budget.clone();
         let (mut sdk, daemon) = UnixStream::pair().unwrap();
         let worker = std::thread::spawn(move || owner.serve_with_staging(daemon, shared));
-        let (fd, _app) = Mapping::application(LEVEL_SIZES[0]).unwrap();
+        let (fd, _app) = Mapping::application(LEVEL_SIZES[0], ArenaOptions::default()).unwrap();
         send_fd(&sdk, REGISTER, fd).unwrap();
         read_registration(&sdk).unwrap().unwrap();
         sdk.write_all(&[STAGING, 0, 0]).unwrap();
@@ -667,7 +636,7 @@ mod tests {
         let (sdk, mut daemon) = UnixStream::pair().unwrap();
         daemon.write_all(&[1; 4]).unwrap();
         daemon.shutdown(Shutdown::Write).unwrap();
-        let mut growth = Growth::new(sdk);
+        let mut growth = Growth::new(sdk, ArenaOptions::default());
         assert_eq!(
             growth.grow(0, 0, false).unwrap_err().kind(),
             ErrorKind::UnexpectedEof
@@ -691,7 +660,7 @@ mod tests {
         assert_eq!(sdk.read(&mut [0]).unwrap(), 0);
 
         let (sdk, mut daemon) = UnixStream::pair().unwrap();
-        let mut growth = Growth::new(sdk);
+        let mut growth = Growth::new(sdk, ArenaOptions::default());
         daemon.write_all(&[STAGING]).unwrap(); // no descriptor
         let result = growth.grow(0, 0, true);
         assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
@@ -729,7 +698,7 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         client.set_nonblocking(true).unwrap();
         server.set_nonblocking(true).unwrap();
-        let mut growth = Growth::new(client);
+        let mut growth = Growth::new(client, ArenaOptions::default());
         let limit = Error::from(ErrorKind::OutOfMemory);
         refuse(&server, &limit).unwrap();
         assert!(growth.grow(1, 1, true).is_err());
