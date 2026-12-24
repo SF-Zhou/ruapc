@@ -37,10 +37,11 @@ for [`remote_write`](#remote_write-and-transport-payloads). An `rkey` covers
 the entire registered block, so peers must still respect the advertised
 source ranges and lifetimes.
 
-The process global allocator zero-initializes new backing memory before
-registration or slice access. Reused buffers retain their contents. Mutable
-slices require exclusive access, and logical buffer lengths determine which
-bytes a transfer exposes.
+The [buffer pool](../ruapc-bufpool/README.md#allocation) ensures that every
+new block is fully zero-initialized before registration or slice access,
+even if the kernel rejects an optional transparent huge page hint.
+Reused buffers retain their contents. Mutable slices require exclusive
+access, and logical buffer lengths determine which bytes a transfer exposes.
 
 RDMA registration requires ordinary virtual addresses. QP creation requires
 an RC QP and matching PD/CQ contexts, and rejects an external SRQ or raw context

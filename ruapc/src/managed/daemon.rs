@@ -19,7 +19,7 @@ use worker::{Worker, Workers};
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use ruapc_bufpool::managed::{ArenaBudget, ArenaServer, ArenaUsage, refuse_stream};
+use ruapc_bufpool::managed::{ArenaBudget, ArenaOptions, ArenaServer, ArenaUsage, refuse_stream};
 use ruapc_rdma::ReadHandle;
 #[cfg(feature = "metrics")]
 use std::time::Instant;
@@ -66,6 +66,7 @@ impl Drop for BoundSocket {
 }
 
 struct Placement {
+    options: ArenaOptions,
     opening: connections::Opening,
     rx_budget: Arc<ArenaBudget>,
     workers: Vec<Worker>,
@@ -105,6 +106,9 @@ pub async fn serve_with_admin(
     if base.state.rdma_devices.is_empty() {
         return Err(invalid("ruapcd found no usable RDMA devices"));
     }
+    let options = ArenaOptions {
+        transparent_huge_pages: config.buffer_pool_thp,
+    };
     let application = Arc::new(ArenaUsage::default());
     let rx_budget = ArenaBudget::new(config.buffer_pool_memory);
     let staging = ArenaBudget::new(config.buffer_pool_memory.min(MAX_STAGING));
@@ -160,18 +164,20 @@ pub async fn serve_with_admin(
             continue;
         };
         let base = base.clone();
-        let arenas = ArenaServer::with_usage(
+        let arenas = ArenaServer::with_options(
             base.state
                 .rdma_devices
                 .iter()
                 .map(|d| d.registrar())
                 .collect(),
             application.clone(),
+            options,
         );
         let slots = slots.clone();
         let clients = clients.clone();
         let staging = staging.clone();
         let placement = Placement {
+            options,
             opening,
             rx_budget: rx_budget.clone(),
             workers: workers.assign(lanes),

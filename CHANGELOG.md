@@ -12,6 +12,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   when both `METRICS_COLLECTOR_URL` and `METRICS_COLLECTOR_TOKEN` are set.
 
 ### Changed
+- **Breaking** Add `buffer_pool_thp: false` to exhaustive `SocketPoolConfig`
+  literals or use `..Default::default()` to keep the existing allocation
+  behavior. On 64-bit Linux, set `buffer_pool_thp` to `true` to request
+  transparent huge pages for [ordinary buffer pools](ruapc-bufpool/README.md#allocation)
+  and [shared mappings](docs/rdma-manager.md#transparent-huge-pages).
 - **Breaking** RDMA bootstrap v6 requires upgrading the server and all
   initiators, including `ruapcd`, together. Rename `min_connections_per_remote_nic`
   to `connections_per_remote_nic` in `rdma.peers` (default 1).

@@ -136,6 +136,24 @@ the same data on two devices can charge `RLIMIT_MEMLOCK` twice. The
 data block once, including blocks still held after disconnect. It measures
 capacity independently of both the cgroup charge and the pin count.
 
+### Transparent huge pages
+
+On 64-bit Linux, `buffer_pool_thp` defaults to `false` in both the SDK and
+`ruapcd`. Set `"buffer_pool_thp": true` in each process that should request
+transparent huge pages (THP) for its
+[shared mappings](../ruapc-bufpool/README.md#managed-pools-on-linux).
+The daemon setting also applies to its
+[transport pool](../ruapc-bufpool/README.md#allocation).
+The SDK still populates application arenas before registration, and the
+daemon still registers RX buffers on demand.
+
+Linux decides whether to use THP. Check the
+[memfd policy](https://docs.kernel.org/admin-guide/mm/transhuge.html)
+in `/sys/kernel/mm/transparent_hugepage/shmem_enabled`. The `advise`
+policy allows huge pages on request. With `never`, new shared mappings
+use ordinary pages even if the kernel accepts `MADV_HUGEPAGE`.
+RuaPC leaves the host policy unchanged.
+
 ### SDK connection limits
 
 Two daemon settings bound setup work before any RPC can be submitted.

@@ -56,6 +56,7 @@ pub struct BufferPoolBuilder {
     starvation_timeout: Duration,
     slab_empty_watermark: usize,
     thread_cache: bool,
+    transparent_huge_pages: bool,
 }
 
 impl BufferPoolBuilder {
@@ -74,7 +75,18 @@ impl BufferPoolBuilder {
             starvation_timeout: DEFAULT_STARVATION_TIMEOUT,
             slab_empty_watermark: DEFAULT_SLAB_EMPTY_WATERMARK,
             thread_cache: true,
+            transparent_huge_pages: false,
         }
+    }
+
+    /// Requests transparent huge pages for new ordinary blocks on 64-bit
+    /// Linux. Disabled by default, leaving zeroing and page policy to the
+    /// global allocator. Enabling this touches the full 64 MiB block during
+    /// zeroing, even when the kernel declines the hint.
+    #[must_use]
+    pub const fn transparent_huge_pages(mut self, enabled: bool) -> Self {
+        self.transparent_huge_pages = enabled;
+        self
     }
 
     /// Enables or disables the per-thread chunk cache (enabled by default).
@@ -161,6 +173,7 @@ impl BufferPoolBuilder {
             starvation_timeout: self.starvation_timeout,
             slab_empty_watermark: self.slab_empty_watermark,
             thread_cache: self.thread_cache,
+            transparent_huge_pages: self.transparent_huge_pages,
             has_demand: AtomicBool::new(false),
             may_have_slabs: AtomicBool::new(false),
             slab_classes: std::array::from_fn(|class| Mutex::new(SlabClass::new(class))),

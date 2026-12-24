@@ -30,6 +30,12 @@ pub struct SocketPoolConfig {
     /// Buffer pool capacity in bytes. Each managed client sizes its own
     /// application pool. On the daemon this sizes transport, staging and RX.
     pub buffer_pool_memory: usize,
+    /// Request transparent huge pages on 64-bit Linux (default false).
+    /// Enabling this eagerly zeroes each new ordinary block. The SDK and
+    /// daemon independently hint their shared arenas and IPC rings without
+    /// extra zeroing. The kernel decides whether to use huge pages.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub buffer_pool_thp: bool,
     /// With [`Self::rdma_manager_sock`], allocate and register the entire
     /// application pool during context creation. The size must be a multiple
     /// of 1 MiB. Staging and replies still grow on demand. Defaults to false.
@@ -108,6 +114,7 @@ impl SocketPoolConfig {
         Self {
             listen_mode: ListenMode::TCP,
             buffer_pool_memory: DEFAULT_BUFFER_POOL_MEMORY,
+            buffer_pool_thp: false,
             #[cfg(target_os = "linux")]
             buffer_pool_preallocate: false,
             #[cfg(target_os = "linux")]
@@ -192,9 +199,28 @@ mod tests {
         let config = SocketPoolConfig::default();
         assert_eq!(config.listen_mode, ListenMode::TCP);
         assert_eq!(config.buffer_pool_memory, DEFAULT_BUFFER_POOL_MEMORY);
+        assert!(!config.buffer_pool_thp);
+        assert!(!SocketPoolConfig::stream_only().buffer_pool_thp);
         assert!(config.http_base_path.is_empty());
         #[cfg(feature = "rdma")]
         assert_eq!(config.rdma, Some(RdmaSocketPoolConfig::default()));
+    }
+
+    #[test]
+    fn buffer_pool_thp_defaults_off_and_roundtrips_opt_in() {
+        let config: SocketPoolConfig = serde_json::from_str("{}").unwrap();
+        assert!(!config.buffer_pool_thp);
+        let json = serde_json::to_value(&config).unwrap();
+        assert!(json.get("buffer_pool_thp").is_none());
+
+        let config: SocketPoolConfig = serde_json::from_str(r#"{"buffer_pool_thp":true}"#).unwrap();
+        assert!(config.buffer_pool_thp);
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["buffer_pool_thp"], true);
+        assert_eq!(
+            serde_json::from_value::<SocketPoolConfig>(json).unwrap(),
+            config
+        );
     }
 
     #[test]

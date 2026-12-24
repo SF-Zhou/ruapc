@@ -4,18 +4,17 @@
 //! They must keep their descriptors private and cannot fork and reuse them.
 
 use super::{
-    invalid,
+    ArenaOptions, invalid,
     ipc::{recv_fd, send_fd},
+    mapping::SharedMapping,
 };
+use crate::aligned::advise_thp;
 use bytes::BytesMut;
-use rustix::{
-    fs::{self, MemfdFlags, SealFlags},
-    mm::{self, MapFlags, ProtFlags},
-};
+use rustix::fs::{self, MemfdFlags, SealFlags};
 use std::{
     io::{Error, ErrorKind, Read, Result, Write},
     os::{fd::OwnedFd, unix::net::UnixStream},
-    ptr::{self, NonNull},
+    ptr,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -49,7 +48,7 @@ const POSITION: u64 = WAIT - 1;
 // the other cursor before touching a range. The unused high bit arms the
 // peer's next publication for a wakeup, on the very same atomic as progress.
 struct Mapping {
-    data: NonNull<u8>,
+    memory: SharedMapping,
     lanes: usize,
     ring: usize,
 }
@@ -61,7 +60,7 @@ unsafe impl Send for Mapping {}
 unsafe impl Sync for Mapping {}
 
 impl Mapping {
-    fn create(lanes: usize) -> Result<(OwnedFd, Self)> {
+    fn create(lanes: usize, options: ArenaOptions) -> Result<(OwnedFd, Self)> {
         if !(1..=MAX_LANES).contains(&lanes) {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -74,11 +73,11 @@ impl Mapping {
         )?;
         fs::ftruncate(&fd, mapping_len(lanes) as u64)?;
         fs::fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW)?;
-        let map = Self::map(&fd)?;
+        let map = Self::map(&fd, options)?;
         Ok((fd, map))
     }
 
-    fn map(fd: &OwnedFd) -> Result<Self> {
+    fn map(fd: &OwnedFd, options: ArenaOptions) -> Result<Self> {
         if !fs::fcntl_get_seals(fd)?.contains(SealFlags::SHRINK | SealFlags::GROW) {
             return Err(invalid("unsealed IPC ring size"));
         }
@@ -88,19 +87,20 @@ impl Mapping {
         let Some(lanes) = (1..=MAX_LANES).find(|&n| size == mapping_len(n) as i64) else {
             return Err(invalid("invalid IPC ring size"));
         };
-        // SAFETY: map a fresh page-aligned range of an immutable-size file.
-        let address = unsafe {
-            mm::mmap(
-                ptr::null_mut(),
-                size as usize,
-                ProtFlags::READ | ProtFlags::WRITE,
-                MapFlags::SHARED,
-                fd,
-                0,
-            )?
+        // The ring can still operate if alignment padding cannot be reserved.
+        let memory = if options.transparent_huge_pages
+            && cfg!(target_pointer_width = "64")
+            && let Ok(memory) = SharedMapping::new(fd, size as usize)
+        {
+            // SAFETY: this aligned mapping covers the entire sealed file.
+            // Request THP before the receiver first inspects the cursors.
+            unsafe { advise_thp(memory.data(), size as usize) };
+            memory
+        } else {
+            SharedMapping::page_aligned(fd, size as usize)?
         };
         Ok(Self {
-            data: NonNull::new(address.cast()).ok_or_else(|| invalid("null IPC mapping"))?,
+            memory,
             lanes,
             ring: 2 * CACHE_LINE + capacity(lanes),
         })
@@ -112,7 +112,7 @@ impl Mapping {
         );
         // SAFETY: every ring starts with two aligned, zero-initialized
         // cursor words. All accesses to these words are atomic.
-        unsafe { AtomicU64::from_ptr(self.data.as_ptr().add(offset).cast()) }
+        unsafe { AtomicU64::from_ptr(self.memory.data().as_ptr().add(offset).cast()) }
     }
 
     fn split(self, client: bool) -> Vec<(Writer, Reader)> {
@@ -138,15 +138,6 @@ impl Mapping {
     }
 }
 
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        // SAFETY: all local endpoints have finished accessing this mapping.
-        unsafe {
-            let _ = mm::munmap(self.data.as_ptr().cast(), mapping_len(self.lanes));
-        }
-    }
-}
-
 /// Manager side of a blocking handshake for one bidirectional lane.
 pub fn offer(socket: &UnixStream) -> Result<(Writer, Reader)> {
     Ok(offer_lanes(socket, 1)?.pop().unwrap())
@@ -155,8 +146,17 @@ pub fn offer(socket: &UnixStream) -> Result<(Writer, Reader)> {
 /// Offer one to [`MAX_LANES`] independent bidirectional lanes in a single
 /// blocking handshake. Each local writer connects to the peer reader at
 /// the same index. Ordering and wakeup flags are local to each ring.
-pub fn offer_lanes(mut socket: &UnixStream, lanes: usize) -> Result<Vec<(Writer, Reader)>> {
-    let (fd, map) = Mapping::create(lanes)?;
+pub fn offer_lanes(socket: &UnixStream, lanes: usize) -> Result<Vec<(Writer, Reader)>> {
+    offer_lanes_with_options(socket, lanes, ArenaOptions::default())
+}
+
+/// Like [`offer_lanes`], choosing whether to request THP for the local mapping.
+pub fn offer_lanes_with_options(
+    mut socket: &UnixStream,
+    lanes: usize,
+    options: ArenaOptions,
+) -> Result<Vec<(Writer, Reader)>> {
+    let (fd, map) = Mapping::create(lanes, options)?;
     send_fd(socket, RINGS, &fd)?;
     let mut ack = [0];
     socket.read_exact(&mut ack)?;
@@ -171,18 +171,32 @@ pub fn offer_lanes(mut socket: &UnixStream, lanes: usize) -> Result<Vec<(Writer,
 
 /// Accept exactly one bidirectional lane, rejecting multi-lane offers.
 pub fn accept(socket: &UnixStream) -> Result<(Writer, Reader)> {
-    Ok(accept_up_to(socket, 1)?.pop().unwrap())
+    Ok(accept_up_to(socket, 1, ArenaOptions::default())?
+        .pop()
+        .unwrap())
 }
 
 /// Accept all lanes from [`offer_lanes`] in index order. A duplicate
 /// descriptor cannot create a second set of endpoints.
 pub fn accept_lanes(socket: &UnixStream) -> Result<Vec<(Writer, Reader)>> {
-    accept_up_to(socket, MAX_LANES)
+    accept_lanes_with_options(socket, ArenaOptions::default())
 }
 
-fn accept_up_to(mut socket: &UnixStream, limit: usize) -> Result<Vec<(Writer, Reader)>> {
+/// Like [`accept_lanes`], choosing whether to request THP for the local mapping.
+pub fn accept_lanes_with_options(
+    socket: &UnixStream,
+    options: ArenaOptions,
+) -> Result<Vec<(Writer, Reader)>> {
+    accept_up_to(socket, MAX_LANES, options)
+}
+
+fn accept_up_to(
+    mut socket: &UnixStream,
+    limit: usize,
+    options: ArenaOptions,
+) -> Result<Vec<(Writer, Reader)>> {
     let fd = recv_fd(socket, RINGS)?;
-    let map = Mapping::map(&fd)?;
+    let map = Mapping::map(&fd, options)?;
     if map.lanes > limit {
         return Err(invalid("too many IPC lanes"));
     }
@@ -228,7 +242,13 @@ impl Lane {
         let offset = (self.pos as usize).wrapping_add(skip) & (self.capacity() - 1);
         let first = n.min(self.capacity() - offset);
         // SAFETY: n is bounded by this lane's capacity after the cursors.
-        let base = unsafe { self.map.data.as_ptr().add(self.base + 2 * CACHE_LINE) };
+        let base = unsafe {
+            self.map
+                .memory
+                .data()
+                .as_ptr()
+                .add(self.base + 2 * CACHE_LINE)
+        };
         [(base.wrapping_add(offset), first), (base, n - first)]
     }
 
@@ -417,12 +437,38 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aligned::ALIGN;
 
     fn pair() -> ((Writer, Reader), (Writer, Reader)) {
         let (a, b) = UnixStream::pair().unwrap();
         let server = std::thread::spawn(move || offer(&a).unwrap());
         let client = accept(&b).unwrap();
         (server.join().unwrap(), client)
+    }
+
+    #[test]
+    fn ring_mappings_choose_thp_independently() {
+        let off = ArenaOptions::default();
+        let on = ArenaOptions {
+            transparent_huge_pages: true,
+        };
+        for (manager, sdk) in [(on, off), (off, on), (off, off)] {
+            let (a, b) = UnixStream::pair().unwrap();
+            let offer =
+                std::thread::spawn(move || offer_lanes_with_options(&a, 3, manager).unwrap());
+            let mut client = accept_lanes_with_options(&b, sdk).unwrap();
+            let mut server = offer.join().unwrap();
+            for (options, lanes) in [(manager, &server), (sdk, &client)] {
+                let data = lanes[0].0.lane.map.memory.data();
+                if options.transparent_huge_pages {
+                    assert!(data.as_ptr().addr().is_multiple_of(ALIGN));
+                }
+            }
+            let mut dst = BytesMut::new();
+            assert_eq!(server[2].0.write(b"", b"ipc").unwrap(), (3, false));
+            assert_eq!(client[2].1.read(&mut dst, CAPACITY).unwrap(), (3, false));
+            assert_eq!(dst.as_ref(), b"ipc");
+        }
     }
 
     #[test]
@@ -482,7 +528,7 @@ mod tests {
                 matches!(offer_lanes(&a, count), Err(e) if e.kind() == ErrorKind::InvalidInput)
             );
         }
-        let (fd, map) = Mapping::create(2).unwrap();
+        let (fd, map) = Mapping::create(2, ArenaOptions::default()).unwrap();
         send_fd(&a, RINGS, &fd).unwrap();
         assert!(matches!(accept(&b), Err(e) if e.kind() == ErrorKind::InvalidData));
         // A single-lane receiver must reject the offer before acknowledging
@@ -503,7 +549,7 @@ mod tests {
         b.write_all(&[RINGS]).unwrap();
         assert!(offer.join().unwrap().is_err());
 
-        let (fd, _map) = Mapping::create(2).unwrap();
+        let (fd, _map) = Mapping::create(2, ArenaOptions::default()).unwrap();
         let (mut a, b) = UnixStream::pair().unwrap();
         send_fd(&a, RINGS, &fd).unwrap();
         a.write_all(&[RINGS]).unwrap();
@@ -627,7 +673,7 @@ mod tests {
             if size != pair {
                 fs::fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW).unwrap();
             }
-            assert!(Mapping::map(&fd).is_err());
+            assert!(Mapping::map(&fd, ArenaOptions::default()).is_err());
         }
     }
 }

@@ -215,6 +215,12 @@ and server transfer buffers, accounting for the pool's
 [size classes and backing blocks](../ruapc-bufpool/README.md#allocation).
 Workload preparation fails if its buffers cannot be allocated.
 
+On 64-bit Linux, pass `--pool-thp` to the client or server to request
+transparent huge pages in that process. The option defaults to off.
+For managed clients it also covers the client's
+[shared mappings](../docs/rdma-manager.md#transparent-huge-pages).
+To enable hints in `ruapcd`, set `"buffer_pool_thp": true` in its JSON configuration.
+
 Direct RDMA connections require the `rdma` Cargo feature, a C compiler, `pkg-config`,
 libclang and the libibverbs development package. At runtime it needs an active RDMA
 device and sufficient locked-memory allowance. See

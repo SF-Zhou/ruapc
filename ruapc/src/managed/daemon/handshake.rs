@@ -10,7 +10,7 @@ use std::{
 };
 
 use ruapc_bufpool::managed::{
-    ArenaBudget, ArenaServer, recv_pidfd, refuse_stream, ring, rx, send_stream,
+    ArenaBudget, ArenaOptions, ArenaServer, recv_pidfd, refuse_stream, ring, rx, send_stream,
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -80,6 +80,7 @@ fn handshake(
     mut socket: UnixStream,
     state: Arc<State>,
     rx_budget: Arc<ArenaBudget>,
+    options: ArenaOptions,
     lanes: usize,
     heartbeat: Option<watchdog::Heartbeats>,
 ) -> Result<(Handshake, UnixStream)> {
@@ -100,15 +101,16 @@ fn handshake(
     let mut limit = [0; 8];
     socket.read_exact(&mut limit)?;
     let limit = u64::from_le_bytes(limit).min(MAX_STAGING as u64) as usize;
-    let pool = rx::Pool::offer(
+    let pool = rx::Pool::offer_with_options(
         &socket,
         state.rdma_devices.iter().map(|d| d.registrar()).collect(),
         limit,
         rx_budget,
+        options,
     )?;
     let replies = reply::Replies::new(pool, limit);
     let mut result = Vec::with_capacity(lanes);
-    for rings in ring::offer_lanes(&socket, lanes)? {
+    for rings in ring::offer_lanes_with_options(&socket, lanes, options)? {
         let start = state.waiter.reserve_ids()?;
         // Separate wakeups prevent a reader on one lane from consuming
         // the notification that another lane has armed. On a single lane
@@ -179,6 +181,7 @@ pub(super) async fn serve_client(
                 socket,
                 state,
                 placement.rx_budget,
+                placement.options,
                 lanes,
                 placement.heartbeat,
             );

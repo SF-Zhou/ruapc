@@ -14,14 +14,14 @@ use super::{
 };
 use crate::{
     Buffer, BufferPool, Client, Context, ErrorKind, Message, MethodName, MsgFlags, MsgMeta,
-    RemoteIoError, Result, State,
+    RemoteIoError, Result, SocketPoolConfig, State,
     client::ReadAttachment,
     core::ContextEndpoint,
     remote_memory::{ReadSource, WriteTarget, WriteTargetOwner, transfer::PreparedRead},
 };
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use ruapc_bufpool::managed::{WriteGrant, recv_stream, ring, rx, send_pidfd};
+use ruapc_bufpool::managed::{ArenaOptions, WriteGrant, recv_stream, ring, rx, send_pidfd};
 use rustix::{
     net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType},
     process::{PidfdFlags, getpid, pidfd_open},
@@ -320,26 +320,31 @@ fn preallocate_pools(
     growth: UnixStream,
     max_memory: usize,
     staging: usize,
+    options: ArenaOptions,
     timeout: Duration,
 ) -> Result<(Arc<BufferPool>, Arc<BufferPool>)> {
     use std::io::ErrorKind as IoErrorKind;
 
     configure(&growth, Some(timeout))?;
-    let pools =
-        BufferPool::managed_preallocated_with_staging(growth.try_clone()?, max_memory, staging)
-            .map_err(|error| {
-                let kind = match error.kind() {
-                    IoErrorKind::WouldBlock | IoErrorKind::TimedOut => ErrorKind::Timeout,
-                    IoErrorKind::BrokenPipe
-                    | IoErrorKind::ConnectionReset
-                    | IoErrorKind::UnexpectedEof => ErrorKind::ConnectionClosed,
-                    kind => ErrorKind::Unknown(kind.to_string()),
-                };
-                crate::Error::new(
-                    kind,
-                    format!("failed to preallocate {max_memory} managed bytes: {error}"),
-                )
-            })?;
+    let pools = BufferPool::managed_preallocated_with_options(
+        growth.try_clone()?,
+        max_memory,
+        staging,
+        options,
+    )
+    .map_err(|error| {
+        let kind = match error.kind() {
+            IoErrorKind::WouldBlock | IoErrorKind::TimedOut => ErrorKind::Timeout,
+            IoErrorKind::BrokenPipe | IoErrorKind::ConnectionReset | IoErrorKind::UnexpectedEof => {
+                ErrorKind::ConnectionClosed
+            }
+            kind => ErrorKind::Unknown(kind.to_string()),
+        };
+        crate::Error::new(
+            kind,
+            format!("failed to preallocate {max_memory} managed bytes: {error}"),
+        )
+    })?;
     // Socket options are shared with the pools' descriptor. Normal growth
     // and staging retirement run with the live State's watchdog instead.
     growth.set_read_timeout(None)?;
@@ -350,9 +355,12 @@ fn preallocate_pools(
 impl Manager {
     pub(crate) fn connect(
         path: &Path,
-        max_memory: usize,
-        preallocate: bool,
+        config: &SocketPoolConfig,
     ) -> Result<(Self, Arc<BufferPool>)> {
+        let max_memory = config.buffer_pool_memory;
+        let options = ArenaOptions {
+            transparent_huge_pages: config.buffer_pool_thp,
+        };
         let address = SocketAddrUnix::new(path).map_err(std::io::Error::from)?;
         let mut socket = connect_control(&address)?;
         configure(&socket, Some(HANDSHAKE))?;
@@ -364,8 +372,8 @@ impl Manager {
         let watchdog = Monitor::accept(&socket)?;
         let limit = max_memory.min(MAX_STAGING);
         socket.write_all(&(limit as u64).to_le_bytes())?;
-        let rx = rx::Reader::accept(&socket)?;
-        let rings = ring::accept_lanes(&socket)?;
+        let rx = rx::Reader::accept_with_options(&socket, options)?;
+        let rings = ring::accept_lanes_with_options(&socket, options)?;
         let credits = Credits::default();
         let reclaimer = Reclaimer::new();
         let staging_used = Arc::new(AtomicBool::new(false));
@@ -387,10 +395,10 @@ impl Manager {
         // The daemon starts serving growth after sending the last lane.
         // Complete preallocation before Manager::start arms the watchdog
         // and lane readers so any failure is a context creation error.
-        let (application, staging) = if preallocate {
-            preallocate_pools(growth, max_memory, limit, HANDSHAKE)?
+        let (application, staging) = if config.buffer_pool_preallocate {
+            preallocate_pools(growth, max_memory, limit, options, HANDSHAKE)?
         } else {
-            BufferPool::managed_with_staging(growth, max_memory, limit)
+            BufferPool::managed_with_options(growth, max_memory, limit, options)
         };
         let links = links
             .into_iter()
@@ -987,7 +995,13 @@ mod tests {
     #[test]
     fn stalled_preallocation_reports_a_creation_timeout() {
         let (client, _daemon) = UnixStream::pair().unwrap();
-        let result = preallocate_pools(client, 1 << 20, 0, Duration::from_millis(20));
+        let result = preallocate_pools(
+            client,
+            1 << 20,
+            0,
+            ArenaOptions::default(),
+            Duration::from_millis(20),
+        );
         assert!(matches!(result, Err(error) if error.kind == ErrorKind::Timeout));
     }
 
@@ -997,7 +1011,8 @@ mod tests {
         let (client, daemon) = UnixStream::pair().unwrap();
         let observer = client.try_clone().unwrap();
         let worker = std::thread::spawn(move || ArenaServer::new(vec![]).serve(daemon));
-        let pools = preallocate_pools(client, 1 << 20, 0, HANDSHAKE).unwrap();
+        let pools =
+            preallocate_pools(client, 1 << 20, 0, ArenaOptions::default(), HANDSHAKE).unwrap();
         assert_eq!(observer.read_timeout().unwrap(), None);
         assert_eq!(observer.write_timeout().unwrap(), None);
         drop((pools, observer));
