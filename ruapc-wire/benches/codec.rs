@@ -160,7 +160,8 @@ fn benchmark_regions(config: &Config) -> usize {
                 len: 4096,
             })
             .collect();
-        meta.write_regions = meta.read_regions.clone();
+        let write_len = count * 4096;
+        meta.write_len = write_len;
         let encoded = frame::encode(&meta, &payload).unwrap();
         let body = encoded.slice(STREAM_HEADER_LEN..);
         let (parsed_meta, payload_offset) = parse_body(&body).unwrap();
@@ -171,12 +172,12 @@ fn benchmark_regions(config: &Config) -> usize {
         );
         drop(parsed_meta);
 
-        cases += config.measure(&format!("regions/encode/{count}+{count}"), || {
+        cases += config.measure(&format!("regions/encode/{count}+{write_len}B"), || {
             drop(black_box(
                 frame::encode(black_box(&meta), black_box(&payload)).unwrap(),
             ));
         });
-        cases += config.measure(&format!("regions/decode/{count}+{count}"), || {
+        cases += config.measure(&format!("regions/decode/{count}+{write_len}B"), || {
             let mut owned = black_box(body.clone());
             let (parsed_meta, payload_offset) = parse_body(&owned).unwrap();
             owned.advance(payload_offset);
@@ -275,10 +276,10 @@ pub fn main() {
     );
     let layout = MsgMeta::default();
     println!(
-        "Inline sizes: MsgMeta={} B, read_regions={} B, write_regions={} B, RemoteBufferInfo={} B (heap allocations excluded).",
+        "Inline sizes: MsgMeta={} B, read_regions={} B, write_len={} B, RemoteBufferInfo={} B (heap allocations excluded).",
         size_of::<MsgMeta>(),
         size_of_val(&layout.read_regions),
-        size_of_val(&layout.write_regions),
+        size_of_val(&layout.write_len),
         size_of::<RemoteBufferInfo>(),
     );
     println!(

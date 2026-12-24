@@ -12,7 +12,7 @@ use super::ReadAttachment;
 use crate::rdma::SendReservations;
 use crate::{
     Message, MsgMeta, Receiver, Result, Socket, State, Waiter,
-    client::attempt::{AttemptFailure, export_attached_regions},
+    client::attempt::AttemptFailure,
     remote_memory::{ReadSourceSender, ReadSourceService, WriteTarget, serve_read_source},
     task::MemoryRoutes,
 };
@@ -44,7 +44,6 @@ impl<'a> SendPath<'a> {
 
 pub(super) struct Prepared {
     pub(super) read_regions: ThinVec<RemoteBufferInfo>,
-    pub(super) write_regions: ThinVec<RemoteBufferInfo>,
     #[cfg(all(feature = "rdma", target_os = "linux"))]
     pub(super) dispatch: Option<Box<managed::Reservation>>,
 }
@@ -99,14 +98,16 @@ impl<Req: Serialize> RequestBody for Direct<'_, Req> {
     async fn prepare(
         &self,
         path: &SendPath<'_>,
-        target: Option<&Arc<WriteTarget>>,
+        _target: Option<&Arc<WriteTarget>>,
         _deadline: Instant,
     ) -> std::result::Result<Prepared, AttemptFailure> {
-        let (read_regions, write_regions) =
-            export_attached_regions(path.socket, self.read.buffers(), target)?;
+        let read_regions = path.socket.export_regions(self.read.buffers())?;
+        #[cfg(feature = "rdma")]
+        if let (Socket::RDMA(rdma), Some(target)) = (path.socket, _target) {
+            target.check_registration(rdma.queue_pair.device_index)?;
+        }
         Ok(Prepared {
             read_regions,
-            write_regions,
             #[cfg(all(feature = "rdma", target_os = "linux"))]
             dispatch: None,
         })
@@ -173,7 +174,6 @@ impl RequestBody for managed::Forward {
             read_regions: self
                 .attachments
                 .initial_regions(rdma.queue_pair.device_index)?,
-            write_regions: self.attachments.write_regions(),
             dispatch,
         })
     }

@@ -154,8 +154,8 @@ response waiters. They appear in the method directory and OpenAPI; unary HTTP
 and other non-RDMA transports receive `InvalidArgument`. There is no separate
 control-frame format. The public RDMA send API reserves these method names for
 transport code; application raw calls cannot assert READ completion. The offer
-preserves original application read/write regions in its metadata and carries
-serialized-payload regions in a separate field. Its successful reply
+preserves the application's read regions and write length in its metadata
+and carries serialized-payload regions in a separate field. Its successful reply
 acknowledges the receive task, not completed READs or application execution.
 
 The runtime checks negotiated limits and connection-local transfer state.

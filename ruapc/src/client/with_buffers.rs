@@ -360,6 +360,7 @@ mod tests {
     };
     use bytes::{Bytes, BytesMut};
     use ruapc_memory::MAX_REGIONS;
+    use std::pin::pin;
 
     #[tokio::test]
     async fn test_write_buffers_recoverable_after_failed_call() {
@@ -782,6 +783,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zero_length_destinations_stay_local_without_a_waiter_route() {
+        let (ctx, mut queue) = queued_context();
+        let client = Client::default();
+        let mut slot = lent_buffer(&ctx, b"keep");
+        let ptr = slot.as_ptr();
+        slot.set_len(0);
+        {
+            let wrapper = client.with_write_buffer_mut(&mut slot);
+            let serve = async {
+                let msgid = next_request(&mut queue).await;
+                assert!(
+                    ctx.state
+                        .waiter
+                        .write_target(msgid, ctx.conn_id().unwrap())
+                        .is_none()
+                );
+                respond(&ctx, msgid, &Ok(7_u32));
+            };
+            let (reply, ()) = tokio::join!(wrapper.buffered(&ctx, &()), serve);
+            reply.unwrap();
+        }
+        assert_eq!(slot.as_ptr(), ptr);
+        assert_eq!(slot.len(), 0);
+    }
+
+    #[tokio::test]
     async fn lent_slots_are_restored_and_lent_again_after_every_result() {
         let (ctx, mut queue) = queued_context();
         let client = Client::default();
@@ -871,7 +898,7 @@ mod tests {
             assert!(futures_util::poll!(call.as_mut()).is_pending());
             next_request(&mut queue).await;
             std::mem::forget(call);
-            let mut call = Box::pin(wrapper.test_call(&ctx, &()));
+            let mut call = pin!(wrapper.test_call(&ctx, &()));
             assert!(futures_util::poll!(call.as_mut()).is_pending());
             let msgid = next_request(&mut queue).await;
             assert!(

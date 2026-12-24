@@ -108,6 +108,8 @@ impl Client {
     /// The buffers form a logical write space for
     /// [`Context::remote_write`](crate::Context::remote_write). Set each
     /// buffer's logical length to its receivable size before attaching.
+    /// The peer sees only the sum of the lengths. A zero total advertises
+    /// no write space and keeps the buffers available for local recovery.
     /// The next call consumes the set; in-flight RDMA retains destination
     /// ownership even if that call times out or is cancelled.
     ///

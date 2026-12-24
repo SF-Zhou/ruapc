@@ -9,13 +9,11 @@ use std::{
     time::Duration,
 };
 
-use ruapc_bufpool::RemoteBufferInfo;
 #[cfg(feature = "rdma")]
 use ruapc_memory::SpaceLayout;
 use ruapc_memory::{BufferSet, CopyBatch, RangeCursor};
 #[cfg(feature = "rdma")]
 use ruapc_rdma::{ReadPosting, ReadRecovery, ReadStatus};
-use thin_vec::ThinVec;
 
 #[cfg(target_os = "linux")]
 mod managed;
@@ -24,7 +22,7 @@ mod managed;
 use crate::managed::Attachments;
 #[cfg(feature = "rdma")]
 use crate::rdma::RdmaSocket;
-use crate::{Buffer, Error, ErrorKind, Result, Socket, msg::frame::DataPlacement};
+use crate::{Buffer, Error, ErrorKind, Result, msg::frame::DataPlacement};
 
 /// Most destination buffers that one direct read fills. A range that crosses
 /// more is filled by several reads.
@@ -46,8 +44,9 @@ type PreparedRead =
 #[derive(Debug)]
 pub(crate) struct WriteTarget {
     state: Mutex<TargetState>,
-    /// The advertised logical length remains available during a READ.
-    total_len: u64,
+    /// Addressable bytes, available even while a READ owns the buffers.
+    /// Packed stream reads keep their local scatter plan private.
+    write_len: u64,
 }
 
 /// Held by the call that owns these destinations. Cancelling the call revokes
@@ -183,7 +182,7 @@ impl WriteTarget {
     #[cfg(all(target_os = "linux", feature = "rdma"))]
     pub(crate) fn managed(attachments: Arc<Attachments>) -> Arc<Self> {
         Arc::new(Self {
-            total_len: attachments.write_layout().total(),
+            write_len: attachments.write_layout().total(),
             state: Mutex::new(TargetState {
                 destinations: Destinations::Managed(attachments),
                 frames: FrameProgress::default(),
@@ -206,7 +205,11 @@ impl WriteTarget {
 
     fn with_frames(buffers: BufferSet, frames: FrameProgress) -> Arc<Self> {
         Arc::new(Self {
-            total_len: buffers.layout().total(),
+            write_len: if frames.packed.is_some() {
+                0
+            } else {
+                buffers.layout().total()
+            },
             state: Mutex::new(TargetState {
                 destinations: Destinations::Available(buffers),
                 frames,
@@ -214,42 +217,42 @@ impl WriteTarget {
         })
     }
 
-    pub fn total_len(&self) -> u64 {
-        self.total_len
+    pub fn write_len(&self) -> u64 {
+        self.write_len
     }
 
-    /// Checks the attached destination space before the request publishes it.
-    pub fn check_region_limit(&self) -> Result<()> {
+    /// Validate the caller's buffers before publication. Packed reads need
+    /// a local route even though they advertise zero writable bytes.
+    pub fn checked_local_len(&self) -> Result<u64> {
         let mut state = self.state.lock().unwrap();
-        #[cfg(all(target_os = "linux", feature = "rdma"))]
-        if let Destinations::Managed(attachments) = &state.destinations {
-            return Ok(attachments.write_layout().check_region_limit()?);
-        }
-        Ok(state
-            .destinations
-            .available()?
-            .layout()
-            .check_region_limit()?)
+        let layout = state.destinations.available()?.layout();
+        layout.check_region_limit()?;
+        Ok(layout.total())
     }
 
-    /// Exports available destinations for the selected transport while locked.
-    pub fn export_regions(&self, socket: &Socket) -> Result<ThinVec<RemoteBufferInfo>> {
+    /// Fail before sending if this NIC cannot use the local READ destinations.
+    #[cfg(feature = "rdma")]
+    pub fn check_registration(&self, device: usize) -> Result<()> {
         let mut state = self.state.lock().unwrap();
-        if state.frames.packed.is_some() {
-            return Ok(ThinVec::new());
+        // Managed destinations are registered by the daemon and only
+        // become local buffers when it claims the grant for a READ.
+        #[cfg(target_os = "linux")]
+        if matches!(state.destinations, Destinations::Managed(_)) {
+            return Ok(());
         }
-        #[cfg(all(target_os = "linux", feature = "rdma"))]
-        if let Destinations::Managed(attachments) = &state.destinations {
-            return Ok(attachments.write_regions());
+        for buffer in state.destinations.available()?.buffers() {
+            buffer
+                .memory_key(device)
+                .map_err(|error| Error::new(ErrorKind::InvalidArgument, error.to_string()))?;
         }
-        socket.export_regions(state.destinations.available()?.buffers())
+        Ok(())
     }
 
     /// Resolves a complete frame's destinations before any bytes are written.
     pub(super) fn admit(&self, placement: DataPlacement, len: usize) -> Result<RangeCursor> {
         let mut state = self.state.lock().unwrap();
         state.destinations.available()?;
-        state.frames.admit(placement, len, self.total_len)
+        state.frames.admit(placement, len, self.write_len)
     }
 
     /// Copies one contiguous piece of a data frame to `offset`. Fails once
@@ -483,7 +486,8 @@ mod tests {
     #[tokio::test]
     async fn copy_in_spans_buffers() {
         let target = new_target(&pool(), &[b"....", b"...."]);
-        assert_eq!(target.total_len(), 8);
+        assert_eq!(target.write_len(), 8);
+        assert_eq!(target.checked_local_len().unwrap(), 8);
         target.copy_in(2, b"wxyz").unwrap();
         let buffers = target.seal(None).await.unwrap();
         assert_eq!(buffers[0].as_slice(), b"..wx");
@@ -506,6 +510,8 @@ mod tests {
             BufferSet::new(vec![filled(&pool, b"........")]),
             &CopyBatch::new(&ops).unwrap(),
         );
+        assert_eq!(target.write_len(), 0);
+        assert_eq!(target.checked_local_len().unwrap(), 8);
         let mut first = target.admit(DataPlacement::Packed, 3).unwrap();
         assert_eq!(first.next_span(u64::MAX), Some((4, 2)));
         assert_eq!(first.next_span(u64::MAX), Some((0, 1)));
@@ -559,7 +565,7 @@ mod tests {
     fn direct_reads_get_a_bounded_number_of_buffers() {
         let contents = vec![&b"ab"[..]; DIRECT_READ_SLICES + 3];
         let target = new_target(&pool(), &contents);
-        let total = target.total_len();
+        let total = target.write_len();
         let mut offset = 1;
         let mut reads = Vec::new();
         while offset < total {

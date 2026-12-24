@@ -36,6 +36,11 @@ after validating the metadata. Its resolver can return an existing shared
 handle or copy an unknown name with `name.into()`. Empty and omitted names
 skip the resolver. Standalone `parse_body` owns each nonempty name.
 
+`MsgMeta.read_regions` describes each readable buffer. `MsgMeta.write_len`
+advertises the total logical length of all write destinations in bytes and is
+omitted when zero. The sender keeps the destination layout, addresses and
+registration keys locally.
+
 The `frame` module supports TCP incremental buffers, HTTP/2 byte chunks,
 WebSocket binary messages and complete RDMA SEND aggregates. Every carrier
 uses `[RUA!: 4B][body_len: 4B][meta_len: 4B][meta][payload]` and the same

@@ -75,24 +75,23 @@ pub struct Metadata<M: Deref<Target = str>> {
     /// server's source buffers.
     #[serde(skip_serializing_if = "ThinVec::is_empty")]
     pub read_regions: ThinVec<RemoteBufferInfo>,
-    /// Regions of the sender's registered memory the receiver may *write*
-    /// (through the internal remote-memory protocol). In order, they form one logical
-    /// contiguous space. Attached by `Client::with_write_buffers`; active RDMA
-    /// retains the destination even if the request has already resolved.
-    #[serde(skip_serializing_if = "ThinVec::is_empty")]
-    pub write_regions: ThinVec<RemoteBufferInfo>,
+    /// Total logical length in bytes of the sender's write destinations.
+    /// The sender keeps the destination layout and registration keys locally.
+    /// Zero is omitted and indicates no writable bytes.
+    #[serde(skip_serializing_if = "is_default")]
+    pub write_len: u64,
     /// Remaining time budget of the request in milliseconds, set by the
     /// client. The server derives a deadline from it on arrival (relative
     /// budgets avoid clock-skew issues of absolute timestamps), drops the
     /// request if it expires before execution, and shrinks the budget of
     /// nested RPCs issued while handling it. Zero means the request is
     /// already expired; messages without timeout semantics also use zero.
-    #[serde(skip_serializing_if = "is_zero")]
+    #[serde(skip_serializing_if = "is_default")]
     pub timeout_ms: u32,
 }
 
-fn is_zero(value: &u32) -> bool {
-    *value == 0
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 impl<M: Deref<Target = str>> Metadata<M> {

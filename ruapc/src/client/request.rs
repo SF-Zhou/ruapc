@@ -115,9 +115,12 @@ impl Client {
         if let Some(source) = read_attachment.source {
             source.layout().check_region_limit().map_err(Error::from)?;
         }
-        if let Some(target) = write_target {
-            target.check_region_limit()?;
-        }
+        // Empty sets stay with the caller for recovery. Packed reads still
+        // need a waiter route even though their advertised write_len is zero.
+        let write_target = match write_target {
+            Some(target) if target.checked_local_len()? != 0 => Some(target),
+            _ => None,
+        };
 
         #[cfg(target_os = "linux")]
         if let Some(manager) = &ctx.state.manager
@@ -317,7 +320,6 @@ impl Client {
         };
         let Prepared {
             read_regions,
-            write_regions,
             #[cfg(all(feature = "rdma", target_os = "linux"))]
             dispatch,
         } = body.prepare(&path, write_target, response_deadline).await?;
@@ -372,7 +374,7 @@ impl Client {
                 _ => None,
             },
             read_regions,
-            write_regions,
+            write_len: write_target.map_or(0, |target| target.write_len()),
             // Ship the *effective* budget so the whole downstream call
             // tree inherits the shrunk deadline.
             timeout_ms: wire_timeout_ms(timeout),

@@ -277,7 +277,7 @@ limits and destination overlap, then fragments operations at buffer boundaries.
 local buffer layouts without returning errors. RPC calls check attachment
 region limits before connection acquisition; copying, planning and slice
 traversal check layouts at their operation boundaries. `RemoteSpace::new` checks
-advertised regions, and `SpaceLayout::from_lens` validates arbitrary segment
+advertised read regions, and `SpaceLayout::from_lens` validates arbitrary segment
 lengths at construction.
 The memory crate owns synchronous CPU gather/scatter operations.
 `CopyBatch` checks operation structure once and caches the required source and
@@ -306,9 +306,10 @@ posting.
 
 Public `Context` methods bind each transfer to the request's connection,
 remote space and checked copy batch. A read owns its local destinations.
-A write borrows its local source buffers. Incoming reverse RPCs validate
-their own peer inputs. Empty batches follow the same preparation checks
-and then skip target checkout and I/O.
+A write borrows its local source buffers and checks destination bounds against
+the advertised `write_len`. Only the receiving side holds the destination
+layout. Incoming reverse RPCs validate their own peer inputs. Empty batches
+follow the same preparation checks and then skip target checkout and I/O.
 
 Write-target checkout and `WriteReceipt` construction remain private to the
 core runtime. A receipt creates a `BufferReply<T>`, the return type shared by
@@ -362,7 +363,7 @@ retains a separate `Arc<[RdmaDevice]>` for RDMA configuration and connection
 setup, with indices matching the pool's registrar order. RDMA registration
 delegates directly to the shared `ActiveDevice` in
 `ruapc-rdma/src/buffer_registration.rs`. Stream transports advertise logical
-buffer lengths without memory registration; `Socket` exports attachment metadata
+buffer lengths without memory registration. `Socket` exports read regions
 for the selected transport. The unsafe registrar contract is
 documented in [registration and byte access](docs/safe-boundaries.md#registration-and-byte-access).
 

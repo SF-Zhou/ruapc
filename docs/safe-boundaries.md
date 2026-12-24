@@ -24,11 +24,13 @@ already created on partial failure and restores the allocation budget. It keeps
 registrars alive until all backing blocks have been released; each block drops
 its registrations before its memory.
 
-TCP, WebSocket and HTTP/2 need no memory registration. Their attachment metadata
-contains logical buffer lengths with zero addresses and keys. Reverse reads
+TCP, WebSocket and HTTP/2 need no memory registration. Their read regions
+contain logical buffer lengths with zero addresses and keys. Reverse reads
 route copy requests to the original borrowing future. Incoming data frames
-resolve write targets through the waiter. RDMA exports registered addresses
-and keys for the connection's actual NIC.
+resolve write targets through the waiter. RDMA exports source addresses
+and keys for the connection's actual NIC. All transports advertise only the
+[total writable length](remote-memory.md#spaces-and-copy-operations) to
+the peer. The receiver checks incoming writes against its own target.
 
 `ActiveDevice::register` and `QueuePair::connect` restrict one-sided remote
 access to RDMA READ. The local NIC retains write access to the registered

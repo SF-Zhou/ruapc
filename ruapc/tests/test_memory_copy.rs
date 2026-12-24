@@ -49,23 +49,27 @@ impl PackedCopy for PackedCopyService {
         #[cfg(feature = "rdma")]
         assert!(ctx.state.rdma_devices.is_empty());
         let meta = ctx.msg_meta();
-        for (space, regions, lengths) in [
-            (ctx.remote_read_space()?, &meta.read_regions, [2, 0, 3, 3]),
-            (ctx.remote_write_space()?, &meta.write_regions, [0, 5, 2, 5]),
-        ] {
-            assert_eq!(space.regions().as_ptr(), regions.as_ptr());
-            assert_eq!(space.region_count(), lengths.len());
-            assert_eq!(space.total_len(), lengths.iter().sum::<u64>());
-            assert_eq!(
-                regions.iter().map(|region| region.len).collect::<Vec<_>>(),
-                lengths
-            );
-            assert!(
-                regions
-                    .iter()
-                    .all(|region| { region.addr == 0 && region.key == MemoryKey::default() })
-            );
-        }
+        let space = ctx.remote_read_space()?;
+        assert_eq!(space.regions().as_ptr(), meta.read_regions.as_ptr());
+        assert_eq!(space.region_count(), 4);
+        assert_eq!(space.total_len(), 8);
+        assert_eq!(
+            space
+                .regions()
+                .iter()
+                .map(|region| region.len)
+                .collect::<Vec<_>>(),
+            [2, 0, 3, 3]
+        );
+        assert!(
+            space
+                .regions()
+                .iter()
+                .all(|region| { region.addr == 0 && region.key == MemoryKey::default() })
+        );
+        // Only the client knows the boundaries of its [0, 5, 2, 5] destinations.
+        assert_eq!(meta.write_len, 12);
+        assert_eq!(ctx.remote_write_len()?, 12);
         let destination = buffers(&ctx.state.buffer_pool, b"............", &[3, 0, 4, 5]);
         let read = ctx.remote_read(&OPS, destination).await?;
         let source = buffers(&ctx.state.buffer_pool, b"ABCDEFGH", &[1, 0, 4, 3]);

@@ -4,22 +4,18 @@
 
 use std::{
     collections::HashSet,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
-use ruapc_bufpool::RemoteBufferInfo;
 #[cfg(feature = "rdma")]
 use ruapc_wire::RdmaBinding;
-use thin_vec::ThinVec;
 
 #[cfg(feature = "rdma")]
 use crate::rdma::SendReservations;
 use crate::{
-    Buffer, Context, Socket,
+    Context, Socket,
     core::ContextEndpoint,
     error::{Error, ErrorKind},
-    remote_memory::WriteTarget,
     sockets::AcquireOptions,
 };
 
@@ -264,23 +260,6 @@ pub(super) async fn acquire_for_attempt(
             .ok_or_else(AttemptFailure::acquire_deadline)?
             .map_err(AttemptFailure::acquire)
     }
-}
-
-/// Exports attachments for the selected transport. Invalid RDMA registrations
-/// are terminal for this call; stream transports need only logical lengths.
-pub(super) fn export_attached_regions(
-    socket: &Socket,
-    read_buffers: &[Buffer],
-    write_target: Option<&Arc<WriteTarget>>,
-) -> std::result::Result<(ThinVec<RemoteBufferInfo>, ThinVec<RemoteBufferInfo>), AttemptFailure> {
-    let read_regions = socket.export_regions(read_buffers)?;
-    let mut write_regions = ThinVec::new();
-    if let Some(target) = write_target {
-        write_regions = target
-            .export_regions(socket)
-            .map_err(AttemptFailure::from)?;
-    }
-    Ok((read_regions, write_regions))
 }
 
 /// `now + budget`, additionally capped by the parent context's deadline

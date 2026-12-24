@@ -541,6 +541,28 @@ async fn test_rdma_reply_without_transfer() {
     run_empty_test("tcp+rdma").await;
 }
 
+#[cfg(feature = "rdma")]
+#[tokio::test]
+async fn rdma_checks_local_write_registration_before_sending() {
+    let (server, ctx) = setup("tcp+rdma").await;
+    let client = Client::default();
+    let mut unregistered = BufferPool::new(Vec::new()).allocate(4).unwrap();
+    unregistered.set_len(4);
+    unregistered.copy_from_slice(b"keep");
+    let wrapper = client.with_write_buffers(vec![unregistered]);
+    // The handler would succeed without issuing a READ.
+    let req = WriteReq {
+        data: vec![],
+        delay_ms: 0,
+    };
+    let error = wrapper.push_empty(&ctx, &req).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidArgument);
+    let buffers = wrapper.take_write_buffers().into_available().unwrap();
+    assert_eq!(buffers[0].as_slice(), b"keep");
+    server.stop();
+    server.join().await;
+}
+
 async fn run_empty_test(scheme: &str) {
     let (server, ctx) = setup(scheme).await;
     let client = Client::default();
@@ -577,6 +599,21 @@ async fn run_empty_test(scheme: &str) {
         .into_parts();
     assert_eq!(rsp, 42);
     assert!(matches!(buffers, BufferAvailability::Available(ref buffers) if buffers.is_empty()));
+
+    // A zero-length set has no remote write space, even when the buffers
+    // have backing storage. An empty sentinel needs no RDMA registration.
+    let mut destination = ctx.state.buffer_pool.allocate(64).unwrap();
+    destination.set_len(0);
+    let ptr = destination.as_ptr();
+    let wrapper =
+        client.with_write_buffers(vec![Buffer::empty(&ctx.state.buffer_pool), destination]);
+    let error = wrapper.push_data(&ctx, &req).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::MissingBufferInfo);
+    let buffers = wrapper.take_write_buffers().into_available().unwrap();
+    assert_eq!(buffers.len(), 2);
+    assert_eq!(buffers[0].capacity(), 0);
+    assert_eq!(buffers[1].as_ptr(), ptr);
+    assert_eq!(buffers[1].len(), 0);
 
     server.stop();
     server.join().await;

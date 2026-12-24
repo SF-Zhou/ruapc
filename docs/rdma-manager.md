@@ -42,8 +42,10 @@ no RDMA device, and no libibverbs. The server and daemon need the
 [RDMA prerequisites](../CONTRIBUTING.md#prerequisites). Use matching versions
 of the three components so reverse calls carry the parent request ID and
 the server honors the ingress preference for mixed traffic.
-Upgrade the Linux SDK and daemon together. They check the local IPC version
-(`RUAIPC14`) during connection setup. Incompatible versions fail before allocation.
+Upgrade the Linux SDK and daemon together. Local protocol `RUAIPC15` carries
+the [total write length](remote-memory.md#spaces-and-copy-operations) in
+callback metadata. The daemon rejects other IPC versions before exchanging
+file descriptors or allocating shared buffers.
 
 ```bash
 cargo build --release -p ruapc --features rdma --bin ruapcd --bin ruapcctl
@@ -77,9 +79,15 @@ fn client_context() -> Result<Context> {
 Call this inside a Tokio runtime. Reuse the context, derive other endpoints
 with `with_endpoint`, or use `Context::create_with_router` for callbacks.
 Keep using the same generated methods, `Client` settings and buffer wrappers.
-Allocate attachments from **that context's** `state.buffer_pool`. Another
-state has its own arena namespace even if both states use the same socket.
-An attachment from an unrelated pool fails before network submission.
+Allocate all read sources and every buffer in a nonempty write space from
+**that context's** `state.buffer_pool`. Another state has its own arena
+namespace even if both states use the same socket. The SDK rejects buffers
+from an unrelated pool before granting access to the daemon.
+
+Write destinations with a total length of zero stay in the SDK and need no
+grant. For a nonempty write space the daemon uses the full local grant to
+place READs and advertises only the
+[total length](remote-memory.md#spaces-and-copy-operations) to the peer.
 
 A configured state connects once during creation, replaces the local buffer
 allocator and suppresses local device discovery even in a verbs-enabled

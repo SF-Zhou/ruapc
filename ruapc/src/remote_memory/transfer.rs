@@ -174,9 +174,9 @@ pub(super) fn write(
     async move {
         source.layout().check_region_limit()?;
         let socket = connection(ctx)?;
-        let remote = ctx.remote_write_space()?;
+        let write_len = ctx.remote_write_len()?;
         let batch = CopyBatch::new(ops)?;
-        batch.check_bounds(source.layout().total(), remote.total_len())?;
+        batch.check_bounds(source.layout().total(), write_len)?;
         if batch.byte_count() == 0 {
             return Ok(WriteReceipt::new());
         }

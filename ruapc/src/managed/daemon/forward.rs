@@ -142,7 +142,7 @@ impl Peer {
             return Err(ErrorKind::Timeout.into());
         }
         let source_len = layout(&read)?.map_or(0, |layout| layout.total());
-        let writes = layout(&write)?;
+        let writes = layout(&write)?.filter(|layout| layout.total() != 0);
         let demand = plan.demand(source_len, writes.as_ref(), charge);
         let attachments = Arc::new(Attachments {
             first: AtomicBool::new(first),
@@ -171,8 +171,8 @@ impl Peer {
 }
 
 fn layout(regions: &[Region]) -> Result<Option<SpaceLayout>> {
-    // A zero-length region still identifies an attachment. Only a missing
-    // region list can skip constructing the checked prefix sums.
+    // IPC grants preserve every member, including zero-length buffers.
+    // Only a missing region list can skip the checked prefix sums.
     if regions.is_empty() {
         return Ok(None);
     }
@@ -319,15 +319,6 @@ impl Attachments {
             .as_ref()
             .expect("only calls with write regions create a managed write target")
     }
-    pub(crate) fn write_regions(&self) -> ThinVec<RemoteBufferInfo> {
-        self.write
-            .iter()
-            .map(|r| RemoteBufferInfo {
-                len: r.len,
-                ..Default::default()
-            })
-            .collect()
-    }
     pub(crate) fn claim(&self) -> Result<Vec<Buffer>> {
         self.peer
             .arenas
@@ -414,7 +405,7 @@ impl Attachments {
         // The application needs only logical lengths. Keep server keys
         // and registration addresses on the trusted verbs path.
         let mut meta = ctx.msg_meta().clone();
-        for region in meta.read_regions.iter_mut().chain(&mut meta.write_regions) {
+        for region in &mut meta.read_regions {
             region.addr = 0;
             region.key = Default::default();
         }
@@ -554,6 +545,26 @@ mod tests {
         assert!(peer.probes.is_empty());
         base.state.socket_pool.stop();
         base.state.socket_pool.join().await;
+    }
+
+    #[tokio::test]
+    async fn managed_write_registration_is_deferred_only_while_the_target_is_live() {
+        use crate::remote_memory::WriteTarget;
+
+        let (tx, _stream, _socket, _reader) = test_sender();
+        let peer = test_peer(tx);
+        let mut owner = route(&peer, 1);
+        Arc::get_mut(&mut owner).unwrap().writes = Some(SpaceLayout::from_lens([2, 0, 3]).unwrap());
+        let target = WriteTarget::managed(owner);
+
+        // A replacement QP can forward the length before the daemon claims the grant.
+        assert_eq!(target.write_len(), 5);
+        target.check_registration(1).unwrap();
+        assert!(target.seal_now().is_none());
+        assert_eq!(
+            target.check_registration(1).unwrap_err().kind,
+            ErrorKind::BuffersInUse
+        );
     }
 
     #[tokio::test]

@@ -160,7 +160,8 @@ independently. Cancelled, completed and expired calls are skipped.
 The sender refreshes the remaining wire budget and uses the new QP's
 ordinary submission gate, window and queue. A change of sender port
 requires the original source future to export READ regions and account for
-bandwidth on that port. A change of device also refreshes write regions.
+bandwidth on that port. A change of device rechecks local registration of
+direct write destinations. The advertised write length stays the same.
 Managed requests holding a per-device scheduling reservation need a sibling
 on that device. The re-encoded frame must fit the new QP's inline limit.
 If handoff fails, only that request's waiter receives the error. Physical

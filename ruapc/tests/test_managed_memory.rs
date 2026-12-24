@@ -40,6 +40,7 @@ struct Service {
 
 impl ManagedMemory for Service {
     async fn scatter(&self, ctx: &Context, fail: &bool) -> ResultBufferReply<u64> {
+        assert_eq!(ctx.remote_write_len()?, 14);
         // Rotate across region boundaries, then make two sequential claims on
         // the same destination vector, leaving the first and last byte alone.
         let ops = [CopyOp::new(5, 0, 7), CopyOp::new(0, 7, 5)];
@@ -64,13 +65,17 @@ impl ManagedMemory for Service {
             let end = ctx.remote_read_space()?.total_len();
             ctx.remote_read(&[CopyOp::new(end, 0, 1)], local).await?;
         } else {
-            let end = ctx.remote_write_space()?.total_len();
+            let end = ctx.remote_write_len()?;
             ctx.remote_write(&[CopyOp::new(0, end, 1)], &local).await?;
         }
         Ok(())
     }
 
     async fn empty(&self, ctx: &Context, _req: &()) -> ResultBufferReply<()> {
+        assert_eq!(
+            ctx.remote_write_len().unwrap_err().kind,
+            ErrorKind::MissingBufferInfo
+        );
         Ok(ctx.sent_nothing().into_reply(()))
     }
 
@@ -234,12 +239,19 @@ async fn managed_vectors_recover_the_original_owned_and_lent_buffers() {
             BufferAvailability::NotAttached
         ));
     }
-    let empty = client
-        .with_write_buffers(Vec::new())
-        .empty(ctx, &())
-        .await
-        .unwrap();
-    assert!(empty.destinations().available().unwrap().is_empty());
+    // Empty targets stay with the SDK. A sentinel has no arena to grant.
+    for buffers in [
+        Vec::new(),
+        vec![Buffer::empty(&ctx.state.buffer_pool), filled(ctx, b"")],
+    ] {
+        let before = identity(&buffers);
+        let reply = client
+            .with_write_buffers(buffers)
+            .empty(ctx, &())
+            .await
+            .unwrap();
+        assert_eq!(identity(reply.destinations().available().unwrap()), before);
+    }
 
     // These two clients use the same manager and endpoint. Their arena
     // offsets and grant descriptors must stay scoped to each IPC connection.
@@ -263,12 +275,16 @@ async fn managed_vectors_recover_the_original_owned_and_lent_buffers() {
         drop(wrapper);
         assert_eq!(identity(&targets), original);
     }
+    let empty_extra = (0..=MAX_REGIONS)
+        .map(|_| Buffer::empty(&ctx.state.buffer_pool))
+        .collect();
     for (mut buffers, expected) in [
         (
             vec![filled(ctx, b"ok"), foreign],
             ErrorKind::InvalidArgument,
         ),
         (extra, ErrorKind::InvalidCopyOp),
+        (empty_extra, ErrorKind::InvalidCopyOp),
     ] {
         let before = identity(&buffers);
         let wrapper = client.with_write_buffers_mut(&mut buffers);

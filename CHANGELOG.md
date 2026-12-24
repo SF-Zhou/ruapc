@@ -12,6 +12,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   when both `METRICS_COLLECTOR_URL` and `METRICS_COLLECTOR_TOKEN` are set.
 
 ### Changed
+- **Breaking** Requests now advertise the total destination length in
+  `MsgMeta::write_len`. Replace `ctx.remote_write_space()?.total_len()` with
+  `ctx.remote_write_len()?`. Destination boundaries, addresses and keys stay
+  local. A zero length means [no write space](docs/remote-memory.md#spaces-and-copy-operations).
+  Upgrade both peers together for calls with write attachments. The Linux SDK
+  and `ruapcd` require local protocol `RUAIPC15` for the new callback metadata
+  and must be upgraded together.
 - **Breaking** Add `buffer_pool_thp: false` to exhaustive `SocketPoolConfig`
   literals or use `..Default::default()` to keep the existing allocation
   behavior. On 64-bit Linux, set `buffer_pool_thp` to `true` to request
@@ -31,8 +38,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   bytes into each queued frame. RDMA still reads registered buffers directly.
 - **Breaking** `Context::msg_meta()` replaces the public field and returns
   `&MsgMeta`. Read the request ID with `ctx.msg_meta().msgid`.
-- **Breaking** Upgrade the Linux SDK and `ruapcd` together. Local protocol
-  `RUAIPC14` lets each SDK allocate and populate its own
+- **Breaking** Each Linux SDK now allocates and populates its own
   [application pool](docs/rdma-manager.md#application-memory) before
   registration. On Linux 5.4 the SDK uses `fallocate` and touches each
   page when `MADV_POPULATE_WRITE` is unavailable. Set
@@ -41,7 +47,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   The daemon no longer caps aggregate application memory. It releases
   unused arenas on disconnect while preserving outstanding DMA holds.
   Borrowed writes from callbacks use [nested RPCs](docs/rdma-manager.md#reverse-calls).
-  The network wire format is unchanged.
 
 ## [0.2.0-alpha.10] - 2026-12-21
 

@@ -462,6 +462,7 @@ impl ReadSourceService<'_> {
 mod tests {
     use std::{
         future::{pending, ready},
+        pin::pin,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -881,7 +882,7 @@ mod tests {
             let sender = (!closed).then_some(sender);
             let wake_count = Arc::new(WakeCount(AtomicUsize::new(0)));
             let waker = Waker::from(wake_count.clone());
-            let mut driver = Box::pin(service.drive(pending::<()>()));
+            let mut driver = pin!(service.drive(pending::<()>()));
             assert!(matches!(
                 driver.as_mut().poll(&mut Context::from_waker(&waker)),
                 Poll::Pending

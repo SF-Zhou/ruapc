@@ -406,6 +406,7 @@ fn invalid_size_error(size: usize) -> Error {
 mod tests {
     use super::*;
     use crate::buddy::{LEVEL_SIZES, SIZE_1MIB};
+    use std::pin::pin;
 
     fn test_pool() -> Arc<BufferPool> {
         BufferPoolBuilder::new(Vec::new()).build()
@@ -958,7 +959,7 @@ mod tests {
             wakes: Arc::clone(&wakes),
             drops: Arc::clone(&drops),
         }));
-        let mut waiting = Box::pin(pool.async_allocate(SIZE_64MIB));
+        let mut waiting = pin!(pool.async_allocate(SIZE_64MIB));
         assert!(
             waiting
                 .as_mut()
@@ -1034,7 +1035,7 @@ mod tests {
         let pool = test_pool_with_max(SIZE_64MIB);
         let held = pool.allocate(SIZE_64MIB).unwrap();
         let mut first = Box::pin(pool.async_allocate(SIZE_64MIB));
-        let mut second = Box::pin(pool.async_allocate(SIZE_64MIB));
+        let mut second = pin!(pool.async_allocate(SIZE_64MIB));
         let mut context = Context::from_waker(Waker::noop());
         assert!(first.as_mut().poll(&mut context).is_pending());
         assert!(second.as_mut().poll(&mut context).is_pending());
@@ -1117,10 +1118,10 @@ mod tests {
         let held = pool.allocate(SIZE_64MIB).unwrap();
         let mut context = Context::from_waker(Waker::noop());
         for _ in 0..8192 {
-            let mut cancelled = Box::pin(pool.async_allocate(SIZE_64MIB));
+            let mut cancelled = pin!(pool.async_allocate(SIZE_64MIB));
             assert!(cancelled.as_mut().poll(&mut context).is_pending());
         }
-        let mut waiting = Box::pin(pool.async_allocate(SIZE_64MIB));
+        let mut waiting = pin!(pool.async_allocate(SIZE_64MIB));
         assert!(waiting.as_mut().poll(&mut context).is_pending());
         drop(held);
         let Poll::Ready(Ok(buffer)) = waiting.as_mut().poll(&mut context) else {
@@ -2038,7 +2039,6 @@ mod tests {
     #[test]
     fn first_slab_installed_after_waiter_registration_releases_to_waiter() {
         use std::future::Future;
-        use std::pin::pin;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::task::{Context, Poll, Wake, Waker};
 

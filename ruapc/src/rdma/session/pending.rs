@@ -14,7 +14,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use super::RdmaSession;
 use crate::{
-    Buffer, ErrorKind, Message, Result, Socket, State,
+    Buffer, ErrorKind, Message, Result, State,
     rdma::{RdmaBandwidthLimiter, RdmaSocket},
     sockets::SendRequest,
 };
@@ -144,7 +144,7 @@ fn session_messages(buffer: RecoveryBuffer) -> Vec<Message> {
         if meta.is_req() {
             RdmaSocket::validate_request_binding(&meta.method, RdmaBinding::Session)?;
             messages.push(message);
-        } else if meta.is_rsp() && meta.read_regions.is_empty() && meta.write_regions.is_empty() {
+        } else if meta.is_rsp() && meta.read_regions.is_empty() && meta.write_len == 0 {
             messages.push(message);
         }
         Ok(())
@@ -258,11 +258,13 @@ impl Recovery {
                 };
                 meta.read_regions = regions.into_iter().collect();
             }
-            if !meta.write_regions.is_empty() && self.device != path.queue_pair.device_index {
-                meta.write_regions = waiter
+            // The write length stays valid on every path. The local READ
+            // destinations still need registration on the replacement device.
+            if meta.write_len != 0 && self.device != path.queue_pair.device_index {
+                waiter
                     .write_target(id, conn)
                     .ok_or(ErrorKind::Timeout)?
-                    .export_regions(&Socket::RDMA(path.clone()))?;
+                    .check_registration(path.queue_pair.device_index)?;
             }
             match path
                 .resume_unposted(&mut meta, message.payload.as_slice(), request)
@@ -278,9 +280,65 @@ impl Recovery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MsgFlags, MsgMeta};
+    use crate::{
+        MsgFlags, MsgMeta, rdma::test_utils::RdmaConnection, remote_memory::WriteTarget,
+        task::MemoryRoutes,
+    };
     use ruapc_bufpool::BufferPoolBuilder;
+    use ruapc_memory::BufferSet;
     use ruapc_wire::frame::append_message;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn unregistered_write_target_fails_before_resubmission() {
+        let connection = RdmaConnection::establish().await;
+        let path = &connection.socket;
+        let state = &connection.context.state;
+        // Start at the recovery boundary. Only the replacement QP needs
+        // to exist, so a single RXE device can exercise the NIC change.
+        let recovery = Recovery {
+            session: path.session.clone(),
+            state: state.clone(),
+            device: path.queue_pair.device_index + 1,
+            port: path.bandwidth_limiter.clone(),
+        };
+        let pool = BufferPoolBuilder::new(Vec::new()).build();
+        let mut buffer = pool.allocate(4).unwrap();
+        buffer.set_len(4);
+        buffer.copy_from_slice(b"keep");
+        let target = WriteTarget::new(BufferSet::new(vec![buffer]));
+        let (msgid, reply) = state.waiter.alloc_until(
+            Instant::now() + Duration::from_secs(5),
+            MemoryRoutes {
+                write_target: Some(target.clone()),
+                ..Default::default()
+            },
+        );
+        state.waiter.bind_connection(msgid, path.session.conn_id);
+        let message = Message {
+            meta: MsgMeta {
+                msgid,
+                flags: MsgFlags::IsReq,
+                method: "Echo/run".into(),
+                write_len: target.write_len(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            recovery.submit(message, true).await,
+            Outcome::Rejected
+        ));
+        let error = reply.recv().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        let recovered = target.seal_now().unwrap();
+        assert_eq!(recovered[0].as_slice(), b"keep");
+        let missing = recovered[0]
+            .memory_key(path.queue_pair.device_index)
+            .unwrap_err();
+        assert_eq!(error.msg, missing.to_string());
+        connection.shutdown().await;
+    }
 
     #[tokio::test]
     async fn packed_messages_share_a_recovery_slot_until_the_last_one_finishes() {
@@ -328,11 +386,12 @@ mod tests {
         let pool = BufferPoolBuilder::new(Vec::new()).build();
         let mut buffer = pool.allocate(4096).unwrap();
         buffer.set_len(0);
-        for (binding, flags, method) in [
-            (RdmaBinding::Path, MsgFlags::IsReq, "RdmaService/offer"),
-            (RdmaBinding::Path, MsgFlags::IsRsp, ""),
-            (RdmaBinding::Session, MsgFlags::IsReq, "Echo/run"),
-            (RdmaBinding::Session, MsgFlags::IsRsp, ""),
+        for (binding, flags, method, write_len) in [
+            (RdmaBinding::Path, MsgFlags::IsReq, "RdmaService/offer", 0),
+            (RdmaBinding::Path, MsgFlags::IsRsp, "", 0),
+            (RdmaBinding::Session, MsgFlags::IsReq, "Echo/run", 64),
+            (RdmaBinding::Session, MsgFlags::IsRsp, "", 64),
+            (RdmaBinding::Session, MsgFlags::IsRsp, "", 0),
         ] {
             // The same numeric ID can belong to a reply in the opposite
             // direction. Only the binding and flags identify its role.
@@ -340,6 +399,7 @@ mod tests {
                 msgid: 7,
                 flags,
                 method: method.into(),
+                write_len,
                 ..Default::default()
             };
             meta.set_rdma_binding(binding);
@@ -351,7 +411,9 @@ mod tests {
         });
         assert_eq!(messages.len(), 2);
         assert!(messages[0].meta.is_req());
+        assert_eq!(messages[0].meta.write_len, 64);
         assert!(messages[1].meta.is_rsp());
+        assert_eq!(messages[1].meta.write_len, 0);
         for message in messages {
             assert_eq!(message.meta.msgid, 7);
             assert!(message.meta.rdma_binding() == RdmaBinding::Session);
