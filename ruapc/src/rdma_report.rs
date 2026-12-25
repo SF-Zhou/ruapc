@@ -77,7 +77,8 @@ pub struct RdmaPathEntry {
     pub slot: Option<usize>,
     /// Local queue pair number.
     pub qp_num: u32,
-    /// Whether the connection is usable (not in the error state).
+    /// True until the QP enters the error state. Session routing also
+    /// requires an active path.
     pub healthy: bool,
     /// Lower routing preference due to stalled progress or a periodic probe timeout.
     pub suspect: bool,
@@ -132,7 +133,7 @@ pub struct RdmaCqLoad {
     pub sequence_bits: u32,
 }
 
-/// Snapshot of all live RDMA connections and per-device load.
+/// Snapshot of RDMA paths, per-device load and completion queues.
 ///
 /// Non-exhaustive so diagnostics can grow without breaking callers; obtain it
 /// from `State::rdma_path_report()`.
@@ -143,7 +144,8 @@ pub struct RdmaPathReport {
     pub completion_queues: Vec<RdmaCqLoad>,
     /// Per-device connection counts and READ admission budgets.
     pub devices: Vec<RdmaDeviceLoad>,
-    /// Every live connection with its path.
+    /// Published outbound paths and live inbound paths, including prepared
+    /// inbound QPs. Device counts can include unpublished outbound QPs.
     pub paths: Vec<RdmaPathEntry>,
     /// Peers filling their connection targets or awaiting another attempt.
     /// Targets include the total floor (`connections_per_peer`) and per-NIC

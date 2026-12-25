@@ -1,25 +1,24 @@
 # RDMA connection capacity
 
-Connection admission reserves software completion credits before creating a
-QP. It uses the CQ capacity returned by the provider, which may exceed the
-requested `rdma.polling.device_cq_len`. This page owns resource budgets,
-admission, and credit retirement. See [connection setup](rdma-connection.md)
-for negotiated limits, [poller scheduling](qp-registry.md) for progress, and
-[completion identities](wrid.md) for QPN/WRID reuse.
+Before creating a queue pair (QP), RuaPC reserves credits on its completion
+queue (CQ). The request for `rdma.polling.device_cq_len` entries is capped at
+the device limit. Admission uses the actual capacity returned by the provider,
+which may round up. See [connection setup](rdma-connection.md) for negotiated
+limits and [completion identities](wrid.md) for QPN and WRID reuse.
 
 ## Completion-credit budget
 
-For each connection, define:
+The CQ budget uses four per-connection terms and one device limit.
 
 | Symbol | Resource |
 |---|---|
 | `R` | Negotiated receive-ring length (`recv_queue_len`). |
-| `W` | Data SEND window: `max(1, R / 2)`, with integer division. |
-| `A` | Standalone ACK limit: `max(2, W)`. |
-| `K` | Per-connection READ admission: `max(1, negotiated max_send_wr / 2)`. |
-| `H` | Per-local-NIC READ limit: `rdma.remote_memory.max_inflight_read_wrs`. |
+| `W` | Data SEND window, `max(1, R / 2)` with integer division. |
+| `A` | Standalone ACK limit, `max(2, W)`. |
+| `K` | Per-connection READ limit, `max(1, negotiated max_send_wr / 2)`. |
+| `H` | Local NIC's READ limit, `rdma.remote_memory.max_inflight_read_wrs`. |
 
-A CQ admits the connection only if the resulting reservation satisfies:
+Admission requires the total to fit the CQ.
 
 ```text
 sum(R + W + A) + min(H, sum(K)) <= actual CQ capacity
@@ -27,9 +26,13 @@ sum(R + W + A) + min(H, sum(K)) <= actual CQ capacity
 
 With default `R=8`, `W=4`, `A=4`, `K=32`, `H=32`, this is `16*N + 32`
 for `N > 0`. A CQ with actual capacity 65536 therefore admits at most 4094
-such reservations. This is an arithmetic credit bound, not a measured limit
-on hardware QPs or application throughput. Receive-ring memory alone costs
-`R * max_msg_size` per connection.
+such reservations. Other device limits and memory can reduce this count.
+
+Each receive ring requests `R` buffers of `max_msg_size` bytes, 2 MiB per
+QP with the defaults. The pool rounds each allocation up to its size class.
+For example, raising `max_msg_size` from 256 KiB to 256 KiB + 1 increases
+the capacity needed by an eight-buffer ring from 2 MiB to 8 MiB.
+Use `BufferPool::allocation_capacity` when sizing custom rings.
 
 Every candidate in a [parallel connection attempt](rdma-connection.md#establishment-and-activation)
 reserves its own CQ credits and receive ring. Include prepared and draining
@@ -37,9 +40,9 @@ QPs when sizing a pool. A replacement needs capacity while the incumbent
 still serves traffic. The group's active connection cap applies only to the
 published set.
 
-Queue depths cannot bound unpolled CQEs: a provider can reuse a WQE before
-software consumes its completion. The budget therefore follows software
-credits, including error/flush CQEs from unsignaled SENDs:
+A provider can reuse a work queue entry before software consumes its
+completion. Software credits bound unpolled CQ entries (CQEs), including
+error and flush completions from unsignaled SENDs.
 
 - Data and standalone ACK credits return only after local completion and
   peer confirmation. The physical `activate_path` request and reply each
@@ -79,18 +82,15 @@ depend on the keepalive timer.
 
 ## Pending business sends
 
-Each connection has 1024 ingress slots and a poller FIFO limited to another
-1024 messages. The combined bound is **2048 reserved or accepted, unposted
-messages**, including payload-transfer RPC requests and replies. Reserved ingress slots
-count toward the channel limit. Moving a message into the FIFO frees an
-ingress slot only while there is space in the bounded FIFO; repeated poller
-maintenance cannot move an unlimited backlog out of the channel.
+Each connection has 1024 ingress slots and a 1024-entry poller FIFO.
+The combined limit is **2048 queue entries**, including reserved ingress
+slots. Each occupied entry holds one buffer. A packed manager buffer can
+contain multiple RPCs. Payload-transfer requests and replies share the queues.
 
-A batch being aggregated or synchronously posted still fits this bound: only
-the poller refills the FIFO, after the preceding batch's posting returns.
-Full queues wait within the request's absolute deadline and wake on connection
-closure. Ordinary dequeue does not check accepted messages for expiry. See
-[poller scheduling](qp-registry.md#bounded-drains-and-maintenance) for FIFO
+Only the poller refills the FIFO, after the previous batch's synchronous
+post returns. Producers blocked on a full queue wait within the request
+deadline and wake on closure. Ordinary dequeue does not recheck expiry.
+See [poller scheduling](qp-registry.md#bounded-drains-and-maintenance) for
 refill and priority.
 
 On [hard closure](rdma-connection.md#unposted-requests-on-a-failed-qp),
@@ -119,11 +119,9 @@ shared frame before publishing any of them. An incomplete reservation
 publishes nothing. Once accepted, the poller can regroup the frames.
 Credits still count actual WRs.
 
-The send queue is bounded by message count.
-Caller-owned serialization buffers waiting for admission are outside it.
-Posted WRs use the separate SEND window. Large serialized sources retain their
-byte budget independently of send-queue slots. Draining a queue slot does not
-release that storage budget. DMA ownership follows
+Caller-owned serialization buffers awaiting admission are outside the
+queue limit. Posted WRs use the SEND window. Large serialized sources
+retain their byte budget independently of queue slots. DMA ownership follows
 [safety boundaries](safe-boundaries.md#completion-and-destination-ownership).
 
 ## Large-payload admission and cleanup
@@ -134,38 +132,31 @@ the original buffer size class including reserved headroom, plus any
 registered tail allocation. If that reservation cannot fit, the ordinary
 encoder tries its own chunked allocation under the same budget.
 
-For ordinary calls each send attempt serializes directly into registered storage. If
-the QP closes during encoding, a session response can start a fresh attempt
-on a surviving QP before the transport accepts the response. Large sends
-that retry on the same local port reuse the bandwidth already reserved for
-their payload. A larger encoding reserves the additional bytes. Messages
-within `max_msg_size` grow one contiguous buffer and keep the inline format.
-Past that limit, further bytes go to appended chunks (64 KiB to 4 MiB,
-following the encoded length) instead of being copied into larger buffers; one
-serializer write larger than that gets a single chunk of its own size (rounded
-up to the pool allocation class). Such messages use a
-[payload offer RPC](builtin-services.md#payload-transfer) whose regions are the
-payload part of the first buffer followed by each chunk.
-`max_msg_size` still sizes each posted receive buffer, so large messages do
-not enlarge the receive ring. The complete serialized size includes metadata
-and the twelve-byte frame and metadata-length prefix; negotiation and version
-rules are in [connection limits](rdma-connection.md#parameter-negotiation-and-validation).
+Ordinary sends serialize directly into registered storage. The
+[negotiated limits](rdma-connection.md#parameter-negotiation-and-validation)
+count the entire frame, including metadata and 12 bytes of framing.
+Frames up to `max_msg_size` use one contiguous buffer. For larger frames
+the encoder keeps that buffer and appends chunks as needed. A
+[payload offer](builtin-services.md#payload-transfer) describes the payload
+portion of the first buffer and any chunks. The receiver uses normal READ
+permits and bandwidth admission without enlarging its receive ring.
 
-`rdma.connection.max_inflight_large_bytes` defaults to 128 MiB per connection
-and applies independently to outgoing source storage and incoming destination
-storage. It is local rather than negotiated, must be nonzero, and must cover
-the configured large-message limit. Accounting uses allocation capacity,
-including buffers retained after READ completion until their payload owner
-is dropped. If a READ fails or its receive task is cancelled before recovering
-the destination, its byte reservation remains quarantined until QP destruction;
-failing a waiter does not return that budget. A large message charges its
-first buffer and every chunk, and each allocation is rounded up to the pool
-size class (16 KiB, 64 KiB, 256 KiB, 1 MiB, 4 MiB, 16 MiB or 64 MiB).
-Incremental serialization therefore retains at most about one chunk beyond the
-encoded size, while one serializer write larger than 4 MiB can round up to
-16 MiB or 64 MiB; size `max_inflight_large_bytes` with that rounding in mind.
-The default 128 MiB admits one maximum-size message. Payload READs use the
-existing READ permits and bandwidth admission.
+If the QP closes during encoding, a session response can retry on a surviving
+QP before transport acceptance. Retries on the same local port reuse the
+payload bandwidth reservation and charge any increase in encoded size.
+
+`rdma.connection.max_inflight_large_bytes` sets two independent local budgets
+per QP, one for outgoing sources and one for incoming destinations. Each
+defaults to 128 MiB, enough for one maximum-size message. The setting must
+be positive and cover `max_large_msg_size`. Budget for the allocation
+capacity of the first buffer and all chunks. Small writes normally grow in
+64 KiB to 4 MiB chunks. A single larger write can require a 16 MiB or
+64 MiB allocation after rounding.
+
+After a successful READ the received payload holds its reservation until
+the last view drops. If the READ fails or the task is cancelled before
+recovering the destination, the reservation stays with the QP until
+destruction.
 
 A [managed reply](rdma-manager.md#response-delivery) can place the READ
 directly in the daemon's RX pool for that SDK state. It pays the same
@@ -173,28 +164,27 @@ rounded transport charge through READ completion and finish confirmation.
 At publication the RX pool retains the allocation independently until
 the last SDK view drops. Failed READs follow the same quarantine rule.
 
-Each connection admits at most 128 active outgoing and 128 active incoming
-transfers, plus at most 128 pending offer acknowledgements. An outgoing send
-returns at queue acceptance; a supervised task handles its offer reply without
-holding the sending handler's capacity. Its acknowledgement permit remains held
-even if `finish` has already released the source. Offers start supervised receive
-tasks and acknowledge them immediately; the incoming transfer limit covers those
-tasks after their offer handlers return.
+Each connection admits at most 128 outgoing transfers, 128 incoming
+transfers and 128 pending offer acknowledgements. An outgoing send returns
+at queue acceptance. A supervised task handles its offer reply without
+holding handler capacity. Its acknowledgement permit remains held even
+if `finish` has already released the source. An offer handler acknowledges
+the transfer as soon as it starts a supervised receive task. The task
+still counts against the incoming transfer limit.
 
-`RdmaService/offer` and `finish` use the same `max_inflight_requests` handler cap
-as every other RPC, with ordinary router dispatch, deadline checks, panic
-containment and per-method metrics. A finite cap must cover handlers still
-running while they await nested or reverse calls, plus those calls and their
-payload-transfer RPCs. Insufficient handler capacity rejects these requests
-with `Overloaded`; transfer failure then follows the cleanup rules below.
-The transfer, acknowledgement-task and byte limits above account for their own
-resources and do not reserve additional handler capacity.
-All payload RPCs and replies use the normal send queue and data SEND credits.
+`RdmaService/offer` and `finish` share the `max_inflight_requests` cap with
+application handlers. Allow room for nested and reverse calls and their
+payload transfers while the original handlers wait. At capacity, the
+router rejects the control RPC with `Overloaded`. Failure of either control
+RPC closes the QP. The transport has already accepted the business call,
+so the client does not retry it.
 
-Receiver replay tracking retains compressed transfer-ID intervals for the
-connection's lifetime; more than 128 disjoint intervals closes the connection.
-The source keeps at most 256 finished-transfer results for replying to duplicate
-finishes.
+Transfer and byte limits reserve no handler capacity. All payload RPCs
+and replies use the normal send queue and DATA credits.
+
+The receiver tracks transfer IDs as intervals for the connection's lifetime.
+It closes the connection if more than 128 disjoint intervals accumulate.
+The source caches up to 256 results for duplicate `finish` requests.
 
 An independent 30-second transfer cleanup deadline bounds retained offers and
 READ/confirmation tasks, including when the business request has expired.
@@ -219,10 +209,10 @@ ordinary completion dispatch never acquire the CQ budget lock.
 
 ## Retirement and credit reuse
 
-QP identity retirement and CQ capacity reclamation have different boundaries:
+Capacity returns in three steps.
 
 1. Successful provider QP destruction permits
-   [identity retirement](wrid.md); it does not yet return CQ capacity.
+   [identity retirement](wrid.md). CQ capacity remains reserved.
 2. The reservation guard marks its credits retired and wakes the poller.
    They remain charged because a provider may leave CQEs behind.
 3. The poller takes a retirement snapshot **before polling**. Only a later
@@ -230,8 +220,7 @@ QP identity retirement and CQ capacity reclamation have different boundaries:
 
 Snapshots survive the 16-batch drain limit and short nonempty batches across
 poll-loop rounds. A retirement occurring after a snapshot requires a new
-snapshot and a subsequent empty poll. An earlier empty CQ or a retired QPN
-alone cannot authorize capacity reuse: a stale CQE still occupies physical
+snapshot and a subsequent empty poll. A stale CQE still occupies physical
 CQ space even when it can no longer release memory.
 
 ## READ admission and failure
@@ -265,14 +254,13 @@ congested connection does not reserve NIC capacity while waiting for its own
 queue. Connection closure wakes blocked admission tasks without closing the
 NIC semaphore used by other connections.
 
-Each port shapes sustained payload throughput to the configured fraction
-of its active link speed. A 200 Gb/s link admits 23,750,000,000 bytes/s
-at the default ratio. A multiport NIC partitions its total budget by link
-speed. Adding QPs or GIDs cannot multiply a port's rate. The reader charges
-the sum of the planned segment lengths to the receive budget before
-acquiring credits. The source has an independent send budget. Protocol
-overhead and traffic from other runtimes can raise wire counters above this
-payload rate.
+Each physical port has independent send and receive budgets, each set to
+the configured fraction of its active link speed. A 200 Gb/s link admits
+23,750,000,000 payload bytes/s per direction at the default ratio. All QPs
+and GIDs on the port share those budgets. The reader charges the sum of the
+planned segment lengths to the receive budget before acquiring credits.
+Protocol overhead and traffic from other runtimes can raise wire counters
+above this payload rate.
 
 The port refresher runs every 15 seconds. A successful refresh updates
 existing QPs in place and preserves previously reserved link time. Down
@@ -280,10 +268,10 @@ ports and ports with unknown speed reject new reservations. A ratio of
 zero disables shaping and allows active links with unknown speed. The WR
 limit still applies.
 
-Reservations allow a burst of `bandwidth_limit_burst_ms` (at least 1 ms)
-or one complete transfer plan, whichever is larger. Short measurement
-windows may exceed the sustained rate. A reservation requiring more than
-`bandwidth_limit_max_wait_ms` (default 1000) fails with `RdmaRateLimited`
+Reservations allow a burst of `bandwidth_limit_burst_ms` (default 0, clamped
+to at least 1 ms) or one complete transfer plan, whichever is larger.
+Short measurements may exceed the sustained rate. A reservation requiring
+more than `bandwidth_limit_max_wait_ms` (default 1000) fails with `RdmaRateLimited`
 unless a tighter deadline applies. A zero wait limit allows immediate
 reservations only.
 
@@ -303,65 +291,54 @@ first WR can be replaced within that same budget. RECV bandwidth reservations
 are reused on the same local port during this retry. Once any WR is accepted,
 the executing QP owns the entire batch through settlement. The request's
 remaining budget independently limits the same stages. Setting the READ
-budget to zero leaves request deadlines in force.
+budget to zero leaves request deadlines in force. With neither deadline,
+an internal READ relies on completion or connection closure.
+
 During key refresh the reader identifies which budget limits admission.
 The source enforces both its original deadline and the refresh deadline.
 If it refuses bandwidth in advance, it uses the reader's budget choice
 to distinguish `RdmaReadTimeout` from `Timeout`. Rounding the remaining
 RPC time to milliseconds cannot change that choice. An expired or missing
 source still returns `Timeout`.
-Normal server RPC contexts always carry a request deadline. An internal or
-low-level READ with neither deadline has no automatic expiry and must rely on
-completion or connection closure.
-Permit waits use the earlier absolute deadline, including before the first WR
-is posted and between later WRs. Uncontended permit acquisition creates no
-timer; the posting path checks expiry before handing a WR to the provider.
 
-The poll thread checks posted READ deadlines during its 100 ms housekeeping
-sweep, skipping QPs with all READ permits available; completion waits do not
-create per-operation timers. The core socket owns the pending registry and
-both deadlines; the verbs crate provides weak observation/failure handles
-and retains exclusive completion authority. The registry prunes on a bounded
-registration cadence, including when idle sweeps are skipped. Temporary strong
-observations are dropped and failures notified outside the registry lock, so
-closing a result producer cannot invoke a waker under that lock.
-The sweep starts tracking a batch after its first provider-accepted post.
-Only accepted, unsettled WRs can trigger QP closure. While an unposted suffix
-waits for admission, the earlier READ or request deadline limits its wait. Request
-expiry in application remote-memory operations reports `Timeout` without
-itself closing the connection. An original client call using
-[`wait_for_write_buffers`](remote-memory.md#wait-for-write-destinations) or
-[lent write buffers](remote-memory.md#lend-write-destinations)
-can additionally close the connection (and its QP) executing the READ that
-owns its destinations after its recovery grace period; this neither extends
-READ admission deadlines nor releases posted permits.
-Large-payload cancellation still closes its
-connection under the separate
-[source-ownership protocol](safe-boundaries.md#large-payload-source-ownership).
-The independent READ watchdog remains armed after request expiry or receiver
-cancellation: when accepted work exceeds that budget, the sweep moves the QP
-to ERR. A waiting caller receives `RdmaReadTimeout` unless an earlier request
-deadline applies. Admission expiry alone does not prove a connection failure.
+Every permit wait uses the earlier absolute deadline, including waits
+between posts. Uncontended acquisition creates no timer. The posting path
+checks expiry before calling the provider.
 
-Connection closure immediately fails READ waiters even with the watchdog
-disabled or missing flush completions. Expiry and closure never release
-posted DMA holds or return their permits. If no WR was posted, admission
-failure can restore the complete destination vector; after partial posting,
-the unposted suffix is cancelled and the QP retains the posted destinations.
+After acquiring one permit pair, a poster takes any additional pairs
+immediately available, up to `MAX_READ_CHAIN` (16) WRs in total. It posts
+the chain with one SQ sequence reservation and one provider call. On
+partial acceptance, the first rejected WR (`bad_wr`) and all later WRs
+return their permits. The accepted prefix keeps its permits and starts
+deadline tracking. See [READ ownership](wrid.md#read-ownership-and-source-lifetime)
+for the case where the provider fails to identify the rejected WR.
 
-A poster that holds one permit pair also takes any further pairs free at that
-moment, up to `MAX_READ_CHAIN` (16), and posts that many requests as one
-linked WR chain with one SQ sequence reservation, provider lock and doorbell.
-Ownership of every chained WR is recorded first; WRs after a provider-rejected
-`bad_wr` are rolled back with their permits and stay in the unposted suffix,
-while accepted WRs keep theirs. A partly accepted chain registers the batch
-for deadline tracking like any accepted post.
+The poll thread checks accepted, unsettled READs every 100 ms, skipping
+QPs with all READ permits available. Completion waits need no per-operation
+timer. The core socket tracks both deadlines through weak observation
+handles and prunes stale entries periodically on registration. It drops
+strong observations and notifies failures outside the registry lock.
+The verbs crate retains exclusive completion authority.
+
+| Event | Effect |
+|---|---|
+| Admission deadline expires | Stop posting. Cancel the unposted suffix. Admission expiry alone does not close the QP. |
+| Application request expires first | Report `Timeout`. The independent READ watchdog remains armed, even after receiver cancellation. |
+| READ watchdog expires with accepted work outstanding | Request QP transition to ERR. Report `RdmaReadTimeout` unless the request deadline was earlier or equal. |
+| Connection closes | Immediately fail READ waiters, even with the watchdog disabled or flush completions missing. |
+
+An expired recovery grace period for [owned](remote-memory.md#wait-for-write-destinations)
+or [lent write buffers](remote-memory.md#lend-write-destinations) can also
+trigger closure of the QP executing the READ. Large-payload cancellation
+follows the separate [source-ownership protocol](safe-boundaries.md#large-payload-source-ownership).
+Expiry and closure never release posted DMA holds or return their permits.
+Before any post, admission failure can restore the whole vector. After
+partial posting, the QP retains all destinations until settlement.
 
 The [poller](qp-registry.md#closing-a-connection) owns normal removal and fatal
 shutdown. Shutdown closes all connection admission before releasing socket
 owners. A READ published after the shutdown sweep rechecks socket health
-before awaiting its batch and repeats failure notification; that notification
-leaves posted permits and memory held.
+before awaiting its batch and repeats failure notification if necessary.
 
 When the final socket owner drops, it captures the QP's actual outstanding
 READ count, destroys the QP, then returns those NIC permits. Unposted requests
@@ -375,13 +352,16 @@ and [read validation and recovery](safe-boundaries.md#application-read-source-va
 
 ## Introspection and implementation
 
-`State::rdma_path_report().devices` reports each NIC's `read_wr_limit`,
-`read_wrs_in_use` (reserved and posted) and `read_bytes_per_sec_limit`
-(sum across usable ports with known speeds, absent when disabled). Inspect
-the state that owns the physical QPs. Startup logs include the configured
-limits under `RDMA READ admission configured`.
+Use `let report = state.rdma_path_report().await?;` on the state that
+owns the physical QPs. For a managed client, use the
+[daemon diagnostics](rdma-manager.md#read-only-diagnostics).
 
-`State::rdma_path_report().completion_queues` exposes actual CQ capacity,
+`report.devices` reports each NIC's `read_wr_limit`,
+`read_wrs_in_use` (reserved and posted) and `read_bytes_per_sec_limit`
+(sum across usable ports with known speeds, absent when disabled).
+Startup logs include the limits under `RDMA READ admission configured`.
+
+`report.completion_queues` exposes actual CQ capacity,
 reserved entries/connections, live `registered_qps`, `next_sequence_floor`
 and fixed `sequence_bits = 62`. Reserved connections include setup and retired
 QPs awaiting a drain. Registry counts include setup and externally retained

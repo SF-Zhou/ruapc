@@ -21,7 +21,7 @@ pub struct RuntimeOptions {
     #[arg(long, exclusive = true)]
     build_features: bool,
 
-    /// Tokio worker threads per runtime (0 = number of CPUs).
+    /// Worker threads per runtime. Zero uses Tokio's default.
     #[arg(long, default_value = "0")]
     worker_threads: usize,
 }
@@ -150,7 +150,8 @@ struct RdmaOptions {
     #[arg(long, default_value = "32")]
     dispatch_workers: u32,
 
-    /// RDMA: receive ring depth per connection; the send window is half of it.
+    /// Requested RDMA receive depth per QP. The data SEND window is half
+    /// the negotiated depth, rounded down.
     #[arg(long, default_value = "8")]
     recv_queue_len: u32,
 

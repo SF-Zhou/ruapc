@@ -21,9 +21,9 @@ pub const MAGIC_NUM: u32 = u32::from_be_bytes(*b"RUA!");
 pub const MAX_MSG_SIZE: usize = 64 << 20;
 /// Size of `[4B magic][4B body length]`, excluding the metadata length prefix.
 pub const HEADER_LEN: usize = 8;
-/// Largest reservation a receiver makes for a frame beyond the bytes of that
-/// frame it already holds. A header alone therefore cannot make a receiver
-/// allocate its advertised length; larger frames grow with the received bytes.
+/// Initial limit on reserving space for missing bytes. As a frame grows,
+/// the receiver can reserve up to the larger of this value and the number
+/// of bytes already received for the frame.
 pub const EAGER_RESERVE: usize = 1 << 20;
 
 /// Encodes a frame header after validating the shared complete-frame size limit.
@@ -70,8 +70,9 @@ pub fn encode_with_reservation<E: From<CodecError>>(
     Ok(frame.bytes.freeze())
 }
 
-/// Appends a complete message to a bounded aggregate. The prefix before
-/// this frame stays intact on failure, including when capacity runs out.
+/// Appends a complete frame at `storage.len()`. Call `set_len(0)` before
+/// the first append to a newly allocated buffer. Failure preserves the
+/// original length and prefix.
 pub fn append_message(
     storage: &mut crate::Buffer,
     meta: &MsgMeta,
@@ -470,9 +471,8 @@ pub fn decode_owned_frames<E: From<CodecError>>(
 }
 
 /// Decodes owned chunks without copying frames contained in a single chunk.
-/// Only an incomplete message frame, or the incomplete head of a data frame,
-/// is buffered; allocation follows received bytes, reserving at most
-/// [`EAGER_RESERVE`] ahead of them.
+/// Buffers only an incomplete message frame or data head. Reservations grow
+/// with the received bytes as described by [`EAGER_RESERVE`].
 #[derive(Default)]
 pub struct FrameDecoder {
     partial: BytesMut,

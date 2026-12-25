@@ -27,8 +27,9 @@ pub struct SocketPoolConfig {
     /// Outbound transport is part of each [`Endpoint`](crate::Endpoint), not
     /// this configuration.
     pub listen_mode: ListenMode,
-    /// Buffer pool capacity in bytes. Each managed client sizes its own
-    /// application pool. On the daemon this sizes transport, staging and RX.
+    /// Buffer pool capacity in bytes. Ordinary pools grow in whole 64 MiB
+    /// blocks. Each managed client sizes its own application pool. On the
+    /// daemon this sizes transport, staging and RX.
     pub buffer_pool_memory: usize,
     /// Request transparent huge pages on 64-bit Linux (default false).
     /// Enabling this eagerly zeroes each new ordinary block. The SDK and
@@ -74,19 +75,19 @@ pub struct SocketPoolConfig {
     /// on the daemon to disable probing and the extra SDK watchdog thread.
     #[cfg(target_os = "linux")]
     pub rdma_manager_watchdog_ms: u32,
-    /// Maximum number of server-side requests processed concurrently across
-    /// all methods, including built-in payload-transfer RPCs;
-    /// excess requests are rejected immediately with an `Overloaded` error
-    /// response (load shedding). `0` disables the cap. Allow enough capacity
-    /// for handlers awaiting nested or reverse calls, those calls, and their
-    /// transport RPCs.
+    /// Concurrent handler limit shared by generated services and built-in
+    /// RPCs. Zero disables the cap. Excess calls are rejected with
+    /// `Overloaded`. Allow room for nested calls and their transport RPCs.
+    /// Custom [`Router::add_method`](crate::Router::add_method) callbacks
+    /// manage their own admission.
     pub max_inflight_requests: usize,
     /// Base path for HTTP RPC, streaming, and documentation endpoints.
     /// Empty or `/` serves HTTP endpoints at the root.
     pub http_base_path: String,
-    /// RDMA-specific settings. Enabled by default when the crate's `rdma`
-    /// feature is active; set to `None` to disable device discovery, memory
-    /// registration, and connection resources.
+    /// Direct RDMA settings. With the `rdma` feature, [`Self::default`] enables
+    /// direct RDMA. Deserialization treats a missing field or JSON `null` as
+    /// `None`. Use `"rdma": {}` for the default RDMA settings in JSON.
+    /// A Linux manager socket disables local device discovery and registration.
     #[cfg(feature = "rdma")]
     #[serde(default)]
     pub rdma: Option<RdmaSocketPoolConfig>,

@@ -19,16 +19,16 @@ python3 site/scripts/check-site.py
 ```
 
 The checker verifies local links and assets, in-page anchors, duplicate ids,
-ARIA references, required social metadata and the canonical URL. CI runs it on
-every pull request and before every deployment.
+ARIA references, required social metadata and the canonical URL. CI runs it before each
+deployment and on pull requests that change `site/` or the Pages workflow.
 
 ## Deploy
 
 1. In the repository, open **Settings → Pages → Build and deployment** and set
    **Source** to **GitHub Actions**. This is a one-time repository setting; the
    workflow token cannot enable Pages on its own.
-2. Push a change under `site/` to `main`, or run the **Landing page** workflow
-   manually from the Actions tab.
+2. Push a change to `site/` or the Pages workflow on `main`, or run the
+   **Landing page** workflow manually on `main` from the Actions tab.
 
 The site publishes at <https://sf-zhou.github.io/ruapc/>. Pull requests run the
 checker but do not deploy.
@@ -51,14 +51,17 @@ README and the checker, then uploads it as the Pages artifact.
 ## Updating
 
 - The release version appears in the hero eyebrow, both install commands
-  (including their copy text and accessible labels), and structured data.
+  (including copy text and accessible labels), both docs.rs links and
+  structured data.
   Update them together when the crate version changes. Keep the OG artwork
   free of release version numbers.
 - The hero headline, social card, title/description and structured data carry
   the current positioning. Update them together when the core story changes.
-- The "Measured on two hosts" panel under Why summarizes
-  [`docs/benchmark-results.md`](../docs/benchmark-results.md). Refresh its
-  values and labels together when a new two-host run replaces those results.
+- The three code tabs form one `src/main.rs`. Run them together with the
+  [example dependencies](../README.md#example) after editing the snippets.
+- The "Measured on two hosts" panel summarizes
+  [`docs/benchmark-results.md`](../docs/benchmark-results.md). Refresh the
+  revision, concurrency and results together after a new two-host run.
 - The "Shared client pool on Linux" strip summarizes
   [`docs/rdma-manager.md`](../docs/rdma-manager.md). Keep its capabilities and
   names aligned with that guide.

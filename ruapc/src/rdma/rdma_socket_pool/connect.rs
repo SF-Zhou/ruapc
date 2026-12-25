@@ -257,7 +257,7 @@ impl RdmaSocketPool {
     ) -> PathResult<bool> {
         let EstablishedSocket { socket, rollback } = established;
         // The last active member can fail between placement and handshake.
-        // A fresh Open cannot coordinate a drain in the previous generation.
+        // A new session cannot coordinate a drain in the previous generation.
         if !Arc::ptr_eq(&socket.session, &victim.session) {
             return Ok(false);
         }

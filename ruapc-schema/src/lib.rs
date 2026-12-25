@@ -1,8 +1,9 @@
 //! Service schemas and OpenAPI projection for RuaPC.
 //!
 //! [`SchemaRegistry`] generates request and response schemas during method
-//! registration. Its OpenAPI projection consumes the method directory supplied
-//! by the caller. RPC registration and dispatch remain in `ruapc`.
+//! registration. It builds OpenAPI documents from borrowed directory entries
+//! and a snapshot of the definitions. RPC registration and dispatch remain
+//! in `ruapc`.
 //!
 //! This crate does not depend on an async runtime, transport or buffer pool.
 

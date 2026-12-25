@@ -82,11 +82,11 @@ impl Drop for ReadEstimate<'_> {
 #[derive(Debug)]
 pub struct RdmaState {
     /// Publication or activation makes this member selectable. A coordinated
-    /// drain is permanent even when it races the acceptor's first receive.
+    /// drain is permanent even when it races inbound activation.
     pub(super) phase: AtomicU8,
-    /// Set by the poll thread on the first successful SEND or receive
-    /// completion. RTS programs only local state, so a connection that fails
-    /// before this point usually ran on an unreachable NIC pair.
+    /// Set when the poller processes the first successful completion.
+    /// This is evidence of path progress. Session selection still requires
+    /// publication or activation.
     pub(super) path_verified: AtomicBool,
 
     /// Maximum number of in-flight data work requests.

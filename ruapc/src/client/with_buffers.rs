@@ -24,43 +24,43 @@ use super::{Client, ReadAttachment};
 /// # Read buffers
 ///
 /// Read attachments are reusable immutable sources for [`Context::remote_read`].
-/// This wrapper borrows them; each request future performs inline copies and
-/// post-READ validation while holding that borrow. The caller retains ownership
-/// and can reuse the sources once the borrow ends.
+/// Each request future performs inline copies and post-READ validation while
+/// borrowing the sources. The caller can reuse them once the borrow ends.
+/// After cancellation or failure, remote DMA may still be in progress.
 ///
 /// # Owned write buffers
 ///
-/// The next call consumes the attached write space, which the server fills
-/// via [`Context::remote_write`]. When the call ends, the server can no longer
-/// write, and the set is returned unless an RDMA READ still owns it: in-flight
-/// RDMA retains destination ownership through completion or QP destruction.
-/// A successful `Result<BufferReply<T>, E>` carries the set; after an error or
-/// a plain result, use [`take_write_buffers`](Self::take_write_buffers). An
-/// available set left in the wrapper is attached again by its next call.
-/// Enable [`wait_for_write_buffers`](Self::wait_for_write_buffers) to also
-/// wait for such a READ, which guarantees destination recovery when the call
-/// is polled to completion.
+/// On first poll, the next call takes the attached write space. Returning
+/// or dropping the call prevents new writes. A READ or daemon claim may
+/// still hold the set. [`wait_for_write_buffers`](Self::wait_for_write_buffers)
+/// guarantees recovery when the call returns.
+///
+/// A successful `BufferReply<T>` reports destination availability. After an
+/// error or a plain result, use [`take_write_buffers`](Self::take_write_buffers).
+/// The next call reuses any available set left in the wrapper.
 ///
 /// # Lent write buffers
 ///
-/// [`with_write_buffers_mut`](Self::with_write_buffers_mut) lends the wrapper
-/// caller-owned slots instead. A call moves each buffer out of its slot,
-/// leaving an empty buffer (capacity 0) behind, and moves the original back
-/// before it returns, with any result: it always waits for a READ that still
-/// owns the set, as with [`wait_for_write_buffers`](Self::wait_for_write_buffers).
-/// The slots are then attached again to the wrapper's next call.
+/// With [`Self::with_write_buffers_mut`], the call replaces each buffer
+/// with an empty one on first poll. It waits for any READ or daemon claim
+/// to release the originals and restores them before returning, even on
+/// error. The next call reuses the same slots.
 ///
-/// Only a call that is not polled to completion can leave its slots empty.
-/// Dropping it restores them when that needs no waiting. A call dropped while
-/// a READ owns the set, or while it already waits for one, leaves them empty;
-/// the pool reclaims the originals once the READ settles. Forgetting a call
-/// restores nothing and leaks the originals. In no case do the slots alias
-/// memory that a READ can still write.
+/// Before the first poll, dropping or forgetting the call leaves the slots
+/// untouched. After the call takes the buffers, cancellation can leave the
+/// slots empty. See [`Self::with_write_buffers_mut`] for recovery rules.
 ///
 /// # Examples
 ///
-/// ```rust,ignore
-/// // Upload and download in a single call:
+/// ```rust,no_run
+/// # use ruapc::{Buffer, Client, Context, Result, ResultBufferReply};
+/// # #[ruapc::service]
+/// # trait Store {
+/// #     async fn transform(&self, ctx: &Context, req: &()) -> ResultBufferReply<u64>;
+/// #     async fn download(&self, ctx: &Context, req: &()) -> ResultBufferReply<u64>;
+/// # }
+/// # async fn example(client: &Client, ctx: Context, req: (), src_bufs: Vec<Buffer>, dst_bufs: Vec<Buffer>) -> Result<()> {
+/// // Upload and download in a single call.
 /// let (rsp, out) = client
 ///     .with_read_buffers(&src_bufs)
 ///     .with_write_buffers(dst_bufs)
@@ -68,8 +68,12 @@ use super::{Client, ReadAttachment};
 ///     .await?
 ///     .into_parts();
 ///
-/// // Download into caller-owned slots:
-/// client.with_write_buffers_mut(&mut dst_bufs).download(&ctx, &req).await?;
+/// // Lend the recovered destinations to another call.
+/// if let Some(mut slots) = out.into_available() {
+///     client.with_write_buffers_mut(&mut slots).download(&ctx, &req).await?;
+/// }
+/// # Ok(())
+/// # }
 /// ```
 pub struct ClientWithBuffers<'a> {
     client: &'a Client,
@@ -110,10 +114,9 @@ enum CheckedOut<'a> {
 
 /// Lent slots whose buffers a call's write target holds.
 ///
-/// Once every buffer is back in its slot, the slots are lent to the wrapper's
-/// next call again. Dropping the guard restores them unless a READ still owns
-/// the buffers at that point, or `restore` has already sealed the target to
-/// wait for one: its recovery receiver is then dropped with the wait.
+/// Dropping the guard restores the slots if `seal_now` can recover the set.
+/// An outstanding READ or daemon claim prevents this. If `restore` has
+/// already sealed the target, dropping the wait drops its recovery receiver.
 struct LentSlots<'w, 'a> {
     attachment: &'w Mutex<WriteAttachment<'a>>,
     slots: &'a mut [Buffer],
@@ -130,7 +133,7 @@ impl<'w, 'a> LentSlots<'w, 'a> {
         }
     }
 
-    /// Seals the target, waits for any READ, and restores every slot.
+    /// Seals the target and restores every slot after recovery.
     async fn restore(mut self, grace: Duration) {
         let buffers = self.target.seal(Some(grace)).await;
         self.put_back(buffers.expect("only the original call seals its target"));
@@ -221,13 +224,11 @@ impl<'a> ClientWithBuffers<'a> {
     /// Concurrent calls on the wrapper see no write attachment while one call
     /// holds the slots.
     ///
-    /// A call that is not polled to completion can leave the slots empty.
-    /// Dropping it, including cancellation by `select!` or a timeout wrapper,
-    /// restores them only when that needs no waiting: not while a READ owns
-    /// the buffers, nor once the call waits for one. Forgetting it never
-    /// restores them and leaks the original buffers. Unrestored slots hold
-    /// empty buffers ([`Buffer::capacity`] is 0) and are no longer attached to
-    /// later calls.
+    /// Once the call takes the buffers, dropping it restores them only if
+    /// recovery is immediate and the call has not begun waiting. A pending
+    /// READ or daemon claim can prevent immediate recovery. Forgetting the
+    /// call while it holds the buffers leaks them. Unrestored slots have
+    /// zero capacity and no longer attach to later calls.
     #[must_use]
     pub fn with_write_buffers_mut(self, buffers: &'a mut [Buffer]) -> Self {
         *self.write.lock().unwrap() = WriteAttachment::Lent(Some(buffers));
@@ -236,11 +237,11 @@ impl<'a> ClientWithBuffers<'a> {
 
     /// Waits for the complete attached write-buffer set before returning a call.
     ///
-    /// Without this option, a set that an RDMA READ still owns when the RPC
-    /// ends is reported unavailable. With it, such a READ gets `grace` to
-    /// return the buffers. If it remains outstanding, its RDMA connection is
-    /// closed and recovery waits without a deadline for completion or
-    /// successful QP destruction. Zero grace requests immediate closure.
+    /// By default, owned destinations held by a READ or daemon claim when
+    /// the RPC ends are unavailable. With this option, the call waits for
+    /// recovery. After `grace` it requests closure of the executing QP and
+    /// continues waiting without a deadline. Zero grace requests immediate
+    /// closure. Posted READs still require completion or successful QP destruction.
     /// Closure fails control requests on that QP. Session calls can continue
     /// on surviving paths. Existing connection watchdogs still apply.
     /// Lent write buffers always wait with the configured grace period.
@@ -263,11 +264,10 @@ impl<'a> ClientWithBuffers<'a> {
     /// Distinguishes no attachment, an available set (including an empty set),
     /// and an unavailable set. A call returns its set here after an error or a
     /// successful plain `Result<T, E>`; a successful `BufferReply<T>` carries
-    /// it instead. The set is unavailable if the call was dropped, or if an
-    /// RDMA READ still owned it when the call ended without
-    /// [`Self::wait_for_write_buffers`]; the QP then returns those buffers to
-    /// the pool. Recovery permits reuse; after failure it does not establish
-    /// valid transfer contents or promise that the buffers have been zeroed.
+    /// it instead. The set is unavailable if the call was dropped after
+    /// taking it or returned while a READ or daemon claim still held it.
+    /// See [`Self::wait_for_write_buffers`]. After failure, recovered buffers
+    /// can be reused but may contain stale or incomplete data.
     /// Lent write buffers are reported as `NotAttached`.
     pub fn take_write_buffers(&self) -> BufferAvailability {
         match &mut *self.write.lock().unwrap() {
@@ -299,8 +299,7 @@ impl<'a> ClientWithBuffers<'a> {
             Some(CheckedOut::Owned(buffers)) => {
                 let target = WriteTargetOwner::new(WriteTarget::new(BufferSet::new(buffers)));
                 let result = self.call(ctx, req, Some(&target), method_name).await;
-                // The set is either back, or owned by a READ that only
-                // `wait_for_write_buffers` waits for.
+                // A READ or daemon claim can keep the set unavailable unless we wait.
                 let recovered = match target.seal(self.write_buffer_grace).await {
                     Some(buffers) => BufferAvailability::Available(buffers),
                     None => BufferAvailability::Unavailable,

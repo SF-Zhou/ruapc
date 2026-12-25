@@ -8,7 +8,8 @@
 //! [`deserialize_payload`] decodes a borrowed payload slice.
 //!
 //! [`frame`] implements framing shared by TCP, HTTP/2, WebSocket binary messages
-//! and RDMA SENDs. Codec failures use [`CodecError`].
+//! and RDMA SENDs. [`ipc`] encodes local manager controls and, on Linux, ring
+//! descriptors. Codec failures use [`CodecError`].
 //! Storage hooks and frame callbacks retain the caller's error type through
 //! static dispatch. RPC errors, connection policy and registered-memory
 //! completion authority belong to the runtime.
@@ -23,11 +24,9 @@
 
 /// Maximum nesting depth for structure that this crate decodes.
 ///
-/// Message metadata and MessagePack payloads share this
-/// bound across all transports. The wire formats nest only a few levels, so it
-/// only rejects malformed or hostile input before recursive decoding can
-/// exhaust the stack. JSON payloads are limited internally by `serde_json` to
-/// the same depth.
+/// MessagePack decoders apply this bound to metadata, payloads, data heads
+/// and IPC controls. Deeply nested application values can also reach the
+/// limit. `serde_json` enforces the same depth internally for JSON payloads.
 pub const MAX_DECODE_DEPTH: usize = 128;
 
 mod error;

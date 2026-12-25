@@ -23,7 +23,7 @@ use crate::{Error, ErrorKind, State};
 pub(super) const PEER_BACKOFF_KEY: &str = "";
 
 /// A rejected opening can be retried once. Other prepares in that batch
-/// still get a chance to publish before the controller chooses Open or Join.
+/// can publish before the controller chooses `OpenBatch` or `Join`.
 enum FillPhase {
     Adding,
     WaitingForSiblings,

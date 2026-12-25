@@ -169,7 +169,8 @@ impl Buffer {
 
     /// Returns the logical length of the buffer in bytes.
     ///
-    /// Initially set to the full capacity. Use `set_len` to adjust.
+    /// [`BufferPool`] allocations start at full capacity. Managed RX buffers
+    /// start at the requested length. Use [`Self::set_len`] to adjust it.
     #[must_use]
     #[inline]
     pub const fn len(&self) -> usize {
@@ -297,8 +298,9 @@ impl Buffer {
 
     /// Returns the memory key for this buffer's underlying block.
     ///
-    /// `registrar_index` is the zero-based position supplied when constructing
-    /// this buffer's pool. Indices carry no identity across different pools.
+    /// `registrar_index` is the zero-based position in the pool's registrar
+    /// list. Imported buffers use the `ArenaServer` list. Managed clients
+    /// have no local keys and use `managed_region()` to describe allocations.
     ///
     /// # Errors
     ///
@@ -352,11 +354,11 @@ impl Buffer {
     /// The advertised `len` is the logical length (`self.len()`), defining
     /// the range available to remote operations.
     /// Callers that fill a buffer partially must call [`set_len`](Self::set_len)
-    /// before exporting it, otherwise the whole allocation is advertised.
+    /// before exporting it to avoid advertising unused bytes.
     ///
     /// # Errors
     ///
-    /// Returns an error for an unregistered pool-local registrar index or an empty sentinel.
+    /// Returns the same errors as [`Self::memory_key`].
     pub fn remote_buffer_info(&self, registrar_index: usize) -> Result<RemoteBufferInfo> {
         let key = self.memory_key(registrar_index)?;
         Ok(RemoteBufferInfo {

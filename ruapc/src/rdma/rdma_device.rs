@@ -196,8 +196,7 @@ impl RdmaDevice {
 
     /// Refreshes the cached device info snapshot from the hardware.
     ///
-    /// GID filtering (RoCE v2 loopback / link-local) happens at collection
-    /// time inside [`ActiveDevice::query_device_info`].
+    /// [`ActiveDevice::query_device_info`] filters GIDs during collection.
     pub fn refresh_port_attrs(&self) -> ruapc_rdma::Result<()> {
         self.install_info(self.inner.query_device_info()?);
         Ok(())

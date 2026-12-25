@@ -7,27 +7,29 @@ Typed, bidirectional RPC for Rust over TCP, WebSocket, HTTP/2 and optional RDMA,
 using Tokio. Define a service once with `#[ruapc::service]` and use the same trait
 and return types for its server implementation and generated clients.
 
-RuaPC is under active development. **API stability is not guaranteed before the
-first stable release.**
+**Alpha releases can break compatibility.** Check the
+[migration notes](https://github.com/SF-Zhou/ruapc/blob/main/CHANGELOG.md)
+before upgrading.
 
 For the design and a complete service using remote reads and writes across
 transports, see the [project README](https://github.com/SF-Zhou/ruapc#example).
 
 ## Quick start
 
-Add these dependencies to your application's `Cargo.toml`. TCP, WebSocket and
-HTTP are available without feature flags or RDMA libraries.
+Use Rust 1.100 or later. The default build needs a C compiler for the
+metrics exporter's TLS dependency. TCP, WebSocket and HTTP need no RDMA
+libraries. Add these dependencies to your application's `Cargo.toml`.
 
 ```toml
 [dependencies]
-ruapc = "0.2.0-alpha.10"
+ruapc = "0.2.0-alpha.11"
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-This complete program registers an echo service, calls it over TCP and shuts
-down the server:
+Save this program as `src/main.rs` and run `cargo run`. It starts a TCP
+server, calls the echo service and shuts down the server.
 
 ```rust
 use std::sync::Arc;
@@ -56,7 +58,7 @@ impl EchoService for Echo {
 
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let config = SocketPoolConfig::default();
+    let config = SocketPoolConfig::stream_only();
     let mut router = Router::default();
     EchoService::ruapc_export(Arc::new(Echo), &mut router);
     let server = Server::create(router, &config)?;
@@ -76,16 +78,18 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 ```
 
 The macro implements `EchoService` for `Client` and `ClientWithBuffers`. Import
-the service trait wherever you call its generated methods. Request and response
-types use Serde for serialization and `schemars::JsonSchema` for schemas.
-Service methods take `&self`, `&Context` and `&Request`, and return a result;
-custom error types must also implement `From<ruapc::Error>`. See the
-[service macro](https://docs.rs/ruapc-macro/latest/ruapc_macro/) for declaration
-rules and error handling.
+the trait to call its methods. Both peers use the wire name `EchoService/echo`.
+To rename the trait without changing the wire name, set
+`#[ruapc::service(name = "EchoService")]` on the renamed trait.
 
-`Context` holds shared runtime state and the selected endpoint. Reuse it, or derive
-contexts with `with_endpoint`, to share connection pools. `Client` holds call
-settings; creating another client does not create another connection pool.
+The request, application response and error types need Serde and
+`schemars::JsonSchema`. Custom errors also implement `std::error::Error`
+and `From<ruapc::Error>`. See the
+[service macro](https://docs.rs/ruapc-macro/0.2.0-alpha.11/ruapc_macro/#names)
+for naming and signature rules.
+
+`Context` holds shared runtime state and the selected endpoint. Reuse it or
+call `with_endpoint` to share connection pools. `Client` holds call settings.
 
 ## Transports and listeners
 
@@ -102,26 +106,25 @@ the default is TCP.
 | `ws+rdma://127.0.0.1:8000` | `ListenMode::WS` for bootstrap | `rdma` |
 | `http+rdma://127.0.0.1:8000` | `ListenMode::HTTP` for bootstrap | `rdma` |
 
-Combine listener flags with `|`, or use `ListenMode::UNIFIED` for TCP, WebSocket
-and HTTP on the same port. For example, replace the quick start's configuration
-with this to enable TCP and HTTP:
+Combine listener flags with `|`, or use `ListenMode::UNIFIED` for all three
+protocols on one port. This configuration enables TCP and HTTP.
 
 ```rust
 use ruapc::{ListenMode, SocketPoolConfig};
 
 let config = SocketPoolConfig {
     listen_mode: ListenMode::TCP | ListenMode::HTTP,
-    ..Default::default()
+    ..SocketPoolConfig::stream_only()
 };
 ```
 
 Parse a string with `"http://127.0.0.1:8000".parse::<Endpoint>()?` to select HTTP.
 RuaPC's typed HTTP client uses a persistent HTTP/2 stream with reverse RPC
-support. Ordinary HTTP clients can instead send unary JSON requests to
-`POST /EchoService/echo` with a body such as `{"message":"Rua!"}`; the successful
-response is `{"Ok":"Rua!"}`. Unary HTTP does not support reverse RPC or buffer
-attachments. HTTP mode also serves `/openapi.json` and `/rapidoc`.
-`SocketPoolConfig::http_base_path` prefixes these routes.
+support. With HTTP enabled on the quick start server, send a unary JSON
+request to `POST /EchoService/echo` with `{"message":"Rua!"}` to get `{"Ok":"Rua!"}`.
+Unary HTTP cannot carry reverse RPCs or buffer attachments. HTTP mode also
+serves `/openapi.json` and `/rapidoc`. `SocketPoolConfig::http_base_path`
+prefixes these routes.
 
 Endpoint strings use numeric IP addresses and ports. A comma-separated group,
 such as `tcp://127.0.0.1:8000,127.0.0.1:8001`, provides alternative addresses for
@@ -133,40 +136,46 @@ for syntax, identity and address fallback.
 
 ## Call settings
 
-Configure `Client::timeout` for the response budget, `connect_timeout` for
-connection establishment, and `max_retries` for failures before transport
-acceptance. Requests are never automatically retried after acceptance, when
-execution may already have occurred. Nested calls inherit the parent context's
-remaining deadline. Expiry does not cancel a running handler; long-running
-handlers can check `Context::is_expired()`.
+| [`Client`](https://docs.rs/ruapc/0.2.0-alpha.11/ruapc/struct.Client.html) field | Default | Effect |
+|---|---|---|
+| `connect_timeout` | 5 s | Shared connection budget across attempts and addresses |
+| `timeout` | 1 s | Response budget once connected, including send-queue admission |
+| `max_retries` | 2 | Additional attempts for transient failures before transport acceptance |
+| `use_msgpack` | `true` | Set to `false` for JSON payloads |
 
-Set `Client::use_msgpack` to `false` to use JSON payloads. Set
-`SocketPoolConfig::max_inflight_requests` to limit concurrent server handlers;
-excess requests receive an overload error. The `metrics` feature is enabled by
-default. Install a recorder compatible with [`metrics` 0.25](https://docs.rs/metrics/0.25/metrics/)
-before traffic. The standalone `ruapcd` and the demo `client` and `server`
-support [collector export](https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md#collector-export)
-through the same feature. The library leaves recorder installation to the
-application. Set `default-features = false` on the `ruapc` dependency to omit
-instrumentation and collector dependencies.
-See the [RPC metrics guide](https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md)
-for throughput, latency and failure queries.
-See the API documentation for
-[`Client`](https://docs.rs/ruapc/latest/ruapc/struct.Client.html) and
-[`SocketPoolConfig`](https://docs.rs/ruapc/latest/ruapc/struct.SocketPoolConfig.html)
-for defaults and configuration details.
+After acceptance, a missing reply can mean the method already ran. RuaPC
+never automatically replays such calls. Nested calls inherit the parent's
+remaining deadline. Running handlers can check `Context::is_expired()` to
+stop cooperatively.
+
+Set [`SocketPoolConfig::max_inflight_requests`](https://docs.rs/ruapc/0.2.0-alpha.11/ruapc/struct.SocketPoolConfig.html#structfield.max_inflight_requests)
+to cap concurrent handlers across generated services and built-in methods.
+Zero disables the cap. Custom `Router::add_method` callbacks manage their
+own admission.
+
+The server rejects calls over the cap with `Overloaded` before execution.
+A full reply queue can produce the same error **after** execution.
+Do not retry solely on that error.
+
+The default `metrics` feature enables [RPC metrics](https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md).
+Install a [`metrics` 0.25](https://docs.rs/metrics/0.25/metrics/) recorder
+before traffic or disable instrumentation with `default-features = false`.
+`ruapcd` and the demo binaries also support
+[collector export](https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md#collector-export).
 
 ## Remote memory
 
 `Client::with_read_buffers` borrows immutable sources. Clients attach owned
 destinations with `with_write_buffers` or lend slots with `with_write_buffers_mut`.
 Handlers use `CopyOp` ranges for `Context::remote_read` and `remote_write` on
-every bidirectional transport. In the [development version](https://github.com/SF-Zhou/ruapc#example),
-`remote_write` also borrows its sources, so concurrent handlers can share them.
+every bidirectional transport. `remote_write` borrows its sources, so
+concurrent handlers can share them.
 
-Handlers and clients share `Result<BufferReply<T>>` for responses with write
-destinations. On the client, `reply.response()` accesses the application value
-and `reply.destinations()` reports owned destination availability.
+Use `Result<BufferReply<T>>` on both sides to return owned destinations
+with a successful response. Check `reply.response()` for the value and
+`reply.destinations()` for availability. A completed call restores lent
+buffers to their slots even on error, possibly after its deadline.
+Cancelling the call can leave the slots empty.
 
 The [remote-memory guide](https://github.com/SF-Zhou/ruapc/blob/main/docs/remote-memory.md)
 covers usage examples, buffer sizing, transfer receipts and recovery rules.
@@ -179,34 +188,36 @@ for source validation, cancellation and ownership guarantees.
 Linux applications can use a local
 [client communication manager](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-manager.md)
 by setting `SocketPoolConfig::rdma_manager_sock` to its Unix socket path.
-This works with the default client build. The manager owns the devices,
-sessions and memory registrations. Losing the established manager connection
+This works with the default client build. Use matching SDK and daemon versions.
+Each client `State` owns an application pool. The manager registers it and
+owns the devices and sessions. Losing the established manager connection
 terminates the client process.
 
 Enable the `rdma` feature for direct RDMA clients, RDMA servers and
 `ruapcd`. The Linux diagnostics client `ruapcctl` builds without this feature.
 
 ```toml
-ruapc = { version = "0.2.0-alpha.10", features = ["rdma"] }
+ruapc = { version = "0.2.0-alpha.11", features = ["rdma"] }
 ```
 
 RDMA builds require a C compiler, `pkg-config`, libclang and libibverbs
 development files. Running requires a usable RDMA device and sufficient
-locked-memory allowance. With the feature enabled,
-`SocketPoolConfig::default()` enables RDMA initialization. Use
-`SocketPoolConfig::stream_only()` to skip local device discovery and registration
-even if another dependency enables `rdma`. The listener must accept the
-bootstrap transport named by the RDMA endpoint.
+locked-memory allowance. To try direct RDMA in the quick start, replace
+`SocketPoolConfig::stream_only()` with `SocketPoolConfig::default()` and
+`Endpoint::tcp([addr])?` with `Endpoint::rdma(ruapc::Transport::TCP, [addr])?`.
+With the feature enabled, `SocketPoolConfig::default()` enables direct RDMA
+and `stream_only()` disables it. In JSON, use `"rdma": {}` for the defaults.
+Omitting the field disables direct RDMA.
 
 The `rdma-ibv-query-gid-ex` feature also enables RDMA and selects libibverbs'
 extended GID query backend. It requires headers and a runtime library from
 rdma-core v32 or later. See
-[build prerequisites](https://github.com/SF-Zhou/ruapc/blob/main/CONTRIBUTING.md#prerequisites)
+[GID query backends](https://github.com/SF-Zhou/ruapc/blob/main/ruapc-rdma/README.md#gid-query-backends)
 and [RDMA configuration](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-connection.md).
 
 ## Documentation
 
-- [API reference](https://docs.rs/ruapc)
+- [API reference](https://docs.rs/ruapc/0.2.0-alpha.11/ruapc/)
 - [Guides and contracts](https://github.com/SF-Zhou/ruapc/blob/main/docs/README.md)
 - [Runnable demos](https://github.com/SF-Zhou/ruapc/blob/main/ruapc-demo/README.md)
 - [Two-host benchmark results](https://github.com/SF-Zhou/ruapc/blob/main/docs/benchmark-results.md)

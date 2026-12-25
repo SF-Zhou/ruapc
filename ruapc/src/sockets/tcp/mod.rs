@@ -1,14 +1,6 @@
-/// Applies RPC-friendly socket options to a TCP stream.
-///
-/// - `TCP_NODELAY`: RPC messages are latency-sensitive; Nagle's algorithm
-///   would add up to an RTT of delay to small requests.
-/// - TCP keepalive: detects silently vanished peers (power loss, NAT
-///   drops) so half-open connections are torn down instead of hanging
-///   until every request times out. Detection takes
-///   `time + interval * retries` ≈ 50s at the settings below.
-///
-/// Failures are logged and ignored: a socket without these options is
-/// degraded, not broken.
+/// Requests `TCP_NODELAY` and keepalive. After 30 idle seconds, probe every
+/// 5 seconds. Request four retries except on Windows, where the system
+/// chooses the count. Log option failures and keep the connection.
 pub(crate) fn configure_stream(stream: &tokio::net::TcpStream) {
     if let Err(e) = stream.set_nodelay(true) {
         tracing::warn!("failed to set TCP_NODELAY: {e}");

@@ -1,19 +1,10 @@
-//! Server-side handler dispatch: the glue between the router's method table
-//! and user handler futures.
+//! Admission and execution of generated service handlers.
 //!
-//! [`spawn_handler`] wraps every handler execution with:
-//!
-//! - **load shedding** — when `max_inflight_requests` is reached the request
-//!   is rejected immediately with [`ErrorKind::Overloaded`];
-//! - **deadline enforcement** — requests whose client-provided budget
-//!   already expired are dropped without execution (the client stopped
-//!   waiting; a response would be wasted work);
-//! - **metrics** — per-method dispatch outcomes, in-flight gauges and
-//!   latency histograms.
-//!
-//! Deadline expiry does not cancel a running handler: dropping user futures
-//! at await points can break application invariants. Long-running handlers
-//! should check [`Context::is_expired`] to stop cooperatively.
+//! [`spawn_handler_with_status`] rejects requests when stream replies are
+//! saturated or the shared handler cap is reached. It drops expired requests
+//! before spawning and records per-method outcomes when metrics are enabled.
+//! Generated tasks check expiry again on first poll and after decoding.
+//! Running handlers can check [`Context::is_expired`] to stop cooperatively.
 
 use std::{sync::atomic::Ordering, time::Instant};
 

@@ -15,15 +15,10 @@ use crate::{
     rdma::{RdmaSocket, SendReservations},
 };
 
-/// Socket abstraction supporting multiple transport protocols.
+/// Transport for an RPC request or response.
 ///
-/// The `Socket` enum provides a unified interface for different transport types:
-/// - TCP: Raw TCP socket
-/// - WS: WebSocket connection
-/// - HTTP: HTTP/1.1 and HTTP/2 (h2c) connection
-/// - RDMA: RDMA connection (requires "rdma" feature)
-///
-/// All socket types support the same `send` operation for transmitting messages.
+/// TCP, WebSocket, HTTP/2 RPC streams and RDMA support calls in both
+/// directions. A unary HTTP request supplies a reply-only socket.
 #[derive(Clone, Debug)]
 pub enum Socket {
     /// TCP socket.

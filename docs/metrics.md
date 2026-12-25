@@ -4,14 +4,13 @@ The `metrics` Cargo feature is enabled by default. Set `default-features = false
 on the `ruapc` dependency to build without the `metrics` facade or instrumentation.
 
 Install a [`metrics` 0.25 recorder](https://docs.rs/metrics/0.25/metrics/)
-before making or serving calls. RuaPC caches metric handles per `State` on
-first use. A recorder installed through `metrics` 0.24 cannot receive
-events emitted through 0.25. The bundled `ruapcd`, `client` and `server` can
+before creating a client context or server. Each `State` caches method
+handles on first use. RDMA caches READ handles per local port.
+The bundled `ruapcd`, `client` and `server` can
 [install a recorder from the environment](#collector-export) at startup.
 
-The recorder collects and exports the metrics. The monitoring backend computes
-rates and percentiles. Completion metrics use the client/server split and duration
-units from the [OpenTelemetry RPC conventions](https://opentelemetry.io/docs/specs/semconv/rpc/rpc-metrics/).
+Completion metrics follow the client/server split and duration units in the
+[OpenTelemetry RPC conventions](https://opentelemetry.io/docs/specs/semconv/rpc/rpc-metrics/).
 
 ## Completed calls
 
@@ -31,17 +30,18 @@ connection acquisition, retries before transport acceptance, and decoding the
 response. Local recovery of attached write buffers takes place outside this
 interval. An unfinished call counts as `cancelled` when its future is dropped.
 
-For an admitted server call, timing covers dispatch through the response
-handoff attempt. Generated handlers include request decoding, application
-execution, and response serialization and handoff. If the response cannot be
-encoded or handed off, the status reflects that failure. Overload, expiry before
-execution, and unknown framed methods are recorded at the dispatch decision.
-Unary HTTP requests that fail before RPC dispatch, such as requests to
-unregistered paths, do not count as RPC calls. Custom callbacks registered
-directly with `Router::add_method` own their execution and response lifecycle.
-Generated built-in services, including large-payload transfer RPCs, are measured
-by their own method names. On the RDMA sender, `RdmaService/offer` starts when
-the transport accepts the offer and ends when its acknowledgement settles.
+Generated server handlers measure from dispatch through the response handoff
+attempt, including scheduling, decoding, execution and encoding. The status
+reflects encoding and reported handoff errors. It cannot confirm delivery
+to the caller. Overload, expiry at dispatch and unknown framed methods
+are recorded immediately. Expiry during scheduling
+or decoding also records `timeout` and skips the handler. Unary HTTP
+requests rejected before RPC dispatch contribute no samples. Custom
+`Router::add_method` callbacks manage their own execution and reporting.
+
+Built-in RPCs have their own method labels. On the RDMA sender,
+`RdmaService/offer` timing runs from transport acceptance until the
+acknowledgement settles.
 
 `method` is the registered wire name, such as `Echo/echo`. All unrecognized
 framed methods share the server label `_OTHER`. `transport` is `TCP`, `WS`,
@@ -55,20 +55,20 @@ error text.
 | `cancelled` | A call was dropped before completion |
 | `application_error` | An error returned by a service in its declared error type |
 | `timeout` | An RPC or transfer deadline expired |
-| `overloaded` | Handler admission, stream reply backlog, message byte budget or RDMA bandwidth wait limit reached |
+| `overloaded` | A limit on handler capacity, stream replies, message bytes, managed admission or RDMA bandwidth waits was reached |
 | `handler_panic` | A service handler panicked |
 | `method_not_found` | The server received an unregistered framed method |
 | `invalid_argument` | The framework rejected an invalid argument, call context, or copy operation |
 | `codec_error` | Serialization, deserialization, or message parsing failed |
-| `connection_error` | Connection setup failed, a connection closed, or a required connection was absent |
-| `transport_error` | A transport operation failed |
+| `connection_error` | TCP or WebSocket setup failed, an HTTP upgrade failed, or a connection closed or was absent |
+| `transport_error` | A send, receive, HTTP/2 stream setup or RDMA operation failed |
 | `buffer_error` | Buffers were too small, unavailable, or missing required metadata |
 | `internal_error` | Another framework failure occurred |
 
 Client and server outcomes describe what each side observed. A client can time
 out while the server is still executing the same request. An unknown framed
-request records `method_not_found` on the server and returns
-`ErrorKind::InvalidArgument` to the client.
+request records `method_not_found` on the server. If the rejection reaches
+the client, it receives `ErrorKind::InvalidArgument`.
 
 ## Linux RDMA manager
 
@@ -77,15 +77,21 @@ The SDK's recorder covers the client RPC. Applications embedding
 The bundled `ruapcd` can [export to a collector](#collector-export) with or
 without [the admin socket](rdma-manager.md#read-only-diagnostics).
 
-With the `metrics` feature, the admin socket reports cumulative manager
-and RDMA READ series independently of export. In `ruapcctl stats --json`,
-`value` holds the counter value or histogram sum. Histograms include a
-`count` and encode duration sums as integer nanoseconds. The text `metrics`
-view displays durations in seconds. Per-SDK counts disappear on disconnect.
-The admin snapshot reports physical resources separately. Group clients
-by `account` for process scheduling and use `id` for an SDK connection.
-`rx_bytes` counts registered reply storage, independently of SDK
-`staging_bytes` and application buffers. See [capacity](rdma-manager.md#capacity).
+With `metrics` enabled, query cumulative manager and RDMA READ series
+through the admin socket, independently of collector export.
+
+```bash
+ruapcctl --sock /run/ruapc/admin.sock metrics --json
+```
+
+The same rows appear under `metrics` in the `stats --json` view. Each
+`value` is a counter or histogram sum. Histograms also report `count`.
+Duration sums use **nanoseconds in JSON** and **seconds in text**.
+
+The [admin snapshot](rdma-manager.md#read-only-diagnostics) reports
+resources and per-SDK admissions separately. Group clients by `account`
+for process scheduling and use `id` for an SDK connection. Per-SDK counts
+disappear on disconnect.
 
 | Recorder key | Type | Meaning |
 |---|---|---|
@@ -101,19 +107,24 @@ by `account` for process scheduling and use `id` for an SDK connection.
 | `ruapc.rdma.read.rate_limited.total` | Counter | Attempts refused by the payload rate limiter |
 | `ruapc.rdma.read.wait.seconds` | Histogram | Time spent waiting by READ stage |
 
-READ series use a local `device` label and also apply to direct RDMA.
-Wait stages distinguish payload pacing (`bandwidth`), send queue space
-(`sq`), device credits (`nic`) and time from the final post to observing
-the batch result (`completion`). Interrupted waits contribute elapsed time.
-The first three stages sample contention. A single operation can wait
-multiple times. Use the byte counter for useful payload throughput and
-NIC counters for wire traffic.
+READ series also apply to direct RDMA. The `device` label aggregates a
+local NIC's ports and peers. The `stage` label distinguishes payload pacing
+(`bandwidth`), send queue space (`sq`), device credits (`nic`) and time from
+the final post to observing the batch result (`completion`). Interrupted waits
+contribute elapsed time. The first three stages sample contention and may
+record several waits per operation.
 
-Each incoming call or transfer counts once. The `inline` path binds a
-session completion slot and accepts a packed buffer or shared frames. The `forwarded` path
-uses general forwarding, including fallback before transport acceptance.
-The `rejected` path reports a refusal by the daemon's admission budget.
-Use the SDK's completed-call metrics to measure outcomes.
+The READ byte counter includes transport payloads and can advance before
+[source validation](safe-boundaries.md#application-read-source-validation-and-recovery)
+or RPC completion. Use application results for verified throughput and NIC
+counters for wire traffic.
+
+`ruapc.managed.requests.total` records three paths for SDK requests,
+including callback READs. `inline` counts synchronous acceptance of packed
+or shared frames. `forwarded` counts requests sent to a worker, including
+fallback. `rejected` counts daemon admission refusals. A request that
+expires after an unsuccessful inline attempt and before fallback counts
+in none of these paths. Use SDK completion metrics for RPC outcomes.
 
 The poller can combine pending SENDs again. A completion group can split
 when the reply ring is full. Count actual WRs and CQEs separately when
@@ -146,8 +157,12 @@ name identifying the process.
 | Demo `server` | `ruapc-demo-server` |
 
 The recorder collects every second and sends batches on a background thread.
-Counters report increments per window and histograms summarize samples in
-that window. Acknowledgements confirm admission to the collector queue.
+Counters report increments per window. Histogram summaries estimate p50,
+p90, p95 and p99 for each series in that window. These estimates cannot be
+merged across instances or windows. For a fleet-wide percentile, aggregate
+[histogram buckets](#prometheus) before computing the quantile.
+
+Acknowledgements confirm admission to the collector queue.
 For ClickHouse, provision matching string columns for each label in the
 tables receiving those metrics, including `method`, `transport`, `status`,
 `direction`, `path`, `device` and `stage` where applicable.
@@ -242,6 +257,9 @@ Client in-flight calls cover the same interval as client duration. The server
 in-flight gauge covers admitted handlers until their response handoff attempts
 finish. Use the completed-call counter with `status="overloaded"` or
 `status="timeout"` to monitor rejected or expired calls.
+
+For HTTP, `ruapc.connections.active` counts bidirectional RPC streams.
+Unary HTTP requests contribute call metrics without changing this gauge.
 
 The data counters measure frames that carry remote-memory bytes over stream
 connections. A frame counts as `sent` when its connection accepts it and as

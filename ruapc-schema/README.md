@@ -1,19 +1,19 @@
 # ruapc-schema
 
-Schema generation and OpenAPI projection for RuaPC. The crate has no dependency
-on `ruapc`, an async runtime, transports or registered memory.
+Generate method schemas and OpenAPI 3.0 documents without the RPC runtime,
+transports or registered memory.
 
-`SchemaRegistry::register` generates request and complete wire-response schemas.
-All methods share one definition store.
-`SchemaRegistry::build` projects the caller's method directory into an
-OpenAPI 3.0 document without consuming the definitions.
+1. Call `SchemaRegistry::register::<Req, Rsp>()` for each method. Supply
+   the declared response type, including its `Result` envelope.
+2. Keep the returned `MethodSchema` with its validated `Service/method` name.
+   Use the same registry for every method in the directory.
+3. Pass an iterator of `(&str, &MethodSchema)` pairs to `SchemaRegistry::build`.
+   Each method becomes a JSON POST route. The registry snapshots shared
+   definitions so subsequent builds preserve their references.
 
-Callers retain responsibility for validated wire names; runtime registration
-and dispatch remain in `ruapc`.
+[`Router`](https://github.com/SF-Zhou/ruapc/blob/main/docs/builtin-services.md#discovery-and-dispatch) in `ruapc`
+validates names, registers handlers and dispatches calls. The generated
+HTTP 200 schema covers the declared response. Framework errors can use
+a different error type.
 
-See the [architecture](../DESIGN.md) for runtime ownership. Public types
-and their caller obligations are documented in rustdoc.
-
-```bash
-cargo test -p ruapc-schema
-```
+Run `cargo test -p ruapc-schema` for standalone tests.

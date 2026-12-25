@@ -1,9 +1,9 @@
 # RuaPC memory spaces
 
-`ruapc-memory` provides logical memory spaces, copy validation and planning,
-synchronous CPU gather/scatter, and owned buffers with cached layouts. It depends
-on `ruapc-bufpool`, serde and schemars, and works without the RPC runtime, an async
-executor or verbs.
+`ruapc-memory` validates and plans copies across buffer lists, gathers and
+scatters bytes on the CPU, and caches layouts for owned buffers and borrowed
+sources. It depends on `ruapc-bufpool`, Serde and Schemars. It needs no RPC
+runtime, async executor or verbs library.
 
 RPC applications use the types re-exported by `ruapc` and its `Context` methods.
 The [remote-memory guide](https://github.com/SF-Zhou/ruapc/blob/main/docs/remote-memory.md)
@@ -11,27 +11,27 @@ covers attaching buffers and executing remote transfers.
 
 ## Validate a batch and check its spaces
 
-`CopyOp` addresses the concatenated source and destination spaces using byte
-offsets and a length. `CopyBatch::new` borrows immutable operations and checks
-their structure once: operation count, offset arithmetic, total copied bytes
-and destination overlap. Source ranges may overlap. Zero-length operations
-perform no access regardless of their offsets.
+`CopyOp` uses byte offsets into two logical spaces, each formed by
+concatenating buffer lengths. `CopyBatch::new` borrows up to
+`MAX_COPY_OPS` operations. It checks arithmetic overflow and rejects
+overlapping destinations. Sources may overlap. Zero-length operations
+count toward the limit but ignore both offsets.
 
-A batch does not bind itself to a particular space length. `check_source`,
-`check_destination` and `check_bounds` check actual space bounds using the
-cached maximum range ends, without sorting operations again. `byte_count`
-returns the sum of operation lengths, which can differ from either logical
-space's length. Callers preparing transport work check both spaces before
-submitting it; each receiving peer independently validates incoming operations.
+A batch can be reused with different layouts. `check_source`,
+`check_destination` and `check_bounds` compare the cached maximum range
+ends against actual space lengths. `byte_count()` sums the copy lengths,
+which can differ from either space's length.
 
-`SpaceLayout::from_buffers` constructs a layout from actual buffers' logical
-lengths without returning an error. Actual buffers own disjoint allocations, so
-their total logical length fits the address space. `from_lens` accepts arbitrary
-`u64` lengths and rejects overflow or too many segments immediately.
-`check_region_limit` checks the limit for a layout built from buffers before it
-is used for a copy or transfer. `CopyBatch::plan_chunks` checks the supplied
-layouts and splits the batch into source-contiguous chunks with a bounded list
-of destination slices. Planning performs no I/O; it allocates only plan metadata.
+`SpaceLayout::from_lens` checks total length overflow and the `MAX_REGIONS`
+limit at construction. `from_buffers` is infallible. The buffers own disjoint
+allocations, so their lengths fit the address space. Copies, planning and
+public slice traversal check the region limit before access, including for
+empty batches. Use `check_region_limit()` to check it explicitly.
+
+`CopyBatch::plan_chunks` checks both layouts and returns chunks contiguous
+within one source segment. Each chunk has at most `max_sge` destination
+slices. This limit must be positive even for an empty batch. Planning
+allocates metadata and performs no I/O.
 
 ```rust
 use ruapc_memory::{CopyBatch, CopyOp, SpaceLayout};
@@ -50,26 +50,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`SpaceLayout::for_each_slice` checks the region limit and a complete range before
-invoking its callback. `RemoteSpace` validates advertised region counts, address arithmetic
-and logical lengths. It borrows the region descriptions; it does not own remote
-memory or establish access permission, request validity or DMA completion.
+`SpaceLayout::for_each_slice` checks the whole range before invoking its
+callback. `RemoteSpace` borrows advertised regions and validates their count,
+address arithmetic and total length. This grants no access to the remote
+memory and provides no evidence of request validity or DMA completion.
 
 ## Gather and scatter CPU bytes
 
-`CopyBatch::gather` packs the selected source ranges in operation order. It
-builds the actual source layout and checks source bounds; destination offsets
-do not index the packed result. `CopyBatch::scatter` copies packed bytes to the
-operations' destination offsets. It checks the actual destination layout and
-requires exactly `byte_count` packed bytes before changing any destination.
-Source offsets do not index the packed input. Gaps remain unchanged.
+`CopyBatch::gather` checks source bounds and packs bytes in operation order,
+ignoring destination offsets. `scatter` ignores source offsets and writes
+packed bytes in the same order, leaving destination gaps unchanged. Before
+the first write it checks destination bounds and requires exactly
+`byte_count()` packed bytes, including zero for an empty batch.
 
-`BufferSet::new` takes owned buffers and caches their layout without returning an
-error. Its `gather` and `scatter` methods check the region limit and reuse this
-layout. Buffer lengths cannot be changed through a set: `buffers()` exposes
-immutable buffers and `into_buffers()`
-consumes the set to return ownership. Public copy methods never accept a
-caller-supplied promise that a separate layout matches actual buffers.
+`BufferSet::new` takes ownership and caches the layout for repeated copies.
+Like `from_buffers`, it defers region checks until use. `buffers()` gives
+immutable access. `into_buffers()` consumes the set and returns the original
+buffers in order, even after a failed copy.
 
 ```rust
 use ruapc_bufpool::BufferPool;
@@ -96,42 +93,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A batch can be reused with different buffer segmentations and space lengths as
-long as its ranges fit the actual accessed space. Even an empty batch checks
-actual buffer layouts; scatter still requires an empty packed payload.
-
-Constructing a set with more than `MAX_REGIONS` buffers succeeds; copying,
-planning and public slice traversal reject that layout before accessing memory,
-even for an empty batch. A failed scatter leaves every destination unchanged.
-`BufferSet::into_buffers()` returns every original buffer in original order
-regardless of an earlier operation's failure. Local ownership and recovery are
-not transfer-completion evidence.
-
 ## Immutable sources and runtime integration
 
-`ReadSource::new(&[Buffer])` borrows an immutable source slice and caches its
-layout without returning an error. `gather(&CopyBatch)` checks the region limit
-and source bounds, then reuses that layout; `buffers()` returns the borrowed
-slice. `ReadSource::from(&BufferSet)` borrows an existing set and copies its
-cached layout. Buffer ownership remains with the caller, and the borrow prevents
-mutation while the source is used.
+`ReadSource::new(&[Buffer])` borrows the slice and caches its layout.
+`ReadSource::from(&BufferSet)` copies the existing layout. Both constructors
+are infallible. The borrow prevents mutation while the source is used.
+`gather` checks the region limit and source bounds, and `for_each_slice`
+provides the buffer slices for a checked range.
 
-RuaPC keeps write-target checkout, RPC attachments and waiter registration,
-reverse RPCs, deadlines, READ execution and completion witnesses in `ruapc`.
-Stream data frames write a target one contiguous range at a time with
-`BufferSet::write_at`, or let a socket read into `BufferSet::slices_mut`, under
-the target's mutex. `CopyBatch::split` cuts writes into frame-sized pieces.
-`RangeCursor` divides ordered source ranges into packed read frames.
-`RangeCursor::new` takes ownership of a `Vec<(u64, u64)>`, reusing its
-allocation. `RangeCursor::from_slice` checks a borrowed slice before copying
-its ranges into an owned cursor. A single nonempty range fits inline.
-`CopyBatch::destination_cursor` lets the reader scatter those bytes through
-its original destination plan. `ReadSource::for_each_slice` exposes the
-source slices needed to gather a piece into frame storage. The
-runtime converts `MemoryError` into its RPC error categories. Posted RDMA
-buffers and completion authority remain in `ruapc-rdma`. See
+For stream transfers, `CopyBatch::split` divides writes into frame-sized
+pieces. `RangeCursor` consumes ordered ranges for packed reads. Its
+`new` constructor takes a vector and reuses its allocation. `from_slice`
+checks and copies borrowed ranges, storing a single nonempty range inline.
+`CopyBatch::destination_cursor` lets the reader scatter the returned bytes
+through its local plan. `BufferSet::write_at` and `slices_mut` provide
+checked destination access without changing buffer lengths.
+
+`ruapc` converts `MemoryError` to RPC errors and handles attachments,
+deadlines and transfer execution. `ruapc-rdma` retains posted buffers
+and validates completion evidence. See the
 [safety boundaries](https://github.com/SF-Zhou/ruapc/blob/main/docs/safe-boundaries.md)
-for ownership, recovery and source-validation contracts.
+for ownership, recovery and source validation.
 
 ## Tests and benchmarks
 
@@ -141,9 +123,7 @@ cargo test -p ruapc-memory
 
 Tests cover structural and actual-space checks, overflow, overlap, planning,
 packed copies, immutable layouts and operation-failure recovery without RDMA
-libraries or a device. See
-[Contributing](https://github.com/SF-Zhou/ruapc/blob/main/CONTRIBUTING.md) for
-workspace checks and transport tests.
+libraries or a device.
 
 The [planning benchmark](https://github.com/SF-Zhou/ruapc/blob/main/docs/benchmark.md#memory-spaces)
 measures validation and chunk planning. The
