@@ -38,6 +38,8 @@ Build the server and daemon with `--features rdma` and the
 needs only the ordinary `ruapc` dependency, with no device or libibverbs.
 Upgrade the SDK and daemon together. The daemon checks the local protocol
 (`RUAIPC16`) before passing file descriptors or allocating shared buffers.
+[Application callbacks](#reverse-calls) require a server that sends
+`MsgMeta.parent_msgid` so the daemon can route them to the originating SDK.
 
 ```bash
 cargo build --release -p ruapc --features rdma --bin ruapcd --bin ruapcctl
@@ -214,9 +216,10 @@ target/release/ruapcctl --sock /run/ruapc/admin.sock stats --json
   States in one process share an `ACCOUNT`. PIDs use the daemon's PID
   namespace and may be absent. Slots are weighted admission units.
   `APP_BYTES` and `STAGING_BYTES` show application and request arenas.
-  `RX_BYTES` shows registered reply capacity. `ADMITTED` and `REJECTED`
-  count daemon admission decisions for SDK requests, including transfers.
-  Measure completed RPCs at the SDK.
+  `RX_BYTES` shows registered reply capacity. `ADMITTED` counts inline
+  acceptances and requests forwarded to workers. `REJECTED` counts
+  admission refusals. [These counts](metrics.md#linux-rdma-manager)
+  can sum to fewer than the total SDK submissions.
 - `devices` reports READ credits, the rate limit in bytes/s and sampled
   throughput in Gbit/s. `connections` lists paths, including
   [current and cumulative QP stalls](rdma-connection.md#fast-stall-detection)

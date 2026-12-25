@@ -196,16 +196,16 @@ If reply encoding or byte admission fails, the server reuses the queue slot
 for one small framework error. It rechecks closure and deadline before
 committing either frame. **An `Overloaded` reply can follow method execution.**
 
-WebSocket and HTTP/2 combine up to 64 consecutive small message frames in
+WebSocket and HTTP/2 senders combine up to 64 consecutive message frames in
 queue order without waiting for more work. A batch of two or more frames must
-fit in 64 KiB, including all RuaPC frame headers. Data frames and
-messages over 16 KiB travel individually.
+fit in 64 KiB, including all RuaPC frame headers. Senders transmit data
+frames and messages over 16 KiB individually.
 
-Each WebSocket binary message carries one such batch or one data frame
-with exactly the raw bytes its head describes. The receiver enforces these
-boundaries and limits. The HTTP/2 sender yields a batch as one body
-chunk. The receiver reads a byte stream whose chunk boundaries can fall
-anywhere in a frame.
+Each WebSocket binary message carries one or more complete message frames
+or one data frame with exactly the raw bytes its head describes. For a
+batch, the receiver enforces the frame count and total size limits. The
+16 KiB threshold applies only to the sender. HTTP/2 sends a batch as one
+body chunk, but received chunks can end anywhere in a frame.
 
 TCP keeps an incremental receive buffer. HTTP/2 assembles frames that span
 chunks. Both can split complete message bodies without copying. TCP can

@@ -377,11 +377,13 @@ write-pattern generation contribute to measured time.
 `results.csv` also records server-side RDMA connection activations and sums
 client resource usage including the manager. `Pss` and `VmPin` are Linux
 proportional resident memory and pinned memory snapshots in KiB.
-`cpu_cores` estimates user plus kernel CPU time per elapsed second in the
-middle half of the measurement window. Each trial saves commands, logs and
-per-process resources, listing the manager first when present. A failed
-request, missing RDMA activation or unexpected client-side ownership of a
-verbs device fails the run.
+`cpu_cores` estimates user plus kernel CPU time per elapsed second. After
+launching the last client, the script waits for the configured warmup plus
+a quarter of the measurement duration, then samples CPU time for half
+that duration. Each trial saves commands, logs and per-process resources,
+listing the manager first when present. A failed request, zero RDMA
+activations or unexpected client-side ownership of a verbs device fails
+the run.
 
 ### Checking managed client recovery
 

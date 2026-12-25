@@ -202,8 +202,10 @@ benchmark. These measurements require build dependencies but no RDMA device.
 
 ### Soft-RoCE
 
-For device tests on a Linux host without an RDMA NIC, replace `eth0` with
-an active Ethernet interface. The kernel must support `rdma_rxe`.
+Soft-RoCE tests require a Linux kernel with `rdma_rxe` support. Replace
+`eth0` with an active Ethernet interface that has an IPv4 or IPv6 address.
+Preconnect tests require a RoCE v2 GID and exclude loopback, unspecified
+and IPv6 link-local addresses.
 
 ```bash
 sudo modprobe rdma_rxe

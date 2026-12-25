@@ -103,8 +103,10 @@ must share the acceptor's `State`, opening batches and lease records. See
 The advertisement includes device load, directional limits, ports and GIDs.
 The initiator uses one batch ID for concurrent prepares of a new session.
 Each [lease](../ruapc/src/rdma/endpoint.rs) contains `attempt_id` and
-`accepted_connection_id`. `drain_path` requires a connected bootstrap
-stream and rejects unary HTTP. See [connection establishment](rdma-connection.md#establishment-and-activation)
+`accepted_connection_id`. The controller sends `drain_path` over the
+bootstrap stream. The handler also accepts unary HTTP. It matches the
+session token and accepted connection ID before draining a path. See
+[connection establishment](rdma-connection.md#establishment-and-activation)
 for activation and rollback.
 
 ### Session maintenance
@@ -127,7 +129,7 @@ READ. Both methods require the QP that owns the transfer.
 | Method | Request | Success value | Purpose |
 |---|---|---|---|
 | `RdmaService/offer` | `LargePayloadOffer { transfer_id, payload_len, regions, meta }` | `()` | Start receiving immutable transport-owned source bytes with READ. |
-| `RdmaService/finish` | `FinishPayloadRequest { transfer_id }` | `bool` | Release a source after every READ settled, or none was posted, and report whether the payload remains valid. |
+| `RdmaService/finish` | `FinishPayloadRequest { transfer_id }` | `bool` | Release the source and report whether the payload remains valid. |
 
 These are ordinary framed RPCs. The public RDMA send API reserves their
 names for transport code. Non-RDMA calls return `InvalidArgument`.
@@ -136,11 +138,12 @@ names for transport code. Non-RDMA calls return `InvalidArgument`.
    `meta`. A separate `regions` field describes the encoded payload.
    Success means the receiver started a task. READs and application
    execution can still be pending.
-2. The receiver sends `finish` after all payload READs settle or when
-   none were posted. The sender relies on the peer's assertion that it has
-   finished using the source. Local posted destinations still require
-   completion evidence. Dispatch requires a successful READ, a positive
-   `finish` reply and a live request.
+2. The receiver sends `finish` after all payload READs succeed. It can also
+   send `finish` without posting a READ if the message is no longer needed.
+   A failed READ closes the QP without confirmation. The sender relies on
+   the peer's assertion that it has finished using the source. Local posted
+   destinations still require completion evidence. Dispatch requires a
+   successful READ, a positive `finish` reply and a live request.
 
 See [framing](../DESIGN.md#message-ownership-and-framing),
 [source ownership](safe-boundaries.md#large-payload-source-ownership), and

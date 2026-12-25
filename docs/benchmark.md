@@ -113,7 +113,7 @@ device. The [RPC harnesses](#rpc-harnesses) exercise the runtime's owned
 | `encode/{msgpack,json}/{16,4096}B` | Metadata and string payload serialized into a complete stream frame; includes final allocation, growth and destruction |
 | `decode/{msgpack,json}/{16,4096}B` | Pre-encoded body cloned, metadata parsed and string payload decoded; includes owned allocations and destruction, excludes stream-header parsing |
 | `regions/{encode,decode}/{0+0B,1+4096B,16+65536B}` | Encode or decode a 16 B MessagePack string with the indicated read region count and total write length. Decoding includes read region allocation and destruction. |
-| `chunks/{whole,header_split,body_split}/4096B` | A fresh stream decoder per operation. Whole and split-header cases reuse body storage. Only the split-body case allocates and copies for assembly. |
+| `chunks/{whole,header_split,body_split}/4096B` | A fresh decoder per operation. Whole frames reuse the input. A split header buffers only the header and reuses the body. A split body requires copying the body for assembly. |
 | `frame/decode/4_frames` | Four aggregated ordinary frames delivered to a `black_box` callback; excludes metadata parsing, verbs and RPC dispatch |
 
 Fixtures and correctness checks are outside timing. Results report amortized

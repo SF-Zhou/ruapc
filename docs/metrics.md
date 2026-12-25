@@ -119,11 +119,12 @@ The READ byte counter includes transport payloads and can advance before
 or RPC completion. Use application results for verified throughput and NIC
 counters for wire traffic.
 
-`ruapc.managed.requests.total` counts SDK submissions by daemon admission
-`path`, including callback READ requests. `inline` covers synchronous
-acceptance of packed or shared frames. `forwarded` covers worker submissions,
-including fallback before transport acceptance. `rejected` records a daemon
-admission refusal. Use the SDK's completed-call metrics for RPC outcomes.
+`ruapc.managed.requests.total` records three paths for SDK requests,
+including callback READs. `inline` counts synchronous acceptance of packed
+or shared frames. `forwarded` counts requests sent to a worker, including
+fallback. `rejected` counts daemon admission refusals. A request that
+expires after an unsuccessful inline attempt and before fallback counts
+in none of these paths. Use SDK completion metrics for RPC outcomes.
 
 The poller can combine pending SENDs again. A completion group can split
 when the reply ring is full. Count actual WRs and CQEs separately when
