@@ -203,3 +203,67 @@ fn admin_filters_and_converts_only_its_own_samples() {
     assert!(matches!(value(REQUESTS), DebugValue::Counter(5)));
     assert!(matches!(value(ACTIVE), DebugValue::Gauge(2.0)));
 }
+
+#[test]
+fn admin_collects_local_samples_without_an_exporter() {
+    const FRAMES: &str = "ruapc.managed.drain.frames";
+    const BYTES: &str = "ruapc.rdma.read.bytes.total";
+    let (config, recorder) = super::Config::with_recorder("admin.sock".into());
+    metrics::with_local_recorder(&recorder, || {
+        metrics::counter!(BYTES, "device" => "test0").increment(1024);
+        metrics::histogram!(FRAMES).record(3.0);
+        metrics::histogram!(FRAMES).record(5.0);
+    });
+
+    let rows = config.recorder.snapshot();
+    assert_eq!(rows.len(), 2);
+    let row = |name| rows.iter().find(|row| row.name == name).unwrap();
+    assert_eq!(row(BYTES).labels["device"], "test0");
+    assert_eq!(row(BYTES).value, 1024);
+    assert_eq!(row(FRAMES).count, Some(2));
+    assert_eq!(row(FRAMES).value, 8);
+}
+
+#[test]
+fn admin_forwards_untracked_metrics_and_their_descriptions() {
+    use crate::test_utils::{DebugValue, TestRecorder};
+
+    const CALLS: &str = "ruapc.client.calls.total";
+    const ACTIVE: &str = "ruapc.client.calls.inflight";
+    const DURATION: &str = "ruapc.client.call.duration.seconds";
+    let exporter = TestRecorder::new();
+    let (config, recorder) = super::Config::with_exporter("admin.sock".into(), exporter.clone());
+    metrics::with_local_recorder(&recorder, || {
+        metrics::describe_counter!(CALLS, Unit::Count, "Completed calls");
+        metrics::describe_gauge!(ACTIVE, Unit::Count, "Active calls");
+        metrics::describe_histogram!(DURATION, Unit::Seconds, "Call duration");
+        metrics::counter!(CALLS).increment(3);
+        metrics::gauge!(ACTIVE).set(2.0);
+        metrics::histogram!(DURATION).record(0.125);
+    });
+
+    assert!(config.recorder.snapshot().is_empty());
+    let exported = exporter.snapshot();
+    assert_eq!(exported.len(), 3);
+    let sample = |name, unit, description| {
+        let row = exported
+            .iter()
+            .find(|(key, ..)| key.name() == name)
+            .unwrap();
+        assert_eq!(row.1, Some(unit));
+        assert_eq!(row.2.as_deref(), Some(description));
+        &row.3
+    };
+    assert!(matches!(
+        sample(CALLS, Unit::Count, "Completed calls"),
+        DebugValue::Counter(3)
+    ));
+    assert!(matches!(
+        sample(ACTIVE, Unit::Count, "Active calls"),
+        DebugValue::Gauge(2.0)
+    ));
+    assert!(matches!(
+        sample(DURATION, Unit::Seconds, "Call duration"),
+        DebugValue::Histogram(values) if values == &[0.125]
+    ));
+}
