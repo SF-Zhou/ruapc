@@ -63,6 +63,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - `ruapcd` now returns the temporary buffer used to warm the
   [RX pool](docs/rdma-manager.md#response-delivery) before checking it
   for idle reclamation.
+- Fixed a Linux crash in `ruapc-bufpool` when a failed [shared mapping](ruapc-bufpool/README.md#managed-pools-on-linux)
+  released an address range that another thread had already reused.
 - The Linux SDK now stops waiting for IPC queue space when a
   [callback response](docs/rdma-manager.md#reverse-calls) reaches its deadline.
 

@@ -87,7 +87,7 @@ impl Mapping {
         let Some(lanes) = (1..=MAX_LANES).find(|&n| size == mapping_len(n) as i64) else {
             return Err(invalid("invalid IPC ring size"));
         };
-        // The ring can still operate if alignment padding cannot be reserved.
+        // The ring can still operate if a THP-aligned mapping is unavailable.
         let memory = if options.transparent_huge_pages
             && cfg!(target_pointer_width = "64")
             && let Ok(memory) = SharedMapping::new(fd, size as usize)
