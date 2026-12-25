@@ -394,7 +394,7 @@ mod tests {
     use ruapc_wire::frame;
     use serde::{Serializer, ser::SerializeSeq};
 
-    use crate::{Message, MsgFlags, rdma::test_utils::RdmaConnection};
+    use crate::{Message, PayloadFormat, ReplyKind, rdma::test_utils::RdmaConnection};
 
     const INLINE: usize = 16 * 1024;
 
@@ -411,18 +411,15 @@ mod tests {
         let server = ArenaServer::new(Vec::new());
         let worker = server.clone();
         std::thread::spawn(move || worker.serve(daemon).unwrap());
-        let mut meta = MsgMeta {
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            method: "test/echo".into(),
-            timeout_ms: u32::MAX,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::request("test/echo".into(), 0, PayloadFormat::MessagePack)
+            .with_timeout_ms(u32::MAX);
         let budget = &socket.large.send_bytes;
         let available = budget.available_permits();
         for size in [8192, 65533, 1 << 20] {
             let value = "r".repeat(size);
             let mut bytes = Vec::new();
-            ruapc_wire::EncodePayload::encode_payload(&value, meta.flags, &mut bytes).unwrap();
+            ruapc_wire::EncodePayload::encode_payload(&value, meta.payload_format(), &mut bytes)
+                .unwrap();
             let first = bytes.len().min((1 << 20) - HEADROOM);
             let mut original = pool.allocate(HEADROOM + first).unwrap();
             original.set_len(HEADROOM);
@@ -503,10 +500,7 @@ mod tests {
         let permits = budget
             .try_acquire_many(budget.available_permits().try_into().unwrap())
             .unwrap();
-        let mut meta = MsgMeta {
-            flags: MsgFlags::IsRsp | MsgFlags::UseMessagePack,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::response(0, PayloadFormat::MessagePack, ReplyKind::Application);
         socket.mark_draining();
         let large = "x".repeat(socket.max_msg_size * 2);
         assert_eq!(
@@ -644,18 +638,12 @@ mod tests {
                 calls: &calls,
                 chunks: &chunks,
             };
-            let meta = MsgMeta {
-                method: "LargePayload/test".into(),
-                flags: MsgFlags::IsReq
-                    | if use_msgpack {
-                        MsgFlags::UseMessagePack
-                    } else {
-                        MsgFlags::empty()
-                    },
-                msgid: 19,
-                timeout_ms: 1234,
-                ..Default::default()
-            };
+            let meta = MsgMeta::request(
+                "LargePayload/test".into(),
+                19,
+                PayloadFormat::from_use_msgpack(use_msgpack),
+            )
+            .with_timeout_ms(1234);
             meta.serialize_to(&value, &mut message).unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 1);
 
@@ -824,18 +812,12 @@ mod tests {
                 calls: &calls,
                 chunks: &chunks,
             };
-            let mut meta = MsgMeta {
-                method: "Timeout/test".into(),
-                flags: MsgFlags::IsReq
-                    | if use_msgpack {
-                        MsgFlags::UseMessagePack
-                    } else {
-                        MsgFlags::empty()
-                    },
-                msgid: 27,
-                timeout_ms: u32::MAX,
-                ..Default::default()
-            };
+            let mut meta = MsgMeta::request(
+                "Timeout/test".into(),
+                27,
+                PayloadFormat::from_use_msgpack(use_msgpack),
+            )
+            .with_timeout_ms(u32::MAX);
             meta.serialize_to(&value, &mut message).unwrap();
             let original_payload =
                 message.encoded.buffer[message.encoded.payload_offset..].to_vec();
@@ -880,11 +862,8 @@ mod tests {
         let pool = pool();
         let budget = Arc::new(Semaphore::new(128 * 1024));
         let mut message = message(&pool, &budget, INLINE, 256 * 1024);
-        let mut meta = MsgMeta {
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            timeout_ms: 1,
-            ..Default::default()
-        };
+        let mut meta =
+            MsgMeta::request(Default::default(), 0, PayloadFormat::MessagePack).with_timeout_ms(1);
         meta.serialize_to(&"payload", &mut message).unwrap();
         let original = message.encoded.buffer.to_vec();
         let payload_offset = message.encoded.payload_offset;

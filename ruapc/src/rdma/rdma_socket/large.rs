@@ -16,7 +16,7 @@ use super::{RdmaSocket, encode::Encoded};
 #[cfg(feature = "metrics")]
 use crate::metrics::MetricTransport;
 use crate::{
-    Buffer, BufferPool, Error, ErrorKind, Message, MsgFlags, MsgMeta, Result, Socket, State,
+    Buffer, BufferPool, Error, ErrorKind, Message, MsgMeta, PayloadFormat, Result, Socket, State,
     client::decode_response,
     rdma::rdma_service::{FinishPayloadRequest, LargePayloadOffer},
     sockets::{SendRequest, reserve_send},
@@ -228,13 +228,12 @@ impl RdmaSocket {
                 regions,
                 meta: meta.clone(),
             };
-            let mut offer_meta = MsgMeta {
-                method: crate::__method_name!("RdmaService/offer"),
-                flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
+            let mut offer_meta = MsgMeta::request(
+                crate::__method_name!("RdmaService/offer"),
                 msgid,
-                timeout_ms: remaining_ms(cleanup_deadline),
-                ..Default::default()
-            };
+                PayloadFormat::MessagePack,
+            )
+            .with_timeout_ms(remaining_ms(cleanup_deadline));
             // Offers must fit inline. Never recursively rendezvous a descriptor.
             let descriptor =
                 self.serialize_msg(ruapc_wire::RdmaBinding::Path, &mut offer_meta, &offer)?;
@@ -530,13 +529,12 @@ impl RdmaSocket {
     async fn finish_rpc(&self, id: u64, state: &Arc<State>) -> Result<Message> {
         self.check_large_connection()?;
         let (msgid, receiver) = state.waiter.alloc(TRANSFER_TIMEOUT);
-        let mut meta = MsgMeta {
-            method: crate::__method_name!("RdmaService/finish"),
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
+        let mut meta = MsgMeta::request(
+            crate::__method_name!("RdmaService/finish"),
             msgid,
-            timeout_ms: TRANSFER_TIMEOUT.as_millis() as u32,
-            ..Default::default()
-        };
+            PayloadFormat::MessagePack,
+        )
+        .with_timeout_ms(TRANSFER_TIMEOUT.as_millis() as u32);
         let request = SendRequest::bind(&mut meta, &state.waiter, self.conn_id)?;
         let encoded = self.serialize_msg(
             ruapc_wire::RdmaBinding::Path,
@@ -925,12 +923,12 @@ mod lifecycle_tests {
     //! normal transport-acceptance boundary; their descriptors remain in the
     //! owned pending queue instead of being posted on the unconnected QP.
 
-    use ruapc_wire::frame::decode_frames;
+    use ruapc_wire::{RdmaBinding, frame::decode_frames};
 
     use super::*;
     use crate::{
-        Client, Context, Endpoint, MsgFlags, Payload, RawCall, Receiver, Router, Server,
-        SocketPoolConfig, Transport,
+        Client, Context, Endpoint, Payload, PayloadFormat, RawCall, Receiver, ReplyKind, Router,
+        Server, SocketPoolConfig, Transport,
         rdma::{
             DevicePollers, PollerConfig, RdmaBandwidthLimiter, RdmaConnectionConfig, RdmaNicInfo,
             RdmaPathInfo, RdmaQueuePairConfig, RdmaSocketConfig, SendPermit,
@@ -1031,6 +1029,8 @@ mod lifecycle_tests {
             let message = Message::parse(body)?;
             assert_eq!(message.meta.method, "RdmaService/offer");
             assert!(message.meta.is_req());
+            assert_eq!(message.meta.rdma_binding(), RdmaBinding::Path);
+            assert_eq!(message.meta.payload_format(), PayloadFormat::MessagePack);
             let offer = message.payload.deserialize(&message.meta)?;
             assert!(decoded.replace((message.meta, offer)).is_none());
             Ok(())
@@ -1162,13 +1162,9 @@ mod lifecycle_tests {
         }
 
         async fn publish_request(&mut self, msgid: u64) -> (LargePayloadOffer, usize) {
-            let mut meta = MsgMeta {
-                msgid,
-                method: "Lifecycle/large".into(),
-                flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-                timeout_ms: 30_000,
-                ..Default::default()
-            };
+            let mut meta =
+                MsgMeta::request("Lifecycle/large".into(), msgid, PayloadFormat::MessagePack)
+                    .with_timeout_ms(30_000);
             let payload = "x".repeat(64 * 1024);
             Socket::RDMA(self.socket.clone())
                 .send(&mut meta, &payload, &self.state)
@@ -1177,17 +1173,10 @@ mod lifecycle_tests {
             let descriptor = self.pending.try_recv().expect("accepted offer is queued");
             let (offer_meta, offer) = decode_offer(descriptor);
             assert_ne!(offer_meta.msgid, msgid, "offer ACK has its own RPC waiter");
-            let reply = Message::new(
-                MsgMeta {
-                    msgid: offer_meta.msgid,
-                    flags: MsgFlags::IsRsp | MsgFlags::UseMessagePack,
-                    ..Default::default()
-                },
-                Bytes::from(rmp_serde::to_vec_named(&Result::<()>::Ok(())).unwrap()).into(),
-            );
-            self.state
-                .waiter
-                .post(offer_meta.msgid, Some(self.socket.conn_id), reply);
+            assert_eq!(offer.meta.msgid, msgid);
+            assert_eq!(offer.meta.rdma_binding(), RdmaBinding::Session);
+            assert_eq!(offer.meta.payload_format(), PayloadFormat::MessagePack);
+            self.receive_offer_ack(offer_meta.response_to(ReplyKind::Application), Ok(()));
             self.wait_for_offer_acks().await;
             assert!(
                 self.state
@@ -1200,6 +1189,14 @@ mod lifecycle_tests {
                 .map(Buffer::capacity)
                 .sum::<usize>();
             (offer, capacity)
+        }
+
+        fn receive_offer_ack(&self, meta: MsgMeta, result: Result<()>) {
+            let body = Bytes::from(rmp_serde::to_vec_named(&result).unwrap());
+            let reply = Message::new(meta, body.into());
+            self.state
+                .handle_recv(&Socket::RDMA(self.socket.clone()), reply)
+                .unwrap();
         }
 
         async fn wait_for_offer_acks(&self) {
@@ -1241,12 +1238,8 @@ mod lifecycle_tests {
             Context::server_ctx(
                 &state,
                 Socket::RDMA(fixture.socket.clone()),
-                MsgMeta {
-                    method: method.into(),
-                    flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-                    timeout_ms: 30_000,
-                    ..Default::default()
-                },
+                MsgMeta::request(method.into(), 0, PayloadFormat::MessagePack)
+                    .with_timeout_ms(30_000),
             )
         };
         for (method, rejected) in [
@@ -1300,10 +1293,7 @@ mod lifecycle_tests {
         let context = Context::server_ctx(
             &state,
             socket.clone(),
-            MsgMeta {
-                timeout_ms: 30_000,
-                ..Default::default()
-            },
+            MsgMeta::default().with_timeout_ms(30_000),
         );
         let client = Client {
             max_retries: 0,
@@ -1319,13 +1309,8 @@ mod lifecycle_tests {
                 .unwrap(),
             ),
         ] {
-            let mut meta = MsgMeta {
-                method: method.into(),
-                msgid: u64::MAX,
-                flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-                timeout_ms: 30_000,
-                ..Default::default()
-            };
+            let mut meta = MsgMeta::request(method.into(), u64::MAX, PayloadFormat::MessagePack)
+                .with_timeout_ms(30_000);
             meta.set_rdma_binding(ruapc_wire::RdmaBinding::Path);
             let error = socket.send(&mut meta, &request, &state).await.unwrap_err();
             assert_eq!(error.kind, ErrorKind::InvalidArgument);
@@ -1403,38 +1388,35 @@ mod lifecycle_tests {
         let state = fixture.state.clone();
         let budget = fixture.socket.large.send_bytes.clone();
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
-        let mut meta = MsgMeta {
-            msgid,
-            method: "Lifecycle/large".into(),
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            timeout_ms: 30_000,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::request("Lifecycle/large".into(), msgid, PayloadFormat::Json)
+            .with_timeout_ms(30_000);
         let payload = "x".repeat(64 * 1024);
-        fixture
-            .socket
+        Socket::RDMA(fixture.socket.clone())
             .send(&mut meta, &payload, &state)
             .await
             .expect("send completes at acceptance without waiting for the ACK");
         let (offer_meta, offer) = decode_offer(fixture.pending.try_recv().unwrap());
+        assert_eq!(offer.meta.msgid, msgid);
+        assert_eq!(offer.meta.rdma_binding(), RdmaBinding::Session);
+        assert_eq!(offer.meta.payload_format(), PayloadFormat::Json);
+        assert_eq!(
+            offer.payload_len,
+            serde_json::to_vec(&payload).unwrap().len() as u64
+        );
         let retained = budget.available_permits();
         assert!(retained < BYTE_BUDGET);
-        state.waiter.post(
-            offer_meta.msgid,
-            Some(fixture.socket.conn_id),
-            Message::new(
-                MsgMeta {
-                    msgid: offer_meta.msgid,
-                    flags: MsgFlags::IsRsp | MsgFlags::UseMessagePack,
-                    ..Default::default()
-                },
-                Bytes::from(
-                    rmp_serde::to_vec_named(&Result::<()>::Err(ErrorKind::Overloaded.into()))
-                        .unwrap(),
-                )
-                .into(),
-            ),
+
+        // The same ID on the business session cannot acknowledge a physical offer.
+        let ack = offer_meta.response_to(ReplyKind::Application);
+        let mut wrong_binding = ack.clone();
+        wrong_binding.set_rdma_binding(RdmaBinding::Session);
+        fixture.receive_offer_ack(wrong_binding, Ok(()));
+        assert!(
+            state
+                .waiter
+                .pending_on_connection(offer_meta.msgid, fixture.socket.conn_id)
         );
+        fixture.receive_offer_ack(ack, Err(ErrorKind::Overloaded.into()));
 
         fixture.wait_for_offer_acks().await;
         assert!(!fixture.socket.state.is_ok());
@@ -1463,13 +1445,9 @@ mod lifecycle_tests {
         let state = fixture.state.clone();
         let budget = fixture.socket.large.send_bytes.clone();
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
-        let mut meta = MsgMeta {
-            msgid,
-            method: "Lifecycle/large".into(),
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            timeout_ms: 30_000,
-            ..Default::default()
-        };
+        let mut meta =
+            MsgMeta::request("Lifecycle/large".into(), msgid, PayloadFormat::MessagePack)
+                .with_timeout_ms(30_000);
         let payload = "x".repeat(64 * 1024);
         fixture
             .socket
@@ -1510,12 +1488,8 @@ mod lifecycle_tests {
         let mut fixture = Fixture::new();
         let state = fixture.state.clone();
         let budget = fixture.socket.large.send_bytes.clone();
-        let mut meta = MsgMeta {
-            method: "Lifecycle/large".into(),
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            timeout_ms: 100,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::request("Lifecycle/large".into(), 0, PayloadFormat::MessagePack)
+            .with_timeout_ms(100);
         let payload = "x".repeat(64 * 1024);
         // Registration and serialization are setup, outside the business budget.
         // Parallel hardware tests can make a first pool registration expensive.
@@ -1571,10 +1545,7 @@ mod lifecycle_tests {
         let mut fixture = Fixture::new();
         let state = fixture.state.clone();
         let payload = "x".repeat(64 * 1024);
-        let mut meta = MsgMeta {
-            flags: MsgFlags::IsRsp | MsgFlags::UseMessagePack,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::response(0, PayloadFormat::MessagePack, ReplyKind::Application);
         for _ in 0..MAX_TRANSFERS {
             fixture
                 .socket
@@ -1629,10 +1600,7 @@ mod lifecycle_tests {
         let state = fixture.state.clone();
         state.socket_pool.stop();
         state.socket_pool.join().await;
-        let mut meta = MsgMeta {
-            flags: MsgFlags::IsRsp | MsgFlags::UseMessagePack,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::response(0, PayloadFormat::MessagePack, ReplyKind::Application);
         fixture
             .socket
             .send(&mut meta, &"x".repeat(64 * 1024), &state)
@@ -1749,7 +1717,7 @@ mod lifecycle_tests {
         let budget = fixture.socket.large.send_bytes.clone();
         // The spawned receiver will skip READ because no waiter wants this
         // response. This allows receive admission on an unconnected QP.
-        offer.meta.flags = MsgFlags::IsRsp | MsgFlags::UseMessagePack;
+        offer.meta = offer.meta.response_to(ReplyKind::Application);
         offer.meta.msgid = u64::MAX;
         fixture
             .socket
@@ -1908,13 +1876,9 @@ mod lifecycle_tests {
         let budget = fixture.socket.large.send_bytes.clone();
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
         fixture.socket.large.sources.lock().unwrap().next = u64::MAX;
-        let mut meta = MsgMeta {
-            msgid,
-            method: "Lifecycle/large".into(),
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            timeout_ms: 30_000,
-            ..Default::default()
-        };
+        let mut meta =
+            MsgMeta::request("Lifecycle/large".into(), msgid, PayloadFormat::MessagePack)
+                .with_timeout_ms(30_000);
 
         let error = fixture
             .socket
@@ -1953,13 +1917,9 @@ mod lifecycle_tests {
             queued.set_len(0);
             fixture.socket.pending_sender.try_send(queued).unwrap();
         }
-        let mut meta = MsgMeta {
-            msgid,
-            method: "Lifecycle/large".into(),
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            timeout_ms: 30_000,
-            ..Default::default()
-        };
+        let mut meta =
+            MsgMeta::request("Lifecycle/large".into(), msgid, PayloadFormat::MessagePack)
+                .with_timeout_ms(30_000);
         let payload = "x".repeat(64 * 1024);
         let mut sending = Box::pin(fixture.socket.send(&mut meta, &payload, &state));
         assert!(futures_util::poll!(sending.as_mut()).is_pending());
@@ -2011,13 +1971,9 @@ mod lifecycle_tests {
         // Start the business deadline after device setup, registration, and queue
         // preparation, so only the blocked send consumes this short budget.
         let (msgid, response) = state.waiter.alloc(Duration::from_millis(100));
-        let mut meta = MsgMeta {
-            msgid,
-            method: "Lifecycle/large".into(),
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            timeout_ms: 100,
-            ..Default::default()
-        };
+        let mut meta =
+            MsgMeta::request("Lifecycle/large".into(), msgid, PayloadFormat::MessagePack)
+                .with_timeout_ms(100);
         let mut sending = Box::pin(fixture.socket.send(&mut meta, &payload, &state));
         assert!(futures_util::poll!(sending.as_mut()).is_pending());
         assert!(budget.available_permits() < BYTE_BUDGET);
@@ -2066,12 +2022,8 @@ mod lifecycle_tests {
         let state = fixture.state.clone();
         fixture.block_inline_queue();
         let (msgid, response) = state.waiter.alloc(Duration::from_millis(100));
-        let mut meta = MsgMeta {
-            msgid,
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            timeout_ms: 100,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::request(Default::default(), msgid, PayloadFormat::MessagePack)
+            .with_timeout_ms(100);
         let mut sending = Box::pin(fixture.socket.send(&mut meta, &27, &state));
         assert!(futures_util::poll!(sending.as_mut()).is_pending());
         let error = tokio::time::timeout(Duration::from_secs(2), sending.as_mut())
@@ -2098,12 +2050,8 @@ mod lifecycle_tests {
         let state = fixture.state.clone();
         fixture.block_inline_queue();
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
-        let mut meta = MsgMeta {
-            msgid,
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            timeout_ms: 30_000,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::request(Default::default(), msgid, PayloadFormat::MessagePack)
+            .with_timeout_ms(30_000);
         let mut sending = Box::pin(fixture.socket.send(&mut meta, &27, &state));
         assert!(futures_util::poll!(sending.as_mut()).is_pending());
         fixture.socket.set_error();
@@ -2125,11 +2073,7 @@ mod lifecycle_tests {
         let fixture = Fixture::new();
         let state = fixture.state.clone();
         let (msgid, response) = state.waiter.alloc(Duration::ZERO);
-        let mut meta = MsgMeta {
-            msgid,
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::request(Default::default(), msgid, PayloadFormat::MessagePack);
         let error = fixture
             .socket
             .send(&mut meta, &27, &state)
@@ -2173,12 +2117,8 @@ mod lifecycle_tests {
             response: std::cell::RefCell::new(Some(response)),
             serializations: std::cell::Cell::new(0),
         };
-        let mut meta = MsgMeta {
-            msgid,
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            timeout_ms: 30_000,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::request(Default::default(), msgid, PayloadFormat::MessagePack)
+            .with_timeout_ms(30_000);
 
         let error = fixture
             .socket

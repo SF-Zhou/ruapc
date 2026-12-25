@@ -85,7 +85,7 @@ pub fn append_message(
             .map_err(|e| CodecError::new(CodecErrorKind::SerializeFailed, e.to_string()))?;
         meta.encode_to(storage.writer())?;
         let payload_offset = storage.len();
-        payload.encode_payload(meta.flags, storage.writer())?;
+        payload.encode_payload(meta.payload_format(), storage.writer())?;
         storage.finish(start + HEADER_LEN, payload_offset)?;
         let header = encode_header(storage.len() - start - HEADER_LEN)?;
         storage[start..start + HEADER_LEN].copy_from_slice(&header);
@@ -596,7 +596,7 @@ impl FrameDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MsgFlags, deserialize_payload, parse_body};
+    use crate::{PayloadFormat, deserialize_payload, parse_body};
 
     #[test]
     fn append_keeps_ready_frames_when_the_next_payload_will_not_fit() {
@@ -605,12 +605,7 @@ mod tests {
         buffer.set_len(0);
         let mut expected = Vec::new();
         for id in [1, u64::MAX, 3] {
-            let meta = MsgMeta {
-                msgid: id,
-                flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-                method: "Test/call".into(),
-                ..Default::default()
-            };
+            let meta = MsgMeta::request("Test/call".into(), id, PayloadFormat::MessagePack);
             append_message(&mut buffer, &meta, &"text").unwrap();
             expected.extend_from_slice(&encode(&meta, &"text").unwrap());
             assert_eq!(buffer.as_slice(), expected);
@@ -622,14 +617,9 @@ mod tests {
 
     #[test]
     fn prepend_matches_encode_across_retries_without_moving_payload() {
-        for flags in [MsgFlags::IsReq, MsgFlags::IsReq | MsgFlags::UseMessagePack] {
-            let mut meta = MsgMeta {
-                flags,
-                method: "Echo/echo".into(),
-                msgid: u64::MAX,
-                timeout_ms: u32::MAX,
-                ..Default::default()
-            };
+        for format in [PayloadFormat::Json, PayloadFormat::MessagePack] {
+            let mut meta =
+                MsgMeta::request("Echo/echo".into(), u64::MAX, format).with_timeout_ms(u32::MAX);
             let mut storage = encode(&meta, &"hello").unwrap().to_vec();
             let (_, offset) = parse_body(&storage[HEADER_LEN..]).unwrap();
             let offset = HEADER_LEN + offset;
@@ -695,11 +685,8 @@ mod tests {
         assert_eq!(frame.bytes.capacity(), capacity);
         assert_eq!(frame.bytes.len(), HEADER_LEN);
 
-        for flags in [MsgFlags::empty(), MsgFlags::UseMessagePack] {
-            let meta = MsgMeta {
-                flags,
-                ..Default::default()
-            };
+        for format in [PayloadFormat::Json, PayloadFormat::MessagePack] {
+            let meta = MsgMeta::request(Default::default(), 0, format);
             let payload = "x".repeat(4096);
             let expected = encode(&meta, &payload).unwrap();
             let mut limit = 0;
@@ -760,17 +747,12 @@ mod tests {
 
     #[test]
     fn reused_stream_frame_replaces_header_body_and_old_tail() {
-        for flags in [MsgFlags::IsReq, MsgFlags::IsReq | MsgFlags::UseMessagePack] {
+        for format in [PayloadFormat::Json, PayloadFormat::MessagePack] {
             let mut frame = StreamFrame::new(MAX_MSG_SIZE, |_| Ok::<_, CodecError>(MAX_MSG_SIZE));
             frame.bytes.reserve(8192);
             let pointer = frame.bytes.as_ptr();
             let capacity = frame.bytes.capacity();
-            let mut meta = MsgMeta {
-                flags,
-                method: "Echo/first".into(),
-                msgid: 1,
-                ..Default::default()
-            };
+            let mut meta = MsgMeta::request("Echo/first".into(), 1, format);
             meta.serialize_to(&"x".repeat(4096), &mut frame).unwrap();
             let previous_len = frame.bytes.len();
 
@@ -802,12 +784,8 @@ mod tests {
 
     #[test]
     fn encoded_frames_survive_every_split_and_concatenation() {
-        for flags in [MsgFlags::IsReq, MsgFlags::IsReq | MsgFlags::UseMessagePack] {
-            let meta = MsgMeta {
-                flags,
-                method: "Echo/echo".into(),
-                ..Default::default()
-            };
+        for format in [PayloadFormat::Json, PayloadFormat::MessagePack] {
+            let meta = MsgMeta::request("Echo/echo".into(), 0, format);
             let encoded = encode(&meta, &"hello").unwrap();
             for split in 0..encoded.len() {
                 let mut received = BytesMut::from(&encoded[..split]);
@@ -819,7 +797,8 @@ mod tests {
                     let (decoded, offset) = parse_body(&body).unwrap();
                     assert_eq!(decoded, meta);
                     assert_eq!(
-                        deserialize_payload::<String>(&body[offset..], decoded.flags).unwrap(),
+                        deserialize_payload::<String>(&body[offset..], decoded.payload_format())
+                            .unwrap(),
                         "hello"
                     );
                 }
@@ -1282,12 +1261,8 @@ mod tests {
 
     #[test]
     fn chunk_decoder_survives_every_split_before_another_frame() {
-        for flags in [MsgFlags::IsReq, MsgFlags::IsReq | MsgFlags::UseMessagePack] {
-            let meta = MsgMeta {
-                flags,
-                method: "Echo/echo".into(),
-                ..Default::default()
-            };
+        for format in [PayloadFormat::Json, PayloadFormat::MessagePack] {
+            let meta = MsgMeta::request("Echo/echo".into(), 0, format);
             let encoded = encode(&meta, &"hello").unwrap();
             for split in 0..encoded.len() {
                 let mut decoder = FrameDecoder::default();
@@ -1309,7 +1284,8 @@ mod tests {
                     let (decoded, offset) = parse_body(&body).unwrap();
                     assert_eq!(decoded, meta);
                     assert_eq!(
-                        deserialize_payload::<String>(&body[offset..], decoded.flags).unwrap(),
+                        deserialize_payload::<String>(&body[offset..], decoded.payload_format())
+                            .unwrap(),
                         "hello"
                     );
                 }
@@ -1322,11 +1298,7 @@ mod tests {
 
     #[test]
     fn chunk_decoder_survives_repeated_fragmentation() {
-        let meta = MsgMeta {
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            method: "Echo/echo".into(),
-            ..Default::default()
-        };
+        let meta = MsgMeta::request("Echo/echo".into(), 0, PayloadFormat::MessagePack);
         let encoded = encode(&meta, &"fragmented payload").unwrap();
         let mut joined = BytesMut::new();
         for _ in 0..3 {

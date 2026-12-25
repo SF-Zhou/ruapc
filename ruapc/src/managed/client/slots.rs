@@ -261,7 +261,7 @@ impl Drop for Ticket<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MsgFlags;
+    use crate::{PayloadFormat, ReplyHeader, ReplyKind};
     use bytes::Bytes;
     use std::{collections::HashSet, task::Wake, thread};
 
@@ -270,7 +270,10 @@ mod tests {
     }
 
     fn reply() -> Response {
-        Response::Inline(MsgFlags::IsRsp, Bytes::from_static(b"ok"))
+        Response::Inline(
+            ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
+            Bytes::from_static(b"ok"),
+        )
     }
 
     struct Watch {
@@ -353,7 +356,13 @@ mod tests {
         ticket.insert(pending());
         let owner: Arc<[u8]> = Arc::from(&b"data"[..]);
         let bytes = Bytes::from_owner(owner.clone());
-        calls.complete(id, Ok(Response::Inline(MsgFlags::IsRsp, bytes)));
+        calls.complete(
+            id,
+            Ok(Response::Inline(
+                ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
+                bytes,
+            )),
+        );
         assert!(!calls.cancel(id));
         assert_eq!(Arc::strong_count(&owner), 2);
         drop(ticket);
@@ -386,7 +395,7 @@ mod tests {
             calls.complete(
                 id,
                 Ok(Response::Rx(
-                    MsgFlags::IsRsp,
+                    ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
                     Bytes::from_owner(bytes.clone()),
                 )),
             );

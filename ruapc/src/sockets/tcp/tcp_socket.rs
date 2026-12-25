@@ -44,7 +44,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{Context, ErrorKind, MsgFlags, MsgMeta, Socket, SocketPoolConfig};
+    use crate::{Context, ErrorKind, MsgMeta, PayloadFormat, Socket, SocketPoolConfig};
 
     #[tokio::test]
     async fn closed_socket_rejects_request_after_binding_waiter() {
@@ -53,11 +53,7 @@ mod tests {
         let socket = TcpSocket::new(sender);
         assert!(socket.mark_closed());
         let (msgid, _waiter) = ctx.state.waiter.alloc(Duration::from_secs(1));
-        let mut meta = MsgMeta {
-            msgid,
-            flags: MsgFlags::IsReq,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::request(Default::default(), msgid, PayloadFormat::Json);
 
         let err = Socket::TCP(socket)
             .send(&mut meta, &(), &ctx.state)

@@ -15,8 +15,8 @@ use super::{
     http_socket::{ChannelBody, HttpSocket},
 };
 use crate::{
-    Error, ErrorKind, ListenMode, Message, MsgFlags, MsgMeta, RawStream, Result, Socket, State,
-    TaskSupervisorHandle, msg::frame::MAX_MSG_SIZE, sockets::ws::web_socket_config,
+    Error, ErrorKind, ListenMode, Message, MsgMeta, PayloadFormat, RawStream, Result, Socket,
+    State, TaskSupervisorHandle, msg::frame::MAX_MSG_SIZE, sockets::ws::web_socket_config,
 };
 
 const UNARY_TIMEOUT_HEADER: &str = "x-ruapc-timeout-ms";
@@ -172,13 +172,7 @@ impl HttpService {
         let (msgid, rx) = state
             .waiter
             .alloc(Duration::from_millis(u64::from(timeout_ms)));
-        let meta = MsgMeta {
-            method,
-            flags: MsgFlags::IsReq,
-            msgid,
-            timeout_ms,
-            ..Default::default()
-        };
+        let meta = MsgMeta::request(method, msgid, PayloadFormat::Json).with_timeout_ms(timeout_ms);
         let msg = Message::new(meta, bytes.into());
 
         let socket = Socket::HTTP(HttpSocket::ForResponse(msgid));

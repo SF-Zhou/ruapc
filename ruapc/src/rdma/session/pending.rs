@@ -281,8 +281,8 @@ impl Recovery {
 mod tests {
     use super::*;
     use crate::{
-        MsgFlags, MsgMeta, rdma::test_utils::RdmaConnection, remote_memory::WriteTarget,
-        task::MemoryRoutes,
+        MsgMeta, PayloadFormat, ReplyKind, rdma::test_utils::RdmaConnection,
+        remote_memory::WriteTarget, task::MemoryRoutes,
     };
     use ruapc_bufpool::BufferPoolBuilder;
     use ruapc_memory::BufferSet;
@@ -316,12 +316,10 @@ mod tests {
         );
         state.waiter.bind_connection(msgid, path.session.conn_id);
         let message = Message {
-            meta: MsgMeta {
-                msgid,
-                flags: MsgFlags::IsReq,
-                method: "Echo/run".into(),
-                write_len: target.write_len(),
-                ..Default::default()
+            meta: {
+                let mut meta = MsgMeta::request("Echo/run".into(), msgid, PayloadFormat::Json);
+                meta.write_len = target.write_len();
+                meta
             },
             ..Default::default()
         };
@@ -346,12 +344,7 @@ mod tests {
         let mut packed = pool.allocate(512).unwrap();
         packed.set_len(0);
         for msgid in [1, 2] {
-            let meta = MsgMeta {
-                msgid,
-                flags: MsgFlags::IsReq,
-                method: "Echo/run".into(),
-                ..Default::default()
-            };
+            let meta = MsgMeta::request("Echo/run".into(), msgid, PayloadFormat::Json);
             // Even a payload with no bytes must keep its slot during routing.
             append_message(&mut packed, &meta, EncodedPayload(&[])).unwrap();
         }
@@ -386,22 +379,21 @@ mod tests {
         let pool = BufferPoolBuilder::new(Vec::new()).build();
         let mut buffer = pool.allocate(4096).unwrap();
         buffer.set_len(0);
-        for (binding, flags, method, write_len) in [
-            (RdmaBinding::Path, MsgFlags::IsReq, "RdmaService/offer", 0),
-            (RdmaBinding::Path, MsgFlags::IsRsp, "", 0),
-            (RdmaBinding::Session, MsgFlags::IsReq, "Echo/run", 64),
-            (RdmaBinding::Session, MsgFlags::IsRsp, "", 64),
-            (RdmaBinding::Session, MsgFlags::IsRsp, "", 0),
+        for (binding, request, method, write_len) in [
+            (RdmaBinding::Path, true, "RdmaService/offer", 0),
+            (RdmaBinding::Path, false, "", 0),
+            (RdmaBinding::Session, true, "Echo/run", 64),
+            (RdmaBinding::Session, false, "", 64),
+            (RdmaBinding::Session, false, "", 0),
         ] {
             // The same numeric ID can belong to a reply in the opposite
             // direction. Only the binding and flags identify its role.
-            let mut meta = MsgMeta {
-                msgid: 7,
-                flags,
-                method: method.into(),
-                write_len,
-                ..Default::default()
+            let mut meta = if request {
+                MsgMeta::request(method.into(), 7, PayloadFormat::Json)
+            } else {
+                MsgMeta::response(7, PayloadFormat::Json, ReplyKind::Application)
             };
+            meta.write_len = write_len;
             meta.set_rdma_binding(binding);
             append_message(&mut buffer, &meta, EncodedPayload(&[0xff, 0])).unwrap();
         }

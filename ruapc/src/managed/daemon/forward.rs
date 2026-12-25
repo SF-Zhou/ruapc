@@ -24,12 +24,12 @@ use super::{
     submit::{Operation, PendingRequest, Resume},
 };
 use crate::{
-    Buffer, Client, Context, CopyOp, Error, ErrorKind, Message, MsgFlags, MsgMeta, Payload, Result,
+    Buffer, Client, Context, CopyOp, Error, ErrorKind, MsgMeta, Payload, ReplyHeader, Result,
     Transport,
     core::ContextEndpoint,
     managed::{
         Permit, Reservation,
-        protocol::{Call, Control, Deadline, Descriptor, Op, Route, Submission, invalid},
+        protocol::{Call, Control, Deadline, Descriptor, Op, READ_ACK, Route, Submission, invalid},
     },
     rdma::{ManagedTraffic, RdmaSocket},
     task::next_conn_id,
@@ -57,13 +57,16 @@ impl Peer {
             } => self
                 .read(token, &regions, &ops)
                 .await
-                .map(Completion::Inline),
+                .map(|()| Completion::Inline {
+                    header: READ_ACK,
+                    payload: Payload::Empty,
+                }),
         };
         drop(slot);
         self.respond(id, result);
     }
 
-    async fn read(&self, token: u64, regions: &[Region], ops: &[CopyOp]) -> Result<Message> {
+    async fn read(&self, token: u64, regions: &[Region], ops: &[CopyOp]) -> Result<()> {
         let ctx = self
             .callbacks
             .get(&token)
@@ -75,7 +78,7 @@ impl Peer {
         }
         let local = self.arenas.claim(regions).map_err(invalid)?;
         drop(ctx.remote_read(ops, local).await?);
-        Ok(Message::new(MsgMeta::default(), Payload::Empty))
+        Ok(())
     }
 
     async fn request(
@@ -422,18 +425,14 @@ impl Attachments {
             rx.await
                 .map_err(|_| Error::kind(ErrorKind::ConnectionClosed))
         };
-        let (flags, data) = tokio::select! {
+        let (header, data) = tokio::select! {
             biased;
             () = self.peer.stop.cancelled() => return Err(ErrorKind::ConnectionClosed.into()),
             result = tokio::time::timeout_at(deadline.into(), exchange) => {
                 result.map_err(|_| ErrorKind::Timeout)??
             }
         };
-        let mut meta = MsgMeta {
-            msgid: ctx.msg_meta().msgid,
-            flags: callback_flags(ctx.msg_meta().flags, flags),
-            ..Default::default()
-        };
+        let mut meta = callback_meta(ctx.msg_meta(), header)?;
         ingress
             .session
             .respond(
@@ -447,12 +446,12 @@ impl Attachments {
     }
 }
 
-// The ingress hint belongs to the incoming route. Only the server's
-// original flags can choose a QP or a codec for a callback response.
-fn callback_flags(incoming: MsgFlags, result: MsgFlags) -> MsgFlags {
-    MsgFlags::IsRsp
-        | (incoming & (MsgFlags::UseMessagePack | MsgFlags::PreferRdmaIngress))
-        | (result & MsgFlags::IsFrameworkError)
+// Forward the SDK's bytes verbatim. Only the original request controls routing.
+fn callback_meta(incoming: &MsgMeta, result: ReplyHeader) -> Result<MsgMeta> {
+    if result.payload_format() != incoming.payload_format() {
+        return Err(invalid("callback reply codec mismatch"));
+    }
+    Ok(incoming.response_to(result.kind()))
 }
 
 #[cfg(test)]
@@ -472,22 +471,29 @@ mod tests {
         managed::{protocol::MAX_CALLS, stream::test_sender},
         rdma::test_utils::{RdmaConnection, small_rdma_config},
     };
+    use crate::{Message, PayloadFormat, ReplyKind};
     use ruapc_bufpool::managed::ring;
     use ruapc_wire::ipc::decode_frame;
     use std::{num::NonZeroU64, time::Duration};
 
     #[test]
     fn callbacks_keep_the_original_ingress_and_codec() {
-        let routing = MsgFlags::UseMessagePack | MsgFlags::PreferRdmaIngress;
-        let response = MsgFlags::IsRsp | MsgFlags::IsFrameworkError;
+        let mut incoming = MsgMeta::request(Default::default(), 42, PayloadFormat::MessagePack);
+        incoming.set_prefer_rdma_ingress(true);
+        let json = ReplyHeader::new(PayloadFormat::Json, ReplyKind::FrameworkError);
         assert_eq!(
-            callback_flags(MsgFlags::IsReq | routing, response),
-            response | routing
+            callback_meta(&incoming, json).unwrap_err().kind,
+            ErrorKind::InvalidArgument
         );
-        assert_eq!(
-            callback_flags(MsgFlags::IsReq, response | routing),
-            response
-        );
+
+        let mut sdk = MsgMeta::response(0, PayloadFormat::MessagePack, ReplyKind::FrameworkError);
+        sdk.set_rdma_binding(RdmaBinding::Path);
+        let meta = callback_meta(&incoming, sdk.reply_header().unwrap()).unwrap();
+        assert_eq!(meta.msgid, incoming.msgid);
+        assert!(meta.prefer_rdma_ingress());
+        assert_eq!(meta.rdma_binding(), RdmaBinding::Session);
+        assert!(meta.is_framework_error());
+        assert_eq!(meta.payload_format(), PayloadFormat::MessagePack);
     }
 
     #[tokio::test]
@@ -707,7 +713,7 @@ mod tests {
         let mut slot = Some(peer.reserve(1, false).unwrap());
         let send = async {
             let result = peer.request(&base, pending, &mut slot).await.unwrap();
-            assert!(matches!(result, Some(Completion::Inline(_))));
+            assert!(matches!(result, Some(Completion::Inline { .. })));
         };
         let reply = async {
             let mut ctx = received.recv().await.unwrap();
@@ -747,14 +753,13 @@ mod tests {
             .commit(peer.slots.acquire(1).unwrap());
 
         for timeout_ms in [0, 60_000, 10_000] {
-            let meta = MsgMeta {
-                method: "Reverse/test".into(),
-                flags: MsgFlags::IsReq,
-                msgid: u64::from(timeout_ms) + 1,
-                parent_msgid: NonZeroU64::new(parent),
-                timeout_ms,
-                ..Default::default()
-            };
+            let mut meta = MsgMeta::request(
+                "Reverse/test".into(),
+                u64::from(timeout_ms) + 1,
+                PayloadFormat::Json,
+            )
+            .with_timeout_ms(timeout_ms);
+            meta.parent_msgid = NonZeroU64::new(parent);
             let wire = Duration::from_millis(u64::from(timeout_ms));
             let earliest = (Instant::now() + wire).min(deadline);
             state

@@ -1,7 +1,7 @@
 //! RuaPC message metadata, codecs and transport framing.
 //!
-//! Metadata always uses named-field MessagePack. [`MsgFlags::UseMessagePack`]
-//! selects MessagePack for the payload; otherwise the payload uses JSON.
+//! Metadata always uses named-field MessagePack. [`MsgMeta::payload_format`]
+//! selects MessagePack or JSON for the payload.
 //! [`MsgMeta::serialize_to`] writes directly into storage supplied by a
 //! statically dispatched [`SendMsg`] implementation. [`parse_body`] returns
 //! metadata and a payload offset, leaving storage ownership with the caller;
@@ -41,7 +41,7 @@ mod meta;
 pub use arcstr::ArcStr as MethodName;
 #[doc(hidden)]
 pub use arcstr::literal as __method_name;
-pub use meta::{Metadata, MsgFlags, MsgMeta, RdmaBinding};
+pub use meta::{Metadata, MsgMeta, PayloadFormat, RdmaBinding, ReplyHeader, ReplyKind};
 
 mod payload;
 pub use payload::deserialize_payload;

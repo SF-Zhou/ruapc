@@ -1,5 +1,5 @@
 use bytes::{Bytes, BytesMut};
-use ruapc_wire::{CodecError, CodecErrorKind, MsgFlags, MsgMeta, frame, parse_body};
+use ruapc_wire::{CodecError, CodecErrorKind, MsgMeta, PayloadFormat, frame, parse_body};
 
 #[test]
 fn decoded_message_owns_the_original_storage_after_input_is_dropped() {
@@ -44,16 +44,11 @@ fn single_receive_transfers_unique_storage_to_the_callback() {
 fn aggregate_decoder_accepts_stream_encoder_output_without_copying() {
     let mut expected = Vec::new();
     let mut input = BytesMut::new();
-    for (index, flags) in [MsgFlags::IsReq, MsgFlags::IsReq | MsgFlags::UseMessagePack]
+    for (index, format) in [PayloadFormat::Json, PayloadFormat::MessagePack]
         .into_iter()
         .enumerate()
     {
-        let meta = MsgMeta {
-            method: "Echo/echo".into(),
-            msgid: index as u64,
-            flags,
-            ..Default::default()
-        };
+        let meta = MsgMeta::request("Echo/echo".into(), index as u64, format);
         let encoded = frame::encode(&meta, &"payload").unwrap();
         input.extend_from_slice(&encoded);
         expected.push(meta);

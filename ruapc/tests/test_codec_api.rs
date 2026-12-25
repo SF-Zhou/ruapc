@@ -1,5 +1,5 @@
 use bytes::{Bytes, BytesMut};
-use ruapc::{Error, ErrorKind, Message, MsgFlags, MsgMeta, Payload, Result};
+use ruapc::{Error, ErrorKind, Message, MsgMeta, Payload, PayloadFormat, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -27,11 +27,7 @@ fn public_message_and_payload_apis_keep_rpc_result_types() {
     assert_eq!(meta, MsgMeta::default());
     assert!(matches!(payload, Payload::Empty));
 
-    let meta = MsgMeta {
-        method: "Example/echo".into(),
-        flags: MsgFlags::IsReq,
-        ..Default::default()
-    };
+    let meta = MsgMeta::request("Example/echo".into(), 0, PayloadFormat::Json);
     let message = Message::new(meta.clone(), Payload::from(Bytes::from_static(b"null")));
     assert_eq!(message.meta, meta);
     deserialize_payload::<()>(&message.payload, &message.meta).unwrap();
@@ -56,10 +52,7 @@ fn public_message_and_payload_apis_keep_rpc_result_types() {
             .kind,
         ErrorKind::SerdeJsonError
     );
-    let packed = MsgMeta {
-        flags: MsgFlags::UseMessagePack,
-        ..meta
-    };
+    let packed = MsgMeta::request(Default::default(), 0, PayloadFormat::MessagePack);
     assert_eq!(
         deserialize_payload::<String>(&invalid, &packed)
             .unwrap_err()
@@ -87,11 +80,8 @@ fn parsing_and_extracting_normal_payload_keep_the_owned_bytes() {
 
 #[test]
 fn empty_payloads_keep_null_semantics_for_both_formats() {
-    for flags in [MsgFlags::empty(), MsgFlags::UseMessagePack] {
-        let meta = MsgMeta {
-            flags,
-            ..Default::default()
-        };
+    for format in [PayloadFormat::Json, PayloadFormat::MessagePack] {
+        let meta = MsgMeta::request(Default::default(), 0, format);
         for payload in [Payload::Empty, Payload::from(Bytes::new())] {
             assert_eq!(
                 deserialize_payload::<Option<String>>(&payload, &meta).unwrap(),
@@ -124,10 +114,7 @@ fn codec_errors_convert_to_rpc_categories_without_copying_the_message() {
         }
     }
 
-    let meta = MsgMeta {
-        flags: MsgFlags::UseMessagePack,
-        ..Default::default()
-    };
+    let meta = MsgMeta::request(Default::default(), 0, PayloadFormat::MessagePack);
     let error = meta
         .serialize_to(&Rejected, &mut BytesMut::new())
         .unwrap_err();

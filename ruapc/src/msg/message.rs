@@ -6,14 +6,13 @@ use crate::{MethodName, Payload, Result};
 /// RPC message containing metadata and payload.
 ///
 /// A message consists of:
-/// 1. Metadata (method name, flags, message ID)
+/// 1. Metadata (method name, routing, payload format and message ID)
 /// 2. Payload (the actual request or response data)
 ///
 /// Messages are serialized in a custom binary format:
 /// - 4 bytes: metadata length (big-endian u32)
 /// - N bytes: serialized metadata (always MessagePack, named fields)
-/// - M bytes: serialized payload (JSON, or MessagePack when the
-///   `UseMessagePack` flag is set)
+/// - M bytes: JSON or MessagePack payload selected by [`MsgMeta::payload_format`]
 #[derive(Debug, Default)]
 pub struct Message {
     /// Message metadata.

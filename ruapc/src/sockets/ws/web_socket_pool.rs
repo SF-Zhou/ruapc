@@ -254,7 +254,9 @@ mod tests {
     use super::*;
     use crate::msg::frame::encode;
     use crate::sockets::{MAX_DEFERRED_RESPONSES, lifecycle::DuplexSocket};
-    use crate::{Context, ListenMode, MsgFlags, MsgMeta, RawStream, SocketPoolConfig};
+    use crate::{
+        Context, ListenMode, MsgMeta, PayloadFormat, RawStream, ReplyKind, SocketPoolConfig,
+    };
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     #[tokio::test]
@@ -270,11 +272,7 @@ mod tests {
             state
                 .waiter
                 .bind_connection(msgid, socket.conn_id().unwrap());
-            let mut meta = MsgMeta {
-                msgid,
-                flags: MsgFlags::IsRsp,
-                ..Default::default()
-            };
+            let mut meta = MsgMeta::response(msgid, PayloadFormat::Json, ReplyKind::Application);
             socket.send(&mut meta, &value, &state).await.unwrap();
             replies.push(reply);
         }
@@ -307,17 +305,9 @@ mod tests {
             .collect();
         let (msgid, _reply) = state.waiter.alloc(Duration::from_secs(30));
         state.waiter.bind_connection(msgid, channel.conn_id());
-        let unknown = MsgMeta {
-            flags: MsgFlags::IsReq,
-            method: "Unknown/method".into(),
-            timeout_ms: 30_000,
-            ..Default::default()
-        };
-        let response = MsgMeta {
-            flags: MsgFlags::IsRsp,
-            msgid,
-            ..Default::default()
-        };
+        let unknown = MsgMeta::request("Unknown/method".into(), 0, PayloadFormat::Json)
+            .with_timeout_ms(30_000);
+        let response = MsgMeta::response(msgid, PayloadFormat::Json, ReplyKind::Application);
         let batch = [
             encode(&unknown, &()).unwrap(),
             encode(&response, &()).unwrap(),
@@ -353,10 +343,7 @@ mod tests {
             .state;
         let (sender, _queue) = mpsc::channel(1);
         let socket = Socket::WS(WebSocket::new(sender));
-        let meta = MsgMeta {
-            flags: MsgFlags::IsRsp,
-            ..Default::default()
-        };
+        let meta = MsgMeta::response(0, PayloadFormat::Json, ReplyKind::Application);
         let small = encode(&meta, &"x").unwrap();
         let big = encode(&meta, &"x".repeat(OutboundQueue::MAX_BYTES)).unwrap();
         WebSocketPool::handle_binary(big.clone(), &socket, &state).unwrap();
@@ -518,11 +505,7 @@ mod tests {
         // One queued request makes the send loop attempt the failing send. The
         // response receiver stays bound: teardown eagerly fails it.
         let (msgid, response) = ctx.state.waiter.alloc(Duration::from_secs(10));
-        let mut meta = MsgMeta {
-            msgid,
-            flags: MsgFlags::IsReq,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::request(Default::default(), msgid, PayloadFormat::Json);
         Socket::from(&socket)
             .send(&mut meta, &(), &ctx.state)
             .await

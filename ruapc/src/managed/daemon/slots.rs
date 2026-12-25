@@ -12,7 +12,10 @@ use std::{
 };
 
 use super::{Attachments, Peer, Permit, reply};
-use crate::{Error, Message, Result, managed::protocol::MAX_CALLS};
+use crate::{
+    Error, Message, MsgMeta, Payload, ReplyHeader, Result,
+    managed::protocol::{MAX_CALLS, invalid},
+};
 use ruapc_bufpool::managed::Region;
 
 // Keep synchronous reservations at stable indices. Only an asynchronous
@@ -61,11 +64,19 @@ impl Default for Completions {
 /// it. Dropping an unmatched or cancelled result releases that publication.
 #[derive(Debug)]
 pub(crate) enum Completion {
-    Inline(Message),
+    Inline {
+        header: ReplyHeader,
+        payload: Payload,
+    },
     Shared {
-        flags: crate::MsgFlags,
+        header: ReplyHeader,
         receipt: reply::Receipt,
     },
+}
+
+fn reply_header(meta: &MsgMeta) -> Result<ReplyHeader> {
+    meta.reply_header()
+        .ok_or_else(|| invalid("invalid reply direction"))
 }
 
 enum Phase {
@@ -105,12 +116,12 @@ impl Entry {
         // Materializing a callback route does not preclude batching a short SEND.
         debug_assert!(self.route.as_ref().is_none_or(|r| r.id() == self.wire_id));
         match (batch, result) {
-            (Some(batch), Ok(Completion::Inline(msg)))
-                if msg.payload.len() < crate::managed::protocol::SHARE_AT =>
+            (Some(batch), Ok(Completion::Inline { header, payload }))
+                if payload.len() < crate::managed::protocol::SHARE_AT =>
             {
                 // Publish only after returning the slot so a replacement can use it.
                 drop(permit);
-                batch.push(self.peer, self.wire_id, msg);
+                batch.push(self.peer, self.wire_id, header, payload);
             }
             (_, result) => {
                 if let Some(route) = self.route {
@@ -327,21 +338,26 @@ impl Completions {
         message: Message,
     ) -> Option<Message> {
         self.try_post(wire_id, conn, None, batch, message, |m| {
-            Ok(Completion::Inline(m))
+            Ok(Completion::Inline {
+                header: reply_header(&m.meta)?,
+                payload: m.payload,
+            })
         })
         .err()
     }
 
     pub(crate) fn post_shared(
         &self,
-        wire_id: u64,
+        meta: &MsgMeta,
         conn: u64,
         expected: &Arc<Attachments>,
-        flags: crate::MsgFlags,
         receipt: Result<reply::Receipt>,
     ) -> bool {
-        self.try_post(wire_id, conn, Some(expected), None, receipt, |receipt| {
-            receipt.map(|receipt| Completion::Shared { flags, receipt })
+        self.try_post(meta.msgid, conn, Some(expected), None, receipt, |receipt| {
+            Ok(Completion::Shared {
+                receipt: receipt?,
+                header: reply_header(meta)?,
+            })
         })
         .is_ok()
     }
@@ -477,11 +493,11 @@ pub(crate) struct ReplyBatch {
 #[derive(Default)]
 struct Group {
     peer: Option<Arc<Peer>>,
-    frames: Vec<(u64, crate::MsgFlags, crate::Payload)>,
+    frames: Vec<(u64, ReplyHeader, Payload)>,
 }
 
 impl ReplyBatch {
-    fn push(&mut self, peer: Arc<Peer>, id: u64, msg: Message) {
+    fn push(&mut self, peer: Arc<Peer>, id: u64, header: ReplyHeader, payload: Payload) {
         // The number of different lanes in one CQ drain is usually small.
         // Bound the search even with many clients on the same session.
         const MAX_GROUPS: usize = 16;
@@ -500,9 +516,7 @@ impl ReplyBatch {
                 self.active += 1;
                 index
             });
-        self.groups[index]
-            .frames
-            .push((id, msg.meta.flags, msg.payload));
+        self.groups[index].frames.push((id, header, payload));
         self.count += 1;
         if self.count >= 128 {
             self.flush();
@@ -528,7 +542,7 @@ mod tests {
     use super::super::{forward::route, tests::test_peer};
     use super::*;
     use crate::{
-        ErrorKind, MsgFlags, MsgMeta, Waiter,
+        ErrorKind, PayloadFormat, ReplyKind, Waiter,
         managed::{protocol::Control, stream::test_sender},
         sockets::SendRequest,
     };
@@ -536,11 +550,7 @@ mod tests {
     use std::time::Duration;
 
     fn response(msgid: u64) -> MsgMeta {
-        MsgMeta {
-            msgid,
-            flags: MsgFlags::IsRsp | MsgFlags::UseMessagePack,
-            ..Default::default()
-        }
+        MsgMeta::response(msgid, PayloadFormat::MessagePack, ReplyKind::Application)
     }
 
     #[tokio::test]
@@ -687,9 +697,9 @@ mod tests {
         assert!(matches!(
             retry.recv().await.unwrap(),
             Completion::Shared {
-                flags,
+                header,
                 receipt: reply::Receipt::Reused { grant: 41, len: 8192 },
-            } if flags == response(wire).flags
+            } if Some(header) == response(wire).reply_header()
         ));
         assert_eq!(waiter.pending_count(), 0);
     }
@@ -771,7 +781,12 @@ mod tests {
         ticket.commit(peer.slots.acquire(1).unwrap());
         assert!(waiter.managed_route(id, 1).is_some());
         let mut batch = ReplyBatch::default();
-        waiter.post_response(id, Some(1), Message::default(), Some(&mut batch));
+        waiter.post_response(
+            id,
+            Some(1),
+            Message::new(response(id), Payload::Empty),
+            Some(&mut batch),
+        );
         assert_eq!(batch.count, 1);
         assert_eq!(peer.slots.available(), MAX_CALLS);
         assert_eq!(waiter.pending_count(), 0);

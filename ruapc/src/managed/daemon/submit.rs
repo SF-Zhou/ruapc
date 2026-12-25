@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Instant, vec::Drain};
 
 use super::{Completions, Peer};
 use crate::{
-    Buffer, Context, CopyOp, Error, ErrorKind, MsgFlags, MsgMeta, Result, Socket,
+    Buffer, Context, CopyOp, Error, ErrorKind, MsgMeta, PayloadFormat, Result, Socket,
     client::wire_timeout_ms,
     managed::{
         Permit,
@@ -161,15 +161,11 @@ pub(super) struct Prepared {
 
 impl Prepared {
     pub(super) fn new(spec: Template) -> Self {
-        let mut flags = MsgFlags::IsReq;
-        if spec.use_msgpack {
-            flags |= MsgFlags::UseMessagePack;
-        }
-        let mut meta = MsgMeta {
-            method: spec.method.clone(),
-            flags,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::request(
+            spec.method.clone(),
+            0,
+            PayloadFormat::from_use_msgpack(spec.use_msgpack),
+        );
         meta.set_rdma_binding(RdmaBinding::Session);
         Self {
             session: RdmaSocket::application_binding(&spec.method) == RdmaBinding::Session,
@@ -226,8 +222,7 @@ impl Prepared {
         };
         let preferred = path.session.managed_path(path, first.traffic);
         // Each template is reused, including after mixed traffic stops.
-        self.meta.flags.set(
-            MsgFlags::PreferRdmaIngress,
+        self.meta.set_prefer_rdma_ingress(
             preferred.is_some() || path.session.has_unconfirmed_retirement(),
         );
         let path = preferred.as_deref().unwrap_or(path);
@@ -437,7 +432,7 @@ mod tests {
     use super::super::{tests::test_peer, worker::Worker};
     use super::*;
     use crate::{
-        BufferPool, Message, Transport, Waiter,
+        BufferPool, Message, ReplyKind, Transport, Waiter,
         managed::{
             admission::{Admission, Shared},
             protocol::MAX_CALLS,
@@ -811,7 +806,10 @@ mod tests {
             waiter.post(
                 id,
                 Some(7),
-                Message::new(MsgMeta::default(), reply.clone().into()),
+                Message::new(
+                    MsgMeta::response(id, PayloadFormat::Json, ReplyKind::Application),
+                    reply.clone().into(),
+                ),
             );
             ticket.commit(peer.slots.acquire(1).unwrap());
             let mut buf = bytes::BytesMut::new();

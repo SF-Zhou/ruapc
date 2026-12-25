@@ -150,8 +150,8 @@ mod tests {
     use ruapc_bufpool::RemoteBufferInfo;
 
     use crate::{
-        BufferReply, Error, ErrorKind, MAX_COPY_OPS, Message, MsgFlags, MsgMeta, Payload, Socket,
-        SocketPoolConfig, core::ContextEndpoint, tcp::TcpSocket,
+        BufferReply, Error, ErrorKind, MAX_COPY_OPS, Message, MsgMeta, Payload, PayloadFormat,
+        ReplyKind, Socket, SocketPoolConfig, core::ContextEndpoint, tcp::TcpSocket,
     };
     use crate::{
         msg::frame::{DataHead, DataPlacement},
@@ -171,12 +171,11 @@ mod tests {
         ctx.send_err_rsp(Error::kind(ErrorKind::Timeout)).await;
     }
 
-    fn ctx_with_read_regions(regions: Vec<RemoteBufferInfo>) -> Context {
-        let (ctx, _) = connected_context(MsgMeta {
-            read_regions: regions.into(),
-            ..Default::default()
-        });
-        ctx
+    fn memory_request<const N: usize>(regions: [RemoteBufferInfo; N], write_len: u64) -> MsgMeta {
+        let mut meta = MsgMeta::request(Default::default(), 123, PayloadFormat::Json);
+        meta.read_regions = regions.into();
+        meta.write_len = write_len;
+        meta
     }
 
     fn connected_context(meta: MsgMeta) -> (Context, tokio::sync::mpsc::Receiver<Outbound>) {
@@ -203,7 +202,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_remote_read_missing_regions_recovers_buffers() {
-        let ctx = ctx_with_read_regions(vec![]);
+        let (ctx, _) = connected_context(MsgMeta::default());
         let local = vec![ctx.state.buffer_pool.allocate(1024 * 1024).unwrap()];
         let result = ctx.remote_read(&[CopyOp::new(0, 0, 1)], local).await;
         let mut err = result.unwrap_err();
@@ -231,14 +230,11 @@ mod tests {
 
     #[tokio::test]
     async fn overflowing_read_region_is_rejected_before_io() {
-        let (ctx, mut queue) = connected_context(MsgMeta {
-            read_regions: [RemoteBufferInfo {
-                addr: u64::MAX,
-                ..region(1)
-            }]
-            .into(),
-            ..Default::default()
-        });
+        let overflow = RemoteBufferInfo {
+            addr: u64::MAX,
+            ..region(1)
+        };
+        let (ctx, mut queue) = connected_context(memory_request([overflow], 0));
         assert_eq!(
             ctx.remote_read_space().unwrap_err().kind,
             ErrorKind::InvalidCopyOp
@@ -250,7 +246,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_remote_read_rejects_out_of_bounds_ops() {
-        let ctx = ctx_with_read_regions(vec![region(8), region(8)]);
+        let (ctx, _) = connected_context(memory_request([region(8), region(8)], 0));
         let space = ctx.remote_read_space().unwrap();
         assert_eq!(space.total_len(), 16);
         assert_eq!(space.region_count(), 2);
@@ -271,11 +267,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_local_spaces_fail_before_io_and_preserve_all_buffers() {
-        let (ctx, mut queue) = connected_context(MsgMeta {
-            read_regions: [region(4)].into(),
-            write_len: 4,
-            ..Default::default()
-        });
+        let (ctx, mut queue) = connected_context(memory_request([region(4)], 4));
         for ops in [
             vec![],
             vec![CopyOp::new(u64::MAX, u64::MAX, 0)],
@@ -320,11 +312,7 @@ mod tests {
     async fn zero_byte_transfers_validate_context_and_batch_without_sending() {
         let disconnected = Context::create(&SocketPoolConfig::default()).unwrap();
         let (missing, mut missing_queue) = connected_context(MsgMeta::default());
-        let (connected, mut queue) = connected_context(MsgMeta {
-            read_regions: [region(8)].into(),
-            write_len: 8,
-            ..Default::default()
-        });
+        let (connected, mut queue) = connected_context(memory_request([region(8)], 8));
         for ops in [vec![], vec![CopyOp::new(u64::MAX, u64::MAX, 0)]] {
             for (ctx, expected) in [
                 (&disconnected, ErrorKind::NotConnected),
@@ -385,10 +373,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_source_skips_io_with_a_nonempty_write_space() {
-        let (ctx, mut queue) = connected_context(MsgMeta {
-            write_len: 1,
-            ..Default::default()
-        });
+        let (ctx, mut queue) = connected_context(memory_request([], 1));
         let sent = ctx.remote_write_all(&[]).await.unwrap();
         assert!(queue.try_recv().is_err());
         let _rsp: BufferReply<u32> = sent.into_reply(7);
@@ -398,7 +383,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_remote_spaces_missing_return_err() {
-        let ctx = ctx_with_read_regions(vec![]);
+        let (ctx, _) = connected_context(MsgMeta::default());
         assert_eq!(
             ctx.remote_read_space().unwrap_err().kind,
             ErrorKind::MissingBufferInfo
@@ -473,12 +458,8 @@ mod tests {
                 b"........",
             ),
         ] {
-            let (ctx, mut queue) = connected_context(MsgMeta {
-                msgid: 123,
-                read_regions: [region(4)].into(),
-                timeout_ms: 5_000,
-                ..Default::default()
-            });
+            let (ctx, mut queue) =
+                connected_context(memory_request([region(4)], 0).with_timeout_ms(5_000));
             let mut local = ctx.state.buffer_pool.allocate(8).unwrap();
             local.set_len(8);
             local.copy_from_slice(b"........");
@@ -501,11 +482,7 @@ mod tests {
                     id,
                     ctx.conn_id(),
                     Message::new(
-                        MsgMeta {
-                            msgid: id,
-                            flags: MsgFlags::UseMessagePack | MsgFlags::IsRsp,
-                            ..Default::default()
-                        },
+                        MsgMeta::response(id, PayloadFormat::MessagePack, ReplyKind::Application),
                         Payload::from(Bytes::from(rmp_serde::to_vec_named(response).unwrap())),
                     ),
                 );
@@ -529,12 +506,8 @@ mod tests {
     /// offsets go backwards and a frame crosses an operation boundary.
     #[tokio::test]
     async fn inline_read_fills_the_requested_destinations() {
-        let (ctx, mut queue) = connected_context(MsgMeta {
-            msgid: 123,
-            read_regions: [region(4)].into(),
-            timeout_ms: 5_000,
-            ..Default::default()
-        });
+        let (ctx, mut queue) =
+            connected_context(memory_request([region(4)], 0).with_timeout_ms(5_000));
         let mut local = ctx.state.buffer_pool.allocate(8).unwrap();
         local.set_len(8);
         local.copy_from_slice(b"........");
@@ -568,11 +541,7 @@ mod tests {
                 id,
                 ctx.conn_id(),
                 Message::new(
-                    MsgMeta {
-                        msgid: id,
-                        flags: MsgFlags::UseMessagePack | MsgFlags::IsRsp,
-                        ..Default::default()
-                    },
+                    MsgMeta::response(id, PayloadFormat::MessagePack, ReplyKind::Application),
                     Payload::from(Bytes::from(rmp_serde::to_vec_named(response).unwrap())),
                 ),
             );
@@ -589,11 +558,8 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_a_stream_read_revokes_a_partially_received_frame() {
-        let (ctx, mut queue) = connected_context(MsgMeta {
-            read_regions: [region(4)].into(),
-            timeout_ms: 5_000,
-            ..Default::default()
-        });
+        let (ctx, mut queue) =
+            connected_context(memory_request([region(4)], 0).with_timeout_ms(5_000));
         let ops = [CopyOp::new(0, 0, 4)];
         let mut call = Box::pin(ctx.remote_read(&ops, vec![filled(&ctx, b"....")]));
         assert!(futures_util::poll!(call.as_mut()).is_pending());

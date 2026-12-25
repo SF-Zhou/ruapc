@@ -46,7 +46,7 @@ use super::{
     stream::{Sender, Stream},
     watchdog::daemon as watchdog,
 };
-use crate::{Context, MsgFlags, Result, SocketPoolConfig, Transport, Waiter, rdma::RdmaSocket};
+use crate::{Context, ReplyHeader, Result, SocketPoolConfig, Transport, Waiter, rdma::RdmaSocket};
 
 struct BoundSocket(PathBuf, u64);
 impl BoundSocket {
@@ -198,7 +198,7 @@ pub async fn serve_with_admin(
 
 struct Callback {
     ctx: Context,
-    reply: oneshot::Sender<(MsgFlags, Bytes)>,
+    reply: oneshot::Sender<(ReplyHeader, Bytes)>,
 }
 
 pub(crate) struct Peer {
@@ -418,9 +418,9 @@ impl Peer {
                     let _ = tx.send(ok);
                 }
             }
-            Control::Respond { token, flags } => {
+            Control::Respond { token, header } => {
                 if let Some((_, callback)) = self.callbacks.remove(&token) {
-                    let _ = callback.reply.send((flags, data));
+                    let _ = callback.reply.send((header, data));
                 }
             }
             Op(Descriptor::CloseRead { id }) => {
@@ -442,7 +442,7 @@ mod tests {
     use super::forward::route;
     use super::*;
     use crate::{
-        ErrorKind, Message, MsgMeta,
+        ErrorKind, Message, MsgMeta, PayloadFormat, ReplyKind,
         managed::{
             protocol::{Deadline, MAX_CALLS, SLOT_BYTES},
             stream::test_sender,
@@ -451,6 +451,13 @@ mod tests {
     };
     use ruapc_bufpool::managed::ring;
     use std::time::{Duration, Instant};
+
+    fn reply(id: u64, body: Bytes) -> Message {
+        Message::new(
+            MsgMeta::response(id, PayloadFormat::Json, ReplyKind::Application),
+            body.into(),
+        )
+    }
 
     pub(super) fn test_peer(tx: Sender) -> Arc<Peer> {
         Peer::new(
@@ -483,10 +490,7 @@ mod tests {
         dest.deliver(
             &waiter,
             7,
-            MsgMeta {
-                msgid: id,
-                ..Default::default()
-            },
+            MsgMeta::response(id, PayloadFormat::Json, ReplyKind::Application),
             buffer,
         );
         assert!(peer.replies.pool.release_idle());
@@ -514,7 +518,7 @@ mod tests {
         waiter.bind_connection(retry, 1);
         let mut slot = Some(peer.slots.acquire(1).unwrap());
         assert!(!waiter.handoff(&owner, &mut slot));
-        waiter.post(retry, Some(1), Message::default());
+        waiter.post(retry, Some(1), reply(retry, Bytes::new()));
         rx.recv().await.unwrap();
         drop(direct);
         assert_eq!(waiter.pending_count(), 0);
@@ -546,10 +550,7 @@ mod tests {
         waiter.post(b, Some(3), Message::default());
         waiter.post_managed(
             4,
-            MsgMeta {
-                msgid: b,
-                ..Default::default()
-            },
+            MsgMeta::response(b, PayloadFormat::Json, ReplyKind::Application),
             &route(&peer, b),
             Err(ErrorKind::InvalidArgument.into()),
         );
@@ -580,7 +581,7 @@ mod tests {
             waiter.bind_connection(id, 7);
             assert!(!waiter.handoff(&route(&peer, id), &mut slot));
             if n == 5 {
-                waiter.post(id, Some(7), Message::default());
+                waiter.post(id, Some(7), reply(id, Bytes::new()));
                 assert!(!waiter.handoff(&owner, &mut slot));
                 rx.recv().await.unwrap();
                 continue;
@@ -593,11 +594,7 @@ mod tests {
             waiter.post(id, Some(8), Message::default());
             assert!(waiter.contains_message_id(id));
             match n {
-                0 => waiter.post(
-                    id,
-                    Some(7),
-                    Message::new(MsgMeta::default(), Bytes::from_static(b"ok").into()),
-                ),
+                0 => waiter.post(id, Some(7), reply(id, Bytes::from_static(b"ok"))),
                 1 => waiter.fail_connection(7, &ErrorKind::ConnectionClosed.into()),
                 2 => waiter.expire(deadline),
                 3 => waiter.cancel_managed(&peer, Some(id)),
@@ -645,7 +642,7 @@ mod tests {
                 0 => {
                     // The response won before submission returned. Disconnect
                     // cannot replace it and the slot cannot be reused yet.
-                    waiter.post(id, Some(7), Message::default());
+                    waiter.post(id, Some(7), reply(id, Bytes::new()));
                     waiter.fail_connection(7, &ErrorKind::ConnectionClosed.into());
                     assert_eq!(
                         reader
@@ -675,10 +672,7 @@ mod tests {
                 3 => {
                     let (owner, _) = waiter.managed_route(id, 7).unwrap();
                     assert!(Arc::ptr_eq(&owner, &waiter.managed_route(id, 7).unwrap().0));
-                    let meta = MsgMeta {
-                        msgid: id,
-                        ..Default::default()
-                    };
+                    let meta = MsgMeta::response(id, PayloadFormat::Json, ReplyKind::Application);
                     waiter.post_managed(
                         7,
                         meta.clone(),
@@ -701,7 +695,7 @@ mod tests {
                 7 => waiter.cancel_managed(&peer, Some(id)),
                 _ => waiter.cancel_managed(&peer, None),
             }
-            waiter.post(id, Some(7), Message::default());
+            waiter.post(id, Some(7), reply(id, Bytes::new()));
             assert_eq!(waiter.pending_count(), 0);
             assert_eq!(peer.slots.available(), MAX_CALLS);
         }
@@ -860,7 +854,7 @@ mod tests {
             ids.push(id);
             let permit = peer.slots.acquire(1).unwrap();
             slots.prepare(id, 7, deadline, peer).unwrap().commit(permit);
-            let response = Message::new(MsgMeta::default(), Bytes::from(vec![n as u8]).into());
+            let response = reply(id, Bytes::from(vec![n as u8]));
             waiter.post_response(id, Some(7), response, Some(&mut batch));
         }
         assert_eq!(waiter.pending_count(), 0);

@@ -13,7 +13,7 @@ use tokio::sync::mpsc::error::TrySendError;
 
 use super::{RdmaSocket, encode::Encoded};
 use crate::{
-    Buffer, Error, ErrorKind, MsgFlags, MsgMeta, Result, State,
+    Buffer, Error, ErrorKind, MsgMeta, Result, State,
     rdma::{SendPermit, SendReservations, rdma_service::is_payload_method},
     sockets::{SendRequest, reserve_send},
 };
@@ -140,7 +140,7 @@ impl RdmaSocket {
             && meta.is_req()
             && self.session.has_unconfirmed_retirement()
         {
-            meta.flags |= MsgFlags::PreferRdmaIngress;
+            meta.set_prefer_rdma_ingress(true);
         }
         let encoded = encode(meta)?;
         self.check_route(binding)?;
@@ -175,7 +175,7 @@ impl RdmaSocket {
         request.refresh(meta)?;
         // The failed QP may still be selectable at the receiver.
         if self.session.has_unconfirmed_retirement() {
-            meta.flags |= MsgFlags::PreferRdmaIngress;
+            meta.set_prefer_rdma_ingress(true);
         }
         let encoded = self.serialize_msg(RdmaBinding::Session, meta, EncodedPayload(payload))?;
         if encoded.len() > self.max_msg_size {

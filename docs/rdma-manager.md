@@ -42,9 +42,9 @@ no RDMA device, and no libibverbs. The server and daemon need the
 [RDMA prerequisites](../CONTRIBUTING.md#prerequisites). Use matching versions
 of the three components so reverse calls carry the parent request ID and
 the server honors the ingress preference for mixed traffic.
-Upgrade the Linux SDK and daemon together. Local protocol `RUAIPC15` carries
-the [total write length](remote-memory.md#spaces-and-copy-operations) in
-callback metadata. The daemon rejects other IPC versions before exchanging
+Upgrade the Linux SDK and daemon together. Local protocol `RUAIPC16` uses
+a response header for every reply, including [callback READ acknowledgements](#reverse-calls).
+The daemon rejects other IPC versions before exchanging
 file descriptors or allocating shared buffers.
 
 ```bash
@@ -786,8 +786,15 @@ registry is required. The normal router applies admission, deadlines and
 panic handling. Built-in memory and transport methods stay in the daemon.
 After parent removal, a new callback cannot be routed to that client.
 
+The SDK checks the callback deadline before encoding its response and
+before publishing it to the ring or admitting it to the local queue.
+Waiting for queue credit uses the same deadline. Once accepted, the frame
+drains in full even if the callback expires.
+
 Inside an SDK callback, `remote_read` grants the daemon exclusive access to
-the local destinations through `Control::Read`. For `remote_write`, the SDK
+the local destinations through `Control::Read`. The daemon acknowledges
+success with an empty inline MessagePack application reply. Failures use
+`Control::Failed`. For `remote_write`, the SDK
 issues a nested `read_into_target` RPC through `Control::Call`, borrowing the
 source from the callback's buffer pool. The server reads the requested
 ranges into the callback's original write target.

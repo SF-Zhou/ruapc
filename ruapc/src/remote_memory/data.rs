@@ -16,7 +16,8 @@ use ruapc_memory::{CopyBatch, RangeCursor, ReadSource};
 
 use super::WriteTarget;
 use crate::{
-    Context, CopyOp, Error, ErrorKind, MAX_COPY_OPS, MsgFlags, MsgMeta, Result, Socket, State,
+    Context, CopyOp, Error, ErrorKind, MAX_COPY_OPS, MsgMeta, PayloadFormat, ReplyKind, Result,
+    Socket, State,
     msg::frame::{
         DataHead, DataPlacement, DataRange, MAX_DATA_LEN, MAX_DATA_RANGES, encode_data_head,
     },
@@ -282,11 +283,7 @@ impl IncomingData {
             }
             return Ok(());
         };
-        let meta = MsgMeta {
-            msgid: ack,
-            flags: MsgFlags::IsRsp | MsgFlags::UseMessagePack,
-            ..Default::default()
-        };
+        let meta = MsgMeta::response(ack, PayloadFormat::MessagePack, ReplyKind::Application);
         data_channel(socket)?.send_or_defer(meta, self.result, None)
     }
 }
@@ -327,14 +324,8 @@ mod tests {
     /// A handler context for request `msgid` on a fresh TCP connection.
     fn handler(state: &Arc<State>, msgid: u64) -> (Context, Queue) {
         let (sender, queue) = tokio::sync::mpsc::channel(64);
-        let ctx = Context::server_ctx(
-            state,
-            Socket::TCP(TcpSocket::new(sender)),
-            MsgMeta {
-                msgid,
-                ..Default::default()
-            },
-        );
+        let meta = MsgMeta::request(Default::default(), msgid, PayloadFormat::Json);
+        let ctx = Context::server_ctx(state, Socket::TCP(TcpSocket::new(sender)), meta);
         (ctx, queue)
     }
 
@@ -350,11 +341,7 @@ mod tests {
             id,
             ctx.conn_id(),
             Message::new(
-                MsgMeta {
-                    msgid: id,
-                    flags: MsgFlags::UseMessagePack | MsgFlags::IsRsp,
-                    ..Default::default()
-                },
+                MsgMeta::response(id, PayloadFormat::MessagePack, ReplyKind::Application),
                 Payload::from(Bytes::from(rmp_serde::to_vec_named(result).unwrap())),
             ),
         );
@@ -634,14 +621,8 @@ mod tests {
                 let (target, id, _pending) = pending_target(&base, &[&vec![0; len]]);
                 // The connection loops back: the handler pushes to a request
                 // that is pending on its own connection.
-                let ctx = Context::server_ctx(
-                    &state,
-                    socket(&base),
-                    MsgMeta {
-                        msgid: id,
-                        ..Default::default()
-                    },
-                );
+                let meta = MsgMeta::request(Default::default(), id, PayloadFormat::Json);
+                let ctx = Context::server_ctx(&state, socket(&base), meta);
                 let buffers = [filled(&state, &vec![7; len])];
                 let source = ReadSource::new(&buffers);
                 let ops = [CopyOp::new(0, 0, len as u64)];

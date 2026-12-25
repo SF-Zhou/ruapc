@@ -331,7 +331,7 @@ impl Waiter {
         if !self
             .completions
             .get()
-            .is_some_and(|slots| slots.post_shared(id, conn_id, route, meta.flags, receipt))
+            .is_some_and(|slots| slots.post_shared(&meta, conn_id, route, receipt))
         {
             tracing::warn!(id, conn_id, "no matching managed waiter for receipt");
         }

@@ -8,10 +8,13 @@ pub(super) use Control::Op;
 use bytes::Bytes;
 use ruapc_bufpool::managed::Region;
 pub(super) use ruapc_wire::ipc::{Descriptor, Submission};
-use ruapc_wire::{EncodePayload, MethodName, MsgFlags};
+use ruapc_wire::{EncodePayload, MethodName, PayloadFormat, ReplyHeader, ReplyKind};
 use serde::{Deserialize, Serialize};
 
-pub(super) const HELLO: &[u8; 8] = b"RUAIPC15";
+pub(super) const HELLO: &[u8; 8] = b"RUAIPC16";
+/// A successful callback READ has an empty inline response. Failures use Control::Failed.
+pub(super) const READ_ACK: ReplyHeader =
+    ReplyHeader::new(PayloadFormat::MessagePack, ReplyKind::Application);
 pub(super) type ProcessNonce = [u8; 16];
 pub(super) const HANDSHAKE: Duration = Duration::from_secs(5);
 pub(super) const MAX_CALLS: usize = 4096;
@@ -147,7 +150,8 @@ pub(super) enum Control {
     },
     Respond {
         token: u64,
-        flags: MsgFlags,
+        #[serde(rename = "flags")]
+        header: ReplyHeader,
     },
     RenewIds {
         start: u64,
@@ -163,9 +167,9 @@ impl From<Descriptor> for Control {
     }
 }
 
-pub(super) fn payload(value: &impl Serialize, flags: MsgFlags) -> Result<Bytes> {
+pub(super) fn payload(value: &impl Serialize, format: PayloadFormat) -> Result<Bytes> {
     let mut bytes = Vec::new();
-    value.encode_payload(flags, &mut bytes)?;
+    value.encode_payload(format, &mut bytes)?;
     Ok(bytes.into())
 }
 
@@ -184,6 +188,23 @@ pub(super) fn configure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_response_keeps_the_named_flags_byte() {
+        let header = ReplyHeader::new(PayloadFormat::MessagePack, ReplyKind::FrameworkError);
+        let bytes = b"\x81\xa7Respond\x82\xa5token\x2a\xa5flags\x0e";
+        let control = Control::Respond { token: 42, header };
+        assert_eq!(rmp_serde::to_vec_named(&control).unwrap(), bytes);
+        let Control::Respond {
+            token,
+            header: decoded,
+        } = rmp_serde::from_slice(bytes).unwrap()
+        else {
+            panic!("expected a callback response");
+        };
+        assert_eq!(token, 42);
+        assert_eq!(decoded, header);
+    }
 
     #[test]
     fn admission_accounts_for_large_payloads_and_empty_controls() {

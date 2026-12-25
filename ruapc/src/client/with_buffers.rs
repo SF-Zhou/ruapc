@@ -355,8 +355,8 @@ mod tests {
     use super::*;
     use crate::client::tests::TestService;
     use crate::{
-        BufferReply, ErrorKind, Message, MsgFlags, MsgMeta, Payload, Socket, SocketPoolConfig,
-        msg::frame, tcp::TcpSocket,
+        BufferReply, ErrorKind, Message, MsgMeta, Payload, PayloadFormat, ReplyKind, Socket,
+        SocketPoolConfig, msg::frame, tcp::TcpSocket,
     };
     use bytes::{Bytes, BytesMut};
     use ruapc_memory::MAX_REGIONS;
@@ -405,10 +405,7 @@ mod tests {
             let ctx = Context::server_ctx(
                 &base.state,
                 Socket::TCP(TcpSocket::new(sender)),
-                MsgMeta {
-                    timeout_ms: 5_000,
-                    ..Default::default()
-                },
+                MsgMeta::default().with_timeout_ms(5_000),
             );
             let client = Client::default();
             let mut buffer = ctx.state.buffer_pool.allocate(4).unwrap();
@@ -444,19 +441,16 @@ mod tests {
                     } else {
                         rmp_serde::to_vec_named(&response).unwrap()
                     };
-                    let mut flags = MsgFlags::UseMessagePack | MsgFlags::IsRsp;
-                    if outcome == 2 {
-                        flags |= MsgFlags::IsFrameworkError;
-                    }
+                    let kind = if outcome == 2 {
+                        ReplyKind::FrameworkError
+                    } else {
+                        ReplyKind::Application
+                    };
                     ctx.state.waiter.post(
                         request.meta.msgid,
                         ctx.conn_id(),
                         Message::new(
-                            MsgMeta {
-                                msgid: request.meta.msgid,
-                                flags,
-                                ..Default::default()
-                            },
+                            request.meta.response_to(kind),
                             Payload::from(Bytes::from(bytes)),
                         ),
                     );
@@ -505,10 +499,7 @@ mod tests {
             let ctx = Context::server_ctx(
                 &connection.context.state,
                 Socket::TCP(TcpSocket::new(sender)),
-                MsgMeta {
-                    timeout_ms: 5_000,
-                    ..Default::default()
-                },
+                MsgMeta::default().with_timeout_ms(5_000),
             );
             let source = ctx.state.buffer_pool.allocate(4).unwrap();
             let mut destination = ctx.state.buffer_pool.allocate(4).unwrap();
@@ -577,10 +568,7 @@ mod tests {
         let ctx = Context::server_ctx(
             &base.state,
             Socket::TCP(TcpSocket::new(sender)),
-            MsgMeta {
-                timeout_ms: 5_000,
-                ..Default::default()
-            },
+            MsgMeta::default().with_timeout_ms(5_000),
         );
         let client = Client::default();
         let mut buffer = ctx.state.buffer_pool.allocate(4).unwrap();
@@ -603,11 +591,11 @@ mod tests {
                 request.meta.msgid,
                 ctx.conn_id(),
                 Message::new(
-                    MsgMeta {
-                        msgid: request.meta.msgid,
-                        flags: MsgFlags::UseMessagePack | MsgFlags::IsRsp,
-                        ..Default::default()
-                    },
+                    MsgMeta::response(
+                        request.meta.msgid,
+                        PayloadFormat::MessagePack,
+                        ReplyKind::Application,
+                    ),
                     Payload::from(Bytes::from(response)),
                 ),
             );
@@ -740,10 +728,7 @@ mod tests {
         let ctx = Context::server_ctx(
             &base.state,
             Socket::TCP(TcpSocket::new(sender)),
-            MsgMeta {
-                timeout_ms: 5_000,
-                ..Default::default()
-            },
+            MsgMeta::default().with_timeout_ms(5_000),
         );
         (ctx, queue)
     }
@@ -772,11 +757,7 @@ mod tests {
             msgid,
             ctx.conn_id(),
             Message::new(
-                MsgMeta {
-                    msgid,
-                    flags: MsgFlags::UseMessagePack | MsgFlags::IsRsp,
-                    ..Default::default()
-                },
+                MsgMeta::response(msgid, PayloadFormat::MessagePack, ReplyKind::Application),
                 Payload::from(Bytes::from(rmp_serde::to_vec_named(response).unwrap())),
             ),
         );
@@ -938,10 +919,7 @@ mod tests {
             let ctx = Context::server_ctx(
                 &connection.context.state,
                 Socket::TCP(TcpSocket::new(sender)),
-                MsgMeta {
-                    timeout_ms: 5_000,
-                    ..Default::default()
-                },
+                MsgMeta::default().with_timeout_ms(5_000),
             );
             let mut slot = lent_buffer(&ctx, b"keep");
             let pointer = slot.as_ptr();

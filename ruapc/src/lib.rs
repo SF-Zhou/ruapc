@@ -72,7 +72,7 @@ mod error;
 pub use error::{Error, ErrorKind, RemoteIoError, Result};
 
 mod msg;
-pub use msg::{Message, MsgFlags, MsgMeta, Payload};
+pub use msg::{Message, MsgMeta, Payload, PayloadFormat, ReplyHeader, ReplyKind};
 #[doc(hidden)]
 pub use ruapc_wire::__method_name;
 pub use ruapc_wire::MethodName;

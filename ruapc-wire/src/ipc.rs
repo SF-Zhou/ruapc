@@ -82,7 +82,7 @@ fn take_payload(input: &mut BytesMut, head: usize, payload: usize) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MsgMeta;
+    use crate::{MsgMeta, PayloadFormat};
     use std::num::NonZeroU64;
 
     #[test]
@@ -103,10 +103,8 @@ mod tests {
 
     #[test]
     fn fragmented_and_concatenated_forwarded_calls_preserve_parent_id() {
-        let meta = MsgMeta {
-            parent_msgid: Some(NonZeroU64::MAX),
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::request("Callback/run".into(), 1, PayloadFormat::MessagePack);
+        meta.parent_msgid = Some(NonZeroU64::MAX);
         let bytes = [header(&meta, 4).unwrap().as_ref(), b"body"].concat();
         for split in 0..bytes.len() {
             let mut buf = BytesMut::from(&bytes[..split]);

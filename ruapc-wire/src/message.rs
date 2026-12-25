@@ -36,21 +36,7 @@ pub fn parse_body_with(
 ) -> CodecResult<(MsgMeta, usize)> {
     let (bytes, offset) = metadata_bytes(body)?;
     let meta = Metadata::<&str>::decode(bytes)?;
-    let method = if meta.method.is_empty() {
-        MethodName::default()
-    } else {
-        resolve(meta.method)
-    };
-    let meta = MsgMeta {
-        method,
-        flags: meta.flags,
-        msgid: meta.msgid,
-        parent_msgid: meta.parent_msgid,
-        read_regions: meta.read_regions,
-        write_len: meta.write_len,
-        timeout_ms: meta.timeout_ms,
-    };
-    Ok((meta, offset))
+    Ok((meta.into_owned_with(resolve), offset))
 }
 
 #[inline]
@@ -87,25 +73,12 @@ fn metadata_bytes(body: &[u8]) -> CodecResult<(&[u8], usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MsgFlags, SendMsg, deserialize_payload};
+    use crate::{PayloadFormat, ReplyKind, SendMsg, deserialize_payload};
     use bytes::Bytes;
     use bytes::BytesMut;
     use ruapc_bufpool::BufferPoolBuilder;
     use serde::Serialize;
     use std::num::NonZeroU64;
-
-    fn make_meta(method: &str, use_msgpack: bool) -> MsgMeta {
-        let mut flags = MsgFlags::IsReq;
-        if use_msgpack {
-            flags |= MsgFlags::UseMessagePack;
-        }
-        MsgMeta {
-            method: method.into(),
-            flags,
-            msgid: 42,
-            ..Default::default()
-        }
-    }
 
     /// Serialize `meta` + `payload` into a `BytesMut` and return the bytes.
     fn serialize_to_bytes<P: serde::Serialize>(meta: &MsgMeta, payload: &P) -> BytesMut {
@@ -115,18 +88,18 @@ mod tests {
     }
 
     #[test]
-    fn test_msgflags_is_req_is_rsp() {
-        let mut meta = MsgMeta::default();
+    fn request_and_response_markers_are_distinct() {
+        let meta = MsgMeta::default();
         assert!(!meta.is_req());
         assert!(!meta.is_rsp());
 
-        meta.flags = MsgFlags::IsReq;
-        assert!(meta.is_req());
-        assert!(!meta.is_rsp());
+        let request = MsgMeta::request("Svc/m".into(), 42, PayloadFormat::Json);
+        assert!(request.is_req());
+        assert!(!request.is_rsp());
 
-        meta.flags = MsgFlags::IsRsp;
-        assert!(!meta.is_req());
-        assert!(meta.is_rsp());
+        let response = request.response_to(ReplyKind::Application);
+        assert!(!response.is_req());
+        assert!(response.is_rsp());
     }
 
     #[test]
@@ -139,15 +112,21 @@ mod tests {
             addr: 0xdead_beef_cafe_f00d,
             len: 1 << 40,
         };
-        let meta = MsgMeta {
-            parent_msgid: Some(NonZeroU64::MIN),
-            method: "MemoryService/read_into_target".into(),
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            msgid: u64::MAX - 1,
-            read_regions: [region, region].into(),
-            write_len: 1 << 41,
-            timeout_ms: 1500,
-        };
+        let mut meta = MsgMeta::request(
+            "MemoryService/read_into_target".into(),
+            u64::MAX - 1,
+            PayloadFormat::MessagePack,
+        )
+        .with_timeout_ms(1500);
+        meta.parent_msgid = Some(NonZeroU64::MIN);
+        meta.read_regions = [region, region].into();
+        meta.write_len = 1 << 41;
+        for kind in [ReplyKind::Application, ReplyKind::FrameworkError] {
+            assert_eq!(
+                meta.response_to(kind),
+                MsgMeta::response(meta.msgid, PayloadFormat::MessagePack, kind)
+            );
+        }
         let buf = serialize_to_bytes(&meta, &serde_json::json!({"x": 1}));
         let (decoded, offset) = parse_body(&buf).unwrap();
         assert_eq!(decoded, meta);
@@ -167,7 +146,7 @@ mod tests {
     fn resolving_a_method_can_reuse_a_literal_or_own_an_unknown_name() {
         let registered = crate::__method_name!("回声服务/调用");
         for name in ["回声服务/调用", "OtherService/method"] {
-            let meta = make_meta(name, true);
+            let meta = MsgMeta::request(name.into(), 42, PayloadFormat::MessagePack);
             let buf = serialize_to_bytes(&meta, &());
             let (decoded, _) = parse_body_with(&buf, |name| {
                 if name == registered.as_str() {
@@ -214,27 +193,27 @@ mod tests {
     }
 
     #[test]
-    fn test_meta_omits_absent_parent_zero_write_len_and_zero_timeout() {
+    fn minimal_requests_use_the_same_named_fields_for_both_payload_formats() {
         #[derive(Serialize)]
         struct MinimalRequest {
-            method: String,
-            flags: MsgFlags,
+            method: &'static str,
+            flags: u8,
             msgid: u64,
         }
 
-        let encoded = rmp_serde::to_vec_named(&MinimalRequest {
-            method: "Svc/m".into(),
-            flags: MsgFlags::IsReq,
-            msgid: 1,
-        })
-        .unwrap();
-        let meta = MsgMeta::decode(&encoded).unwrap();
-        assert_eq!(meta.parent_msgid, None);
-        assert_eq!(meta.write_len, 0);
-        assert_eq!(meta.timeout_ms, 0);
-        let mut bytes = Vec::new();
-        meta.encode_to(&mut bytes).unwrap();
-        assert_eq!(bytes, encoded);
+        for (format, flags) in [(PayloadFormat::Json, 1), (PayloadFormat::MessagePack, 5)] {
+            let encoded = rmp_serde::to_vec_named(&MinimalRequest {
+                method: "Svc/m",
+                flags,
+                msgid: 1,
+            })
+            .unwrap();
+            let meta = MsgMeta::request("Svc/m".into(), 1, format);
+            assert_eq!(MsgMeta::decode(&encoded).unwrap(), meta);
+            let mut bytes = Vec::new();
+            meta.encode_to(&mut bytes).unwrap();
+            assert_eq!(bytes, encoded);
+        }
     }
 
     #[test]
@@ -252,38 +231,15 @@ mod tests {
 
     #[test]
     fn test_minimal_response_meta_roundtrip() {
-        let meta = MsgMeta {
-            flags: MsgFlags::IsRsp,
-            msgid: 42,
-            ..Default::default()
-        };
+        let meta = MsgMeta::response(42, PayloadFormat::Json, ReplyKind::Application);
         let buf = serialize_to_bytes(&meta, &serde_json::json!({"ok": true}));
         let (decoded, _) = parse_body(&buf).unwrap();
         assert_eq!(decoded, meta);
     }
 
     #[test]
-    fn test_meta_encoding_is_flag_independent() {
-        // The meta encoding must not vary with UseMessagePack: it only
-        // selects the payload format.
-        let mut json_meta = make_meta("Svc/m", false);
-        let msgpack_meta = make_meta("Svc/m", true);
-        let mut json_buf = Vec::new();
-        let mut msgpack_buf = Vec::new();
-        json_meta.encode_to(&mut json_buf).unwrap();
-        msgpack_meta.encode_to(&mut msgpack_buf).unwrap();
-        // Identical except for the flags byte content inside the map; both
-        // decode back losslessly.
-        json_meta.flags = msgpack_meta.flags;
-        json_buf.clear();
-        json_meta.encode_to(&mut json_buf).unwrap();
-        assert_eq!(json_buf, msgpack_buf);
-        assert_eq!(MsgMeta::decode(&msgpack_buf).unwrap(), msgpack_meta);
-    }
-
-    #[test]
     fn test_serialize_parse_json_roundtrip() {
-        let meta = make_meta("TestService/hello", false);
+        let meta = MsgMeta::request("TestService/hello".into(), 42, PayloadFormat::Json);
         let payload_value = serde_json::json!({"key": "value", "num": 123});
 
         let buf = serialize_to_bytes(&meta, &payload_value);
@@ -292,24 +248,25 @@ mod tests {
         assert_eq!(meta.method, "TestService/hello");
         assert_eq!(meta.msgid, 42);
         assert!(meta.is_req());
-        assert!(!meta.flags.contains(MsgFlags::UseMessagePack));
+        assert_eq!(meta.payload_format(), PayloadFormat::Json);
 
-        let recovered: serde_json::Value = deserialize_payload(&buf[offset..], meta.flags).unwrap();
+        let recovered: serde_json::Value =
+            deserialize_payload(&buf[offset..], meta.payload_format()).unwrap();
         assert_eq!(recovered, payload_value);
     }
 
     #[test]
     fn test_serialize_parse_msgpack_roundtrip() {
-        let meta = make_meta("TestService/hello", true);
+        let meta = MsgMeta::request("TestService/hello".into(), 42, PayloadFormat::MessagePack);
         let payload_str = "hello msgpack";
 
         let buf = serialize_to_bytes(&meta, &payload_str);
 
         let (meta, offset) = parse_body(&buf).unwrap();
         assert_eq!(meta.method, "TestService/hello");
-        assert!(meta.flags.contains(MsgFlags::UseMessagePack));
+        assert_eq!(meta.payload_format(), PayloadFormat::MessagePack);
 
-        let recovered: String = deserialize_payload(&buf[offset..], meta.flags).unwrap();
+        let recovered: String = deserialize_payload(&buf[offset..], meta.payload_format()).unwrap();
         assert_eq!(recovered, payload_str);
     }
 
@@ -339,12 +296,7 @@ mod tests {
 
     #[test]
     fn parsing_leaves_raw_payload_bytes_untouched() {
-        let meta = MsgMeta {
-            method: "Svc/method".into(),
-            flags: MsgFlags::IsRsp,
-            msgid: 7,
-            ..Default::default()
-        };
+        let meta = MsgMeta::request("Svc/method".into(), 7, PayloadFormat::Json);
         let metadata = rmp_serde::to_vec_named(&meta).unwrap();
         let mut body = u32::try_from(metadata.len())
             .unwrap()
@@ -365,17 +317,9 @@ mod tests {
         let meta = MsgMeta::default();
         assert_eq!(MsgMeta::decode(&[0x80]).unwrap(), meta); // Empty MessagePack map.
         assert!(meta.method.is_empty());
-        assert_eq!(meta.flags, MsgFlags::default());
+        assert_eq!(meta.payload_format(), PayloadFormat::Json);
         assert_eq!(meta.msgid, 0);
         assert_eq!(meta.timeout_ms, 0);
-    }
-
-    #[test]
-    fn test_msgflags_serde_roundtrip() {
-        let flags = MsgFlags::IsReq | MsgFlags::UseMessagePack;
-        let json = serde_json::to_string(&flags).unwrap();
-        let recovered: MsgFlags = serde_json::from_str(&json).unwrap();
-        assert_eq!(recovered, flags);
     }
 
     #[test]
@@ -408,7 +352,7 @@ mod tests {
         let pool = BufferPoolBuilder::new(Vec::new()).build();
         let mut buf = pool.allocate(1024 * 1024).unwrap();
 
-        let meta = make_meta("SomeService/rpc", false);
+        let meta = MsgMeta::request("SomeService/rpc".into(), 42, PayloadFormat::Json);
         // serialize_to exercises Buffer::prepare, Buffer::writer, and Buffer::finish.
         meta.serialize_to(&serde_json::json!({"x": 1}), &mut buf)
             .unwrap();

@@ -73,7 +73,7 @@ the internal response contract selects decoding and buffer recovery without
 changing those types. See the [service macro](ruapc-macro/src/lib.rs) for the
 declaration rules.
 
-`ruapc-wire` owns `MsgMeta`, `MsgFlags`, direct serialization, shared transport
+`ruapc-wire` owns `MsgMeta`, `PayloadFormat`, direct serialization, shared transport
 frame codecs, and `CodecError`. It accepts payload byte slices and reports
 encoding, decoding, framing and argument failures without depending on the
 RPC runtime or verbs. The core owns `Message` / `Payload` storage and the
@@ -172,15 +172,15 @@ gauges still track running handlers when metrics are enabled.
 
 ## Message ownership and framing
 
-Metadata is always named-field MessagePack. `UseMessagePack` selects only the
-payload decoder; default clients use MessagePack, otherwise JSON. Compatible
+Metadata is always named-field MessagePack. `MsgMeta::payload_format()` selects
+the payload codec. Default clients use MessagePack and can opt into JSON. Compatible
 metadata fields use `#[serde(default)]` and omit empty/default values where
 appropriate. See [`MsgMeta`](ruapc-wire/src/meta.rs) for fields and defaults.
 
-Responses preserve the serialized `Result` envelope. Framework-generated errors
-set `MsgFlags::IsFrameworkError`: clients decode their error value as
+Responses preserve the serialized `Result` envelope. For
+`ReplyKind::FrameworkError`, clients decode the error value as
 `ruapc::Error`, then convert it through the declared error type's
-`From<ruapc::Error>` implementation. Unflagged responses use the declared
+`From<ruapc::Error>` implementation. `ReplyKind::Application` uses the declared
 application result type, including handler-returned errors. This distinction
 requires upgraded clients and servers; clients do not infer framework errors
 from unflagged responses sent by older servers.

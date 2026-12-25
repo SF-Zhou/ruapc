@@ -5,7 +5,8 @@ use std::{cell::Cell, io::Write};
 
 use bytes::{Bytes, BytesMut};
 use ruapc_wire::{
-    CodecError, CodecErrorKind, MsgFlags, MsgMeta, SendMsg, deserialize_payload, frame, parse_body,
+    CodecError, CodecErrorKind, MsgMeta, PayloadFormat, SendMsg, deserialize_payload, frame,
+    parse_body,
 };
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 use serde_json::Value;
@@ -27,7 +28,8 @@ fn fixtures() -> Vec<Fixture> {
 fn assert_decoded_message(body: &[u8], fixture: &Fixture) {
     let (meta, payload_offset) = parse_body(body).unwrap();
     assert_eq!(meta, fixture.meta, "{} metadata", fixture.name);
-    let payload: Value = deserialize_payload(&body[payload_offset..], meta.flags).unwrap();
+    let payload: Value =
+        deserialize_payload(&body[payload_offset..], meta.payload_format()).unwrap();
     assert_eq!(payload, fixture.payload, "{} payload", fixture.name);
 }
 
@@ -37,7 +39,7 @@ fn codecs_preserve_baseline_message_bytes_and_values() {
     assert_eq!(fixtures.len(), 4);
     for fixture in fixtures {
         assert_eq!(
-            fixture.meta.flags.contains(MsgFlags::UseMessagePack),
+            fixture.meta.payload_format() == PayloadFormat::MessagePack,
             fixture.msgpack,
             "{} format flag",
             fixture.name
@@ -265,14 +267,11 @@ impl Write for LimitedWriter<'_> {
 }
 
 fn metadata(msgpack: bool) -> MsgMeta {
-    MsgMeta {
-        flags: if msgpack {
-            MsgFlags::UseMessagePack
-        } else {
-            MsgFlags::empty()
-        },
-        ..Default::default()
-    }
+    MsgMeta::request(
+        Default::default(),
+        0,
+        PayloadFormat::from_use_msgpack(msgpack),
+    )
 }
 
 #[test]
@@ -289,8 +288,11 @@ fn external_storage_serializes_the_payload_once() {
         let (decoded_meta, payload_offset) = parse_body(&sink.bytes).unwrap();
         assert_eq!(decoded_meta, meta);
         assert_eq!(
-            deserialize_payload::<String>(&sink.bytes[payload_offset..], decoded_meta.flags)
-                .unwrap(),
+            deserialize_payload::<String>(
+                &sink.bytes[payload_offset..],
+                decoded_meta.payload_format()
+            )
+            .unwrap(),
             "serialized once"
         );
     }

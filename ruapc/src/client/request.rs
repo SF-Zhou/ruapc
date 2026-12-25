@@ -14,7 +14,7 @@ use crate::core::ContextEndpoint;
 use crate::{
     Buffer, Context, Message, MethodName, Receiver,
     error::{Error, ErrorKind},
-    msg::{MsgFlags, MsgMeta},
+    msg::{MsgMeta, PayloadFormat},
     remote_memory::{ReadSource, ReadSourceService, WriteTarget},
     task::MemoryRoutes,
 };
@@ -276,7 +276,7 @@ impl Client {
         let preferred = if binding == RdmaBinding::Session && avoided_remote_nics.is_none() {
             match (&ctx.endpoint, &socket) {
                 (ContextEndpoint::RdmaSession(ingress), _)
-                    if ctx.msg_meta().flags.contains(MsgFlags::PreferRdmaIngress) =>
+                    if ctx.msg_meta().prefer_rdma_ingress() =>
                 {
                     ingress.session.preferred_ingress(&ingress.path)
                 }
@@ -358,27 +358,22 @@ impl Client {
                 write_target: write_target.cloned(),
             },
         );
-        let mut flags = MsgFlags::IsReq;
-        #[cfg(feature = "rdma")]
-        flags.set(MsgFlags::PreferRdmaIngress, prefer_ingress);
-        if self.use_msgpack {
-            flags |= MsgFlags::UseMessagePack;
-        }
-        let mut meta = MsgMeta {
-            method: method_name.clone(),
-            flags,
+        // Send the effective budget so nested calls inherit the capped deadline.
+        let mut meta = MsgMeta::request(
+            method_name.clone(),
             msgid,
-            parent_msgid: match &ctx.endpoint {
-                #[cfg(feature = "rdma")]
-                ContextEndpoint::RdmaSession(_) => NonZeroU64::new(ctx.msg_meta().msgid),
-                _ => None,
-            },
-            read_regions,
-            write_len: write_target.map_or(0, |target| target.write_len()),
-            // Ship the *effective* budget so the whole downstream call
-            // tree inherits the shrunk deadline.
-            timeout_ms: wire_timeout_ms(timeout),
+            PayloadFormat::from_use_msgpack(self.use_msgpack),
+        )
+        .with_timeout_ms(wire_timeout_ms(timeout));
+        meta.parent_msgid = match &ctx.endpoint {
+            #[cfg(feature = "rdma")]
+            ContextEndpoint::RdmaSession(_) => NonZeroU64::new(ctx.msg_meta().msgid),
+            _ => None,
         };
+        meta.read_regions = read_regions;
+        meta.write_len = write_target.map_or(0, |target| target.write_len());
+        #[cfg(feature = "rdma")]
+        meta.set_prefer_rdma_ingress(prefer_ingress);
         // Publication can precede send completion. Serve reverse requests while
         // sending as well as while waiting for the business response.
         // Keep a single send future in this frame. The optional source
@@ -412,7 +407,7 @@ where
     #[cfg(feature = "metrics")]
     let status;
     let result = match response {
-        Ok(response) if response.meta.flags.contains(MsgFlags::IsFrameworkError) => {
+        Ok(response) if response.meta.is_framework_error() => {
             let result = response
                 .payload
                 .deserialize::<Result<Rsp, Error>>(&response.meta)
@@ -527,10 +522,7 @@ mod tests {
         Context::server_ctx(
             &base.state,
             Socket::TCP(TcpSocket::new(sender)),
-            MsgMeta {
-                timeout_ms: 30_000,
-                ..Default::default()
-            },
+            MsgMeta::default().with_timeout_ms(30_000),
         )
     }
 
@@ -873,10 +865,7 @@ mod tests {
         let ctx = Context::server_ctx(
             &base.state,
             socket,
-            MsgMeta {
-                timeout_ms: 30_000,
-                ..Default::default()
-            },
+            MsgMeta::default().with_timeout_ms(30_000),
         );
         let recorder = TestRecorder::new();
         let client = Client::default();

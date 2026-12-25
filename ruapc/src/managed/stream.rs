@@ -11,16 +11,17 @@ use bytes::{Buf, Bytes, BytesMut};
 use ruapc_bufpool::managed::ring::{CAPACITY, Reader, Writer};
 use ruapc_wire::ipc::{self, Descriptor};
 use rustix::net::{self, Shutdown};
+use serde::Serialize;
 use tokio::{
     net::UnixStream,
     sync::{Notify, OwnedSemaphorePermit, Semaphore},
     task::yield_now,
 };
 
-use super::protocol::{Control, MAX_CALLS, Op, SLOT_BYTES};
-use crate::{ErrorKind, Result};
+use super::protocol::{Control, MAX_CALLS, Op, SLOT_BYTES, payload};
 #[cfg(feature = "rdma")]
-use crate::{MsgFlags, Payload};
+use crate::Payload;
+use crate::{ErrorKind, ReplyHeader, Result};
 
 // A full logical queue of short descriptors fits in the link's
 // aggregate storage. A busy lane can still encounter byte backpressure.
@@ -129,14 +130,14 @@ impl Link {
                 if len > scratch.len() {
                     let mut bytes = vec![0; len];
                     item.encode(data.len(), &mut bytes)?;
-                    return Ok((!self.try_send(&bytes, data)?).then(|| Bytes::from(bytes)));
+                    return Ok((!self.try_send(&bytes, data, None)?).then(|| Bytes::from(bytes)));
                 }
             }
             let head = item.encode(data.len(), &mut scratch)?;
-            return Ok((!self.try_send(head, data)?).then(|| Bytes::copy_from_slice(head)));
+            return Ok((!self.try_send(head, data, None)?).then(|| Bytes::copy_from_slice(head)));
         }
         let head = ipc::header(&control, data.len())?;
-        Ok((!self.try_send(&head, data)?).then_some(head))
+        Ok((!self.try_send(&head, data, None)?).then_some(head))
     }
 
     // The socket now carries wakeups and EOF only. One byte can signal
@@ -183,13 +184,22 @@ impl Link {
         }
     }
 
-    // No retained frame or permit on the common path. Never bypass an
-    // enqueued frame, including a partially published large payload.
-    fn try_send(&self, head: &[u8], data: &[u8]) -> Result<bool> {
-        let mut queue = self.queue.lock().unwrap();
+    // Check under the queue lock, immediately before either form of admission.
+    fn check_admission(&self, deadline: Option<Instant>) -> Result<()> {
         if self.credit.is_closed() {
             return Err(ErrorKind::ConnectionClosed.into());
         }
+        if deadline.is_some_and(|end| end <= Instant::now()) {
+            return Err(ErrorKind::Timeout.into());
+        }
+        Ok(())
+    }
+
+    // No retained frame or permit on the common path. Never bypass an
+    // enqueued frame, including a partially published large payload.
+    fn try_send(&self, head: &[u8], data: &[u8], deadline: Option<Instant>) -> Result<bool> {
+        let mut queue = self.queue.lock().unwrap();
+        self.check_admission(deadline)?;
         if !queue.pending.is_empty() {
             return Ok(false);
         }
@@ -204,14 +214,18 @@ impl Link {
     }
 
     fn publish(&self, frame: Option<Frame>) -> Result<()> {
+        self.publish_by(frame, None)
+    }
+
+    fn publish_by(&self, frame: Option<Frame>, deadline: Option<Instant>) -> Result<()> {
         // Releasing permits can run a blocked sender's waker. Release them
         // together after unlocking, even on a failed write.
         let mut released = Vec::new();
         let mut queue = self.queue.lock().unwrap();
+        if frame.is_some() {
+            self.check_admission(deadline)?;
+        }
         if let Some(frame) = frame {
-            if self.credit.is_closed() {
-                return Err(ErrorKind::ConnectionClosed.into());
-            }
             queue.pending.push_back(frame);
             if queue.pending.len() > 1 {
                 return Ok(());
@@ -293,9 +307,32 @@ impl Credits {
 impl Sender {
     pub(super) async fn send(&self, control: Control, data: Bytes) -> Result<()> {
         if let Some(head) = self.0.try_frame(control, &data)? {
-            self.enqueue(head, data).await?;
+            self.enqueue(head, data, None).await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn send_callback_reply(
+        &self,
+        token: u64,
+        header: ReplyHeader,
+        response: &impl Serialize,
+        deadline: Instant,
+    ) -> Result<()> {
+        if deadline <= Instant::now() {
+            return Err(ErrorKind::Timeout.into());
+        }
+        let data = payload(response, header.payload_format())?;
+        let head = ipc::header(&Control::Respond { token, header }, data.len())?;
+        if self.0.try_send(&head, &data, Some(deadline))? {
+            return Ok(());
+        }
+        // Only backpressure needs a timer. Once queued, the complete frame
+        // must drain even if the daemon has since retired the callback.
+        let enqueue = self.enqueue(head, data, Some(deadline));
+        Box::pin(tokio::time::timeout_at(deadline.into(), enqueue))
+            .await
+            .map_err(|_| ErrorKind::Timeout)?
     }
 
     // Never wait for a client from network dispatch. Even a Normal payload
@@ -323,7 +360,7 @@ impl Sender {
     /// batch. On pressure the suffix follows the normal nonblocking path,
     /// including a per-request failure through reserved control credit.
     #[cfg(feature = "rdma")]
-    pub(super) fn send_received_batch(&self, frames: &mut Vec<(u64, MsgFlags, Payload)>) {
+    pub(super) fn send_received_batch(&self, frames: &mut Vec<(u64, ReplyHeader, Payload)>) {
         let mut sent = 0;
         while frames.len() - sent > 1 {
             let end = (sent + MAX_BATCH).min(frames.len());
@@ -335,8 +372,8 @@ impl Sender {
                 break;
             };
             let mut scratch = [0; ipc::INLINE_DESCRIPTOR];
-            for &(id, flags, ref payload) in &frames[sent..end] {
-                let reply = Descriptor::Reply { id, flags };
+            for &(id, header, ref payload) in &frames[sent..end] {
+                let reply = Descriptor::Reply { id, header };
                 let Ok(head) = reply.encode(payload.len(), &mut scratch) else {
                     break;
                 };
@@ -354,14 +391,14 @@ impl Sender {
                 break;
             }
         }
-        for (id, flags, payload) in frames.drain(..).skip(sent) {
-            if let Err(error) = self.send_received(Op(Descriptor::Reply { id, flags }), payload) {
+        for (id, header, payload) in frames.drain(..).skip(sent) {
+            if let Err(error) = self.send_received(Op(Descriptor::Reply { id, header }), payload) {
                 self.notify(Control::Failed { id, error });
             }
         }
     }
 
-    async fn enqueue(&self, head: Bytes, data: Bytes) -> Result<()> {
+    async fn enqueue(&self, head: Bytes, data: Bytes, deadline: Option<Instant>) -> Result<()> {
         // A minimum charge also caps the number of queued short frames.
         let _permit = self
             .0
@@ -370,11 +407,14 @@ impl Sender {
             .acquire_many_owned((head.len() + data.len()).max(MIN_CREDIT) as u32)
             .await
             .map_err(|_| ErrorKind::ConnectionClosed)?;
-        self.0.publish(Some(Frame {
-            head,
-            data,
-            _permit,
-        }))
+        self.0.publish_by(
+            Some(Frame {
+                head,
+                data,
+                _permit,
+            }),
+            deadline,
+        )
     }
 
     pub(super) fn notify(&self, control: Control) {
@@ -542,7 +582,7 @@ pub(super) fn test_sender() -> (Sender, Stream, std::os::unix::net::UnixStream, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MsgFlags, managed::protocol::configure};
+    use crate::{PayloadFormat, ReplyHeader, ReplyKind, managed::protocol::configure};
     use ruapc_bufpool::managed::ring;
     use tokio::{sync::mpsc, time::timeout};
 
@@ -560,6 +600,81 @@ mod tests {
             Credits::default().open(tokio::net::UnixStream::from_std(right).unwrap(), client);
 
         ((sender, stream), (peer, reader))
+    }
+
+    #[tokio::test]
+    async fn callback_reply_checks_expiry_before_and_after_encoding() {
+        struct Slow(Option<Instant>);
+        impl serde::Serialize for Slow {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                s: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                let end = self.0.expect("expired callback must skip serialization");
+                std::thread::sleep(end.saturating_duration_since(Instant::now()));
+                s.serialize_unit()
+            }
+        }
+
+        let (tx, _stream, _socket, mut reader) = test_sender();
+        let header = ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application);
+        for delay in [Duration::ZERO, Duration::from_millis(10)] {
+            let end = Instant::now() + delay;
+            let response = Slow((!delay.is_zero()).then_some(end));
+            let err = tx
+                .send_callback_reply(1, header, &response, end)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Timeout);
+        }
+        assert_eq!(reader.read(&mut BytesMut::new(), CAPACITY).unwrap().0, 0);
+    }
+
+    #[tokio::test]
+    async fn callback_reply_timeout_only_cancels_uncommitted_frames() {
+        let (tx, _stream, _socket, mut reader) = test_sender();
+        let header = ReplyHeader::new(PayloadFormat::MessagePack, ReplyKind::Application);
+        // Leave room for only the first eight bytes of the callback reply.
+        tx.send(
+            Op(Descriptor::Reply { id: 1, header }),
+            Bytes::from(vec![0; CAPACITY - 24]),
+        )
+        .await
+        .unwrap();
+        let end = Instant::now() + Duration::from_millis(100);
+        tx.send_callback_reply(2, header, &42, end).await.unwrap();
+        let credit = &tx.0.credit;
+        let held = credit
+            .try_acquire_many(credit.available_permits() as u32)
+            .unwrap();
+        // One sender must wake on expiry alone. The other sees both credit
+        // and expiry on the same poll and must still refuse admission.
+        let mut racing = std::pin::pin!(tx.send_callback_reply(3, header, &43, end));
+        assert!(futures_util::poll!(&mut racing).is_pending());
+        let err = timeout(
+            Duration::from_secs(3),
+            tx.send_callback_reply(4, header, &44, end),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Timeout);
+        drop(held);
+        assert_eq!(racing.await.unwrap_err().kind, ErrorKind::Timeout);
+
+        let mut buf = BytesMut::new();
+        assert_eq!(reader.read(&mut buf, CAPACITY).unwrap().0, CAPACITY);
+        ipc::decode_frame::<Control>(&mut buf).unwrap().unwrap();
+        assert_eq!(buf.len(), 8);
+        tx.0.publish(None).unwrap();
+        reader.read(&mut buf, CAPACITY).unwrap();
+        let (control, payload) = ipc::decode_frame::<Control>(&mut buf).unwrap().unwrap();
+        assert!(
+            matches!(control, Control::Respond { token: 2, header: actual } if actual == header)
+        );
+        assert_eq!(payload.as_ref(), &[42]);
+        assert!(buf.is_empty());
+        assert_eq!(credit.available_permits(), QUEUE_BYTES);
     }
 
     #[test]
@@ -604,7 +719,7 @@ mod tests {
         let reply = || {
             Op(Descriptor::Reply {
                 id: 42,
-                flags: MsgFlags::IsRsp,
+                header: ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
             })
         };
         // Fill the ring and leave the reader idle.
@@ -637,7 +752,13 @@ mod tests {
         assert!(reader.reader.wait_for_data());
         let count = 2 * MAX_BATCH + 1;
         let mut frames = (0..count as u64)
-            .map(|id| (id, MsgFlags::IsRsp, Payload::Empty))
+            .map(|id| {
+                (
+                    id,
+                    ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
+                    Payload::Empty,
+                )
+            })
             .collect();
         tx.send_received_batch(&mut frames);
         assert!(frames.is_empty());
@@ -664,7 +785,7 @@ mod tests {
             .map(|id| {
                 (
                     id,
-                    MsgFlags::IsRsp,
+                    ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
                     Bytes::from_owner(memory.clone()).slice(..16).into(),
                 )
             })
@@ -674,7 +795,7 @@ mod tests {
         tx.send_received(
             Op(Descriptor::Reply {
                 id: 0,
-                flags: MsgFlags::IsRsp,
+                header: ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
             }),
             Bytes::from(vec![0; CAPACITY - 48]).into(),
         )
@@ -723,7 +844,7 @@ mod tests {
         };
         let response = Descriptor::RxReply {
             id: 41,
-            flags: MsgFlags::IsRsp | MsgFlags::UseMessagePack,
+            header: ReplyHeader::new(PayloadFormat::MessagePack, ReplyKind::Application),
             generation: 8,
             offset: 16384,
             len: 8192,
@@ -791,7 +912,7 @@ mod tests {
             .send(
                 Op(Descriptor::Reply {
                     id: 17,
-                    flags: MsgFlags::IsRsp,
+                    header: ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
                 }),
                 body.clone(),
             )
@@ -859,7 +980,7 @@ mod tests {
                 tx.send(
                     Op(Descriptor::Reply {
                         id: id as u64,
-                        flags: MsgFlags::IsRsp,
+                        header: ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
                     }),
                     data,
                 )
@@ -915,7 +1036,7 @@ mod tests {
         tx.send(
             Op(Descriptor::Reply {
                 id: 1,
-                flags: MsgFlags::IsRsp,
+                header: ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
             }),
             Bytes::from(vec![0; CAPACITY + 1]),
         )

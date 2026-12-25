@@ -2,23 +2,32 @@
 //! request grant after the final transport claim is released.
 use super::Link;
 use crate::{
-    MsgFlags, Result,
+    ReplyHeader, Result,
     managed::{
         Grant,
-        protocol::{STAGING_IDLE, invalid},
+        protocol::{READ_ACK, STAGING_IDLE, invalid},
     },
 };
 use bytes::Bytes;
 use std::sync::atomic::Ordering;
 
 pub(super) enum Response {
-    Inline(MsgFlags, Bytes),
-    Rx(MsgFlags, Bytes),
+    Inline(ReplyHeader, Bytes),
+    Rx(ReplyHeader, Bytes),
     Reused {
-        flags: MsgFlags,
+        header: ReplyHeader,
         generation: u64,
         len: usize,
     },
+}
+
+impl Response {
+    pub(super) fn check_read_ack(self) -> Result<()> {
+        match self {
+            Self::Inline(READ_ACK, data) if data.is_empty() => Ok(()),
+            _ => Err(invalid("expected empty callback READ acknowledgement")),
+        }
+    }
 }
 
 pub(super) fn recover(grant: Option<Grant>, generation: u64, len: usize) -> Result<Bytes> {
@@ -59,7 +68,7 @@ impl Link {
 mod tests {
     use super::*;
     use crate::{
-        BufferPool,
+        BufferPool, PayloadFormat, ReplyKind,
         managed::{grant::Reclaimer, protocol::SHARE_AT},
     };
     use ruapc_bufpool::managed::{ArenaServer, WriteGrant};
@@ -67,6 +76,28 @@ mod tests {
     use std::{os::unix::net::UnixStream, thread, time::Duration};
 
     const LIMIT: usize = 1 << 20;
+
+    #[test]
+    fn callback_read_requires_an_empty_inline_success() {
+        Response::Inline(READ_ACK, Bytes::new())
+            .check_read_ack()
+            .unwrap();
+        let error = ReplyHeader::new(PayloadFormat::MessagePack, ReplyKind::FrameworkError);
+        let json = ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application);
+        for other in [
+            Response::Inline(error, Bytes::new()),
+            Response::Inline(json, Bytes::new()),
+            Response::Inline(READ_ACK, Bytes::from_static(b"unexpected")),
+            Response::Rx(READ_ACK, Bytes::new()),
+            Response::Reused {
+                header: READ_ACK,
+                generation: 1,
+                len: 0,
+            },
+        ] {
+            assert!(other.check_read_ack().is_err());
+        }
+    }
 
     fn pair() -> (Arc<BufferPool>, Arc<ArenaServer>) {
         let (client, daemon) = UnixStream::pair().unwrap();

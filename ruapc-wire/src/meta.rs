@@ -1,36 +1,127 @@
 //! Routing metadata and payload-format selection.
 
 use crate::{CodecResult, MAX_DECODE_DEPTH, MethodName};
-use bitflags::bitflags;
 use ruapc_bufpool::RemoteBufferInfo;
 use serde::{Deserialize, Serialize};
 use std::{io::Write, num::NonZeroU64, ops::Deref};
 use thin_vec::ThinVec;
 
-/// Request/response markers and payload-format selection.
-#[derive(Deserialize, Serialize, Debug, Default, PartialEq, Eq, Clone, Copy)]
-#[repr(transparent)]
-#[serde(transparent)]
-pub struct MsgFlags(u8);
+// The named metadata field and IPC reply descriptors share this byte.
+// Preserve unknown bits when forwarding or deriving a response.
+const REQUEST: u8 = 1 << 0;
+const RESPONSE: u8 = 1 << 1;
+const MESSAGE_PACK: u8 = 1 << 2;
+const FRAMEWORK_ERROR: u8 = 1 << 3;
+const RDMA_PATH_BOUND: u8 = 1 << 4;
+const RDMA_PREFER_INGRESS: u8 = 1 << 5;
 
-bitflags! {
-    impl MsgFlags: u8 {
-        /// Message is a request.
-        const IsReq = 1;
-        /// Message is a response.
-        const IsRsp = 2;
-        /// Encode the payload as MessagePack; otherwise use JSON.
-        const UseMessagePack = 4;
-        /// Response carries a framework-generated error in its `Result::Err`
-        /// payload. The runtime decodes it as `ruapc::Error` before converting
-        /// it to the application's error type. Never set on requests or
-        /// application-returned errors.
-        const IsFrameworkError = 8;
-        /// RDMA session scheduling hint. Prefer the ingress path for replies and
-        /// reverse requests while it remains healthy. Does not bind a QP.
-        const PreferRdmaIngress = 32;
-        // Reserved for the typed RDMA binding encoded by MsgMeta.
-        const _ = MsgMeta::PATH_CONTROL.bits();
+fn set_flag(flags: &mut u8, mask: u8, enabled: bool) {
+    if enabled {
+        *flags |= mask;
+    } else {
+        *flags &= !mask;
+    }
+}
+
+/// Encoding of the RPC payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PayloadFormat {
+    Json,
+    MessagePack,
+}
+
+impl PayloadFormat {
+    const fn flag(self) -> u8 {
+        match self {
+            Self::Json => 0,
+            Self::MessagePack => MESSAGE_PACK,
+        }
+    }
+
+    fn from_flags(flags: u8) -> Self {
+        Self::from_use_msgpack(flags & MESSAGE_PACK != 0)
+    }
+
+    /// Map the client codec setting to its wire format.
+    #[inline]
+    pub fn from_use_msgpack(use_msgpack: bool) -> Self {
+        if use_msgpack {
+            Self::MessagePack
+        } else {
+            Self::Json
+        }
+    }
+}
+
+/// Whether the response carries the application's result or a runtime error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplyKind {
+    /// The handler returned a value or an application error.
+    Application,
+    /// The runtime generated the error in the response envelope.
+    FrameworkError,
+}
+
+/// Compact response metadata with the response bit set and the request bit clear.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct ReplyHeader(u8);
+
+impl<'de> Deserialize<'de> for ReplyHeader {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_options(u8::deserialize(deserializer)?)
+            .ok_or_else(|| serde::de::Error::custom("invalid reply direction"))
+    }
+}
+
+impl ReplyHeader {
+    #[inline]
+    pub(crate) fn from_options(options: u8) -> Option<Self> {
+        (options & (REQUEST | RESPONSE) == RESPONSE).then_some(Self(options))
+    }
+
+    pub(crate) fn options(self) -> u8 {
+        self.0
+    }
+
+    /// Create a response header without routing hints or extensions.
+    #[inline]
+    pub const fn new(format: PayloadFormat, kind: ReplyKind) -> Self {
+        Self::for_response(format.flag(), kind)
+    }
+
+    const fn for_response(flags: u8, kind: ReplyKind) -> Self {
+        let error = match kind {
+            ReplyKind::Application => 0,
+            ReplyKind::FrameworkError => FRAMEWORK_ERROR,
+        };
+        Self((flags & !(REQUEST | FRAMEWORK_ERROR)) | RESPONSE | error)
+    }
+
+    /// Encoding of the response payload.
+    #[inline]
+    pub fn payload_format(self) -> PayloadFormat {
+        PayloadFormat::from_flags(self.0)
+    }
+
+    /// How the receiver should interpret the result envelope.
+    #[inline]
+    pub fn kind(self) -> ReplyKind {
+        if self.0 & FRAMEWORK_ERROR != 0 {
+            ReplyKind::FrameworkError
+        } else {
+            ReplyKind::Application
+        }
+    }
+
+    /// Restore the response metadata with the supplied correlation ID.
+    #[inline]
+    pub fn into_meta(self, msgid: u64) -> MsgMeta {
+        MsgMeta {
+            flags: self.options(),
+            msgid,
+            ..Default::default()
+        }
     }
 }
 
@@ -45,9 +136,9 @@ pub enum RdmaBinding {
 
 /// Routing, request identity, memory regions, and time budget.
 ///
-/// Always encoded as named-field MessagePack. [`MsgFlags::UseMessagePack`]
-/// selects only the payload format: metadata must be decodable before reading
-/// that flag. Missing fields use their defaults and unknown fields are ignored.
+/// Always encoded as named-field MessagePack. [`MsgMeta::payload_format`]
+/// selects the codec for the payload bytes. Missing fields use their defaults
+/// and unknown fields are ignored.
 /// [`crate::parse_body_with`] can reuse a registered [`MethodName`] when decoding.
 pub type MsgMeta = Metadata<MethodName>;
 
@@ -60,8 +151,7 @@ pub struct Metadata<M: Deref<Target = str>> {
     /// Responses omit the name and use the transport binding and `msgid` for routing.
     #[serde(skip_serializing_if = "str::is_empty")]
     pub method: M,
-    /// Message flags controlling behavior and format.
-    pub flags: MsgFlags,
+    flags: u8,
     /// Message ID for correlating requests and responses. Allocated IDs start at one.
     pub msgid: u64,
     /// Request on the same session that caused this reverse RPC.
@@ -107,23 +197,41 @@ impl<M: Deref<Target = str>> Metadata<M> {
     }
 }
 
-impl MsgMeta {
-    // Kept inside wire encoding so transports choose a typed binding at send or receive.
-    const PATH_CONTROL: MsgFlags = MsgFlags::from_bits_retain(16);
+impl Metadata<&str> {
+    #[inline]
+    pub(super) fn into_owned_with(self, resolve: impl FnOnce(&str) -> MethodName) -> MsgMeta {
+        MsgMeta {
+            method: if self.method.is_empty() {
+                MethodName::default()
+            } else {
+                resolve(self.method)
+            },
+            flags: self.flags,
+            msgid: self.msgid,
+            parent_msgid: self.parent_msgid,
+            read_regions: self.read_regions,
+            write_len: self.write_len,
+            timeout_ms: self.timeout_ms,
+        }
+    }
+}
 
-    /// Decode the correlation domain on an RDMA receive.
-    pub fn rdma_binding(&self) -> RdmaBinding {
-        if self.flags.contains(Self::PATH_CONTROL) {
-            RdmaBinding::Path
-        } else {
-            RdmaBinding::Session
+impl MsgMeta {
+    /// Start a request with the given wire identity and payload encoding.
+    #[inline]
+    pub fn request(method: MethodName, msgid: u64, format: PayloadFormat) -> Self {
+        Self {
+            method,
+            flags: REQUEST | format.flag(),
+            msgid,
+            ..Default::default()
         }
     }
 
-    /// Encode the binding selected by the sending RDMA transport.
-    pub fn set_rdma_binding(&mut self, binding: RdmaBinding) {
-        self.flags
-            .set(Self::PATH_CONTROL, binding == RdmaBinding::Path);
+    /// Start a response with the given identity, encoding and result kind.
+    #[inline]
+    pub fn response(msgid: u64, format: PayloadFormat, kind: ReplyKind) -> Self {
+        ReplyHeader::new(format, kind).into_meta(msgid)
     }
 
     /// Encodes named-field MessagePack metadata.
@@ -131,21 +239,93 @@ impl MsgMeta {
         rmp_serde::encode::write_named(&mut w, self)?;
         Ok(())
     }
+}
+
+impl<M: Deref<Target = str>> Metadata<M> {
+    /// Keep the request ID, codec, routing and extension bits in a fresh response.
+    #[inline]
+    pub fn response_to(&self, kind: ReplyKind) -> MsgMeta {
+        self.make_reply_header(kind).into_meta(self.msgid)
+    }
+
+    /// Derive a new response header from this request and the result's origin.
+    #[inline]
+    pub fn make_reply_header(&self, kind: ReplyKind) -> ReplyHeader {
+        ReplyHeader::for_response(self.flags, kind)
+    }
+
+    /// Copy an existing reply's header verbatim for forwarding.
+    /// Returns `None` for requests, missing or conflicting direction bits.
+    /// Use [`Self::make_reply_header`] to answer a request.
+    #[inline]
+    pub fn reply_header(&self) -> Option<ReplyHeader> {
+        ReplyHeader::from_options(self.flags)
+    }
+
+    /// Whether the payload carries a runtime-generated error.
+    #[inline]
+    pub fn is_framework_error(&self) -> bool {
+        self.flags & FRAMEWORK_ERROR != 0
+    }
+
+    /// Encoding selected for the payload bytes.
+    #[inline]
+    pub fn payload_format(&self) -> PayloadFormat {
+        PayloadFormat::from_flags(self.flags)
+    }
+
+    /// Attach the remaining request budget in milliseconds.
+    #[inline]
+    pub fn with_timeout_ms(mut self, timeout_ms: u32) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Decode the correlation domain on an RDMA receive.
+    #[inline]
+    pub fn rdma_binding(&self) -> RdmaBinding {
+        if self.flags & RDMA_PATH_BOUND != 0 {
+            RdmaBinding::Path
+        } else {
+            RdmaBinding::Session
+        }
+    }
+
+    /// Encode the binding selected by the sending RDMA transport.
+    #[inline]
+    pub fn set_rdma_binding(&mut self, binding: RdmaBinding) {
+        set_flag(
+            &mut self.flags,
+            RDMA_PATH_BOUND,
+            binding == RdmaBinding::Path,
+        );
+    }
+
+    /// Whether replies and reverse RPCs should prefer the healthy ingress QP.
+    #[inline]
+    pub fn prefer_rdma_ingress(&self) -> bool {
+        self.flags & RDMA_PREFER_INGRESS != 0
+    }
+
+    /// Set the ingress scheduling hint independently of the RDMA binding.
+    #[inline]
+    pub fn set_prefer_rdma_ingress(&mut self, prefer: bool) {
+        set_flag(&mut self.flags, RDMA_PREFER_INGRESS, prefer);
+    }
 
     /// Checks if this message is a request.
     ///
     /// # Examples
     ///
     /// ```rust
-    /// # use ruapc_wire::{MsgMeta, MsgFlags};
-    /// let mut meta = MsgMeta::default();
-    /// meta.flags = MsgFlags::IsReq;
+    /// # use ruapc_wire::{MsgMeta, PayloadFormat};
+    /// let meta = MsgMeta::request("Test/run".into(), 1, PayloadFormat::Json);
     /// assert!(meta.is_req());
     /// ```
     #[must_use]
     #[inline]
     pub fn is_req(&self) -> bool {
-        self.flags.contains(MsgFlags::IsReq)
+        self.flags & REQUEST != 0
     }
 
     /// Checks if this message is a response.
@@ -153,15 +333,14 @@ impl MsgMeta {
     /// # Examples
     ///
     /// ```rust
-    /// # use ruapc_wire::{MsgMeta, MsgFlags};
-    /// let mut meta = MsgMeta::default();
-    /// meta.flags = MsgFlags::IsRsp;
+    /// # use ruapc_wire::{MsgMeta, ReplyKind, PayloadFormat};
+    /// let meta = MsgMeta::response(1, PayloadFormat::Json, ReplyKind::Application);
     /// assert!(meta.is_rsp());
     /// ```
     #[must_use]
     #[inline]
     pub fn is_rsp(&self) -> bool {
-        self.flags.contains(MsgFlags::IsRsp)
+        self.flags & RESPONSE != 0
     }
 }
 
@@ -171,12 +350,11 @@ mod tests {
 
     #[test]
     fn static_method_serializes_as_an_ordinary_utf8_string() {
-        let meta = MsgMeta {
-            method: crate::__method_name!("回声服务/调用"),
-            flags: MsgFlags::IsReq,
-            msgid: 1,
-            ..Default::default()
-        };
+        let meta = MsgMeta::request(
+            crate::__method_name!("回声服务/调用"),
+            1,
+            PayloadFormat::Json,
+        );
         assert!(MethodName::is_static(&meta.method));
         let bytes = rmp_serde::to_vec_named(&meta).unwrap();
         let decoded = Metadata::<&str>::decode(&bytes).unwrap();
@@ -185,34 +363,62 @@ mod tests {
     }
 
     #[test]
+    fn only_replies_can_be_forwarded_and_all_their_bits_survive() {
+        for flags in 0..=u8::MAX {
+            let meta = MsgMeta {
+                flags,
+                msgid: 42,
+                ..Default::default()
+            };
+            let bytes = rmp_serde::to_vec(&flags).unwrap();
+            let decoded = rmp_serde::from_slice::<ReplyHeader>(&bytes);
+            if flags & 0x03 == 0x02 {
+                let header = meta.reply_header().unwrap();
+                assert_eq!(decoded.unwrap(), header);
+                assert_eq!(rmp_serde::to_vec(&header).unwrap(), bytes);
+                assert_eq!(header.into_meta(42), meta);
+                assert_eq!(header.payload_format(), meta.payload_format());
+                assert_eq!(
+                    header.kind() == ReplyKind::FrameworkError,
+                    meta.is_framework_error()
+                );
+            } else {
+                assert!(meta.reply_header().is_none());
+                assert!(decoded.is_err());
+            }
+
+            // Keep the codec, both routing hints and the reserved high bits.
+            for (kind, expected) in [
+                (ReplyKind::Application, 0x02),
+                (ReplyKind::FrameworkError, 0x0a),
+            ] {
+                let reply = meta.response_to(kind);
+                assert_eq!(reply.flags, (flags & 0xf4) | expected);
+                assert_eq!(reply.msgid, 42);
+                assert_eq!(reply.reply_header().unwrap().kind(), kind);
+            }
+        }
+    }
+
+    #[test]
     fn rdma_binding_preserves_other_flags_across_wire_round_trip() {
-        let flags = MsgFlags::IsRsp
-            | MsgFlags::UseMessagePack
-            | MsgFlags::IsFrameworkError
-            | MsgFlags::PreferRdmaIngress;
-        let mut meta = MsgMeta {
-            flags,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::response(42, PayloadFormat::MessagePack, ReplyKind::FrameworkError);
+        meta.flags |= 0x80; // Unknown extension from a newer peer.
+        let original = meta.clone();
         assert_eq!(meta.rdma_binding(), RdmaBinding::Session);
-        for binding in [RdmaBinding::Path, RdmaBinding::Session] {
+        for (binding, path_bit) in [(RdmaBinding::Path, 0x10), (RdmaBinding::Session, 0)] {
             meta.set_rdma_binding(binding);
+            meta.set_prefer_rdma_ingress(true);
             let mut bytes = Vec::new();
             meta.encode_to(&mut bytes).unwrap();
             let decoded = MsgMeta::decode(&bytes).unwrap();
             assert_eq!(decoded.rdma_binding(), binding);
-            assert!(decoded.flags.contains(flags));
-            assert_eq!(
-                MsgFlags::from_bits(decoded.flags.bits()),
-                Some(decoded.flags)
-            );
+            assert!(decoded.prefer_rdma_ingress());
+            assert_eq!(decoded.flags, 0x8e | 0x20 | path_bit);
+            meta.set_prefer_rdma_ingress(false);
+            assert!(!meta.prefer_rdma_ingress());
+            assert_eq!(meta.rdma_binding(), binding);
         }
-        assert_eq!(meta.flags, flags);
-
-        let extension = MsgFlags::from_bits_retain(0x80);
-        meta.flags.insert(extension);
-        meta.set_rdma_binding(RdmaBinding::Path);
-        meta.set_rdma_binding(RdmaBinding::Session);
-        assert_eq!(meta.flags, flags | extension);
+        assert_eq!(meta, original);
     }
 }
