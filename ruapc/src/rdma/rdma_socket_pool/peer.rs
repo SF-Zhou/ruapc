@@ -490,34 +490,59 @@ mod tests {
         let endpoint = Endpoint::rdma(Transport::TCP, [address]).unwrap();
         let context = Context::create(&config).unwrap();
         let pool = context.state.socket_pool.rdma_pool().unwrap();
-        let avoided = HashSet::new();
-        pool.acquire_with_options(&endpoint, &avoided, None, &context.state)
+        let peer = pool.peer(&endpoint);
+        let plan = pool
+            .prepare_connect_plan(&peer, &context.state)
             .await
             .unwrap();
-        let peer = pool.peer(&endpoint);
-        let stripes = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let stripes = peer.active_snapshot();
-                if stripes.len() == 2 && stripes.iter().all(|s| s.socket.is_path_verified()) {
-                    break stripes;
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        })
-        .await
-        .expect("activation on both paths");
-        // The first acquisition can race the controller's final selection.
-        // Wait until both are done before checking either rotation cursor.
-        drop(peer.connect.lock().await);
-        let (a, b) = (&stripes[0].socket, &stripes[1].socket);
+        let batch = super::super::handshake::HandshakeBatch::new(&peer).unwrap();
+        let prepare = || {
+            pool.prepare_stripe(
+                &peer,
+                &context.state,
+                &plan.candidates[0],
+                &batch,
+                super::super::next_attempt_id(),
+            )
+        };
+        let prepared = [prepare().await.unwrap(), prepare().await.unwrap()];
+        let (a, b) = (&prepared[0].socket, &prepared[1].socket);
+        // Make both QPs selectable without releasing sends. Only this test
+        // advances verification, so a late ACK cannot change their ranking.
+        for (slot, socket) in [a, b].into_iter().enumerate() {
+            socket.mark_active();
+            assert!(!socket.sends_released());
+            assert!(!socket.is_path_verified());
+            peer.lock_stripes().active.push(Stripe {
+                slot,
+                socket: socket.clone(),
+            });
+        }
+        let avoided = HashSet::new();
         let pick = || {
             pool.try_acquire(&endpoint, &avoided)
                 .unwrap()
                 .conn_id()
                 .unwrap()
         };
-        assert_eq!(a.route_rank(&mut None, 0), b.route_rank(&mut None, 0));
         let select = || a.session.select().unwrap().conn_id;
+        let assert_selected = |expected| {
+            for _ in 0..2 {
+                assert_eq!(pick(), expected);
+                assert_eq!(select(), expected);
+            }
+        };
+
+        // Verification takes priority over queue depth. Once both paths are
+        // verified, the idle path wins until the queue slot is released.
+        a.mark_path_verified();
+        let slot = a.pending_sender.try_reserve().unwrap();
+        assert_selected(a.conn_id);
+        b.mark_path_verified();
+        assert_selected(b.conn_id);
+        drop(slot);
+
+        assert_eq!(a.route_rank(&mut None, 0), b.route_rank(&mut None, 0));
         let pool_order = [pick(), pick()];
         let session_order = [select(), select()];
         for order in [pool_order, session_order] {
@@ -527,19 +552,6 @@ mod tests {
             assert_eq!([pick(), pick()], pool_order);
             assert_eq!([select(), select()], session_order);
         }
-        let slot = a.pending_sender.try_reserve().unwrap();
-        assert_eq!(pick(), b.conn_id);
-        assert_eq!(pick(), b.conn_id);
-        assert_eq!(select(), b.conn_id);
-        assert_eq!(select(), b.conn_id);
-        // A verified path still wins with a queued send.
-        b.reset_path_verified();
-        assert_eq!(pick(), a.conn_id);
-        assert_eq!(pick(), a.conn_id);
-        assert_eq!(select(), a.conn_id);
-        assert_eq!(select(), a.conn_id);
-        b.mark_path_verified();
-        drop(slot);
         assert!(
             pool.try_acquire(&endpoint, &HashSet::from([a.path.remote.device.clone()]))
                 .is_none()
@@ -554,7 +566,7 @@ mod tests {
         assert_eq!(pick(), a.conn_id);
         assert_eq!(pick(), a.conn_id);
 
-        drop(stripes);
+        drop(prepared);
         drop(peer);
         context.state.socket_pool.stop();
         server.stop();
