@@ -22,11 +22,12 @@
 //! }
 //! ```
 //!
-//! Names must be nonempty, have no leading or trailing whitespace, and exclude
-//! `/`, the separator in wire method names such as `Control/ping`.
+//! Service names are literal URL path segments. Use one or more ASCII
+//! letters, digits or `-._~`. The names `.` and `..` are reserved. If the
+//! trait name falls outside these rules, set `name` explicitly.
 //! All registered methods are included in the router's method directory and
-//! OpenAPI output and can be called through unary HTTP or framed peer RPC.
-//! Handlers enforce any required transport or request context.
+//! OpenAPI output. Unary HTTP matches the path without percent-decoding it.
+//! The macro reserves the method names `ruapc_export` and `ruapc_request`.
 //!
 //! ## Method contract
 //!
@@ -78,7 +79,10 @@ use syn::parse_macro_input;
 
 /// Define an RPC service and its router registration and client implementations.
 ///
-/// `name = "..."` overrides the wire name. Methods must be declarations of the form
+/// `name = "..."` overrides the default service name derived from the trait.
+/// Use one or more ASCII letters, digits or `-._~`. The names `.` and `..` are reserved.
+///
+/// Methods must be declarations of the form
 /// `async fn method(&self, ctx: &Context, req: &Request) -> ResponseResult`.
 /// The return type may be an alias; RuaPC's call traits enforce its contract.
 /// Unsupported items and signatures produce diagnostics at their source spans.
