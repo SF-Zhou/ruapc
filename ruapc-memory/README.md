@@ -123,9 +123,7 @@ cargo test -p ruapc-memory
 
 Tests cover structural and actual-space checks, overflow, overlap, planning,
 packed copies, immutable layouts and operation-failure recovery without RDMA
-libraries or a device. See
-[Contributing](https://github.com/SF-Zhou/ruapc/blob/main/CONTRIBUTING.md) for
-workspace checks and transport tests.
+libraries or a device.
 
 The [planning benchmark](https://github.com/SF-Zhou/ruapc/blob/main/docs/benchmark.md#memory-spaces)
 measures validation and chunk planning. The

@@ -122,14 +122,23 @@ server-instance ID or automatic group merging establishes equivalence.
 
 ## Build and review
 
-Follow [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, workspace checks,
-feature/rustdoc checks and Soft-RoCE setup. Core tests, doctests and RPC
-benchmarks opt into direct RDMA with `--features rdma`. The core self
-dev-dependency enables only `test-support`.
-Always run formatting and Clippy before committing. PRs target `main`; all CI
-checks must pass before merging. Release order is bufpool, memory, macro,
-schema, RDMA policy, RDMA, wire, core.
+See the [CI workflow](.github/workflows/rust.yml) for workspace, feature and
+rustdoc checks and the [RDMA guide](ruapc-rdma/README.md#requirements-and-discovery)
+for prerequisites. Core tests, doctests and RPC benchmarks opt into direct
+RDMA with `--features rdma`. The core self dev-dependency enables only
+`test-support`. Always run formatting and Clippy before committing.
+PRs target `main`. All CI checks must pass before merging.
 
-Follow the [documentation ownership rules](docs/README.md#maintaining-the-docs):
-keep each contract in its owning guide, link to it from summaries, and keep
-historical benchmark outputs and rejected experiments outside `docs/`.
+Follow the [documentation ownership rules](docs/README.md#maintaining-the-docs).
+Keep each contract in its owning guide and link to it from summaries.
+
+## Releases
+
+Before every release, run the [standard two-host benchmark](docs/benchmark-results.md#reproduce-the-measurements)
+on the release candidate using the designated physical server and client.
+Include direct RDMA and `ruapcd`. Verify all 60 samples, then update
+[the report](docs/benchmark-results.md#refresh-this-report) and the
+[website](site/index.html) together. Keep raw logs and host details private.
+
+[Release order](.github/workflows/release.yml) is bufpool, memory, macro,
+schema, RDMA policy, RDMA, wire, core.

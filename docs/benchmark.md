@@ -36,7 +36,7 @@ cargo bench -p ruapc --bench remote_memory
 Both harnesses run a `ListenMode::UNIFIED` server and client in one process.
 By default they measure TCP, WebSocket and HTTP with MessagePack payloads. Add
 `--features rdma` to either command to include RDMA. This requires the
-[libibverbs build prerequisites](../CONTRIBUTING.md#prerequisites), a usable
+[libibverbs build prerequisites](../ruapc-rdma/README.md#requirements-and-discovery), a usable
 device and sufficient locked-memory allowance.
 
 Pass `--no-default-features` to compile out RPC instrumentation in either

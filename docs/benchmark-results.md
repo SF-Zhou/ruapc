@@ -1,17 +1,17 @@
 # Two-host benchmark results
 
-On 2026-12-20 we measured RuaPC [`b8ff2be`](https://github.com/SF-Zhou/ruapc/commit/b8ff2be809b1bf75c655d1db603deb95e19bd82f)
-with one client and one server on separate machines over 200 Gb/s Ethernet.
+On 2026-12-25 we measured RuaPC [`7e34f5d`](https://github.com/SF-Zhou/ruapc/commit/7e34f5de9032e7742fe1d2c3c3baeb93f42c2d06)
+on two physical hosts over 200 Gb/s Ethernet. We disabled `metrics` in the
+server, client and `ruapcd`.
 
-With direct RDMA, a 16 B echo took **21.6 µs at p50** with one call at a
-time. At 256 concurrent calls the client completed **2.68 million RPC/s**
-directly and **2.33 million RPC/s** through `ruapcd`. Both modes transferred
+With direct RDMA, a 16 B echo took **21.4 µs at p50** with one call at a
+time. At 256 concurrent calls the client completed **2.85 million RPC/s**
+directly and **2.56 million RPC/s** through `ruapcd`. Both modes transferred
 about **190 Gb/s** of verified payload in the 1 MiB read and write tests.
 
 Each row summarizes **three runs** of the [demo client](../ruapc-demo/README.md#load-testing).
-Rates and latency percentiles are medians of the three per-run values.
-Ranges show the minimum and maximum across runs. Each coroutine waits for
-its reply before making another call, so latency depends on concurrency.
+We report the median of each rate and latency percentile separately.
+Ranges span the three runs. Each coroutine waits for a reply before its next call.
 
 ## 16 B echo
 
@@ -21,19 +21,19 @@ coroutines the rate counts completed RPCs across the whole client process.
 
 | Coroutines | Transport | RPC/s | Range (RPC/s) | p50 (µs) | p99 (µs) | p99 range (µs) |
 |---:|---|---:|---:|---:|---:|---:|
-| 1 | TCP | 31,710 | 30,568–31,818 | 31.4 | 34.5 | 34.2–64.8 |
-| 1 | WebSocket | 21,164 | 20,757–21,274 | 46.9 | 55.4 | 55.1–56.3 |
-| 1 | HTTP/2 | 25,001 | 13,638–25,196 | 39.8 | 43.2 | 43.1–112.0 |
-| 1 | Direct RDMA | 46,375 | 46,200–48,903 | 21.6 | 30.0 | 28.4–30.3 |
-| 1 | RDMA via `ruapcd` | 43,111 | 42,086–43,380 | 22.5 | 31.4 | 31.1–32.4 |
-| 256 | TCP | 436,874 | 423,687–441,810 | 551.9 | 1,008.1 | 998.4–1,042.9 |
-| 256 | WebSocket | 413,610 | 403,277–415,210 | 582.1 | 1,088.5 | 1,067.0–1,102.8 |
-| 256 | HTTP/2 | 360,425 | 360,250–366,403 | 662.5 | 1,230.8 | 1,226.8–1,270.8 |
-| 256 | Direct RDMA | 2,680,970 | 2,650,151–2,683,377 | 92.3 | 172.8 | 171.4–173.6 |
-| 256 | RDMA via `ruapcd` | 2,330,839 | 2,323,120–2,371,636 | 107.2 | 181.9 | 177.7–182.3 |
+| 1 | TCP | 31,651 | 31,309–31,856 | 31.4 | 34.7 | 34.5–34.9 |
+| 1 | WebSocket | 21,319 | 21,137–21,656 | 46.8 | 54.9 | 54.2–55.4 |
+| 1 | HTTP/2 | 25,550 | 13,823–25,624 | 38.9 | 42.6 | 42.2–110.0 |
+| 1 | Direct RDMA | 46,571 | 46,310–47,931 | 21.4 | 30.0 | 29.1–30.1 |
+| 1 | RDMA via `ruapcd` | 43,091 | 42,812–43,421 | 22.6 | 31.5 | 31.3–31.7 |
+| 256 | TCP | 453,220 | 430,509–462,783 | 527.9 | 971.3 | 955.9–1,028.1 |
+| 256 | WebSocket | 427,413 | 413,505–435,462 | 566.8 | 1,049.6 | 1,024.0–1,082.4 |
+| 256 | HTTP/2 | 365,105 | 364,177–371,599 | 653.3 | 1,239.0 | 1,233.9–1,247.2 |
+| 256 | Direct RDMA | 2,849,164 | 2,843,660–2,862,913 | 87.1 | 159.1 | 158.7–159.1 |
+| 256 | RDMA via `ruapcd` | 2,559,322 | 2,539,534–2,575,830 | 98.3 | 159.6 | 159.1–161.8 |
 
-Serial HTTP/2 showed the widest spread in latency. Its p50 was 39.5,
-39.8 and 104.6 µs in successive runs. The table includes all three.
+Serial HTTP/2 had the widest latency spread. Its p50 was 38.9, 76.3
+and 38.8 µs in run order. All three runs are included.
 
 ## 1 MiB remote memory
 
@@ -45,16 +45,16 @@ allocation, data generation for writes and all per-call checks.
 
 | Operation | Transport | MiB/s | Range (MiB/s) | p50 (µs) | p99 (µs) | p99 range (µs) |
 |---|---|---:|---:|---:|---:|---:|
-| Read | TCP | 4,090.5 | 3,971.4–4,163.4 | 3,909.6 | 4,386.8 | 4,337.7–4,505.6 |
-| Read | WebSocket | 2,502.2 | 2,488.1–2,579.7 | 6,307.8 | 10,502.1 | 10,297.3–10,706.9 |
-| Read | HTTP/2 | 1,817.9 | 1,746.7–1,857.0 | 8,773.6 | 10,002.4 | 9,846.8–10,371.1 |
-| Read | Direct RDMA | 22,647.0 | 22,646.2–22,647.3 | 702.0 | 857.6 | 837.1–927.2 |
-| Read | RDMA via `ruapcd` | 22,646.5 | 22,646.5–22,647.3 | 700.4 | 942.1 | 928.3–952.8 |
-| Write | TCP | 3,970.9 | 3,745.3–4,091.8 | 4,020.2 | 4,493.3 | 4,366.3–4,751.4 |
-| Write | WebSocket | 2,863.3 | 2,708.6–2,869.9 | 5,541.9 | 7,041.0 | 6,459.4–7,184.4 |
-| Write | HTTP/2 | 1,940.2 | 1,792.3–1,964.0 | 8,233.0 | 9,969.7 | 9,740.3–10,952.7 |
-| Write | Direct RDMA | 22,646.8 | 22,646.6–22,647.0 | 698.9 | 993.3 | 988.2–993.8 |
-| Write | RDMA via `ruapcd` | 22,646.6 | 22,644.0–22,646.8 | 698.9 | 991.2 | 986.6–993.8 |
+| Read | TCP | 4,068.6 | 3,960.3–4,245.7 | 3,926.0 | 4,427.8 | 4,247.6–4,550.7 |
+| Read | WebSocket | 2,570.4 | 2,440.6–2,608.4 | 6,144.0 | 10,502.1 | 10,182.7–10,666.0 |
+| Read | HTTP/2 | 1,808.8 | 1,759.3–1,885.9 | 8,839.2 | 10,084.4 | 9,814.0–10,428.4 |
+| Read | Direct RDMA | 22,646.7 | 22,646.4–22,646.7 | 700.9 | 896.5 | 837.6–903.2 |
+| Read | RDMA via `ruapcd` | 22,646.7 | 22,646.5–22,646.8 | 700.9 | 902.7 | 869.9–909.8 |
+| Write | TCP | 3,908.9 | 3,775.1–4,174.3 | 4,083.7 | 4,628.5 | 4,350.0–4,825.1 |
+| Write | WebSocket | 2,863.4 | 2,750.8–2,869.0 | 5,578.8 | 6,197.2 | 5,972.0–7,319.6 |
+| Write | HTTP/2 | 1,839.5 | 1,718.1–2,054.5 | 8,634.4 | 10,903.6 | 9,682.9–11,632.6 |
+| Write | Direct RDMA | 22,646.6 | 22,646.6–22,646.8 | 698.9 | 981.5 | 976.4–982.5 |
+| Write | RDMA via `ruapcd` | 22,646.7 | 22,646.7–22,646.8 | 699.4 | 984.1 | 977.9–986.1 |
 
 MiB/s counts the application payload once per successful call. Both RDMA
 operations use READ at the receiving end. The [default port limit](rdma-capacity.md#nic-limits)
@@ -67,19 +67,17 @@ Each sample used two seconds of warmup and five seconds of measurement.
 The [measured duration](benchmark.md#demo-measurements) also includes the
 time to finish outstanding calls.
 
-All 60 clients exited successfully and reported **97,399,225 measured
-calls with zero RPC failures**.
+All 60 clients passed warmup and verified **103,881,218 measured calls
+with zero failures**. We matched all 96 queue pairs (QPs) to server
+activations by `attempt_id`, four per RDMA sample.
 
-The server logged a send retry warning (`IBV_WC_RETRY_EXC_ERR`) for each
-of 96 queue pairs (QPs), four per RDMA sample. This is expected when the
-server checks a QP after the direct client or `ruapcd` exits. The server
-also logged one flow stall warning. Matching QP numbers showed all warnings
-occurred 13–18 seconds after the corresponding client reported results,
-sometimes during later samples.
+When a direct client or `ruapcd` exits, its QPs become invalid. A subsequent
+server send can exhaust its retries. The server logged one expected
+`IBV_WC_RETRY_EXC_ERR` per QP and one flow stall warning. Matching QP numbers
+showed that all 97 warnings occurred 14–18 seconds after the corresponding
+client reported its results.
 
 ## Test setup
-
-The server and client ran on two physical hosts with the same configuration.
 
 | Component | Per host |
 |---|---|
@@ -91,7 +89,7 @@ The server and client ran on two physical hosts with the same configuration.
 | Benchmark setting | Configuration |
 |---|---|
 | Placement | CPUs 0–27 on each host, one hardware thread on each of 28 physical cores, memory bound to the NIC's NUMA node 0 |
-| Build | Rust 1.100.1, release profile, system allocator, default features including metrics plus `rdma`, no metrics recorder |
+| Build | Rust 1.100.1, release profile, system allocator, `--no-default-features --features rdma` |
 | Server, stream clients and direct RDMA client | 22 Tokio workers each. The unified server stayed up throughout the run. |
 | Managed client | One application on CPUs 20–27 with 8 Tokio workers. [`ruapcd`](rdma-manager.md#tuning-small-rpcs) on CPUs 0–19 with 16 Tokio workers, 8 data workers and 12 IPC lanes. |
 
@@ -105,24 +103,30 @@ with the daemon. Sharing among multiple applications is outside this test.
 
 ## Reproduce the measurements
 
-Check out the revision above and build once from the workspace root with the
-[RDMA prerequisites](../CONTRIBUTING.md#prerequisites).
-Copy `target/release/server` to the server host and `client`, `ruapcd` and
-[`ruapcd-throughput.json`](../ruapc-demo/ruapcd-throughput.json) to the client host.
-Both hosts need Bash, `numactl` and enough locked memory for RDMA.
+Check out the revision above and build once from the workspace root with
+the [RDMA prerequisites](../ruapc-rdma/README.md#requirements-and-discovery).
 The workspace ignores `Cargo.lock`. A fresh resolution can change dependencies.
 The lockfile SHA-256 for this build was
-`09e700f6eed2f10d357770c2cfc0a61be1ae72abe71f925206dfdd9be3b24c4b`.
+`eeefa6258d65c85b2596c8db740b808ff481fdffba5cc023d86a5844604f9d7f`.
 
 ```bash
 test -f Cargo.lock || cargo generate-lockfile
-cargo build --locked --release -p ruapc -p ruapc-demo --features rdma --bins
+cargo build --locked --release -p ruapc -p ruapc-demo \
+  --no-default-features --features rdma --bins
 sha256sum Cargo.lock
+for bin in server client ruapcd; do
+  "target/release/$bin" --build-features
+done
 ```
 
-The address, port and device name below are examples. In both Bash shells,
-set `addr` to the server's listening address and `nic` to the local RDMA device. Choose
-[CPU and memory bindings](benchmark.md#cpu-and-numa-placement) for your
+Both hosts need Bash, `numactl` and enough locked memory for RDMA. Copy
+`target/release/server` to the server host. Copy `client` and `ruapcd` from
+the same build plus [`ruapcd-throughput.json`](../ruapc-demo/ruapcd-throughput.json)
+to the client host.
+
+In both shells, replace `addr` with the server's listening address and
+`nic` with the local RDMA device. Choose
+[CPU and memory bindings](benchmark.md#cpu-and-numa-placement) for that
 NIC and check that the IP route uses the same port.
 
 ```bash
@@ -204,13 +208,18 @@ done
 
 ## Refresh this report
 
+- Before each release, run all 60 samples on the candidate revision.
+  Record the build features, lockfile hash and placement. Keep the workloads,
+  warmup, concurrency and transport order consistent across releases.
 - Keep raw logs and build inputs in a private directory outside version control.
   Publish hardware specifications and refer to machines by role. Omit hostnames,
   internal addresses, device identifiers and local paths from the report.
 - Check client exit codes, including warmup failures. Match the four RDMA
   connections in each direct client or daemon log to `RDMA accepted connection activated`
-  in the server log by `attempt_id`. Report failures and skipped cases.
+  in the server log by `attempt_id`. Match warnings by connection ID and
+  QP number to distinguish peer exit from failures during a sample.
+  Report failures and skipped cases.
 - For each row take the median of the three `req/s` or `MiB/s` readings,
   and the median of each percentile separately. Update the revision,
-  configuration and tables together. Follow the [comparison guide](benchmark.md#comparing-results)
-  when testing a change.
+  configuration, tables and [website summary](../site/index.html) together.
+  Use [paired comparisons](benchmark.md#comparing-results) to evaluate a change.

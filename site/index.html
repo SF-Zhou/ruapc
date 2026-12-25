@@ -307,22 +307,22 @@
           <dl class="proof-stats">
             <div class="proof-stat">
               <dt>16 B echo, p50 · direct RDMA</dt>
-              <dd>21.6 <span>µs</span></dd>
+              <dd>21.4 <span>µs</span></dd>
             </div>
             <div class="proof-stat">
               <dt>256 concurrent calls · direct RDMA</dt>
-              <dd>2.68 <span>M RPC/s</span></dd>
+              <dd>2.85 <span>M RPC/s</span></dd>
             </div>
             <div class="proof-stat">
               <dt>256 concurrent calls · via ruapcd</dt>
-              <dd>2.33 <span>M RPC/s</span></dd>
+              <dd>2.56 <span>M RPC/s</span></dd>
             </div>
             <div class="proof-stat">
-              <dt>verified 1 MiB reads and writes</dt>
+              <dt>1 MiB reads and writes · both RDMA modes</dt>
               <dd>~190 <span>Gb/s</span></dd>
             </div>
           </dl>
-          <p class="proof-note">Medians of three runs at revision <code>b8ff2be</code> over 200 Gb/s Ethernet. We measured echo latency with one call at a time, RPC throughput with 256 concurrent calls and bulk transfers with 16.</p>
+          <p class="proof-note">Medians of three runs at revision <code>7e34f5d</code> over 200 Gb/s Ethernet with metrics disabled. We used one outstanding call for echo latency, 256 for RPC throughput and 16 for verified bulk transfers.</p>
         </div>
       </div>
     </section>
@@ -801,8 +801,8 @@
             <a href="https://github.com/SF-Zhou/ruapc" target="_blank" rel="noopener">GitHub</a>
             <a href="https://crates.io/crates/ruapc" target="_blank" rel="noopener">crates.io</a>
             <a href="https://docs.rs/ruapc" target="_blank" rel="noopener">docs.rs</a>
-            <a href="https://github.com/SF-Zhou/ruapc/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing</a>
-            <a href="https://github.com/SF-Zhou/ruapc/blob/main/LICENSE-MIT" target="_blank" rel="noopener">MIT / Apache-2.0</a>
+            <a href="https://github.com/SF-Zhou/ruapc/blob/main/LICENSE-MIT" target="_blank" rel="noopener">MIT</a>
+            <a href="https://github.com/SF-Zhou/ruapc/blob/main/LICENSE-APACHE" target="_blank" rel="noopener">Apache-2.0</a>
           </div>
         </nav>
       </div>

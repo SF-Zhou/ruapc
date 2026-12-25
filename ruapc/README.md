@@ -201,7 +201,7 @@ The default config initializes local RDMA resources when `rdma` is enabled.
 The `rdma-ibv-query-gid-ex` feature also enables RDMA and selects libibverbs'
 extended GID query backend. It requires headers and a runtime library from
 rdma-core v32 or later. See
-[build prerequisites](https://github.com/SF-Zhou/ruapc/blob/main/CONTRIBUTING.md#prerequisites)
+[GID query backends](https://github.com/SF-Zhou/ruapc/blob/main/ruapc-rdma/README.md#gid-query-backends)
 and [RDMA configuration](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-connection.md).
 
 ## Documentation

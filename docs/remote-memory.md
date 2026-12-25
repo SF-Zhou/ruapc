@@ -64,6 +64,8 @@ then returns without checking out destinations or doing I/O.
   [switch paths and refresh keys](safe-boundaries.md#routes-belong-to-the-requests-connection).
 - **[Managed RDMA](rdma-manager.md)** requires every source and every buffer
   in a nonempty write space to come from that context's `state.buffer_pool`.
+  A callback's nonzero `remote_read` also requires every local destination
+  to come from this pool, including buffers outside the selected ranges.
   The daemon registers the memory and handles the network transfer.
 
 For RDMA, each sender port charges a read attachment's advertised length
@@ -171,7 +173,8 @@ src.copy_from_slice(b"next"); // The caller still owns the source.
 ```
 
 Import `BlobService` at the call site. Both sides return
-`Result<BufferReply<T>, E>` (also spelled `ResultBufferReply<T, E>`).
+`ruapc::ResultBufferReply<T, E>`, an alias for
+`std::result::Result<BufferReply<T>, E>`.
 `BufferReply<T>` serializes as `T` inside the RPC result. The handler's
 reply reports `NotAttached`. The client adds the local recovery state of
 any owned destinations. Use `response()` and `destinations()` to inspect
@@ -189,15 +192,18 @@ and lent buffers return to their slots.
 
 ## Timeouts
 
-Remote transfers inherit the handler's absolute request deadline. Reverse
-RPCs and the wait for a stream write acknowledgement also use the default
-client's response timeout, capped by the handler's remaining time. Data
-frames must enter the send queue within that budget.
+Remote transfers inherit the handler's absolute request deadline.
+`MemoryService` calls and stream write acknowledgements also use the
+default client's one-second response timeout, capped by the handler's
+remaining time. Data frames must enter the send queue within that budget.
 
 An independent [RDMA READ timeout](rdma-capacity.md#deadlines-and-settlement)
 covers path selection, key refresh, bandwidth and work request admission,
-and completion. Changing paths does not reset it. After the READs complete,
-`remote_read` validates the source with a separate reverse RPC.
+and completion. Changing paths does not reset it. To refresh keys,
+`RdmaService/read_regions` uses the earlier READ or request deadline.
+It uses the default client timeout only if neither deadline exists.
+After the READs complete, `remote_read` validates the source with a
+separate reverse RPC.
 
 Expiry can be reported after the deadline by a periodic sweep. It neither
 cancels a running handler nor releases DMA buffers. Validated zero-byte

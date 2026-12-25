@@ -17,11 +17,14 @@ alone cannot identify a pool or validate a buffer's protection domain. The
 runtime builds its device and registrar lists together in the same order.
 
 Implementing `MemoryRegistrar` is unsafe. A registrar may retain memory
-only to keep the registration alive. CPU and device access must respect each
-allocation's lifetime and borrowing rules. Dropping a registration must end
-all use of its region before returning. On partial failure the pool drops
-completed registrations and restores the growth budget. Registrars outlive
-the blocks, and each block drops its registrations before its backing memory.
+only to keep the registration alive. It must never expose the backing block
+to callers or access its bytes independently of the pool's allocations.
+CPU and device access must respect each allocation's lifetime and borrowing
+rules. Dropping a registration must end all use of its region before returning.
+
+On partial failure the pool drops completed registrations and restores the
+growth budget. Registrars outlive the blocks, and each block drops its
+registrations before its backing memory.
 
 TCP, WebSocket and HTTP/2 need no memory registration. Their read regions
 contain logical buffer lengths with zero addresses and keys. Reverse reads
@@ -405,7 +408,7 @@ in [client attachments](../ruapc/src/client/with_buffers.rs),
 [write targets](../ruapc/src/remote_memory/write_target.rs) and
 [RDMA transfers](../ruapc/src/rdma/rdma_socket/read.rs).
 
-Run the checks in [CONTRIBUTING.md](../CONTRIBUTING.md). Relevant tests cover
+The [CI tests](../.github/workflows/rust.yml) cover
 registration rollback, overlap and overflow, partial posting, cancelled READs,
 completion identity, exclusive write targets, large-payload framing and
 confirmation and buffer recovery. Compile-fail rustdoc examples check that

@@ -22,7 +22,6 @@ Add `--features rdma` to include direct RDMA APIs.
 | Use the low-level verbs crate | [RDMA crate](../ruapc-rdma/README.md) |
 | Generate schemas and OpenAPI documents without the RPC runtime | [Schema crate](../ruapc-schema/README.md) |
 | Encode and decode RPC messages without the RPC runtime | [Wire crate](../ruapc-wire/README.md) |
-| Set up a development or test environment | [Contributing](../CONTRIBUTING.md) |
 | Compare RPC latency and remote-memory throughput on two physical hosts | [Benchmark results](benchmark-results.md) |
 | Run benchmark harnesses and compare builds | [Measurement guide](benchmark.md) |
 | Record and export throughput, latency and failures | [RPC metrics](metrics.md) |
@@ -66,6 +65,7 @@ configuration tables, protocol proofs or validation commands between these layer
 
 Document current behavior in English, matching code names and units. Keep
 historical changes in the changelog and raw benchmark samples, build logs and
-rejected experiments outside `docs/`. Refresh the [two-host results](benchmark-results.md)
-in place, keeping the source revision, setup and measurements together.
+rejected experiments outside `docs/`. Before each release, rerun the
+[two-host benchmark](benchmark-results.md#reproduce-the-measurements) and
+update the report and [website](../site/README.md) together.
 Preserve useful section anchors and check links and examples when moving content.

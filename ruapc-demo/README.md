@@ -201,8 +201,8 @@ For managed clients it also covers the client's
 To enable hints in `ruapcd`, set `"buffer_pool_thp": true` in its JSON configuration.
 
 Direct RDMA requires the `rdma` feature, the
-[build prerequisites](../CONTRIBUTING.md#prerequisites), an active RDMA
-device and sufficient locked memory. See [Soft-RoCE setup](../CONTRIBUTING.md#rdma-tests).
+[build prerequisites](../ruapc-rdma/README.md#requirements-and-discovery),
+an active RDMA device and sufficient locked memory.
 
 ```bash
 # In both terminals, increase the locked-memory limit if needed:
@@ -436,5 +436,3 @@ RUSTDOCFLAGS='-D warnings' cargo doc -p ruapc-demo --all-features --no-deps
 
 Exercise the client/server commands above with TCP, WebSocket and HTTP.
 Use the RDMA commands on a configured device to validate that transport.
-Use the [workspace validation commands](../CONTRIBUTING.md) for all-feature
-tests and documentation checks.

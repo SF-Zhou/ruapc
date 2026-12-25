@@ -216,10 +216,9 @@ the example includes `tcp+rdma` automatically. Its unified listener also
 accepts `ws+rdma` and `http+rdma`. Only the bootstrap transport changes.
 
 With the feature enabled, the default configuration initializes RDMA resources.
-See [prerequisites](CONTRIBUTING.md#prerequisites) and
-[Soft-RoCE setup](CONTRIBUTING.md#rdma-tests) for the required libraries and
-devices, and the [connection guide](docs/rdma-connection.md) for bootstrap and
-path configuration.
+See [RDMA requirements](ruapc-rdma/README.md#requirements-and-discovery)
+for libraries and devices, and the [connection guide](docs/rdma-connection.md)
+for bootstrap and path configuration.
 
 On Linux, mutually trusted clients can share RDMA sessions through
 [`ruapcd`](docs/rdma-manager.md). Set `SocketPoolConfig::rdma_manager_sock`
@@ -236,7 +235,6 @@ API documentation, remote-memory workloads and load testing.
 
 - [Documentation index](docs/README.md)
 - [Architecture and request lifecycle](DESIGN.md)
-- [Development setup and checks](CONTRIBUTING.md)
 - [Running benchmarks and comparing builds](docs/benchmark.md)
 - [Changelog and migration notes](CHANGELOG.md)
 

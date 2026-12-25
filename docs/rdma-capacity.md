@@ -172,12 +172,14 @@ if `finish` has already released the source. An offer handler acknowledges
 the transfer as soon as it starts a supervised receive task. The task
 still counts against the incoming transfer limit.
 
-`RdmaService/offer` and `finish` use the same `max_inflight_requests` handler cap
-as every other RPC, with ordinary router dispatch, deadline checks, panic
-containment and per-method metrics. A finite cap must cover handlers still
-running while they await nested or reverse calls, plus those calls and their
-payload-transfer RPCs. Insufficient handler capacity returns `Overloaded`.
-The transfer and byte limits reserve no handler capacity. All payload RPCs
+`RdmaService/offer` and `finish` share the `max_inflight_requests` cap with
+application handlers. Allow room for nested and reverse calls and their
+payload transfers while the original handlers wait. At capacity, the
+router rejects the control RPC with `Overloaded`. Failure of either control
+RPC closes the QP. The transport has already accepted the business call,
+so the client does not retry it.
+
+Transfer and byte limits reserve no handler capacity. All payload RPCs
 and replies use the normal send queue and DATA credits.
 
 The receiver tracks transfer IDs as intervals for the connection's lifetime.

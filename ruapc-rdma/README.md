@@ -11,6 +11,7 @@ Build on Linux with a C compiler, `pkg-config`, libclang and the libibverbs
 development package (`libibverbs-dev` on Debian/Ubuntu). An RDMA NIC or Soft-RoCE
 device is needed to run device operations and hardware tests, not to build.
 Memory registration also needs sufficient locked-memory allowance.
+For software tests, see [Soft-RoCE setup](#soft-roce).
 
 ```rust,no_run
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -191,13 +192,25 @@ installed libibverbs headers.
 entry sizes and error returns, and needs the newer headers. Set
 `CC=clang CFLAGS='-fsanitize=address,undefined'` to also run them with sanitizers.
 
-Run both Rust commands to exercise the default and libibverbs GID backends;
-`--all-features` selects only the latter. Device tests open real devices.
-Setting `RUAPC_PREFER_RXE=1` restricts their selection to Soft-RoCE devices
-named `rxe*`, as in CI. See
-[CONTRIBUTING.md](../CONTRIBUTING.md) for setup and workspace checks.
+Run both Rust commands to exercise the default and libibverbs GID backends.
+`--all-features` selects only the latter.
 
 Standalone ownership benchmarks live in `benches/` and use the optional
 `bench-internals` feature. See the [benchmark guide](../docs/benchmark.md#rdma-ownership-harnesses)
 for commands, measurement boundaries and the allocator's cross-thread handoff
 benchmark. These measurements require build dependencies but no RDMA device.
+
+### Soft-RoCE
+
+For device tests on a Linux host without an RDMA NIC, replace `eth0` with
+an active Ethernet interface. The kernel must support `rdma_rxe`.
+
+```bash
+sudo modprobe rdma_rxe
+sudo rdma link add rxe_0 type rxe netdev eth0
+sudo prlimit --pid $$ -l=unlimited
+RUAPC_PREFER_RXE=1 cargo test -p ruapc-rdma -p ruapc --features ruapc/rdma
+```
+
+`RUAPC_PREFER_RXE=1` restricts device selection in tests to names beginning
+with `rxe`. Omit it to test physical hardware.

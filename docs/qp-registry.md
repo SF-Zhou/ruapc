@@ -103,9 +103,11 @@ widens the allowed set or changes memory policy. Set the option to
 
 Each DATA receive completion consumes one flow credit, regardless of frame
 count. For receives of at most 1 KiB, the poller copies the frames out of
-registered storage for immediate buffer reuse. Larger receives retain the original
-buffer through dispatch. Maintenance posts replacement receives in chains
-of up to 32 before publishing ACKs. Closure discards unposted replacements.
+registered storage for immediate buffer reuse. Larger receives retain the
+original buffer through dispatch. Maintenance posts available replacements
+in chains of up to 32 before checking for ACKs. A failed allocation leaves
+a deficit for timed retry without blocking ACKs. Closure discards unposted
+replacements.
 
 Only Tokio tasks parse RPC frames. The poller hands off a batch at 256
 receive buffers and flushes any remainder at the end of each CQ drain.

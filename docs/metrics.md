@@ -77,11 +77,16 @@ The SDK's recorder covers the client RPC. Applications embedding
 The bundled `ruapcd` can [export to a collector](#collector-export) with or
 without [the admin socket](rdma-manager.md#read-only-diagnostics).
 
-With `metrics` enabled, `ruapcctl metrics --json` lists cumulative manager
-and RDMA READ series independently of collector export. The same rows
-appear under `metrics` in `ruapcctl stats --json`. Each `value` is a
-counter or histogram sum. Histograms also report `count`. Duration sums
-use **nanoseconds in JSON** and **seconds in text**.
+With `metrics` enabled, query cumulative manager and RDMA READ series
+through the admin socket, independently of collector export.
+
+```bash
+ruapcctl --sock /run/ruapc/admin.sock metrics --json
+```
+
+The same rows appear under `metrics` in the `stats --json` view. Each
+`value` is a counter or histogram sum. Histograms also report `count`.
+Duration sums use **nanoseconds in JSON** and **seconds in text**.
 
 The [admin snapshot](rdma-manager.md#read-only-diagnostics) reports
 resources and per-SDK admissions separately. Group clients by `account`

@@ -317,5 +317,4 @@ cargo bench -p ruapc-bufpool --bench async_handoff
 ```
 
 See [allocator benchmark controls](../docs/benchmark.md#allocator-harnesses)
-for case selection, CPU placement and measurement boundaries, and
-[workspace validation](../CONTRIBUTING.md) for contribution checks.
+for case selection, CPU placement and measurement boundaries.

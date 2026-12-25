@@ -34,7 +34,7 @@ grant is still busy. Cancelling either call cannot release the other's memory.
 ## Start and configure
 
 Build the server and daemon with `--features rdma` and the
-[RDMA prerequisites](../CONTRIBUTING.md#prerequisites). The Linux SDK
+[RDMA prerequisites](../ruapc-rdma/README.md#requirements-and-discovery). The Linux SDK
 needs only the ordinary `ruapc` dependency, with no device or libibverbs.
 Upgrade the SDK and daemon together. The daemon checks the local protocol
 (`RUAIPC16`) before passing file descriptors or allocating shared buffers.
@@ -132,9 +132,9 @@ Allow for daemon page tables, registration resources and its own
 [locked memory allowance](https://docs.kernel.org/infiniband/user_verbs.html)
 for concurrent registrations across **all** clients and devices. Pinning
 the same data on two devices can charge `RLIMIT_MEMLOCK` twice. The
-`application_bytes` counter in `ruapcctl stats` counts each registered
-data block once, including blocks still held after disconnect. It measures
-capacity independently of both the cgroup charge and the pin count.
+top-level `application_bytes` field in the [admin snapshot](#read-only-diagnostics)
+counts each registered data block once, including blocks still held after
+disconnect. It measures capacity independently of the cgroup charge and pin count.
 
 ### Transparent huge pages
 
@@ -222,7 +222,8 @@ target/release/ruapcctl --sock /run/ruapc/admin.sock stats --json
   [current and cumulative QP stalls](rdma-connection.md#fast-stall-detection)
   (`STALLED` and `STALLS`).
 - `metrics` shows [counters and wait summaries](metrics.md#linux-rdma-manager).
-  Without the `metrics` feature the daemon still reports live resources.
+  A daemon built without `metrics` reports live resources but no metric
+  series, admission counts, READ byte counts, rates or rate-limit events.
 - In text output, `ACCOUNT` and `SESSION` labels such as `A1` and `S1`
   group rows within one table. To correlate groups across snapshots of
   the same daemon instance, use `account` and `session_id` from `--json`.

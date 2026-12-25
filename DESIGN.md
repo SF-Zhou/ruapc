@@ -313,6 +313,5 @@ registrations. Buffer-returning contracts follow types, including aliases.
 
 <a id="validation"></a>
 
-The [demo guide](ruapc-demo/README.md) owns binary setup, CLI behavior, workload
-verification and its source map. See [CONTRIBUTING.md](CONTRIBUTING.md) for
-checks and [benchmarks](docs/benchmark.md) for performance comparisons.
+See the [demo guide](ruapc-demo/README.md) for CLI usage and workload
+verification, and [benchmarks](docs/benchmark.md) for performance comparisons.
