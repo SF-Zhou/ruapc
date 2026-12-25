@@ -77,18 +77,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn install_metrics(
     path: Option<PathBuf>,
 ) -> Result<(Option<Config>, Option<Control>), Box<dyn Error>> {
-    use metrics_util::layers::FanoutBuilder;
-
     let Some((recorder, control)) = ruapc::metrics_export::from_env("ruapcd") else {
         return Ok((path.map(Config::install).transpose()?, None));
     };
     let admin = if let Some(path) = path {
-        let (config, local) = Config::with_recorder(path);
-        let both = FanoutBuilder::default()
-            .add_recorder(local)
-            .add_recorder(recorder)
-            .build();
-        metrics::set_global_recorder(both)?;
+        let (config, recorder) = Config::with_exporter(path, recorder);
+        metrics::set_global_recorder(recorder)?;
         Some(config)
     } else {
         recorder.install()?;

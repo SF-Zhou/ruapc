@@ -40,13 +40,24 @@ pub struct Config {
 }
 
 impl Config {
-    /// Return the recorder separately so the daemon can combine it with an
-    /// exporter before installing the single process-wide recorder.
+    /// Return the local diagnostics recorder without installing it.
     #[cfg(feature = "metrics")]
     pub fn with_recorder(path: PathBuf) -> (Self, impl metrics::Recorder + Sync + 'static) {
+        Self::with_exporter(path, metrics::NoopRecorder)
+    }
+
+    /// Keep the same local snapshot while forwarding all metrics to the exporter.
+    #[cfg(feature = "metrics")]
+    pub fn with_exporter(
+        path: PathBuf,
+        exporter: impl metrics::Recorder + Sync + 'static,
+    ) -> (Self, impl metrics::Recorder + Sync + 'static) {
         let recorder = recorder::Diagnostics::default();
-        let local = recorder.clone();
-        (Self { path, recorder }, local)
+        let combined = recorder::AdminRecorder {
+            local: recorder.clone(),
+            exporter,
+        };
+        (Self { path, recorder }, combined)
     }
 
     /// Called once at binary startup, before the first device is opened.
