@@ -923,37 +923,56 @@ mod tests {
     async fn unverified_path_failure_delays_replacement_without_periodic_tasks() {
         let mut config = small_rdma_config();
         config.rdma.as_mut().unwrap().peers.connections_per_peer = 1;
-        let server = Server::create(Router::default(), &config).unwrap();
+        let (router, mut prepares) = gated_router();
+        let server = Server::create(router, &config).unwrap();
         let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let endpoint = Endpoint::rdma(Transport::TCP, [address]).unwrap();
         let context = Context::create(&config).unwrap();
         let pool = context.state.socket_pool.rdma_pool().unwrap();
-        let Socket::RDMA(socket) = pool
-            .acquire_with_options(&endpoint, &HashSet::new(), None, &context.state)
-            .await
-            .unwrap()
-        else {
-            panic!("expected an RDMA connection");
-        };
         let peer = pool.peer(&endpoint);
-        timeout(Duration::from_secs(5), async {
-            while !socket.is_path_verified() {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        })
-        .await
-        .expect("initial path activation");
-        // Simulate failure before the first completion. The watcher owns
-        // removal and scheduling, even with both periodic tasks disabled.
+        let plan = pool
+            .prepare_connect_plan(&peer, &context.state)
+            .await
+            .unwrap();
+        let batch = super::HandshakeBatch::new(&peer).unwrap();
+        let prepare = pool.prepare_stripe(
+            &peer,
+            &context.state,
+            &plan.candidates[0],
+            &batch,
+            super::super::next_attempt_id(),
+        );
+        let (prepared, ()) = tokio::join!(prepare, async {
+            next_prepare(&mut prepares).await.release()
+        });
+        let prepared = prepared.unwrap();
+        // Publish a prepared QP without sending activation traffic. A late
+        // successful CQE cannot turn this failure into a verified one.
+        let conn_id = prepared.socket.conn_id;
+        assert!(!prepared.socket.is_path_verified());
+        peer.lock_stripes().active.push(super::Stripe {
+            slot: 0,
+            socket: prepared.socket.clone(),
+        });
+        // Keep the peer desired and let rollback wake the failure watcher.
         let start = Instant::now();
-        socket.set_error();
-        socket.reset_path_verified();
+        peer.touch(start);
+        drop(prepared);
+
+        // Hold the replacement handshake until we check the retry deadline.
+        let replacement = next_prepare(&mut prepares).await;
+        let retry = peer
+            .activation_retry_at()
+            .expect("missing activation backoff");
+        assert!(retry >= start + backoff_delay(1));
+        assert!(replacement.received_at >= retry);
+        replacement.release();
         timeout(Duration::from_secs(10), async {
             loop {
                 if peer
                     .active_snapshot()
                     .iter()
-                    .any(|s| s.socket.conn_id != socket.conn_id && s.socket.is_path_verified())
+                    .any(|s| s.socket.conn_id != conn_id && s.socket.is_path_verified())
                 {
                     break;
                 }
@@ -962,8 +981,6 @@ mod tests {
         })
         .await
         .expect("failed activation left the peer disconnected");
-        assert!(start.elapsed() >= backoff_delay(1));
-        drop(socket);
         context.state.socket_pool.stop();
         server.stop();
         timeout(Duration::from_secs(5), async {
@@ -1024,6 +1041,7 @@ mod tests {
     }
 
     struct PendingPrepare {
+        received_at: Instant,
         handler: Handler,
         context: Context,
         payload: Payload,
@@ -1045,6 +1063,7 @@ mod tests {
             Box::new(move |context, payload| {
                 sender
                     .send(PendingPrepare {
+                        received_at: Instant::now(),
                         handler: handler.clone(),
                         context,
                         payload,
