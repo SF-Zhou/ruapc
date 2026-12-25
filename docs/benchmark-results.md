@@ -106,7 +106,7 @@ with the daemon. Sharing among multiple applications is outside this test.
 ## Reproduce the measurements
 
 Check out the revision above and build once from the workspace root with the
-[RDMA prerequisites](../CONTRIBUTING.md#prerequisites).
+[RDMA prerequisites](../ruapc-rdma/README.md#requirements-and-discovery).
 Copy `target/release/server` to the server host and `client`, `ruapcd` and
 [`ruapcd-throughput.json`](../ruapc-demo/ruapcd-throughput.json) to the client host.
 Both hosts need Bash, `numactl` and enough locked memory for RDMA.

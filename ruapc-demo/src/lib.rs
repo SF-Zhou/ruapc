@@ -42,8 +42,8 @@ pub trait MemBenchService {
     /// Reads the client's attached read buffers and returns their CRC32C.
     async fn read_crc(&self, ctx: &Context, request: &ReadCrcReq) -> Result<u32>;
 
-    /// Fills the client's pinned write buffers with `request.len` bytes of a
-    /// varying pattern and returns the CRC32C of the written data.
+    /// Writes `request.len` bytes of a varying pattern to the client's
+    /// destinations and returns their CRC32C.
     async fn write_crc(&self, ctx: &Context, request: &WriteCrcReq) -> Result<BufferReply<u32>>;
 }
 

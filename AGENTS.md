@@ -8,11 +8,12 @@ Use [DESIGN.md](DESIGN.md) for crate/module ownership and
 
 ## Implementation constraints
 
-- Use enum dispatch for transport selection (`Socket`, `SocketPool`,
-  `HttpSocket`) and statically dispatched futures. Application service closures
-  and device registration are explicit trait-object extension boundaries.
-- `ruapc`, `ruapc-memory`, `ruapc-rdma-policy` and `ruapc-wire` forbid unsafe
-  code. Allocation, registration and verbs operations belong in
+- Use enum dispatch for transport selection (`Transport` in `SocketPool`,
+  `Socket` and `HttpSocket`) and statically dispatched futures. Application
+  service closures and device registration are explicit trait-object extension
+  boundaries.
+- `ruapc`, `ruapc-memory`, `ruapc-rdma-policy`, `ruapc-schema` and `ruapc-wire`
+  forbid unsafe code. Allocation, registration and verbs operations belong in
   `ruapc-bufpool` / `ruapc-rdma`.
   Safe APIs must enforce memory ownership and completion evidence, not accept
   caller-supplied lifetime promises.
@@ -21,8 +22,8 @@ Use [DESIGN.md](DESIGN.md) for crate/module ownership and
   RDMA device list in the same order. Stream transports need no registration.
   Custom registrars must uphold their unsafe registration contract.
 - Keep metadata in named-field MessagePack. Add compatible fields with
-  `#[serde(default)]` and `skip_serializing_if`. `UseMessagePack` selects the
-  payload decoder only; default clients use MessagePack, otherwise JSON.
+  `#[serde(default)]` and `skip_serializing_if`. `MsgMeta::payload_format()`
+  selects the payload codec. Clients default to MessagePack and can opt into JSON.
 - Message metadata, payload codecs, direct serialization and framing belong in
   `ruapc-wire`, which reports codec errors and does not depend on verbs. Keep
   RPC error types and owned `Message` / `Payload` APIs in `ruapc`, converting
@@ -51,9 +52,9 @@ Use [DESIGN.md](DESIGN.md) for crate/module ownership and
   and application services share one method directory and exposure rules.
 - Handlers and typed clients share the declared service trait and method return
   types. Generated client implementations must preserve that public contract.
-- Emit metrics through the `metrics` facade. Keep per-method handles cached per
-  `State`; users install a recorder before traffic. Only `server_inflight` has
-  a locally tracked value, for admission control.
+- Emit metrics through the `metrics` facade. Cache per-method handles per
+  `State` and install a recorder before traffic. Track `server_inflight` for
+  admission only when the handler cap is nonzero, even without metrics.
 
 ## Remote-memory invariants
 
@@ -121,14 +122,23 @@ server-instance ID or automatic group merging establishes equivalence.
 
 ## Build and review
 
-Follow [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, workspace checks,
-feature/rustdoc checks and Soft-RoCE setup. Core tests, doctests and RPC
-benchmarks opt into direct RDMA with `--features rdma`. The core self
-dev-dependency enables only `test-support`.
-Always run formatting and Clippy before committing. PRs target `main`; all CI
-checks must pass before merging. Release order is bufpool, memory, macro,
-schema, RDMA policy, RDMA, wire, core.
+See the [CI workflow](.github/workflows/rust.yml) for workspace, feature and
+rustdoc checks and the [RDMA guide](ruapc-rdma/README.md#requirements-and-discovery)
+for prerequisites. Core tests, doctests and RPC benchmarks opt into direct
+RDMA with `--features rdma`. The core self dev-dependency enables only
+`test-support`. Always run formatting and Clippy before committing.
+PRs target `main`. All CI checks must pass before merging.
 
-Follow the [documentation ownership rules](docs/README.md#maintaining-the-docs):
-keep each contract in its owning guide, link to it from summaries, and keep
-historical benchmark outputs and rejected experiments outside `docs/`.
+Follow the [documentation ownership rules](docs/README.md#maintaining-the-docs).
+Keep each contract in its owning guide and link to it from summaries.
+
+## Releases
+
+Before every release, run the [standard two-host benchmark](docs/benchmark-results.md#reproduce-the-measurements)
+on the release candidate using the designated physical server and client.
+Include direct RDMA and `ruapcd`. Verify all 60 samples, then update
+[the report](docs/benchmark-results.md#refresh-this-report) and the
+[website](site/index.html) together. Keep raw logs and host details private.
+
+[Release order](.github/workflows/release.yml) is bufpool, memory, macro,
+schema, RDMA policy, RDMA, wire, core.

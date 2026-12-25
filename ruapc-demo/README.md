@@ -2,21 +2,22 @@
 
 This unpublished crate demonstrates service registration, typed calls and
 echo/read/write workloads. Run the commands below from the workspace root.
-TCP, WebSocket and HTTP need neither RDMA libraries nor a device in the default
-build.
+The [default build](../ruapc/README.md#quick-start) needs a C compiler.
+TCP, WebSocket and HTTP need neither RDMA libraries nor a device.
 
 | Binary | Purpose |
 |---|---|
 | `server` | Hosts `EchoService`, `GreetService` and `MemBenchService`. |
-| `client` | Makes individual calls or runs fixed-concurrency echo/read/write workloads. |
+| `client` | Makes individual calls or runs verified workloads at fixed concurrency or a scheduled arrival rate. |
 
 Both binaries enable `metrics` by default. Set the [collector environment
 variables](../docs/metrics.md#collector-export) in each process you want to
-monitor. A one-shot client flushes its metrics before returning.
+monitor. With export enabled, even a one-shot client waits up to two seconds
+to send its final batch.
 
 ## Quick start
 
-Start a server, then run the client in a second terminal:
+Start the server in one terminal and run the client in another.
 
 ```bash
 cargo run -p ruapc-demo --release --bin server -- 127.0.0.1:8000
@@ -26,47 +27,36 @@ cargo run -p ruapc-demo --release --bin server -- 127.0.0.1:8000
 cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 --value Alice
 ```
 
-The default client calls both `echo` and `greet`. The default server uses
-`--listen-mode unified`, so the same port also accepts WebSocket and HTTP:
+The default client calls both `echo` and `greet`. The server defaults to
+`--listen-mode unified`, so the same port also accepts WebSocket and HTTP.
 
 ```bash
 cargo run -p ruapc-demo --release --bin client -- ws://127.0.0.1:8000
 cargo run -p ruapc-demo --release --bin client -- http://127.0.0.1:8000
 ```
 
-The client takes one endpoint: one scheme and one or more equivalent server
-addresses, for example `tcp://127.0.0.1:8000` or
-`tcp://[::1]:8000,[::1]:8001`. TCP, WS, HTTP and RDMA all support groups;
-RDMA uses `tcp+rdma://`, `ws+rdma://` or `http+rdma://`:
+The client takes one [endpoint](../docs/endpoints.md) with a single scheme
+and one or more addresses served by the same server `State`. All transports
+support address groups.
 
 ```bash
-# Replace both addresses with addresses served by the same server State.
+# Replace both addresses with the server's actual addresses.
 cargo run -p ruapc-demo --release --bin client -- 'tcp://192.0.2.10:8000,192.0.2.11:8000'
 ```
 
-Addresses are sorted and deduplicated. A group has one endpoint scheme,
-including the RDMA bootstrap transport; separate endpoint arguments or mixed
-schemes inside a group are rejected. See
-[endpoint identity and address fallback](../docs/endpoints.md) for the same-server
-contract, independent overlapping groups and canonical string format.
-
-Use `--listen-mode tcp`, `ws` or `http` on the server to select one protocol, or
-combine them with `|`, for example `--listen-mode 'tcp|http'`. Names are
-case-insensitive; quote combinations to protect `|` from the shell.
-`unified` is the alias for `tcp|http|ws`. See
-[listener modes](../docs/endpoints.md#listener-modes) for HTTP and WebSocket
-exposure rules.
+To restrict [listener protocols](../docs/endpoints.md#listener-modes), set
+`--listen-mode` to `tcp`, `ws`, `http` or a quoted combination such as
+`'tcp|http'`. Names are case-insensitive.
 The server stops and joins its background tasks on Ctrl-C. RPC, setup and
 workload failures make the client exit with a nonzero status.
 
-The demo client uses JSON by default. Add `--use-msgpack` to select MessagePack
-payloads on any typed transport; no server change is needed. This is a demo CLI
-default: the library's `Client::default()` uses MessagePack.
+The demo client defaults to JSON. Pass `--use-msgpack` to use the library's
+default MessagePack encoding on any typed transport. The server accepts both.
 
 ## HTTP and OpenAPI
 
-An ordinary HTTP caller can invoke registered methods with JSON when the server
-enables `http`, either alone or in a combination (`unified` is the demo default):
+When the listener includes `http`, ordinary HTTP callers can invoke registered
+methods with JSON.
 
 ```bash
 curl -s -H 'content-type: application/json' -H 'X-RuaPC-Timeout-Ms: 1500' \
@@ -77,27 +67,25 @@ curl -s -H 'content-type: application/json' -H 'X-RuaPC-Timeout-Ms: 1500' \
 curl -s http://127.0.0.1:8000/openapi.json
 ```
 
-Open `http://127.0.0.1:8000/rapidoc` for interactive documentation or fetch
-`http://127.0.0.1:8000/openapi.json` for the schema of every registered method,
-including built-ins. `Request(String)` serializes as a JSON string, which is why
-the echo request body is `"hello HTTP"`.
+Open `http://127.0.0.1:8000/rapidoc` for interactive documentation.
+`/openapi.json` lists every registered method, including built-ins.
+The echo body is a JSON string because `Request(String)` is a newtype.
 
 The optional `X-RuaPC-Timeout-Ms` header sets the server's
 [unary HTTP response timeout](../docs/builtin-services.md#unary-http-response-timeout).
 
-With an RDMA-enabled server and an initialized RDMA pool, discover its devices
-through the same HTTP listener:
+With an RDMA-enabled server and an initialized RDMA pool, use the same HTTP
+listener to discover devices.
 
 ```bash
 curl -s -H 'content-type: application/json' -d 'null' \
   http://127.0.0.1:8000/RdmaService/discover
 ```
 
-The `()` request body is JSON `null`. Other built-ins can require live request
-attachments or an RDMA connection; their presence in OpenAPI does not remove
-those prerequisites. See the [built-in method catalog](../docs/builtin-services.md).
+The `()` request body is JSON `null`. Some [built-ins](../docs/builtin-services.md)
+require live request attachments or an RDMA connection.
 
-To mount HTTP endpoints below a prefix, set the same base path on both peers:
+To mount HTTP endpoints below a prefix, set the same base path on both peers.
 
 ```bash
 # Server terminal:
@@ -106,18 +94,14 @@ cargo run -p ruapc-demo --release --bin server -- 127.0.0.1:8000 --http-base-pat
 cargo run -p ruapc-demo --release --bin client -- http://127.0.0.1:8000 --http-base-path /api/v1
 ```
 
-The routes then include `/api/v1/EchoService/echo`,
-`/api/v1/openapi.json` and `/api/v1/rapidoc`.
-Pass the prefix separately from the `http://address[,address...]` endpoint.
-This group form is a RuaPC endpoint string; ordinary HTTP callers still use
-a single-address URL.
-RuaPC's typed HTTP client connects to the HTTP/2 bidirectional stream at
-`/api/v1/_rpc`, which supports reverse RPC and remote memory. Ordinary HTTP
-POST calls do not support reverse RPC.
+The prefix applies to `/api/v1/EchoService/echo`, `/api/v1/openapi.json`
+and `/api/v1/rapidoc`. The typed client uses the bidirectional HTTP/2 stream
+at `/api/v1/_rpc` for RPCs, including reverse calls and remote memory.
+Ordinary HTTP POSTs use a single-address URL and cannot carry reverse calls.
 
 ## Remote read/write
 
-With the same server running, select `--rpc read` or `--rpc write`:
+With the same server running, select `--rpc read` or `--rpc write`.
 
 ```bash
 cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 --rpc read --buffer-size 1048576
@@ -129,26 +113,24 @@ the returned CRC32C. `write` supplies client destinations, asks the server to fi
 them and checks their CRC32C against the response. `--rpc write-lent` also checks
 the CRC32C and verifies that `with_write_buffer_mut` returns the original address
 and length to the caller. `--buffer-size` accepts 0 through 67108864 bytes
-(64 MiB), inclusive. All three workloads work with TCP, WebSocket, typed HTTP
-and RDMA.
+(64 MiB), inclusive. At zero bytes, the client still allocates a buffer and
+sets its length to zero. The write handler replies with `ctx.sent_nothing()`.
+All three workloads work with TCP, WebSocket, typed HTTP and RDMA.
 
-[`client.rs`](src/bin/client.rs) shows how to allocate buffers, set their logical
-lengths and reuse them across calls; see the [remote-memory API guide](../docs/remote-memory.md)
-for attachments and logical copy spaces. Read attachments borrow immutable sources.
-`BufferReply` reports destination availability explicitly; destinations are
-unavailable only while an RDMA READ still owns them when the call ends.
-The borrowing request future validates successful reads after READ completion,
-but source reuse does
-not wait for remote DMA. Readable destinations from a failed transfer are not
-valid results. See [read validation and recovery](../docs/safe-boundaries.md#application-read-source-validation-and-recovery)
-for the borrowing-future/request-ID conditions and the separate `remote_write`
-completion path.
+[`client.rs`](src/bin/client.rs) shows [buffer attachment and reuse](../docs/remote-memory.md).
+[`server.rs`](src/bin/server.rs) borrows the write source for
+`remote_write_all(&source)` and builds the reply from the returned receipt.
+Both directions use RDMA READ. After completion, `remote_read` validates
+the source through the borrowing future. `remote_write` waits for the
+client's `read_into_target` reply. After failure, source reuse can precede
+remote completion and recovered bytes are invalid as transfer results. See
+[read validation and recovery](../docs/safe-boundaries.md#application-read-source-validation-and-recovery).
 
 ## Load testing
 
-`--stress` reports periodic request rates and failure counts. `--bench` additionally
-records successful-call latency and reports mean, min, max and percentiles.
-The modes are mutually exclusive and use the same workload implementation.
+Choose one load mode. `--stress` reports periodic QPS including failures
+and a separate failure count. `--bench` reports latency for successful calls
+in microseconds (mean, min, max and percentiles).
 
 ```bash
 # Fixed-concurrency load with no warmup
@@ -168,31 +150,31 @@ cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 \
   --bench --rpc write --buffer-size 1048576 --coroutines 32 --secs 10 --warmup-secs 2
 ```
 
-`--secs` includes warmup. The benchmark examples request 2 seconds of warmup
-and 8 seconds of measurement. In bench mode it must exceed `--warmup-secs`.
-Stress mode has no warmup. By default each coroutine issues its next call as
-soon as its current one completes. Requests enter warmup or measurement by
-their start time. In-flight
-calls can finish after `--secs` and still contribute to the result. The final
-`measured` duration includes this tail and excludes warmup. Throughput divides
-successful measured calls by that duration.
-Warmup calls are excluded from reported counts and latency, but any failed
-call, including one during warmup, makes the final exit status nonzero.
+In bench mode `--secs` includes warmup and must exceed `--warmup-secs`.
+These examples allow 2 seconds of warmup and 8 seconds to issue measured
+calls. Stress mode has no warmup. Both modes set `Client::timeout` to
+5 seconds. One-shot calls use the 1-second default.
+
+By default each coroutine starts a call as soon as the previous one finishes.
+The start time determines whether a call counts. Both modes divide successful
+calls by `measured` seconds for the final `req/s`. This duration excludes
+warmup and includes time to finish outstanding calls. Any failure, even
+during warmup, causes a nonzero exit.
 
 With `--bench --offered-rps N`, one process schedules N arrivals per second
 on a fixed timeline and distributes them round-robin across its coroutines.
 Warmup and latency use the **scheduled arrival**. A late coroutine takes
 only its latest due arrival and skips any earlier missed turns. The client
 stops issuing at the end of the window. The `arrivals` line reports the
-scheduled count, unissued arrivals and P99 delay before dispatch. Unissued
-arrivals never called the service and contribute no latency sample. Check
-them alongside throughput and latency under overload. Pacing yields to
-Tokio near each deadline and costs CPU. Compare paced runs at the same
-rate and concurrency.
+scheduled count, unissued arrivals and P99 delay before dispatch. Dispatch
+delay includes calls that fail. Unissued arrivals contribute to neither
+histogram. Check their count alongside throughput and latency under overload.
+Pacing yields to Tokio near each deadline and costs CPU. Compare paced runs
+at the same rate and concurrency.
 
 Echo uses `--value` for individual calls and stress, and a generated string of
 `--payload-size` bytes for bench. Read/write use `--buffer-size` per coroutine.
-Load workers verify echo contents or CRC32C on every call; the default one-shot
+Load workers verify echo contents or CRC32C on every call. The default one-shot
 echo/greet command only prints responses. Read/write MiB/s counts successful
 logical payload bytes. See the [measurement guide](../docs/benchmark.md#demo-measurements)
 for timing boundaries and the [two-host results](../docs/benchmark-results.md)
@@ -200,15 +182,15 @@ for measured latency and throughput across all four transports and `ruapcd`.
 
 ## Configuration and RDMA
 
-The binaries' `--help` output is the reference for option defaults:
+Run `--help` to inspect option defaults.
 
 ```bash
 cargo run -p ruapc-demo --bin server -- --help
 cargo run -p ruapc-demo --bin client -- --help
 ```
 
-Server and client share `--worker-threads` (0 selects Tokio's CPU-based
-default) and `--pool-mem-mb` (0 selects the library buffer-pool limit).
+Server and client share `--worker-threads` (0 uses Tokio's default) and
+`--pool-mem-mb` (MiB, 0 uses the library default of 256 MiB).
 `RUST_LOG` controls tracing, with `info` as the fallback. The examples use
 the system allocator. Size the pool for all workers' attachments plus transport
 and server transfer buffers, accounting for the pool's
@@ -221,10 +203,9 @@ For managed clients it also covers the client's
 [shared mappings](../docs/rdma-manager.md#transparent-huge-pages).
 To enable hints in `ruapcd`, set `"buffer_pool_thp": true` in its JSON configuration.
 
-Direct RDMA connections require the `rdma` Cargo feature, a C compiler, `pkg-config`,
-libclang and the libibverbs development package. At runtime it needs an active RDMA
-device and sufficient locked-memory allowance. See
-[CONTRIBUTING.md](../CONTRIBUTING.md#rdma-tests) for Soft-RoCE setup.
+Direct RDMA requires the `rdma` feature, the
+[build prerequisites](../ruapc-rdma/README.md#requirements-and-discovery),
+an active RDMA device and sufficient locked memory.
 
 ```bash
 # In both terminals, increase the locked-memory limit if needed:
@@ -239,11 +220,10 @@ cargo run -p ruapc-demo --release --features rdma --bin client -- \
   tcp+rdma://127.0.0.1:8000 --rdma-devices mlx5_0
 ```
 
-With the feature enabled, `server` initializes RDMA by default. Its listener
-mode must include the bootstrap transport named by the client endpoint: `tcp`,
-`ws` or `http`; `unified` includes all three. Add `--no-rdma` to run that build
-without opening RDMA devices, including with a dedicated HTTP or WebSocket
-listener:
+With the feature enabled, `server` initializes RDMA by default. For
+`tcp+rdma://`, `ws+rdma://` or `http+rdma://`, the listener must include
+the corresponding bootstrap protocol. `unified` includes all three. Add
+`--no-rdma` to run that build without opening RDMA devices.
 
 ```bash
 cargo run -p ruapc-demo --features rdma --bin server -- --no-rdma --listen-mode http
@@ -302,12 +282,11 @@ cargo run --release -p ruapc --features rdma --bin ruapcd -- \
   --sock "$HOME"/.ruapc-demo/control.sock --config "$HOME"/.ruapc-demo/daemon.json
 ```
 
-In another terminal, pass the socket path as `--rdma-manager-sock`. This sets
-`SocketPoolConfig::rdma_manager_sock`. The client uses the same endpoint, typed
-calls and buffers allocated through `ctx.state.buffer_pool` as the direct example.
-The client can use the default build without libibverbs.
-The demo passes this option directly to the pool. A plain TCP, WebSocket
-or HTTP endpoint still uses its normal transport with this pool.
+In another terminal, pass `--rdma-manager-sock` to the default Linux client.
+It needs no libibverbs. This sets `SocketPoolConfig::rdma_manager_sock` and
+uses the managed buffer pool even for plain TCP, WebSocket and HTTP calls,
+which still use their local sockets. For `http+rdma://` with a prefix, set
+`http_base_path` in the daemon's JSON to match the server.
 
 ```bash
 cargo run --release -p ruapc-demo --bin client -- tcp+rdma://127.0.0.1:8000 \
@@ -328,8 +307,11 @@ Set the device filter to match your host. The manager sets
 `rdma.peers.connections_per_remote_nic` for all its SDKs. These examples
 assume one eligible remote NIC.
 
-Run [bench_rdma.py](bench_rdma.py) from the workspace root on one Linux RDMA
-host with Python 3, `numactl` and access to the child processes' `/proc` files.
+Run [bench_rdma.py](bench_rdma.py) from the root of a Git checkout on one
+Linux RDMA host. The script needs Python 3, `numactl`, `git`, `rustc`, `lscpu`,
+`Cargo.lock` and read access to `/sys/class/infiniband/<device>/ports/1/rate`
+and the child processes' `/proc` files.
+
 Choose a fresh output directory and consecutive logical CPUs on the device's
 NUMA node starting at `--cpu-base`. The script assigns `--cores-per-process`
 CPUs (default 4) each to the server, manager and up to four client processes,
@@ -378,13 +360,14 @@ python3 ruapc-demo/bench_rdma.py --device mlx5_0 --numa-node 0 --cpu-base 0 \
   Use `--daemon-workers` to set the number of Tokio threads independently.
 - `--offered-rps` schedules the same arrival rate **per client process**.
   The script checks the arrival counts against the verified calls in each
-  process. Its CSV and summary include total `offered`, total `unissued`
-  and the largest process P99 dispatch delay in `delay_p99_us`.
+  process. Each CSV row sums `offered` and `unissued` across processes and
+  takes the largest per-process `delay_p99_us`. The summary reports the
+  median of each value across rounds.
 - `--worker-threads` selects Tokio workers per process (default 3).
   Use `--sdk-workers` and `--daemon-workers` to tune the managed client and
   daemon independently. For a larger host see the [small RPC configuration](../docs/rdma-manager.md#tuning-small-rpcs).
   The server, direct clients and manager share the same settings for
-  `--poll-threads` (up to 1 CQ poll thread per device by default),
+  `--poll-threads` (default 1 CQ poll thread per device),
   `--poll-spin-us` (50 µs), `--dispatch-workers` (32 tasks) and
   `--recv-queue-len` (8 posted receives per connection, range 2–64).
 
@@ -401,19 +384,22 @@ write-pattern generation contribute to measured time.
 `results.csv` also records server-side RDMA connection activations and sums
 client resource usage including the manager. `Pss` and `VmPin` are Linux
 proportional resident memory and pinned memory snapshots in KiB.
-`cpu_cores` estimates user plus kernel CPU time per elapsed second in the
-middle half of the measurement window. Each trial saves commands, logs and
-per-process resources, listing the manager first when present. A failed
-request, missing RDMA activation or unexpected client-side ownership of a
-verbs device fails the run.
+`cpu_cores` estimates user plus kernel CPU time per elapsed second. After
+launching the last client, the script waits for the configured warmup plus
+a quarter of the measurement duration, then samples CPU time for half
+that duration. Each trial saves commands, logs and per-process resources,
+listing the manager first when present. A failed request, zero RDMA
+activations or unexpected client-side ownership of a verbs device fails
+the run.
 
 ### Checking managed client recovery
 
-To check recovery over a longer run, use [soak_manager.py](benchmarks/soak_manager.py)
-with the default metrics feature and a fresh output directory. Reserve seven
-CPU groups on the selected NUMA node (28 consecutive CPUs at the defaults).
-The following example runs for a day. Choose an interval that leaves time
-for process startup and cleanup.
+Use [soak_manager.py](benchmarks/soak_manager.py) with the
+[release build above](#comparing-direct-and-managed-rdma). It needs
+`ruapcctl` and a `ruapcd` built with the default `metrics` feature.
+Choose a fresh output directory and reserve seven CPU groups on the same
+NUMA node (28 consecutive CPUs at the defaults). This example runs for a
+day. Allow time for process startup and cleanup between waves.
 
 ```bash
 python3 -B ruapc-demo/benchmarks/soak_manager.py --device mlx5_0 --numa-node 0 \
@@ -421,7 +407,8 @@ python3 -B ruapc-demo/benchmarks/soak_manager.py --device mlx5_0 --numa-node 0 \
 ```
 
 Four SDKs run echo, read, write and write-lent. Each wave starts a fifth
-SDK, waits for active transfers and sends that child `SIGKILL`. The runner
+SDK running write-lent. Once it has application memory and at least 16
+admissions, the runner sends that child `SIGKILL`. The runner
 checks the surviving SDKs for progress and successful calls, tracks daemon
 file descriptors and checks for idle arena and READ credit recovery at exit.
 Inspect `samples.jsonl` for snapshots, process CPU time and total CPU time
@@ -439,7 +426,7 @@ skipped waves. The runner skips missed start times to avoid bursts.
 | [`src/bin/client.rs`](src/bin/client.rs) | CLI validation, individual calls, echo/read/write buffer reuse and verification, and load reporting. |
 | [`tests/`](tests/) | Server process lifecycle, stream RPC contracts, CLI failures and workload verification. |
 
-For local checks without enabling RDMA:
+Run local checks without RDMA from the workspace root.
 
 ```bash
 cargo fmt --all -- --check
@@ -449,7 +436,7 @@ cargo test -p ruapc-demo
 
 With the RDMA build prerequisites installed, also check the feature-enabled
 build. The integration tests use stream transports and start the server with
-`--no-rdma`, so these checks do not need an RDMA device:
+`--no-rdma`, so these checks need no RDMA device.
 
 ```bash
 cargo test -p ruapc-demo --all-features
@@ -459,5 +446,3 @@ RUSTDOCFLAGS='-D warnings' cargo doc -p ruapc-demo --all-features --no-deps
 
 Exercise the client/server commands above with TCP, WebSocket and HTTP.
 Use the RDMA commands on a configured device to validate that transport.
-Use the [workspace validation commands](../CONTRIBUTING.md) for all-feature
-tests and documentation checks.

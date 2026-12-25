@@ -39,7 +39,8 @@ struct Args {
     #[arg(long, default_value = "")]
     http_base_path: String,
 
-    /// Use the local ruapcd socket for RDMA endpoints.
+    /// Connect to ruapcd and use a shared buffer pool for all transports.
+    /// Only RDMA calls go through the daemon.
     #[cfg(target_os = "linux")]
     #[arg(long)]
     rdma_manager_sock: Option<PathBuf>,
@@ -57,7 +58,7 @@ struct Args {
     #[arg(long)]
     bench: bool,
 
-    /// Load duration in seconds, including benchmark warmup; excludes setup.
+    /// Seconds to issue calls, including warmup. In-flight calls may finish later.
     #[arg(long, default_value = "60", value_parser = clap::value_parser!(u64).range(1..))]
     secs: u64,
 
