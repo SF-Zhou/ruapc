@@ -307,22 +307,22 @@
           <dl class="proof-stats">
             <div class="proof-stat">
               <dt>16 B echo, p50 · direct RDMA</dt>
-              <dd>21.6 <span>µs</span></dd>
+              <dd>19.9 <span>µs</span></dd>
             </div>
             <div class="proof-stat">
               <dt>256 concurrent calls · direct RDMA</dt>
-              <dd>2.68 <span>M RPC/s</span></dd>
+              <dd>2.83 <span>M RPC/s</span></dd>
             </div>
             <div class="proof-stat">
               <dt>256 concurrent calls · via ruapcd</dt>
-              <dd>2.33 <span>M RPC/s</span></dd>
+              <dd>2.54 <span>M RPC/s</span></dd>
             </div>
             <div class="proof-stat">
-              <dt>verified 1 MiB reads and writes</dt>
+              <dt>1 MiB reads and writes · both RDMA modes</dt>
               <dd>~190 <span>Gb/s</span></dd>
             </div>
           </dl>
-          <p class="proof-note">One client and one server over 200 Gb/s Ethernet; each value is the median of three runs. Serial echo uses one call at a time; throughput uses 256 concurrent calls. Direct and managed RDMA both approached the default port limit.</p>
+          <p class="proof-note">Medians of three runs at <code>f8ac4c8</code> on 200 Gb/s Ethernet with metrics disabled. The 16 B echo tests used one outstanding call for latency and 256 for throughput. The client ran 16 verified transfers at a time under the default 95% port limit.</p>
         </div>
       </div>
     </section>
