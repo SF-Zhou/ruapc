@@ -1045,35 +1045,41 @@ mod tests {
 
     #[tokio::test]
     async fn only_connections_failing_before_any_completion_blacklist_their_path() {
-        let fixture = Fixture::new(60_000, 0, 500).await;
-        let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
+        let fixture = Fixture::new(0, 0, 500).await;
+        let state = &fixture.context.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
-        let _connecting = peer.connect.lock().await;
+        let connecting = peer.connect.lock().await;
         let stripes = peer.active_snapshot();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !stripes
-                .iter()
-                .all(|stripe| stripe.socket.is_path_verified())
-            {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("activation completes on every published stripe");
+        assert_eq!(stripes.len(), 2);
         // A verified path failing later is not evidence against the NIC pair.
+        assert!(stripes[0].socket.is_path_verified());
         stripes[0].socket.set_error();
         peer.prune_dead();
         assert!(peer.meta.lock().unwrap().blacklist.is_empty());
-        stripes[1].socket.reset_path_verified();
-        stripes[1].socket.set_error();
+
+        // Fill the vacant slot without activation traffic, then let rollback
+        // close the new QP before it can receive a successful completion.
+        let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
+        let prepared = pool
+            .connect_stripe(&peer, state, &plan.candidates[0])
+            .await
+            .unwrap();
+        assert!(!prepared.socket.sends_released());
+        assert!(!prepared.socket.is_path_verified());
+        let key = super::super::RdmaSocketPool::path_key(&prepared.socket.path);
+        peer.lock_stripes().active.push(super::super::Stripe {
+            slot: stripes[0].slot,
+            socket: prepared.socket.clone(),
+        });
+        drop(prepared);
         peer.prune_dead();
         {
             let blacklist = &peer.meta.lock().unwrap().blacklist;
             assert_eq!(blacklist.len(), 1);
-            let key = super::super::RdmaSocketPool::path_key(&stripes[1].socket.path);
             assert!(blacklist.contains_key(&key));
         }
-        drop(_connecting);
+        drop(connecting);
         fixture.shutdown().await;
     }
 

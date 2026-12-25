@@ -212,11 +212,6 @@ impl RdmaSocket {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn reset_path_verified(&self) {
-        self.state.path_verified.store(false, Ordering::Release);
-    }
-
     /// Whether traffic has completed successfully on this NIC pair.
     pub(crate) fn is_path_verified(&self) -> bool {
         self.state.path_verified.load(Ordering::Acquire)
