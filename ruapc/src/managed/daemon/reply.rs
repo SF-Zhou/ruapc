@@ -7,6 +7,7 @@ use crate::{
 };
 use ruapc_bufpool::managed::rx;
 use std::{
+    convert::identity,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -54,12 +55,13 @@ impl Replies {
         self.pool.try_allocate(len)
     }
 
-    fn grow(
+    fn grow<T: Send + 'static>(
         &self,
         mut guard: OwnedMutexGuard<Refusal>,
         len: usize,
         capacity: usize,
-    ) -> Option<JoinHandle<Option<Buffer>>> {
+        finish: impl FnOnce(Option<Buffer>) -> T + Send + 'static,
+    ) -> Option<JoinHandle<T>> {
         if self.pool.allocated_memory() >= self.limit
             || capacity > self.limit
             || guard.is_some_and(|(size, by)| capacity >= size && Instant::now() < by)
@@ -72,7 +74,7 @@ impl Replies {
             if buffer.is_none() {
                 *guard = Some((capacity, Instant::now() + Duration::from_millis(50)));
             }
-            buffer
+            finish(buffer)
         }))
     }
 
@@ -90,6 +92,14 @@ impl Replies {
         }
     }
 
+    fn warm(&self, len: usize) -> Option<JoinHandle<()>> {
+        let guard = self.maintenance.clone().try_lock_owned().ok()?;
+        let capacity = BufferPool::allocation_capacity(len).ok()?;
+        // A detached task can retain its output after unlocking maintenance.
+        // Return the warmup buffer to the pool while the guard is still held.
+        self.grow(guard, len, capacity, drop)
+    }
+
     fn copy(&self, bytes: &[u8]) -> Option<Receipt> {
         if bytes.len() < SHARE_SEND_REPLY_AT || bytes.len() > self.limit {
             return None;
@@ -97,11 +107,7 @@ impl Replies {
         let Some(mut buffer) = self.ready(bytes.len()) else {
             // Deliver cold SENDs on the ring. Never wait for registration
             // while dispatching CQ completions.
-            if let Ok(guard) = self.maintenance.clone().try_lock_owned()
-                && let Ok(capacity) = BufferPool::allocation_capacity(bytes.len())
-            {
-                drop(self.grow(guard, bytes.len(), capacity));
-            }
+            drop(self.warm(bytes.len()));
             return None;
         };
         buffer.copy_from_slice(bytes);
@@ -166,7 +172,10 @@ impl Attachments {
                     if let Some(b) = rx.ready(len) {
                         return Some(b);
                     }
-                    rx.grow(guard, len, capacity)?.await.ok().flatten()
+                    rx.grow(guard, len, capacity, identity)?
+                        .await
+                        .ok()
+                        .flatten()
                 };
                 tokio::time::timeout_at(deadline.into(), grow)
                     .await
@@ -274,13 +283,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn warmup_returns_the_buffer_before_unlocking_maintenance() {
+        let (replies, _reader) = pair();
+        let warmup = replies.warm(SHARE_SEND_REPLY_AT).unwrap();
+        // Keep the task result alive until retirement has inspected the pool.
+        drop(replies.maintenance.lock().await);
+        assert_ne!(replies.pool.allocated_memory(), 0);
+        assert!(replies.pool.release_idle());
+        warmup.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn growth_backoff_leaves_smaller_allocations_available() {
         let (replies, _reader) = pair();
         let lock = || replies.maintenance.clone().lock_owned();
+        let grow = |guard, len| replies.grow(guard, len, len, identity);
         *lock().await = Some((1 << 20, Instant::now() + Duration::from_secs(20)));
-        assert!(replies.grow(lock().await, 1 << 20, 1 << 20).is_none());
-        let small = replies
-            .grow(lock().await, SHARE_SEND_REPLY_AT, SHARE_SEND_REPLY_AT)
+        assert!(grow(lock().await, 1 << 20).is_none());
+        let small = grow(lock().await, SHARE_SEND_REPLY_AT)
             .unwrap()
             .await
             .unwrap()
