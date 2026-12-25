@@ -6,53 +6,67 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.2.0-alpha.11] - 2026-12-25
+
+Calls with write attachments require both peers to upgrade together.
+For RDMA, upgrade the server and all initiators, including `ruapcd`, together
+as bootstrap moves from v5 to v6. The Linux SDK and `ruapcd` must both use
+local protocol `RUAIPC16`.
+
 ### Added
 - With the default `metrics` feature, `ruapcd` and the demo `client` and `server`
   [export metrics to a collector](docs/metrics.md#collector-export) every second
   when both `METRICS_COLLECTOR_URL` and `METRICS_COLLECTOR_TOKEN` are set.
-
-### Changed
-- **Breaking** `ruapc` and `ruapc-wire` no longer expose `MsgFlags` or
-  `MsgMeta::flags`. Construct messages with `MsgMeta::request`,
-  `MsgMeta::response` or `request.response_to(kind)`. Payload codecs take
-  `PayloadFormat` and IPC reply descriptors carry a `ReplyHeader` in
-  `header`. The [network encoding](ruapc-wire/README.md) is unchanged.
-- **Breaking** Upgrade the Linux SDK and `ruapcd` together. Local protocol
-  `RUAIPC16` requires a valid response header even for an empty
-  [callback READ acknowledgement](docs/rdma-manager.md#reverse-calls).
-- **Breaking** Requests now advertise the total destination length in
-  `MsgMeta::write_len`. Replace `ctx.remote_write_space()?.total_len()` with
-  `ctx.remote_write_len()?`. Destination boundaries, addresses and keys stay
-  local. A zero length means [no write space](docs/remote-memory.md#spaces-and-copy-operations).
-  Upgrade both peers together for calls with write attachments.
-- **Breaking** Add `buffer_pool_thp: false` to exhaustive `SocketPoolConfig`
-  literals or use `..Default::default()` to keep the existing allocation
-  behavior. On 64-bit Linux, set `buffer_pool_thp` to `true` to request
-  transparent huge pages for [ordinary buffer pools](ruapc-bufpool/README.md#allocation)
-  and [shared mappings](docs/rdma-manager.md#transparent-huge-pages).
-- **Breaking** RDMA bootstrap v6 requires upgrading the server and all
-  initiators, including `ruapcd`, together. Rename `min_connections_per_remote_nic`
-  to `connections_per_remote_nic` in `rdma.peers` (default 1).
-  `preconnect_max_per_peer` now defaults to `u32::MAX`. The client starts
-  [parallel handshakes](docs/rdma-connection.md#establishment-and-activation)
+- The RDMA client starts [parallel handshakes](docs/rdma-connection.md#establishment-and-activation)
   and serves requests on the first verified QP. Placement and migration
   spread connections across local NICs while preserving remote coverage.
+
+### Changed
 - **Breaking** `Context::remote_write` and `remote_write_all` now borrow
   `&[Buffer]` and return `Result<WriteReceipt>`. Pass `&buffers` and reuse
-  them directly. This removes `WriteReceipt::source_buffers` and `take_sources`.
-  [Stream writes](docs/remote-memory.md#stream-transports-data-frames) copy
+  the buffers directly. Remove calls to `WriteReceipt::source_buffers` and
+  `take_sources`. [Stream writes](docs/remote-memory.md#stream-transports-data-frames) copy
   bytes into each queued frame. RDMA still reads registered buffers directly.
+- **Breaking** `MsgMeta::write_len` replaces `write_regions`. Destination
+  boundaries, addresses and keys stay local. Replace
+  `ctx.remote_write_space()?.total_len()` with `ctx.remote_write_len()?`.
+  If the [write space](docs/remote-memory.md#spaces-and-copy-operations) is
+  empty, `remote_write_len()` returns `MissingBufferInfo`. Use
+  `ctx.sent_nothing()` to skip a write.
 - **Breaking** `Context::msg_meta()` replaces the public field and returns
   `&MsgMeta`. Read the request ID with `ctx.msg_meta().msgid`.
-- **Breaking** Each Linux SDK now allocates and populates its own
-  [application pool](docs/rdma-manager.md#application-memory) before
-  registration. On Linux 5.4 the SDK uses `fallocate` and touches each
-  page when `MADV_POPULATE_WRITE` is unavailable. Set
-  `buffer_pool_preallocate` on the client to register the full pool during
-  startup.
-  The daemon no longer caps aggregate application memory. It releases
-  unused arenas on disconnect while preserving outstanding DMA holds.
-  Borrowed writes from callbacks use [nested RPCs](docs/rdma-manager.md#reverse-calls).
+- **Breaking** `ruapc` and `ruapc-wire` no longer expose `MsgFlags` or
+  `MsgMeta::flags`. Use `MsgMeta::request(...).with_timeout_ms(ms)`,
+  `MsgMeta::response` or `request.response_to(kind)`. A zero budget expires
+  on arrival. [Payload codecs](ruapc-wire/README.md#metadata-and-payloads)
+  take `PayloadFormat`. The flags byte keeps its wire encoding.
+- **Breaking** IPC reply descriptors require a valid `ReplyHeader` in `header`,
+  even for an empty [callback READ acknowledgement](docs/rdma-manager.md#reverse-calls).
+  Borrowed writes from callbacks use nested RPCs.
+- **Breaking** In `rdma.peers`, rename `min_connections_per_remote_nic` to
+  `connections_per_remote_nic`. The default is one connection per compatible
+  remote NIC. Set it to zero to use only the `connections_per_peer` minimum.
+  [`preconnect_max_per_peer`](docs/rdma-connection.md#connection-targets)
+  now defaults to `u32::MAX`. `RdmaPathEntry::slot` gives the zero-based
+  outbound slot on the remote NIC and is `None` for inbound paths.
+- **Breaking** Add `buffer_pool_thp: false` and, on Linux,
+  `buffer_pool_preallocate: false` to exhaustive `SocketPoolConfig` literals
+  or use `..Default::default()`. On 64-bit Linux, `buffer_pool_thp` requests
+  transparent huge pages for [ordinary pools](ruapc-bufpool/README.md#allocation)
+  and [shared mappings](docs/rdma-manager.md#transparent-huge-pages).
+- **Breaking** Each Linux SDK state allocates and populates its own
+  [application pool](docs/rdma-manager.md#application-memory). Set
+  `buffer_pool_memory` on the client. To register the full pool at startup,
+  enable `buffer_pool_preallocate` and use a positive multiple of 1 MiB.
+  The daemon no longer caps aggregate application memory. Size its locked
+  memory allowance for all clients and devices. Disconnects release unused
+  arenas while preserving outstanding DMA holds.
+- **Breaking** In `ruapc-bufpool`, `ArenaServer::new` takes only registrars.
+  Replace `with_budget` with `with_usage` to share an `ArenaUsage` counter.
+- **Breaking** In `ruapc-rdma-policy`, move `local_index` from `Candidate`
+  to `Path`. Replace `new_nics` with `session_local_count` and
+  `session_remote_count`, counting active and reserved paths. Replace
+  `retain_preferred_paths` with `retain_preferred_paths_per_remote`.
 
 ### Fixed
 - **Breaking** To keep service names intact in HTTP paths, `#[service]` and
