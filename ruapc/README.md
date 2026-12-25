@@ -22,7 +22,7 @@ libraries. Add these dependencies to your application's `Cargo.toml`.
 
 ```toml
 [dependencies]
-ruapc = "0.2.0-alpha.10"
+ruapc = "0.2.0-alpha.11"
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -85,7 +85,7 @@ To rename the trait without changing the wire name, set
 The request, application response and error types need Serde and
 `schemars::JsonSchema`. Custom errors also implement `std::error::Error`
 and `From<ruapc::Error>`. See the
-[service macro](https://docs.rs/ruapc-macro/0.2.0-alpha.10/ruapc_macro/#names)
+[service macro](https://docs.rs/ruapc-macro/0.2.0-alpha.11/ruapc_macro/#names)
 for naming and signature rules.
 
 `Context` holds shared runtime state and the selected endpoint. Reuse it or
@@ -136,7 +136,7 @@ for syntax, identity and address fallback.
 
 ## Call settings
 
-| [`Client`](https://docs.rs/ruapc/0.2.0-alpha.10/ruapc/struct.Client.html) field | Default | Effect |
+| [`Client`](https://docs.rs/ruapc/0.2.0-alpha.11/ruapc/struct.Client.html) field | Default | Effect |
 |---|---|---|
 | `connect_timeout` | 5 s | Shared connection budget across attempts and addresses |
 | `timeout` | 1 s | Response budget once connected, including send-queue admission |
@@ -148,7 +148,7 @@ never automatically replays such calls. Nested calls inherit the parent's
 remaining deadline. Running handlers can check `Context::is_expired()` to
 stop cooperatively.
 
-Set [`SocketPoolConfig::max_inflight_requests`](https://docs.rs/ruapc/0.2.0-alpha.10/ruapc/struct.SocketPoolConfig.html#structfield.max_inflight_requests)
+Set [`SocketPoolConfig::max_inflight_requests`](https://docs.rs/ruapc/0.2.0-alpha.11/ruapc/struct.SocketPoolConfig.html#structfield.max_inflight_requests)
 to cap concurrent handlers across generated services and built-in methods.
 Zero disables the cap. Custom `Router::add_method` callbacks manage their
 own admission.
@@ -197,7 +197,7 @@ Enable the `rdma` feature for direct RDMA clients, RDMA servers and
 `ruapcd`. The Linux diagnostics client `ruapcctl` builds without this feature.
 
 ```toml
-ruapc = { version = "0.2.0-alpha.10", features = ["rdma"] }
+ruapc = { version = "0.2.0-alpha.11", features = ["rdma"] }
 ```
 
 RDMA builds require a C compiler, `pkg-config`, libclang and libibverbs
@@ -217,7 +217,7 @@ and [RDMA configuration](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-co
 
 ## Documentation
 
-- [API reference](https://docs.rs/ruapc/0.2.0-alpha.10/ruapc/)
+- [API reference](https://docs.rs/ruapc/0.2.0-alpha.11/ruapc/)
 - [Guides and contracts](https://github.com/SF-Zhou/ruapc/blob/main/docs/README.md)
 - [Runnable demos](https://github.com/SF-Zhou/ruapc/blob/main/ruapc-demo/README.md)
 - [Two-host benchmark results](https://github.com/SF-Zhou/ruapc/blob/main/docs/benchmark-results.md)

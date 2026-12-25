@@ -32,7 +32,7 @@ latency, concurrent RPC throughput and verified 1 MiB reads and writes across
 TCP, WebSocket, HTTP/2 and RDMA, including `ruapcd`.
 
 See the [website](https://sf-zhou.github.io/ruapc/) and
-[API reference](https://docs.rs/ruapc/0.2.0-alpha.10/ruapc/).
+[API reference](https://docs.rs/ruapc/0.2.0-alpha.11/ruapc/).
 
 ## Example
 
@@ -50,7 +50,7 @@ example, add the following to your application's `Cargo.toml`.
 rdma = ["ruapc/rdma"]
 
 [dependencies]
-ruapc = "0.2.0-alpha.10"
+ruapc = "0.2.0-alpha.11"
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
