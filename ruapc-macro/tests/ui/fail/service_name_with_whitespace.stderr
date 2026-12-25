@@ -1,5 +1,5 @@
-error: service name cannot have leading or trailing whitespace
+error: service name may contain only ASCII letters, digits, `-`, `.`, `_` and `~`
  --> tests/ui/fail/service_name_with_whitespace.rs:3:25
   |
-3 | #[ruapc::service(name = " Foo")]
-  |                         ^^^^^^
+3 | #[ruapc::service(name = "Foo Bar")]
+  |                         ^^^^^^^^^

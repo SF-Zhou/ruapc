@@ -39,10 +39,9 @@ pub(crate) struct Method {
 /// connection probes when that feature is enabled.
 ///
 /// All registered methods appear in [`method_names`](Self::method_names),
-/// [`method_schemas`](Self::method_schemas) and OpenAPI, and can be called through
-/// unary HTTP subject to their handler's transport and context requirements.
-/// Registration rejects duplicate wire names.
-/// Incoming dispatch is internal; applications invoke services through clients.
+/// [`method_schemas`](Self::method_schemas) and the generated OpenAPI document.
+/// Unary HTTP matches names without percent-decoding the path. Handlers
+/// enforce their own transport and context requirements.
 ///
 /// ```compile_fail
 /// use ruapc::{Context, Payload, Router};
@@ -95,8 +94,10 @@ impl Router {
     ///
     /// # Panics
     ///
-    /// Panics if the wire name is already registered or is not `Service/method`
-    /// with two nonempty components and no surrounding whitespace.
+    /// Panics on duplicate names or invalid `Service/method` pairs. A service
+    /// name must be nonempty, contain only ASCII letters, digits or `-._~`,
+    /// and differ from `.` and `..`. Methods must be nonempty and contain
+    /// neither `/` nor surrounding whitespace.
     pub fn add_method<Req, Rsp>(&mut self, name: impl Into<MethodName>, func: Func)
     where
         Req: JsonSchema,
@@ -104,15 +105,19 @@ impl Router {
     {
         let name = name.into();
         let valid_name = name.split_once('/').is_some_and(|(service, method)| {
-            !service.is_empty()
+            // Match the macro's service name rules. URL parsers normalize dot segments.
+            !matches!(service, "" | "." | "..")
+                && service
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
                 && !method.is_empty()
                 && !method.contains('/')
-                && service.trim() == service
                 && method.trim() == method
         });
         assert!(
             valid_name,
-            "RPC method `{name}` must have the form `Service/method`"
+            "RPC method `{name}` must have the form `Service/method`. \
+             Use ASCII letters, digits or `-._~` for the service, excluding `.` and `..`"
         );
         assert!(
             !self.methods.contains_key(&name),
@@ -441,6 +446,25 @@ mod tests {
     fn test_invalid_wire_method_name_is_rejected() {
         let mut router = Router::default();
         router.add_method::<DummyReq, DummyRsp>("missing_separator", Box::new(noop_func));
+    }
+
+    #[test]
+    fn service_names_are_literal_url_segments() {
+        for service in [
+            "", ".", "..", " A", "A B", "A/B", "A?B", "A#B", "A%20B", "Écho",
+        ] {
+            let result = std::panic::catch_unwind(|| {
+                Router::default()
+                    .add_method::<(), ()>(format!("{service}/ping"), Box::new(noop_func));
+            });
+            assert!(result.is_err(), "accepted {service:?}");
+        }
+
+        let mut router = Router::default();
+        for name in ["2Control.v1-beta_3~/ping", "123/调用", ".../do_work"] {
+            router.add_method::<(), ()>(name, Box::new(noop_func));
+            assert!(router.has_method(name));
+        }
     }
 
     #[test]

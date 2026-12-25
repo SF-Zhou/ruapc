@@ -41,12 +41,7 @@ impl Service {
                 "service traits cannot be unsafe or auto traits",
             ));
         }
-        let name = args.name.unwrap_or_else(|| {
-            LitStr::new(
-                &declaration.ident.unraw().to_string(),
-                declaration.ident.span(),
-            )
-        });
+        let name = args.resolve_name(&declaration.ident)?;
         let mut methods = Vec::with_capacity(declaration.items.len());
         let mut errors: Option<syn::Error> = None;
         for item in declaration.items {

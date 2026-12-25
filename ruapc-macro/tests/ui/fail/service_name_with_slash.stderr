@@ -1,4 +1,4 @@
-error: service name cannot contain `/`
+error: service name may contain only ASCII letters, digits, `-`, `.`, `_` and `~`
  --> tests/ui/fail/service_name_with_slash.rs:3:25
   |
 3 | #[ruapc::service(name = "foo/bar")]

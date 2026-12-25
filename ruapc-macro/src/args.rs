@@ -1,7 +1,8 @@
 //! Attribute syntax and wire-name validation, independent of the trait AST.
 
 use syn::{
-    Expr, ExprLit, Lit, LitStr, Meta, Token,
+    Expr, ExprLit, Ident, Lit, LitStr, Meta, Token,
+    ext::IdentExt,
     parse::{Parse, ParseStream},
     punctuated::Punctuated,
     spanned::Spanned,
@@ -9,7 +10,7 @@ use syn::{
 
 #[derive(Default)]
 pub(crate) struct ServiceArgs {
-    pub(crate) name: Option<LitStr>,
+    name: Option<LitStr>,
 }
 
 impl Parse for ServiceArgs {
@@ -36,7 +37,6 @@ impl Parse for ServiceArgs {
                             "`name` must be a string literal",
                         ));
                     };
-                    validate_name(&name)?;
                     args.name = Some(name);
                 }
                 Meta::Path(path) if path.is_ident("name") => {
@@ -60,16 +60,26 @@ impl Parse for ServiceArgs {
     }
 }
 
-fn validate_name(name: &LitStr) -> syn::Result<()> {
-    let value = name.value();
-    let message = if value.is_empty() {
-        "service name cannot be empty"
-    } else if value.trim() != value {
-        "service name cannot have leading or trailing whitespace"
-    } else if value.contains('/') {
-        "service name cannot contain `/`"
-    } else {
-        return Ok(());
-    };
-    Err(syn::Error::new(name.span(), message))
+impl ServiceArgs {
+    /// Validate the wire name after applying any override. Keep this in sync
+    /// with `Router::add_method` for manually registered services.
+    pub(crate) fn resolve_name(self, ident: &Ident) -> syn::Result<LitStr> {
+        let name = self
+            .name
+            .unwrap_or_else(|| LitStr::new(&ident.unraw().to_string(), ident.span()));
+        let value = name.value();
+        let message = if value.is_empty() {
+            "service name cannot be empty"
+        } else if matches!(value.as_str(), "." | "..") {
+            "service name cannot be `.` or `..`"
+        } else if !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+        {
+            "service name may contain only ASCII letters, digits, `-`, `.`, `_` and `~`"
+        } else {
+            return Ok(name);
+        };
+        Err(syn::Error::new(name.span(), message))
+    }
 }

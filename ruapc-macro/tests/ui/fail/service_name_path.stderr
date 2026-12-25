@@ -1,0 +1,23 @@
+error: service name may contain only ASCII letters, digits, `-`, `.`, `_` and `~`
+ --> tests/ui/fail/service_name_path.rs:4:7
+  |
+4 | trait Écho {}
+  |       ^^^^
+
+error: service name cannot be `.` or `..`
+ --> tests/ui/fail/service_name_path.rs:6:25
+  |
+6 | #[ruapc::service(name = ".")]
+  |                         ^^^
+
+error: service name cannot be `.` or `..`
+ --> tests/ui/fail/service_name_path.rs:9:25
+  |
+9 | #[ruapc::service(name = "..")]
+  |                         ^^^^
+
+error: service name may contain only ASCII letters, digits, `-`, `.`, `_` and `~`
+  --> tests/ui/fail/service_name_path.rs:12:25
+   |
+12 | #[ruapc::service(name = "A%20B")]
+   |                         ^^^^^^^

@@ -55,6 +55,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   Borrowed writes from callbacks use [nested RPCs](docs/rdma-manager.md#reverse-calls).
 
 ### Fixed
+- **Breaking** To keep service names intact in HTTP paths, `#[service]` and
+  `Router::add_method` now accept only ASCII letters, digits and `-._~` in
+  the service name. Empty names, `.` and `..` are invalid. Use
+  `#[ruapc::service(name = "Echo")]` to override an incompatible trait name.
+  When changing a wire name, update clients and servers together.
 - `ruapcd` now returns the temporary buffer used to warm the
   [RX pool](docs/rdma-manager.md#response-delivery) before checking it
   for idle reclamation.
