@@ -8,37 +8,31 @@
 Safe remote memory and typed RPC for Rust, with zero-copy RDMA and a shared
 buffer API over TCP, WebSocket and HTTP/2.
 
-RuaPC makes remote memory part of an ordinary async service call. A small typed
-request describes the work; attached buffers supply its input and output.
-The handler can read the caller's input, process it in place and write the
-result into the caller's destination. Rust ownership and completion tracking
-govern when those buffers can be accessed and reused.
+Attach buffers to a typed async call. The handler can read the input into
+local buffers, transform the bytes in place and write the result into the
+caller's destinations. RDMA moves the bytes directly between registered
+buffers. TCP, WebSocket and HTTP/2 use validated copies with the same API.
 
-The service and its buffer operations stay the same across transports. RDMA
-moves bulk data directly between registered buffers, without a CPU staging copy
-or serialization of those bytes. TCP, WebSocket and HTTP/2 implement the same
-operations through reverse RPC and validated copies.
-
-RuaPC is under active development. **API stability is not guaranteed before the
-first stable release.**
+**Alpha releases can break compatibility.** Check the
+[migration notes](CHANGELOG.md) before upgrading.
 
 <img src="docs/logo.png" alt="RuaPC" width="256" height="256">
 
 - **One service contract.** `#[service]` generates server registration and typed
   clients that implement the same trait, with the same declared return types.
 - **Explicit memory ownership.** Borrow immutable inputs and lend or transfer
-  output buffers through safe Rust APIs; the runtime handles registration and
-  transport completion.
-- **Bidirectional connections.** Handlers can transfer data back to the caller
-  over the established connection. TCP, WebSocket and HTTP can share one port.
-- **Typed RPC around the data path.** MessagePack or JSON payloads, propagated
-  deadlines, handler admission, OpenAPI/RapiDoc and [RPC metrics](docs/metrics.md).
+  output buffers. The runtime handles registration and tracks completion.
+- **Shared listeners.** TCP, WebSocket and HTTP can share one port.
+  HTTP also serves unary JSON calls, OpenAPI and RapiDoc.
+- **Call controls.** Choose MessagePack or JSON, propagate deadlines, limit
+  concurrent handlers and track [RPC metrics](docs/metrics.md).
 
 The [two-host benchmark results](docs/benchmark-results.md) compare 16 B echo
 latency, concurrent RPC throughput and verified 1 MiB reads and writes across
 TCP, WebSocket, HTTP/2 and RDMA, including `ruapcd`.
 
-See the [website](https://sf-zhou.github.io/ruapc/) and [API reference](https://docs.rs/ruapc).
+See the [website](https://sf-zhou.github.io/ruapc/) and
+[API reference](https://docs.rs/ruapc/0.2.0-alpha.10/ruapc/).
 
 ## Example
 
@@ -47,16 +41,16 @@ The request carries only a byte count. The handler uses `remote_read` to pull
 the input, transforms the received bytes in place, then uses `remote_write`
 to fill the client's output buffer before replying.
 
-This example uses the API in this checkout. If your application and the
-`ruapc` repository are sibling directories, add the following to your
-application's `Cargo.toml`.
+Use Rust 1.100 or later and a C compiler for the default build. For a minimal
+TCP service, see the [quick start](ruapc/README.md#quick-start). For this
+example, add the following to your application's `Cargo.toml`.
 
 ```toml
 [features]
 rdma = ["ruapc/rdma"]
 
 [dependencies]
-ruapc = { path = "../ruapc/ruapc" }
+ruapc = "0.2.0-alpha.10"
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -131,7 +125,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut dst = base.state.buffer_pool.allocate(4)?;
     dst.set_len(4);
 
-    // 5. Change the endpoint; the service, client call and buffers stay the same.
+    // 5. Reuse the service, client and buffers across transports.
     for scheme in [
         "tcp",
         "ws",
@@ -162,25 +156,16 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 ```
 
 `#[service]` implements `TransformService` for both `Client` and
-`ClientWithBuffers`. The last call is a generated trait method; import the
-service trait at the call site if it lives in another module. Plain methods
-can return `Result<T>`; buffer-returning methods use `Result<BufferReply<T>>`
-on both the handler and client.
-
-`Context` supplies the connection, request deadline and shared buffer pool.
-Contexts derived from `base` share runtime state and connection pools; each
-`Endpoint` chooses a transport and server address group. The handler receives
-a context bound to the incoming connection, which its remote-memory calls reuse.
-
-The [crate README](ruapc/README.md) is the crates.io entry point for a smaller
-echo example, installation details, client settings and feature configuration.
+`ClientWithBuffers`. Import the trait wherever you call `uppercase`.
+Each `base.with_endpoint(...)` selects a transport and server address group
+while sharing the same pools. The handler uses its incoming `Context` for
+remote-memory operations on that stream or RDMA session.
 
 ## Remote read/write
 
-The example separates the control request from the bulk data. `Request` and
-the returned byte count are serialized; the source and destination buffers are
-attached separately. `BufferReply<T>` serializes only `T`. Its local destination
-availability is filled in by the client runtime.
+The request and reply carry byte counts. Separate transfers move the data.
+Both sides use `Result<BufferReply<T>>`. Only `T` is serialized on success.
+The client adds the local destination status.
 
 A buffer list forms one logical byte space by concatenating its `len()` values.
 `CopyOp::new(src_offset, dst_offset, len)` selects ranges in those spaces,
@@ -188,18 +173,16 @@ independently of how either side divides memory into buffers. See the
 [spaces and copy operations guide](docs/remote-memory.md#spaces-and-copy-operations)
 for buffer sizing, validation rules and the operation reference.
 
-`remote_write` borrows its source buffers, so several handlers can serve
-the same cached data concurrently. A successful write returns a
-`WriteReceipt`. Its `into_reply(value)` method pairs that completion with
-an application response.
+`remote_write` returns a `WriteReceipt` on success. The handler calls
+`into_reply(value)` to pair it with the response. A handler that sends no
+bytes can use `ctx.sent_nothing()`. The service defines which bytes are valid.
 
-The example lends `dst` with `with_write_buffer_mut`: the awaited call restores
-the buffer to that slot before returning, so the caller reads it in place.
-Owned destinations can instead be attached with `with_write_buffers(vec![dst])`
-and inspected through `reply.destinations()`, which returns `&BufferAvailability`;
-`reply.into_parts()` returns the response and destination availability by value.
-See the [remote-memory guide](docs/remote-memory.md) for whole-space helpers,
-no-transfer replies and recovery options.
+- **Lent destinations.** `with_write_buffer_mut(&mut dst)` restores `dst`
+  before the call returns, even on error. Recovery can exceed the deadline.
+  Dropping or forgetting the call can leave the slot empty.
+- **Owned destinations.** `with_write_buffers(vec![dst])` transfers ownership.
+  Check `reply.destinations()` on success. See the
+  [remote-memory guide](docs/remote-memory.md) for recovery after errors.
 
 ## Safe memory across transports
 
@@ -213,10 +196,6 @@ RDMA uses **READ in both directions**. For `remote_read`, the server reads the
 client's registered source into its local buffers. For `remote_write`, a reverse
 RPC asks the client to read the server's source into its own destinations and
 acknowledge completion.
-The receiving side therefore owns both the destination memory and the local
-completion evidence. Bulk bytes travel directly between those registered
-buffers; the handler in the example transforms the received buffer in place
-and passes it directly to the next transfer.
 
 These memory operations require a bidirectional connection. See
 [transports and listeners](ruapc/README.md#transports-and-listeners) for the
@@ -228,30 +207,25 @@ For `remote_read`, completed RDMA READs are validated through the original
 borrowing request future, under the documented request-ID and cooperating-peer
 assumptions. Source reuse after a failed or cancelled call does not prove that
 remote DMA has stopped. Recovered error bytes are reusable memory, but are not
-a valid transfer result. Lent destinations, as used above, wait for recovery
-before a call returns, potentially beyond its RPC deadline; dropping or
-forgetting the call can leave their slots empty. See
+a valid transfer result. See
 [safety boundaries](docs/safe-boundaries.md#application-read-source-validation-and-recovery)
 for the precise ownership, validation and failure contracts.
 
 ## RDMA
 
-Enable the [optional `rdma` feature](ruapc/README.md#optional-rdma-support) and
-add `"tcp+rdma"` to the example's scheme list to run the same operation over
-RDMA. `ws+rdma` and `http+rdma` select other bootstrap transports; bulk data
-still uses RDMA. The example's unified listener accepts all three bootstrap
-protocols, and allocating from each context's pool supplies registration for
-its configured devices.
+With the [optional `rdma` feature](ruapc/README.md#optional-rdma-support),
+the example includes `tcp+rdma` automatically. Its unified listener also
+accepts `ws+rdma` and `http+rdma`. Only the bootstrap transport changes.
 
 With the feature enabled, the default configuration initializes RDMA resources.
-See [prerequisites](CONTRIBUTING.md#prerequisites) and
-[Soft-RoCE setup](CONTRIBUTING.md#rdma-tests) for the required libraries and
-devices, and the [connection guide](docs/rdma-connection.md) for bootstrap and
-path configuration.
+See [RDMA requirements](ruapc-rdma/README.md#requirements-and-discovery)
+for libraries and devices, and the [connection guide](docs/rdma-connection.md)
+for bootstrap and path configuration.
 
-On Linux, multiple business processes can share the same client RDMA pool
-through [ruapcd](docs/rdma-manager.md). Set `SocketPoolConfig::rdma_manager_sock`
-and keep the same service methods, endpoints and borrowed buffers.
+On Linux, mutually trusted clients can share RDMA sessions through
+[`ruapcd`](docs/rdma-manager.md). Set `SocketPoolConfig::rdma_manager_sock`
+on the client. Each client `State` owns an application pool that the daemon
+registers. Only the daemon and server need direct RDMA support.
 
 ## Run the demos
 
@@ -261,11 +235,10 @@ API documentation, remote-memory workloads and load testing.
 
 ## Further reading
 
-- [Documentation index](docs/README.md): guides, crate APIs and design contracts.
-- [Architecture](DESIGN.md): workspace responsibilities and request lifecycle.
-- [Contributing](CONTRIBUTING.md): environment setup and validation commands.
-- [Benchmark guide](docs/benchmark.md) for running workloads and comparing builds.
-- [Changelog](CHANGELOG.md): released changes and migrations.
+- [Documentation index](docs/README.md)
+- [Architecture and request lifecycle](DESIGN.md)
+- [Running benchmarks and comparing builds](docs/benchmark.md)
+- [Changelog and migration notes](CHANGELOG.md)
 
 ## License
 

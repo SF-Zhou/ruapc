@@ -20,11 +20,6 @@ use crate::{
 };
 
 /// Constraints and budget applied when acquiring a connection.
-///
-/// The fields are plain std types, so the struct exists in every build and
-/// callers need no `rdma` feature gates: this is the single choke point
-/// where transport-specific capabilities meet the generic acquire path.
-/// Transports that cannot honor a field ignore it.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AcquireOptions<'a> {
     /// Remote RDMA NICs to avoid when picking or establishing a
@@ -169,8 +164,7 @@ impl SocketPool {
         }
     }
 
-    /// Non-blocking fast path: an already-established live connection, or
-    /// `None` when a new one would have to be created.
+    /// Returns `None` if a live connection is not immediately available.
     #[cfg_attr(not(feature = "rdma"), expect(unused_variables))]
     pub(crate) fn try_acquire(
         &self,

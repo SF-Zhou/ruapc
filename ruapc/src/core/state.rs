@@ -129,7 +129,7 @@ impl State {
         )?;
 
         let waiter: Arc<Waiter> = Arc::default();
-        // Coarse request-timeout sweeping (no per-request timers).
+        // Network and unary HTTP waiters share an expiry sweep.
         waiter.spawn_sweeper();
 
         let state = Self {
@@ -299,8 +299,7 @@ impl State {
         Ok(())
     }
 
-    /// Eagerly fails waiters bound to a dead connection. Running handlers are
-    /// not cancelled; a response send failure is discarded.
+    /// Fails waiters bound to a dead connection. Running handlers continue.
     pub(crate) fn connection_closed(&self, conn_id: u64, err: &Error) {
         self.waiter.fail_connection(conn_id, err);
     }
@@ -322,13 +321,12 @@ impl State {
         self.socket_pool.drop_guard()
     }
 
-    /// Snapshot of every live RDMA connection with its path (local NIC,
-    /// remote NIC), per-device connection counts and READ admission budgets.
+    /// Reports published outbound paths, live inbound paths, per-device
+    /// connection counts and READ admission budgets.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidArgument`](crate::ErrorKind::InvalidArgument)
-    /// when RDMA resources were not enabled in `SocketPoolConfig`.
+    /// Returns [`ErrorKind::InvalidArgument`] if this state has no local RDMA pool.
     #[cfg(feature = "rdma")]
     pub async fn rdma_path_report(&self) -> Result<RdmaPathReport> {
         match self.socket_pool.rdma_pool() {

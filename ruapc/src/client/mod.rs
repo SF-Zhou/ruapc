@@ -20,12 +20,21 @@ pub(crate) use request::decode_response;
 ///
 /// # Examples
 ///
-/// ```rust,ignore
-/// let client = Client::default();
-/// let endpoint = "tcp://127.0.0.1:8000".parse().unwrap();
-/// let ctx = Context::create(&SocketPoolConfig::default()).unwrap().with_endpoint(endpoint);
+/// ```rust,no_run
+/// use ruapc::{Client, Context, Result, SocketPoolConfig};
 ///
-/// let rsp = client.echo(&ctx, &"hello".into()).await;
+/// #[ruapc::service]
+/// trait Echo {
+///     async fn echo(&self, ctx: &Context, req: &String) -> Result<String>;
+/// }
+///
+/// # async fn example() -> std::result::Result<(), Box<dyn std::error::Error>> {
+/// let client = Client::default();
+/// let endpoint = "tcp://127.0.0.1:8000".parse()?;
+/// let ctx = Context::create(&SocketPoolConfig::stream_only())?.with_endpoint(endpoint);
+/// let reply = client.echo(&ctx, &"hello".into()).await?;
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Deserialize, Serialize, Debug, PartialEq, Eq, Clone)]
 #[serde(default, deny_unknown_fields)]
@@ -37,19 +46,20 @@ pub struct Client {
     /// the remaining deadline of the context (for nested RPCs issued while
     /// handling a request). The budget travels with the request so the
     /// server can drop work the client no longer waits for.
-    /// Queue admission observes the absolute deadline; response waiting uses
-    /// a shared expiry sweep, so timeout notification may occur later.
+    /// A matching reply can still complete the call after the deadline
+    /// until the expiry sweep removes the network waiter.
+    /// The Linux SDK bounds the IPC exchange by `connect_timeout + timeout`,
+    /// capped at the parent deadline.
     #[serde(with = "humantime_serde")]
     pub timeout: Duration,
-    /// Total budget for connection establishment across the endpoint's addresses.
-    /// Connection setup does not consume the response timeout; nested calls
-    /// still cap both budgets at the parent context's remaining deadline.
+    /// Connection budget across all addresses and attempts. Defaults to 5 seconds.
+    /// Nested calls cap both budgets at the parent context's remaining deadline.
     #[serde(with = "humantime_serde")]
     pub connect_timeout: Duration,
     /// Whether to use MessagePack serialization. Default is true.
     /// When false, JSON serialization is used.
     pub use_msgpack: bool,
-    /// Retry limit for pre-wire connection or send-queue failures. Default: 2.
+    /// Retry limit for transient failures before transport acceptance. Defaults to 2.
     ///
     /// The connection pool tries equivalent addresses within each acquisition;
     /// those address attempts do not consume this limit. Retries stay within
@@ -82,7 +92,8 @@ impl Client {
     ///
     /// Each request advertises the buffers' logical lengths as one concatenated
     /// read space for [`Context::remote_read`](crate::Context::remote_read).
-    /// Call [`Buffer::set_len`] after filling to expose exactly the valid bytes.
+    /// Call [`Buffer::set_len`] before filling through the mutable slice.
+    /// Expose only the bytes the peer may read.
     ///
     /// The reusable wrapper borrows the sources. Its request future services
     /// inline copies and post-READ validation while holding that borrow. Sources
@@ -94,8 +105,14 @@ impl Client {
     ///
     /// # Examples
     ///
-    /// ```rust,ignore
+    /// ```rust,no_run
+    /// # use ruapc::{Buffer, Client, Context, Result};
+    /// # #[ruapc::service]
+    /// # trait Store { async fn upload(&self, ctx: &Context, req: &()) -> Result<()>; }
+    /// # async fn example(client: &Client, ctx: Context, req: (), bufs: Vec<Buffer>) -> Result<()> {
     /// let rsp = client.with_read_buffers(&bufs).upload(&ctx, &req).await?;
+    /// # Ok(())
+    /// # }
     /// ```
     #[must_use]
     pub fn with_read_buffers<'a>(&'a self, buffers: &'a [Buffer]) -> ClientWithBuffers<'a> {
@@ -110,21 +127,27 @@ impl Client {
     /// buffer's logical length to its receivable size before attaching.
     /// The peer sees only the sum of the lengths. A zero total advertises
     /// no write space and keeps the buffers available for local recovery.
-    /// The next call consumes the set; in-flight RDMA retains destination
-    /// ownership even if that call times out or is cancelled.
+    /// The next call takes the set on first poll. A READ or daemon claim
+    /// can retain the buffers even after timeout or cancellation.
     ///
-    /// A `Result<BufferReply<T>, E>` response returns the buffers unless a
-    /// READ still owns them. After an error or a plain result, recover the
-    /// set with [`ClientWithBuffers::take_write_buffers`].
+    /// A successful `BufferReply<T>` reports whether the set is available.
+    /// After an error or a plain result, check [`ClientWithBuffers::take_write_buffers`].
+    /// Use [`ClientWithBuffers::wait_for_write_buffers`] to wait for recovery.
     ///
     /// # Examples
     ///
-    /// ```rust,ignore
+    /// ```rust,no_run
+    /// # use ruapc::{Buffer, Client, Context, Result, ResultBufferReply};
+    /// # #[ruapc::service]
+    /// # trait Store { async fn download(&self, ctx: &Context, req: &()) -> ResultBufferReply<u64>; }
+    /// # async fn example(client: &Client, ctx: Context, req: (), buf_a: Buffer, buf_b: Buffer) -> Result<()> {
     /// let (rsp, bufs) = client
     ///     .with_write_buffers(vec![buf_a, buf_b])
     ///     .download(&ctx, &req)
     ///     .await?
     ///     .into_parts();
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn with_write_buffers(&self, buffers: Vec<Buffer>) -> ClientWithBuffers<'_> {
         ClientWithBuffers::new(self).with_write_buffers(buffers)
@@ -141,18 +164,24 @@ impl Client {
     /// buffers to requests.
     ///
     /// The buffers form the same write space as with
-    /// [`with_write_buffers`](Self::with_write_buffers), but stay in the
-    /// caller's slots: a returned call has always moved the original buffers
-    /// back, waiting for any READ that still owns them. A dropped or forgotten
-    /// call can leave empty buffers in the slots instead; see
+    /// [`with_write_buffers`](Self::with_write_buffers). Each call moves the
+    /// buffers out of their slots and restores them before returning, even
+    /// on error. Recovery can exceed the RPC deadline. Dropping or forgetting
+    /// the call can leave the slots empty. See
     /// [`ClientWithBuffers::with_write_buffers_mut`].
     ///
     /// # Examples
     ///
-    /// ```rust,ignore
+    /// ```rust,no_run
+    /// # use ruapc::{Buffer, Client, Context, Result, ResultBufferReply};
+    /// # #[ruapc::service]
+    /// # trait Store { async fn download(&self, ctx: &Context, req: &()) -> ResultBufferReply<u64>; }
+    /// # async fn example(client: &Client, ctx: Context, req: (), buf_a: Buffer, buf_b: Buffer) -> Result<()> {
     /// let mut bufs = [buf_a, buf_b];
-    /// let rsp = client.with_write_buffers_mut(&mut bufs).download(&ctx, &req).await?;
-    /// // `bufs` holds the downloaded bytes.
+    /// let reply = client.with_write_buffers_mut(&mut bufs).download(&ctx, &req).await?;
+    /// // The slots are restored. Use the application reply to identify valid bytes.
+    /// # Ok(())
+    /// # }
     /// ```
     #[must_use]
     pub fn with_write_buffers_mut<'a>(

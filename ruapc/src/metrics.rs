@@ -8,26 +8,6 @@
 //! [metrics guide] for call boundaries, labels and Prometheus queries.
 //!
 //! [metrics guide]: https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md
-//!
-//! # Emitted metrics
-//!
-//! | name | type | labels |
-//! |------|------|--------|
-//! | `ruapc.server.calls.total` | counter | `method`, `transport`, `status` |
-//! | `ruapc.server.call.duration.seconds` | histogram | `method`, `transport`, `status` |
-//! | `ruapc.client.calls.total` | counter | `method`, `transport`, `status` |
-//! | `ruapc.client.call.duration.seconds` | histogram | `method`, `transport`, `status` |
-//! | `ruapc.server.calls.inflight` | gauge | `method` |
-//! | `ruapc.client.calls.inflight` | gauge | `method` |
-//! | `ruapc.connections.active` | gauge | `transport` |
-//! | `ruapc.data.frames.total` | counter | `direction` |
-//! | `ruapc.data.bytes.total` | counter | `direction` |
-//! | `ruapc.data.frames.discarded.total` | counter | |
-//! | `ruapc.managed.requests.total` | counter | `path` |
-//! | `ruapc.managed.drain.frames` | histogram | |
-//! | `ruapc.managed.drain.duration.seconds` | histogram | |
-//! | `ruapc.managed.submission.frames` | histogram | |
-//! | `ruapc.managed.completion.frames` | histogram | |
 
 use std::{
     sync::{Arc, OnceLock},

@@ -228,14 +228,12 @@ impl Client {
         }
     }
 
-    /// One connect + send attempt. Failures here are always safe to retry:
-    /// an error from `acquire` or `send` means the request was never handed
-    /// to the transport.
+    /// One acquisition and submission attempt. Only transient failures
+    /// before transport acceptance are eligible for retry.
     ///
-    /// The waiter entry is allocated between the two phases so that
-    /// connection setup does not eat into the response budget; it is
-    /// returned as a [`Receiver`](crate::Receiver) whose drop (on send
-    /// failure) removes the entry again.
+    /// The response budget starts after acquisition. Read attachments
+    /// reserve bandwidth before waiter allocation. Large RDMA payloads
+    /// reserve it during submission. Dropping the receiver removes its entry.
     async fn try_send<'a, 's, B: RequestBody>(
         &self,
         ctx: &'a Context,
@@ -339,10 +337,9 @@ impl Client {
             return Err(AttemptFailure::deadline());
         }
 
-        // Each attempt serves its source through its own route, so a stale
-        // attempt can never be answered. The waiter entry is created holding
-        // both memory routes: reverse handlers can reach the source mailbox
-        // and the pinned destinations as soon as the request ID exists.
+        // Each attempt gets a fresh route. Install the mailbox and write
+        // target before submission. Reverse handlers also need a matching
+        // connection binding to look them up.
         let (read_source, mut source) = body.serve().unzip();
         #[cfg(feature = "rdma")]
         if let (Some(service), Socket::RDMA(_)) = (&mut source, &socket) {

@@ -3,16 +3,11 @@
 use super::MsgMeta;
 use crate::{MethodName, Payload, Result};
 
-/// RPC message containing metadata and payload.
+/// RPC metadata and encoded payload.
 ///
-/// A message consists of:
-/// 1. Metadata (method name, routing, payload format and message ID)
-/// 2. Payload (the actual request or response data)
-///
-/// Messages are serialized in a custom binary format:
-/// - 4 bytes: metadata length (big-endian u32)
-/// - N bytes: serialized metadata (always MessagePack, named fields)
-/// - M bytes: JSON or MessagePack payload selected by [`MsgMeta::payload_format`]
+/// The message body starts with a big-endian `u32` metadata length, followed
+/// by named-field MessagePack metadata. [`MsgMeta::payload_format`] selects
+/// JSON or MessagePack for the remaining payload bytes.
 #[derive(Debug, Default)]
 pub struct Message {
     /// Message metadata.
@@ -37,32 +32,28 @@ impl Message {
         Self { meta, payload }
     }
 
-    /// Parses a message from raw bytes.
-    ///
-    /// This method decodes the binary message metadata and extracts the
-    /// payload.
-    ///
-    /// # Message Format
-    ///
-    /// ```text
-    /// | 4 bytes    | N bytes  | M bytes |
-    /// | meta_len   | metadata | payload |
-    /// ```
+    /// Parses a message body after the transport has removed the frame header.
+    /// Decodes the metadata and advances the payload view without copying it.
     ///
     /// # Errors
     ///
-    /// Returns an error if:
-    /// - The message is too short to contain valid metadata
-    /// - The metadata length is invalid
-    /// - Metadata deserialization fails
+    /// Returns an error for missing, truncated or invalid metadata.
     ///
     /// # Examples
     ///
-    /// ```rust,no_run
-    /// # use ruapc::{Message, Payload};
-    /// # use bytes::Bytes;
-    /// # let raw_bytes = Bytes::new();
-    /// let msg = Message::parse(raw_bytes).unwrap();
+    /// ```rust
+    /// use bytes::BytesMut;
+    /// use ruapc::{Message, MsgMeta, PayloadFormat};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let meta = MsgMeta::request("Echo/echo".into(), 1, PayloadFormat::Json)
+    ///     .with_timeout_ms(1_000);
+    /// let mut body = BytesMut::new();
+    /// meta.serialize_to(&"hello", &mut body)?;
+    /// let msg = Message::parse(body)?;
+    /// assert_eq!(msg.payload.deserialize::<String>(&msg.meta)?, "hello");
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn parse(payload: impl Into<Payload>) -> Result<Self> {
         Self::parse_with(payload.into(), |name| name.into())

@@ -7,10 +7,8 @@ use crate::{CodecResult, MAX_DECODE_DEPTH, PayloadFormat};
 /// An empty payload is decoded as JSON `null` for either format, allowing
 /// body-less requests. This function does not take ownership of the storage.
 ///
-/// MessagePack payloads enforce [`MAX_DECODE_DEPTH`]; JSON payloads are
-/// bounded internally by `serde_json` at the same depth. Both limits only
-/// reject malformed or hostile input before recursive decoding can exhaust the
-/// stack.
+/// MessagePack payloads enforce [`MAX_DECODE_DEPTH`]. `serde_json` applies
+/// the same nesting limit to JSON payloads.
 ///
 /// # Errors
 ///

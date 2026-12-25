@@ -1,33 +1,35 @@
 # Built-in RPC services
 
-Built-in and application services default to their Rust trait name as their
-wire name. Services can choose a different wire name with
-`#[ruapc::service(name = "...")]`.
-
-This page catalogs wire methods and their exposure. The methods return
-serialized `Result<T, Error>` envelopes; a `()` request is JSON `null` or
-MessagePack `nil`.
+`Router::default()` registers `MemoryService` in every build and
+`RdmaService` with the `rdma` feature. Built-in methods return
+`Result<T, ruapc::Error>`. A `()` request is JSON `null` or MessagePack `nil`.
 
 ## Discovery and dispatch
 
-Every registered method appears in `Router::method_names()`,
-`Router::method_schemas()` and the OpenAPI document. Built-in and application
-methods use the same dispatch, `max_inflight_requests` admission limit and
-per-method metrics, including payload-transfer RPCs. Configure enough handler
-capacity for nested calls and their transport RPCs; see
-[large-payload admission](rdma-capacity.md#large-payload-admission-and-cleanup).
-Registration rejects duplicate wire method names instead of replacing handlers.
+Wire names use `Service/method`. Both parts must be nonempty. The service
+allows only ASCII letters, digits and `-._~`, excluding the names `.` and
+`..`. The method cannot contain `/` or have leading or trailing whitespace.
 
-Any [listener mode](endpoints.md#listener-modes) containing `ListenMode::HTTP`
-serves the OpenAPI 3.0 document at `/openapi.json` and interactive documentation
-at `/rapidoc`. It accepts unary JSON POSTs at
-`/Service/method` for every registered method. Framed TCP, WebSocket, HTTP/2
-stream and RDMA calls use the same method directory. Each handler still checks
-its required transport, request state and buffer metadata; discovery does not
-promise that a method can succeed over every transport. Routing does not
-authenticate callers.
+The [service macro](../ruapc-macro/src/lib.rs) checks the service name at
+compile time, using `name` if set or the trait name otherwise. For example,
+`#[ruapc::service(name = "Control.v1")]` maps `ping` to `Control.v1/ping`.
+[`Router::add_method`](../ruapc/src/core/router.rs) panics on invalid or
+duplicate wire names at registration.
 
-For a server listening on `127.0.0.1:8000` with `ListenMode::HTTP` enabled:
+`Router::method_names()` and `Router::method_schemas()` list every registered
+method. Server and context creation build the [OpenAPI document](../ruapc-schema/README.md)
+from this directory. Built-in and generated application handlers share
+`max_inflight_requests` and per-method metrics. Allow enough slots for
+nested calls and their [transport RPCs](rdma-capacity.md#large-payload-admission-and-cleanup).
+Custom `Router::add_method` callbacks manage their own execution and reporting.
+
+[HTTP listeners](endpoints.md#listener-modes) serve `/openapi.json` and
+`/rapidoc`, and route unary JSON POSTs at `/Service/method`. The router
+matches the path without percent-decoding it. Framed calls use the same
+directory and carry the wire name directly. Handlers still check the
+transport, request state and attachments. Routing does not authenticate callers.
+
+For example, query a server listening on `127.0.0.1:8000` at the root path.
 
 ```bash
 curl -s http://127.0.0.1:8000/openapi.json
@@ -37,10 +39,17 @@ curl -s -H 'content-type: application/json' -d 'null' \
   http://127.0.0.1:8000/RdmaService/discover
 ```
 
-Include the configured `http_base_path` in these URLs when it is nonempty.
-These routes are unavailable when the `HTTP` flag is absent.
-[`ruapc-schema`](../ruapc-schema/README.md) owns schema registration and OpenAPI
-projection independently of the RPC runtime.
+Prefix the routes with `http_base_path` when configured. A unary request
+body larger than 64 MiB returns HTTP 413. This limit applies only to the
+request body. A JSON response encoding failure returns HTTP 500.
+On framed transports, each [`RUA!` frame](../DESIGN.md#frame-layouts)
+must be smaller than 64 MiB including headers and metadata.
+
+Generated handlers normally return HTTP 200 with the JSON `Result<T, E>`
+declared in OpenAPI. Request decoding failures and handler panics also
+produce HTTP 200, but the `Err` contains a `ruapc::Error` even for custom `E`.
+Unary HTTP carries no framework-error flag. Typed clients use that flag
+to convert framework errors to `E`.
 
 ### Unary HTTP response timeout
 
@@ -57,51 +66,37 @@ check `Context::is_expired()` to stop cooperatively.
 
 ## Remote memory: `MemoryService`
 
-These reverse RPCs implement the [remote-memory API](remote-memory.md).
-Their Rust trait and request types are crate-private.
+These [reverse RPCs](../ruapc/src/remote_memory/rpc_transfer.rs) implement
+the [remote-memory API](remote-memory.md). Their Rust types are crate-private.
 
 | Method | Request | Success value | Data path |
 |---|---|---|---|
 | `MemoryService/read_inline` | `{ request_id, ranges }` with ordered `[src_offset, len]` pairs | `()` after the packed frames | TCP/WS/HTTP stream read into the reader's local destination plan. |
-| `MemoryService/read_into_target` | Original request ID and `CopyOp` batch; source in `MsgMeta.read_regions` | `()` | Client RDMA-READs server buffers into its pinned target. |
-| `MemoryService/validate_read_source` | Original request ID | `()` | Post-READ validation serviced by the original borrowing future. |
+| `MemoryService/read_into_target` | `{ request_id, ops }` with a `CopyOp` batch and source in `MsgMeta.read_regions` | `()` | Client reads the server buffers into its write target using RDMA READ. |
+| `MemoryService/validate_read_source` | `{ request_id }` | `()` | Post-READ validation serviced by the original borrowing future. |
 
-Each method requires the original request's connection binding. Stream
-transports use the exact stream. RDMA application calls use their logical
-session, and health probes use the exact QP. A lookup returns `Timeout` if
-the original request or its required attachment is missing on that connection.
-Unary HTTP has no such binding, so `read_inline` and `validate_read_source`
-return `Timeout`. See
-[route binding](safe-boundaries.md#routes-belong-to-the-requests-connection).
+The [binding](safe-boundaries.md#routes-belong-to-the-requests-connection)
+must match the original stream, RDMA application session or probe QP. A
+lookup missing the request or attachment returns `Timeout`. Unary HTTP has
+no binding, so `read_inline` and `validate_read_source` return `Timeout`.
+`read_into_target` first checks for source regions and returns
+`MissingBufferInfo` when they are absent, including on unary HTTP.
 
-`validate_read_source` succeeds only with a fresh answer from the borrowing
-future; an expired or unresponsive source returns an RPC error. It is not a
-waiter-membership query.
-
-For `read_inline`, the JSON and MessagePack decoders accept at most
-`MAX_COPY_OPS` source ranges (1024). The handler checks those ranges against
-the original request's borrowed source before queueing work. Its owner gathers at
-most 1 MiB per piece while polled. The reader keeps its destination plan local
-and places packed bytes in that order. Stream writes use explicit ranges in
-[data frames](remote-memory.md#stream-transports-data-frames). The request
-layouts and validation handlers are in
-[rpc_transfer.rs](../ruapc/src/remote_memory/rpc_transfer.rs).
-
-`read_into_target` requires an established RDMA connection. It checks the
-reverse request's `MsgMeta.read_regions` before looking up the original write
-target. Empty regions return `MissingBufferInfo`, including on unary HTTP.
-
-For the meaning of a successful READ, future-driven validation, error-buffer contents,
-and source recovery, see
-[read validation and recovery](safe-boundaries.md#application-read-source-validation-and-recovery).
+- `read_inline` accepts at most 1024 ranges (`MAX_COPY_OPS`) in either
+  codec. The handler checks bounds before queuing work. The borrowing
+  future gathers up to 1 MiB per piece. The reader owns the destination
+  plan. Stream writes go directly in [data frames](remote-memory.md#stream-transports-data-frames).
+- `read_into_target` requires RDMA and replies after the client's READs
+  complete. This reply completes the reverse write.
+- `validate_read_source` requires a fresh answer from the original borrowing
+  future after READ completion. See [source validation and recovery](safe-boundaries.md#application-read-source-validation-and-recovery)
+  for deadlines and the limits of this guarantee.
 
 ## RDMA: `RdmaService`
 
-With the `rdma` feature, `RdmaService` groups connection bootstrap, session
-maintenance, serialized payload transfer and health probes. Its methods share
-the router and method directory. Each group has its own transport prerequisites. The crate-private trait, payload request types and probe
-reply type are defined in
-[rdma_service.rs](../ruapc/src/rdma/rdma_service.rs).
+The [service implementation](../ruapc/src/rdma/rdma_service.rs) checks
+each method's transport requirements. Registration alone does not enable
+a local RDMA pool.
 
 ### Connection bootstrap
 
@@ -117,15 +112,16 @@ must share the acceptor's `State`, opening batches and lease records. See
 | `RdmaService/discover` | `()` | `RdmaPeerAdvertisement` | Protocol version and currently connectable devices. |
 | `RdmaService/prepare_connection` | `PrepareConnectionRequest` | `PrepareConnectionResponse` | Stage a QP with `OpenBatch(id)` or `Join(token)`. Return the server-issued session token, acceptor endpoint, lease and actual limits. |
 | `RdmaService/cancel_connection` | `ConnectionLease` | `()` | Best-effort rollback of a prepared connection before activation. |
-| `RdmaService/drain_path` | Session token, accepted path ID and remaining grace in ms | `()` | Stop new session sends and schedule closure. Zero grace also rolls back a candidate after a lost activation reply. |
+| `RdmaService/drain_path` | `{ session_token, accepted_id, grace_ms }` | `()` | Stop new session sends on the named path and schedule closure. Zero grace also rolls back a candidate after a lost activation reply. |
 
-The advertisement carries device load, directional limits, ports, and GIDs.
+The advertisement includes device load, directional limits, ports and GIDs.
 The initiator uses one batch ID for concurrent prepares of a new session.
-Each path has a separate lease containing `attempt_id` and
-`accepted_connection_id`. See [connection establishment](rdma-connection.md)
-for negotiation, activation, lease expiry and rollback. Wire types live in
-[rdma_service.rs](../ruapc/src/rdma/rdma_service.rs) and
-[endpoint.rs](../ruapc/src/rdma/endpoint.rs).
+Each [lease](../ruapc/src/rdma/endpoint.rs) contains `attempt_id` and
+`accepted_connection_id`. The controller sends `drain_path` over the
+bootstrap stream. The handler also accepts unary HTTP. It matches the
+session token and accepted connection ID before draining a path. See
+[connection establishment](rdma-connection.md#establishment-and-activation)
+for activation and rollback.
 
 ### Session maintenance
 
@@ -135,36 +131,33 @@ the [session](rdma-connection.md#logical-sessions) from that path.
 | Method | Request | Success value | Purpose |
 |---|---|---|---|
 | `RdmaService/activate_path` | `()` | `()` | Activate the prepared inbound QP and retire its lease. A successful reply on the same QP permits local publication by the initiator. |
-| `RdmaService/retire_path` | Acceptor connection ID (`u64`) | `()` | Close a failed sibling. A stale ID has no effect. |
+| `RdmaService/retire_path` | Acceptor connection ID (`u64`) | `()` | Close a sibling. An unknown ID has no effect. Zero or the receiving path's own ID is invalid. |
 | `RdmaService/read_regions` | `{ request_id, read_timeout_limited }` | `Vec<RemoteBufferInfo>` | Ask a live borrowing future for source regions registered on this path's NIC. |
 
 ### Payload transfer
 
-These methods transfer serialized payloads larger than the negotiated
-inline-message limit. They require the established RDMA
-connection that owns the transfer.
+When a complete serialized frame exceeds the negotiated inline limit,
+including metadata and framing, the transport can transfer its payload by
+READ. Both methods require the QP that owns the transfer.
 
 | Method | Request | Success value | Purpose |
 |---|---|---|---|
 | `RdmaService/offer` | `LargePayloadOffer { transfer_id, payload_len, regions, meta }` | `()` | Start receiving immutable transport-owned source bytes with READ. |
-| `RdmaService/finish` | `FinishPayloadRequest { transfer_id }` | `bool` | Release a source after every READ settled, or none was posted, and report whether the payload remains valid. |
+| `RdmaService/finish` | `FinishPayloadRequest { transfer_id }` | `bool` | Release the source and report whether the payload remains valid. |
 
-Both methods use ordinary RPC metadata, payload codecs, framing, routing and
-response waiters. They appear in the method directory and OpenAPI; unary HTTP
-and other non-RDMA transports receive `InvalidArgument`. There is no separate
-control-frame format. The public RDMA send API reserves these method names for
-transport code; application raw calls cannot assert READ completion. The offer
-preserves the application's read regions and write length in its metadata
-and carries serialized-payload regions in a separate field. Its successful reply
-acknowledges the receive task, not completed READs or application execution.
+These are ordinary framed RPCs. The public RDMA send API reserves their
+names for transport code. Non-RDMA calls return `InvalidArgument`.
 
-The runtime checks negotiated limits and connection-local transfer state.
-Incoming message dispatch is internal to the transports.
-The receiver calls `finish` only after all payload READs completed or none was
-posted, then dispatches the original message only after a positive reply.
-These RPCs do not authenticate a peer: the peer must honor the advertised-memory
-protocol, and a finish request is its assertion that READs no longer need the
-source. Local posted destinations still require CQ-issued completion evidence.
+1. `offer` preserves the application's read regions and write length in
+   `meta`. A separate `regions` field describes the encoded payload.
+   Success means the receiver started a task. READs and application
+   execution can still be pending.
+2. The receiver sends `finish` after all payload READs succeed. It can also
+   send `finish` without posting a READ if the message is no longer needed.
+   A failed READ closes the QP without confirmation. The sender relies on
+   the peer's assertion that it has finished using the source. Local posted
+   destinations still require completion evidence. Dispatch requires a
+   successful READ, a positive `finish` reply and a live request.
 
 See [framing](../DESIGN.md#message-ownership-and-framing),
 [source ownership](safe-boundaries.md#large-payload-source-ownership), and
@@ -173,23 +166,16 @@ This source-retention protocol does not extend to application attachments.
 
 ### Health probe
 
-With the `rdma` feature, both sides of an established RDMA connection use this
-method to check that specific connection. The initiator also probes a
-planned replacement before activation. Calling the probe through an RDMA
-endpoint selects a path and binds both the probe and validation to that path. It rejects other transports.
+Both sides can probe a specific RDMA path. The initiator also probes
+planned replacements before activation. Probes over other transports
+return `InvalidArgument`.
 
 | Method | Request | Success value | Purpose |
 |---|---|---|---|
-| `RdmaService/probe` | RPC nonce (`u64`); eight bytes of read space in `MsgMeta.read_regions` | `ProbeReply { rpc_nonce, read_nonce }` | Validate an ordinary RPC round trip and a remote READ on the same connection. |
+| `RdmaService/probe` | RPC nonce (`u64`) and eight bytes of read space in `MsgMeta.read_regions` | `ProbeReply { rpc_nonce, read_nonce }` | Verify RPC and RDMA READ on one QP. |
 
-The read-space nonce is a little-endian `u64` and differs from the RPC nonce.
-The caller requires both
-returned values to match; the receiver uses `Context::remote_read`, including
-its post-READ validation by the original borrowing future. The method appears in OpenAPI, but a
-unary HTTP call returns an RPC error because it has no established RDMA
-connection. The handler and `ProbeReply` are defined in
-[rdma_service.rs](../ruapc/src/rdma/rdma_service.rs);
-[probe.rs](../ruapc/src/rdma/probe.rs) owns the client's `probe_connection`
-round trip, nonce verification and total deadline. See
-[periodic connection probes](rdma-connection.md#periodic-connection-probes)
-for scheduling, timeout thresholds and reconnection ownership.
+The handler uses `Context::remote_read` to fetch a distinct little-endian
+`u64` nonce. The probe and post-READ validation stay on that QP.
+[`probe_connection`](../ruapc/src/rdma/probe.rs) verifies both nonces
+within one deadline. See [periodic probes](rdma-connection.md#periodic-connection-probes)
+for scheduling, timeout thresholds and reconnection.

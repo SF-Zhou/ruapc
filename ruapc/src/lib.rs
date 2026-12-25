@@ -14,9 +14,10 @@
 //! Payloads default to MessagePack;
 //! setting [`Client::use_msgpack`] to `false` selects JSON.
 //!
-//! The optional `rdma` feature requires libibverbs development files. With
-//! it enabled, the default socket configuration initializes RDMA resources.
-//! Use [`SocketPoolConfig::stream_only`] to skip local RDMA initialization in any build.
+//! The optional `rdma` feature requires libibverbs development files.
+//! With it enabled, [`SocketPoolConfig::default`] enables direct RDMA.
+//! Use [`SocketPoolConfig::stream_only`] to skip local RDMA initialization.
+//! In JSON, set `"rdma": {}` to enable direct RDMA with default settings.
 //! The default `metrics` feature enables RPC and transport instrumentation.
 //! Applications install a recorder before traffic. See the [metrics guide]
 //! for the instrument names and exporter configuration.

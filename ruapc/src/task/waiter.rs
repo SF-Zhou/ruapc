@@ -37,8 +37,8 @@ pub(crate) struct MemoryRoutes {
     pub(crate) write_target: Option<Arc<WriteTarget>>,
 }
 
-/// Each wire ID binds once. Check the connection and deadline while the
-/// entry is locked. Local unary HTTP responses keep the binding unset.
+/// Each wire ID binds once. Binding returns the deadline for send admission.
+/// Local unary HTTP responses keep the binding unset.
 pub(crate) struct Binding {
     conn_id: Option<NonZeroU64>,
     pub(crate) deadline: Instant,
@@ -109,10 +109,9 @@ pub(crate) const FIRST_MSGID: u64 = 1;
 ///
 /// Assigns message IDs and stores one completion route per pending request.
 ///
-/// A request's remote-memory routes (its read-source mailbox and pinned write
-/// target) are stored alongside the channel sender from the moment its ID
-/// exists. Reverse-RPC handlers can reach them exactly as long as the request
-/// is pending, and only through the request's connection.
+/// The entry stores the read-source mailbox and write target alongside
+/// the response route. Reverse RPCs can look them up only while the request
+/// is pending and bound to the matching connection.
 pub struct Waiter {
     index: AtomicU64,
     id_map: dashmap::DashMap<u64, WaiterEntry, RandomState>,
@@ -341,7 +340,8 @@ impl Waiter {
     ///
     /// Called by the socket `send` implementations right before queueing a
     /// request. Once bound, a different connection cannot take over the
-    /// same attempt. Completed and expired entries are ignored.
+    /// same attempt. Missing entries are ignored. Send admission checks
+    /// the deadline separately.
     pub fn bind_connection(&self, msgid: u64, conn_id: u64) {
         self.bind_connection_deadline(msgid, conn_id);
     }
@@ -499,10 +499,8 @@ impl Waiter {
         })
     }
 
-    /// Returns a clone of the pending request's pinned write target, or
-    /// `None` when the entry was removed, no buffers were attached, or the
-    /// request uses another connection than `conn_id`. Writers share this
-    /// target; RDMA moves its buffers into QP ownership.
+    /// Returns the pending request's shared write target only on its bound
+    /// connection. A READ takes exclusive ownership of the destinations.
     pub(crate) fn write_target(&self, msgid: u64, conn_id: u64) -> Option<Arc<WriteTarget>> {
         self.on_connection(msgid, conn_id, |routes, _| routes?.write_target.clone())
     }

@@ -6,23 +6,15 @@ use crate::{MsgMeta, Result};
 #[cfg(feature = "rdma")]
 use crate::Buffer;
 
-/// Message payload supporting different memory backends.
-///
-/// The payload can be:
-/// - **Empty**: No data
-/// - **Normal**: Standard heap-allocated bytes
-/// - **RDMA**: Zero-copy registered buffer (requires "rdma" feature)
-///
-/// This abstraction allows efficient handling of different memory types
-/// while providing a uniform interface.
+/// Encoded request or response bytes.
 #[derive(Debug, Default)]
 pub enum Payload {
     /// Empty payload (no data).
     #[default]
     Empty,
-    /// Normal heap-allocated payload.
+    /// A shared byte slice.
     Normal(Bytes),
-    /// Registered buffer payload with offset (requires "rdma" feature).
+    /// A buffer and the byte offset where the payload starts.
     #[cfg(feature = "rdma")]
     RDMA(Buffer, usize),
 }
@@ -87,13 +79,7 @@ impl Payload {
         }
     }
 
-    /// Advances the internal position by the specified offset.
-    ///
-    /// This is used during message parsing to skip over already-processed data.
-    ///
-    /// # Arguments
-    ///
-    /// * `offset` - Number of bytes to advance
+    /// Skips `offset` bytes. The offset must not exceed [`Self::len`].
     #[inline]
     pub fn advance(&mut self, offset: usize) {
         match self {
