@@ -70,8 +70,9 @@ pub fn encode_with_reservation<E: From<CodecError>>(
     Ok(frame.bytes.freeze())
 }
 
-/// Appends a complete message to a bounded aggregate. The prefix before
-/// this frame stays intact on failure, including when capacity runs out.
+/// Appends a complete frame at `storage.len()`. Call `set_len(0)` before
+/// the first append to a newly allocated buffer. Failure preserves the
+/// original length and prefix.
 pub fn append_message(
     storage: &mut crate::Buffer,
     meta: &MsgMeta,

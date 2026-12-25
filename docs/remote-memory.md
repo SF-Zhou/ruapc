@@ -68,6 +68,10 @@ then returns without checking out destinations or doing I/O.
   to come from this pool, including buffers outside the selected ranges.
   The daemon registers the memory and handles the network transfer.
 
+For either RDMA mode, even zero-length entries in a read attachment or a
+nonzero write space need backing memory. Call `set_len(0)` on an allocated
+buffer. `Buffer::empty` has no backing allocation.
+
 For RDMA, each sender port charges a read attachment's advertised length
 once, including across pre-acceptance retries. A reverse `remote_write`
 charges the sum of the copy lengths, including repeated source ranges.
@@ -296,16 +300,15 @@ and `take_write_buffers()` report `NotAttached`.
 | How the call ends | Slots afterwards |
 |---|---|
 | Returns, with any result | Original buffers in order, with their lengths preserved. The call waits for recovery without a time limit. |
-| Dropped, including cancellation by `select!` or a timeout wrapper | Original buffers if immediately recoverable, empty buffers otherwise. |
-| Forgotten with `mem::forget` | Empty buffers. |
+| Dropped, including cancellation by `select!` or a timeout wrapper | Original buffers if recovery is immediate and the call has not begun waiting for it. Otherwise, empty buffers. |
+| Forgotten with `mem::forget` while holding the buffers | Empty buffers. |
 
 Dropping or forgetting a call before its first poll leaves the slots untouched.
 
 The default [grace period](#wait-for-write-destinations) is `Client::timeout`.
-A dropped call leaves empty slots if a READ or daemon claim holds the
-buffers, or the call was already waiting for recovery. Stream transfers
-need no such wait, so dropping a call restores the slots. Forgetting a
-call while it holds the buffers leaks them.
+A READ or daemon claim can delay recovery. Stream transfers need no such
+wait, so dropping a call restores the slots. Forgetting a call while it
+holds the buffers leaks them.
 
 Slots that were not restored hold empty buffers, whose `capacity()` is 0, and
 are not attached to later calls on that wrapper. Slots never expose memory

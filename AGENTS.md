@@ -52,9 +52,9 @@ Use [DESIGN.md](DESIGN.md) for crate/module ownership and
   and application services share one method directory and exposure rules.
 - Handlers and typed clients share the declared service trait and method return
   types. Generated client implementations must preserve that public contract.
-- Emit metrics through the `metrics` facade. Keep per-method handles cached per
-  `State`; users install a recorder before traffic. Only `server_inflight` has
-  a locally tracked value, for admission control.
+- Emit metrics through the `metrics` facade. Cache per-method handles per
+  `State` and install a recorder before traffic. Track `server_inflight` for
+  admission only when the handler cap is nonzero, even without metrics.
 
 ## Remote-memory invariants
 

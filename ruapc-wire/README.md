@@ -25,8 +25,9 @@ MessagePack or JSON for the payload.
 
 `MsgMeta::serialize_to` calls `SendMsg::prepare`, appends metadata and payload,
 then calls `finish` to backfill lengths. The built-in `BytesMut` and
-`ruapc_bufpool::Buffer` implementations clear previous contents and keep
-capacity. They validate offsets and a nonempty, representable metadata length.
+`ruapc_bufpool::Buffer` implementations reset the length to zero without
+erasing old bytes or releasing capacity. They validate offsets and require a
+nonempty metadata section whose length fits in a `u32`.
 Discard partially written content after an error.
 
 `parse_body` returns owned metadata and a payload offset into the caller's
@@ -51,11 +52,11 @@ layouts, carrier rules and batch limits. Choose the API by input or storage.
 | Operation | API |
 |---|---|
 | Encode a complete message frame | `frame::encode`, or `encode_with_reservation` to reserve wire bytes before growth |
-| Add a frame to a registered buffer | `frame::append_message` restores the original length on failure |
+| Append a frame to a `Buffer` | Call `set_len(0)` on a fresh allocation. `frame::append_message` restores the previous length on failure |
 | Frame an encoded payload in place | `frame::prepend_message` returns `Ok(None)` for insufficient headroom and leaves the payload intact |
 | Backfill the outer header | `frame::encode_header` validates the complete frame size |
 | Parse an incremental `BytesMut` | `frame::parse_frame` reports missing bytes with `Parsed::Incomplete` |
-| Decode successive `Bytes` chunks | `FrameDecoder::decode_frame` buffers partial messages and data heads. `has_partial()` reports buffered bytes |
+| Decode successive `Bytes` chunks | `FrameDecoder::decode_frame` buffers partial messages and data heads. `has_partial()` reports whether any such bytes remain |
 | Decode complete message aggregates | `frame::decode_frames` borrows the input handle and `decode_owned_frames` takes it by value |
 
 For stream data frames, `encode_data_head` writes the prefix and named-field

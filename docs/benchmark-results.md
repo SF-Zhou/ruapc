@@ -93,7 +93,9 @@ client reported its results.
 | Server, stream clients and direct RDMA client | 22 Tokio workers each. The unified server stayed up throughout the run. |
 | Managed client | One application on CPUs 20–27 with 8 Tokio workers. [`ruapcd`](rdma-manager.md#tuning-small-rpcs) on CPUs 0–19 with 16 Tokio workers, 8 data workers and 12 IPC lanes. |
 
-All cases used MessagePack, one server IP and a 1 GiB pool limit per process.
+All cases used MessagePack and one server IP. Each process set
+`buffer_pool_memory` to 1 GiB. The daemon applies
+[separate budgets](rdma-manager.md#capacity) for transport, staging and replies.
 Each stream client used one connection. HTTP/2 used the
 [typed bidirectional stream](../ruapc-demo/README.md#http-and-openapi).
 Both RDMA modes used TCP bootstrap and four queue pairs on one NIC,
@@ -103,9 +105,11 @@ with the daemon. Sharing among multiple applications is outside this test.
 
 ## Reproduce the measurements
 
-Check out the revision above and build once from the workspace root with
-the [RDMA prerequisites](../ruapc-rdma/README.md#requirements-and-discovery).
-The workspace ignores `Cargo.lock`. A fresh resolution can change dependencies.
+Use a fresh worktree at the measured revision to avoid carrying over an
+ignored `Cargo.lock` from another version. Install the
+[RDMA prerequisites](../ruapc-rdma/README.md#requirements-and-discovery)
+and build once from the workspace root. If you have the original `Cargo.lock`,
+copy it there first. A fresh resolution can change dependencies.
 The lockfile SHA-256 for this build was
 `eeefa6258d65c85b2596c8db740b808ff481fdffba5cc023d86a5844604f9d7f`.
 

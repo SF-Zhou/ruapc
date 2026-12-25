@@ -336,7 +336,7 @@ impl Sender {
     }
 
     // Never wait for a client from network dispatch. Even a Normal payload
-    // can be a slice of a registered, batched receive or hold READ credit.
+    // can retain a batched receive buffer or a large-payload byte reservation.
     // Copy just this frame after admission, only when the ring is full.
     #[cfg(feature = "rdma")]
     pub(super) fn send_received(&self, control: Control, data: crate::Payload) -> Result<()> {

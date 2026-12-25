@@ -201,7 +201,7 @@ impl Router {
             .map(|(name, method)| (name.as_str(), &method.schema))
     }
 
-    /// Calls the registered callback for `ctx.msg_meta.method` synchronously.
+    /// Calls the registered callback for `ctx.msg_meta().method` synchronously.
     ///
     /// Generated callbacks schedule handler execution with admission control,
     /// deadline checks and panic containment. Custom callbacks supply their own

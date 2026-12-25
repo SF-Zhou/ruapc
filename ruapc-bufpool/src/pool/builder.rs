@@ -138,9 +138,9 @@ impl BufferPoolBuilder {
         self
     }
 
-    /// Sets the maximum memory limit for the pool.
-    ///
-    /// The limit should be a multiple of 64 MiB for optimal utilization.
+    /// Sets the pool budget in bytes. Ordinary pools grow in whole 64 MiB
+    /// blocks. Below 64 MiB, allocation fails with `OutOfMemory` and an
+    /// asynchronous allocation can wait indefinitely.
     #[must_use]
     pub const fn max_memory(mut self, max_memory: usize) -> Self {
         self.max_memory = max_memory;

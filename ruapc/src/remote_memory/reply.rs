@@ -9,7 +9,8 @@ use crate::{Buffer, Error};
 /// Recovery after an error permits reuse, but does not establish valid contents.
 #[derive(Debug, Default)]
 pub enum BufferAvailability {
-    /// No buffer set was attached, or the set was already taken.
+    /// No owned set is present. Lent buffers return through their original
+    /// slots and report this state, as does an owned set after it is taken.
     #[default]
     NotAttached,
     /// The complete set is locally owned and available for reuse.

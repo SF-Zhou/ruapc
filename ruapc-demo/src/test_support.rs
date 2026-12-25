@@ -1,5 +1,3 @@
-//! Shared setup for the demo integration tests.
-
 //! Process fixtures and configuration for the demo's integration tests.
 
 use std::{net::SocketAddr, process::Stdio, time::Duration};

@@ -39,7 +39,8 @@ struct Args {
     #[arg(long, default_value = "")]
     http_base_path: String,
 
-    /// Use the local ruapcd socket for RDMA endpoints.
+    /// Connect to ruapcd and use a shared buffer pool for all transports.
+    /// Only RDMA calls go through the daemon.
     #[cfg(target_os = "linux")]
     #[arg(long)]
     rdma_manager_sock: Option<PathBuf>,

@@ -15,8 +15,9 @@ transports, see the [project README](https://github.com/SF-Zhou/ruapc#example).
 
 ## Quick start
 
-Use Rust 1.100 or later and add these dependencies to your application's
-`Cargo.toml`. TCP, WebSocket and HTTP need no RDMA libraries.
+Use Rust 1.100 or later. The default build needs a C compiler for the
+metrics exporter's TLS dependency. TCP, WebSocket and HTTP need no RDMA
+libraries. Add these dependencies to your application's `Cargo.toml`.
 
 ```toml
 [dependencies]
@@ -134,7 +135,7 @@ for syntax, identity and address fallback.
 | [`Client`](https://docs.rs/ruapc/latest/ruapc/struct.Client.html) field | Default | Effect |
 |---|---|---|
 | `connect_timeout` | 5 s | Shared connection budget across attempts and addresses |
-| `timeout` | 1 s | Response budget from connection acquisition, including send-queue admission |
+| `timeout` | 1 s | Response budget once connected, including send-queue admission |
 | `max_retries` | 2 | Additional attempts for transient failures before transport acceptance |
 | `use_msgpack` | `true` | Set to `false` for JSON payloads |
 
@@ -144,9 +145,9 @@ remaining deadline. Running handlers can check `Context::is_expired()` to
 stop cooperatively.
 
 Set [`SocketPoolConfig::max_inflight_requests`](https://docs.rs/ruapc/latest/ruapc/struct.SocketPoolConfig.html#structfield.max_inflight_requests)
-to cap concurrent handlers across application and built-in methods. Zero
-disables the cap. The server rejects excess requests with `Overloaded`
-before execution.
+to cap concurrent handlers across generated services and built-in methods.
+Zero disables the cap. The server rejects excess requests with `Overloaded`
+before execution. Custom `Router::add_method` callbacks manage their own admission.
 
 The default `metrics` feature enables [RPC metrics](https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md).
 Install a [`metrics` 0.25](https://docs.rs/metrics/0.25/metrics/) recorder
@@ -195,8 +196,9 @@ development files. Running requires a usable RDMA device and sufficient
 locked-memory allowance. To try direct RDMA in the quick start, replace
 `SocketPoolConfig::stream_only()` with `SocketPoolConfig::default()` and
 `Endpoint::tcp([addr])?` with `Endpoint::rdma(ruapc::Transport::TCP, [addr])?`.
-The default config initializes local RDMA resources when `rdma` is enabled.
-`stream_only()` skips initialization even if a dependency enables the feature.
+With the feature enabled, `SocketPoolConfig::default()` enables direct RDMA
+and `stream_only()` disables it. In JSON, use `"rdma": {}` for the defaults.
+Omitting the field disables direct RDMA.
 
 The `rdma-ibv-query-gid-ex` feature also enables RDMA and selects libibverbs'
 extended GID query backend. It requires headers and a runtime library from

@@ -4,18 +4,23 @@
 //! for `ruapc::Client` and `ruapc::ClientWithBuffers`. Both use the same method
 //! signatures and return types as the service implementation.
 //!
-//! ```rust,ignore
+//! ```rust
+//! use ruapc::{Context, Result};
+//!
 //! #[ruapc::service]
 //! pub trait MyService {
-//!     async fn my_method(&self, ctx: &Context, req: &Request) -> Result<Response>;
+//!     async fn my_method(&self, ctx: &Context, req: &String) -> Result<String>;
 //! }
 //! ```
 //!
 //! ## Names
 //!
-//! The wire name defaults to the Rust trait name. `name = "..."` overrides it:
+//! The Rust trait name is the default service name. The override below
+//! registers `Control/ping`.
 //!
-//! ```rust,ignore
+//! ```rust
+//! use ruapc::{Context, Result};
+//!
 //! #[ruapc::service(name = "Control")]
 //! pub trait ControlService {
 //!     async fn ping(&self, ctx: &Context, req: &()) -> Result<()>;
@@ -55,14 +60,21 @@
 //!
 //! The handler awaits `ctx.remote_write` or `ctx.remote_write_all`, then calls
 //! `WriteReceipt::into_reply` to form its response. `ctx.sent_nothing().into_reply(...)`
-//! handles paths with no transfer. The client attaches destination buffers:
+//! handles paths with no transfer. The client attaches destination buffers
+//! before making the call.
 //!
-//! ```rust,ignore
+//! ```rust,no_run
+//! # use ruapc::{Buffer, Client, Context, Result, ResultBufferReply};
+//! # #[ruapc::service]
+//! # trait Store { async fn download(&self, ctx: &Context, req: &()) -> ResultBufferReply<u64>; }
+//! # async fn example(client: &Client, ctx: Context, req: (), destinations: Vec<Buffer>) -> Result<()> {
 //! let (rsp, buffers) = client
 //!     .with_write_buffers(destinations)
 //!     .download(&ctx, &req)
 //!     .await?
 //!     .into_parts();
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! Check the returned `BufferAvailability` for owned destinations. With

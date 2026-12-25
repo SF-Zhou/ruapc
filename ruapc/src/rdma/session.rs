@@ -433,8 +433,8 @@ impl RdmaSession {
         }
     }
 
-    /// An accepted sibling may still be awaiting its first receive. Give it
-    /// until the original deadline or lease expiry, whichever comes first.
+    /// Wait for a selectable path until the caller's deadline or the last
+    /// member detaches. Without a deadline, fail immediately if none is ready.
     pub(crate) async fn acquire(&self, deadline: Option<Instant>) -> Result<Arc<RdmaSocket>> {
         self.acquire_for_read(deadline, 0).await
     }

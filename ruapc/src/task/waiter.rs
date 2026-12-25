@@ -109,10 +109,9 @@ pub(crate) const FIRST_MSGID: u64 = 1;
 ///
 /// Assigns message IDs and stores one completion route per pending request.
 ///
-/// A request's remote-memory routes (its read-source mailbox and pinned write
-/// target) are stored alongside the channel sender from the moment its ID
-/// exists. Reverse-RPC handlers can reach them exactly as long as the request
-/// is pending, and only through the request's connection.
+/// The entry stores the read-source mailbox and write target alongside
+/// the response route. Reverse RPCs can look them up only while the request
+/// is pending and bound to the matching connection.
 pub struct Waiter {
     index: AtomicU64,
     id_map: dashmap::DashMap<u64, WaiterEntry, RandomState>,
@@ -499,10 +498,8 @@ impl Waiter {
         })
     }
 
-    /// Returns a clone of the pending request's pinned write target, or
-    /// `None` when the entry was removed, no buffers were attached, or the
-    /// request uses another connection than `conn_id`. Writers share this
-    /// target; RDMA moves its buffers into QP ownership.
+    /// Returns the pending request's shared write target only on its bound
+    /// connection. A READ takes exclusive ownership of the destinations.
     pub(crate) fn write_target(&self, msgid: u64, conn_id: u64) -> Option<Arc<WriteTarget>> {
         self.on_connection(msgid, conn_id, |routes, _| routes?.write_target.clone())
     }

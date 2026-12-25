@@ -2,8 +2,8 @@
 
 This unpublished crate demonstrates service registration, typed calls and
 echo/read/write workloads. Run the commands below from the workspace root.
-TCP, WebSocket and HTTP need neither RDMA libraries nor a device in the default
-build.
+The [default build](../ruapc/README.md#quick-start) needs a C compiler.
+TCP, WebSocket and HTTP need neither RDMA libraries nor a device.
 
 | Binary | Purpose |
 |---|---|
@@ -12,7 +12,8 @@ build.
 
 Both binaries enable `metrics` by default. Set the [collector environment
 variables](../docs/metrics.md#collector-export) in each process you want to
-monitor. A one-shot client flushes its metrics before returning.
+monitor. With export enabled, even a one-shot client waits up to two seconds
+to send its final batch.
 
 ## Quick start
 
@@ -112,8 +113,9 @@ the returned CRC32C. `write` supplies client destinations, asks the server to fi
 them and checks their CRC32C against the response. `--rpc write-lent` also checks
 the CRC32C and verifies that `with_write_buffer_mut` returns the original address
 and length to the caller. `--buffer-size` accepts 0 through 67108864 bytes
-(64 MiB), inclusive. All three workloads work with TCP, WebSocket, typed HTTP
-and RDMA.
+(64 MiB), inclusive. At zero bytes, the client still allocates a buffer and
+sets its length to zero. The write handler replies with `ctx.sent_nothing()`.
+All three workloads work with TCP, WebSocket, typed HTTP and RDMA.
 
 [`client.rs`](src/bin/client.rs) shows [buffer attachment and reuse](../docs/remote-memory.md).
 [`server.rs`](src/bin/server.rs) borrows the write source for
@@ -354,8 +356,9 @@ python3 ruapc-demo/bench_rdma.py --device mlx5_0 --numa-node 0 --cpu-base 0 \
   Use `--daemon-workers` to set the number of Tokio threads independently.
 - `--offered-rps` schedules the same arrival rate **per client process**.
   The script checks the arrival counts against the verified calls in each
-  process. Its CSV and summary include total `offered`, total `unissued`
-  and the largest process P99 dispatch delay in `delay_p99_us`.
+  process. Each CSV row sums `offered` and `unissued` across processes and
+  takes the largest per-process `delay_p99_us`. The summary reports the
+  median of each value across rounds.
 - `--worker-threads` selects Tokio workers per process (default 3).
   Use `--sdk-workers` and `--daemon-workers` to tune the managed client and
   daemon independently. For a larger host see the [small RPC configuration](../docs/rdma-manager.md#tuning-small-rpcs).

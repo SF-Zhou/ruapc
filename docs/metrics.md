@@ -9,9 +9,8 @@ handles on first use. RDMA caches READ handles per local port.
 The bundled `ruapcd`, `client` and `server` can
 [install a recorder from the environment](#collector-export) at startup.
 
-The recorder collects and exports the metrics. The monitoring backend computes
-rates and percentiles. Completion metrics use the client/server split and duration
-units from the [OpenTelemetry RPC conventions](https://opentelemetry.io/docs/specs/semconv/rpc/rpc-metrics/).
+Completion metrics follow the client/server split and duration units in the
+[OpenTelemetry RPC conventions](https://opentelemetry.io/docs/specs/semconv/rpc/rpc-metrics/).
 
 ## Completed calls
 
@@ -157,8 +156,12 @@ name identifying the process.
 | Demo `server` | `ruapc-demo-server` |
 
 The recorder collects every second and sends batches on a background thread.
-Counters report increments per window and histograms summarize samples in
-that window. Acknowledgements confirm admission to the collector queue.
+Counters report increments per window. Histogram summaries estimate p50,
+p90, p95 and p99 for each series in that window. These estimates cannot be
+merged across instances or windows. For a fleet-wide percentile, aggregate
+[histogram buckets](#prometheus) before computing the quantile.
+
+Acknowledgements confirm admission to the collector queue.
 For ClickHouse, provision matching string columns for each label in the
 tables receiving those metrics, including `method`, `transport`, `status`,
 `direction`, `path`, `device` and `stage` where applicable.

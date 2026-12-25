@@ -21,7 +21,7 @@ pub struct RuntimeOptions {
     #[arg(long, exclusive = true)]
     build_features: bool,
 
-    /// Tokio worker threads per runtime (0 = number of CPUs).
+    /// Worker threads per runtime. Zero uses Tokio's default.
     #[arg(long, default_value = "0")]
     worker_threads: usize,
 }

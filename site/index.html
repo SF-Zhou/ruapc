@@ -171,9 +171,9 @@
             <span class="hero-line" data-rise style="--d: 180ms"><span class="serif-accent">Every wire.</span></span>
           </h1>
           <p class="lede" data-rise style="--d: 260ms">
-            RuaPC makes remote memory part of an ordinary async call: attach
-            buffers to a typed request, transform them in place and write them
-            back. Zero-copy on RDMA, validated copies elsewhere.
+            Attach input and output buffers to a typed async call. The handler
+            reads the input, transforms it locally and writes the result back.
+            RDMA moves bytes directly between registered buffers.
           </p>
           <div class="hero-actions" data-rise style="--d: 330ms">
             <a class="btn btn--primary" href="#quickstart">Start building <svg class="icon" aria-hidden="true"><use href="#i-arrow-down"/></svg></a>
@@ -274,7 +274,7 @@
           <p class="kicker reveal"><span class="kicker-num">01</span> Why RuaPC</p>
           <div class="section-head-main">
             <h2 class="reveal">The transport is a detail.<br><span class="serif-accent">Your bytes aren't.</span></h2>
-            <p class="section-lede reveal">RuaPC folds remote memory into an ordinary async call. Attach buffers to a typed request, transform them in place, and let ownership and completion evidence decide when memory can be reused. The service, the buffers and the failure model stay the same when the wire changes.</p>
+            <p class="section-lede reveal">Use one service and buffer API over TCP, WebSocket, HTTP/2 and RDMA. A call can time out while an RDMA READ still owns the destination. RuaPC waits for safe recovery before returning lent buffers.</p>
           </div>
         </div>
 
@@ -295,7 +295,7 @@
             <div class="icon-box" aria-hidden="true"><svg class="icon"><use href="#i-network"/></svg></div>
             <span class="micro-label">C / Transports</span>
             <h3>One endpoint contract.</h3>
-            <p>Each endpoint pairs a transport with one or more equivalent server addresses. Calls to the same endpoint share a connection pool entry.</p>
+            <p>Each endpoint pairs a transport with one or more equivalent server addresses. Within a client pool, calls to the same endpoint share an entry.</p>
           </article>
         </div>
 
@@ -485,7 +485,7 @@
         <div class="memory-copy">
           <p class="kicker reveal"><span class="kicker-num">03</span> Remote memory</p>
           <h2 class="reveal">Move bytes.<br><span class="serif-accent">Keep ownership.</span></h2>
-          <p class="section-lede reveal">Several handlers can serve the same cached buffers concurrently. Use <code>CopyOp</code> to select ranges across buffers. RuaPC checks bounds and overlap before moving data.</p>
+          <p class="section-lede reveal">Several handlers can share immutable sources. Use <code>CopyOp</code> to select ranges across buffers. RuaPC checks bounds and rejects overlapping destinations within a batch.</p>
           <ul class="checklist reveal">
             <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> Borrow sources and lend or transfer destinations.</li>
             <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> The runtime holds destinations until RDMA work settles.</li>
@@ -661,7 +661,7 @@
               <span class="kit-num">02</span>
             </div>
             <h3>Docs at the endpoint.</h3>
-            <p>RapiDoc at <code>/rapidoc</code>; the schema at <code>/openapi.json</code>. Documentation moves with the service, not a separate deployment.</p>
+            <p>Enable HTTP to serve RapiDoc at <code>/rapidoc</code> and the OpenAPI schema at <code>/openapi.json</code> under the configured base path.</p>
             <span class="kit-tag">/openapi.json</span>
           </article>
 
@@ -712,7 +712,7 @@
             </div>
             <h3>Endpoint groups.</h3>
             <p>One endpoint can name a sorted, deduplicated group of equivalent addresses. Pools cache by the complete group and handle fallback without merging overlapping sets.</p>
-            <span class="kit-tag">tcp://a:8000,b:8000</span>
+            <span class="kit-tag">tcp://192.0.2.1:8000,192.0.2.2:8000</span>
           </article>
         </div>
       </div>

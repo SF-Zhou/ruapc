@@ -148,8 +148,8 @@ impl Context {
         }
     }
 
-    /// Borrows this context's message metadata. Replies and remote memory
-    /// operations use the request ID and regions from the same message.
+    /// Borrows the incoming metadata, including the request ID, read regions
+    /// and total write length. [`Self::with_endpoint`] resets this metadata.
     ///
     /// ```compile_fail,E0616
     /// fn replace(ctx: &mut ruapc::Context, other: &ruapc::Context) {
@@ -205,8 +205,9 @@ impl Context {
         }
     }
 
-    /// Identity of the connection that delivered the request being handled.
-    /// `None` for client-created contexts and unary HTTP exchanges.
+    /// Network binding for this request, keyed by stream, RDMA session or
+    /// control QP. Client-created contexts, managed callbacks and unary HTTP
+    /// exchanges have no network binding here.
     pub(crate) fn conn_id(&self) -> Option<u64> {
         match &self.endpoint {
             ContextEndpoint::Connected(socket) => socket.conn_id(),

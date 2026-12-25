@@ -514,7 +514,7 @@ includes prepared inbound QPs and draining paths.
 |---|---|
 | `session_id`, `qp_num` | Local logical session and physical QP number. |
 | `slot` | Outbound slot on a remote NIC. A draining path and its active replacement can share one. |
-| `healthy`, `suspect` | A healthy QP can still have lower preference after a periodic timeout or progress stall. |
+| `healthy`, `suspect` | A healthy QP has no transport error. It must also be active for session routing. A timeout or progress stall can lower its preference. |
 | `stalled`, `stall_count` | A stall includes recovery verification. The count covers distinct episodes over the QP's lifetime, including the current one. |
 | `pending_fill_peers` | Groups filling targets or waiting for a retry, including during the first batch. |
 | `recovering_peers` | Groups that lost a verified path, until verified replacements restore the targets. |

@@ -24,8 +24,10 @@ to select the logical length. `extend_from_slice` appends at that length.
 Dropping a buffer returns its allocation to the pool.
 **Reused bytes retain their contents.**
 
-`BufferPoolBuilder` defaults to a 256 MiB budget. For an ordinary pool,
-choose a multiple of 64 MiB. A smaller remainder cannot back another block.
+`BufferPoolBuilder` defaults to a 256 MiB budget. Ordinary pools can use
+only whole 64 MiB blocks. Below 64 MiB, `allocate` returns `OutOfMemory`
+and `async_allocate` can wait indefinitely.
+
 The builder also controls lazy merging, empty-slab caching, per-thread
 caches and starvation protection. Thread caches are enabled by default
 and reclaimed under pressure. The pool normally serves smaller requests
