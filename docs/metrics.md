@@ -31,9 +31,10 @@ response. Local recovery of attached write buffers takes place outside this
 interval. An unfinished call counts as `cancelled` when its future is dropped.
 
 Generated server handlers measure from dispatch through the response handoff
-attempt, including scheduling, decoding, execution and encoding. An encoding
-or handoff failure affects the status. Overload, expiry at dispatch and
-unknown framed methods are recorded immediately. Expiry during scheduling
+attempt, including scheduling, decoding, execution and encoding. The status
+reflects encoding and reported handoff errors. It cannot confirm delivery
+to the caller. Overload, expiry at dispatch and unknown framed methods
+are recorded immediately. Expiry during scheduling
 or decoding also records `timeout` and skips the handler. Unary HTTP
 requests rejected before RPC dispatch contribute no samples. Custom
 `Router::add_method` callbacks manage their own execution and reporting.
@@ -59,8 +60,8 @@ error text.
 | `method_not_found` | The server received an unregistered framed method |
 | `invalid_argument` | The framework rejected an invalid argument, call context, or copy operation |
 | `codec_error` | Serialization, deserialization, or message parsing failed |
-| `connection_error` | Connection setup failed, a connection closed, or a required connection was absent |
-| `transport_error` | A transport operation failed |
+| `connection_error` | TCP or WebSocket setup failed, an HTTP upgrade failed, or a connection closed or was absent |
+| `transport_error` | A send, receive, HTTP/2 stream setup or RDMA operation failed |
 | `buffer_error` | Buffers were too small, unavailable, or missing required metadata |
 | `internal_error` | Another framework failure occurred |
 
@@ -256,6 +257,9 @@ Client in-flight calls cover the same interval as client duration. The server
 in-flight gauge covers admitted handlers until their response handoff attempts
 finish. Use the completed-call counter with `status="overloaded"` or
 `status="timeout"` to monitor rejected or expired calls.
+
+For HTTP, `ruapc.connections.active` counts bidirectional RPC streams.
+Unary HTTP requests contribute call metrics without changing this gauge.
 
 The data counters measure frames that carry remote-memory bytes over stream
 connections. A frame counts as `sent` when its connection accepts it and as

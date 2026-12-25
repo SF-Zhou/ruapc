@@ -299,8 +299,7 @@ impl State {
         Ok(())
     }
 
-    /// Eagerly fails waiters bound to a dead connection. Running handlers are
-    /// not cancelled; a response send failure is discarded.
+    /// Fails waiters bound to a dead connection. Running handlers continue.
     pub(crate) fn connection_closed(&self, conn_id: u64, err: &Error) {
         self.waiter.fail_connection(conn_id, err);
     }

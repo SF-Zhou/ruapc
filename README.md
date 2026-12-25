@@ -40,8 +40,9 @@ The request carries only a byte count. The handler uses `remote_read` to pull
 the input, transforms the received bytes in place, then uses `remote_write`
 to fill the client's output buffer before replying.
 
-For a minimal TCP service, see the [quick start](ruapc/README.md#quick-start).
-For this example, add the following to your application's `Cargo.toml`.
+Use Rust 1.100 or later and a C compiler for the default build. For a minimal
+TCP service, see the [quick start](ruapc/README.md#quick-start). For this
+example, add the following to your application's `Cargo.toml`.
 
 ```toml
 [features]

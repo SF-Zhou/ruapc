@@ -231,9 +231,9 @@ impl Client {
     /// One acquisition and submission attempt. Only transient failures
     /// before transport acceptance are eligible for retry.
     ///
-    /// The response budget starts after acquisition. Bandwidth admission
-    /// precedes waiter allocation. If submission fails, dropping the
-    /// receiver removes its entry.
+    /// The response budget starts after acquisition. Read attachments
+    /// reserve bandwidth before waiter allocation. Large RDMA payloads
+    /// reserve it during submission. Dropping the receiver removes its entry.
     async fn try_send<'a, 's, B: RequestBody>(
         &self,
         ctx: &'a Context,

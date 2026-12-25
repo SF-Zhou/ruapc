@@ -99,6 +99,8 @@ with `Client::max_retries = 0`.
 stream per group. Concurrent callers share one dial. The pool ranks addresses
 by cooldown, failure count and rotation, and divides the remaining attempt
 budget among untried addresses. Cooldown affects order without adding a wait.
+With a zero connection budget, a call can reuse a live stream but cannot
+start a new dial.
 
 A successful dial wakes all callers. A stream already closed at publication
 counts as a failed address. If all addresses fail without a timeout, current

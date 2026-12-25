@@ -88,10 +88,11 @@ clearing incoming metadata. Pools key connections by the
    happens within each acquisition. Nested calls cap both connection and
    response budgets at the parent's remaining time.
 3. **Admit.** The response budget starts once a connection is available.
-   It includes bandwidth and send-queue admission. After bandwidth admission
-   the client allocates a network waiter with the source mailbox and write
-   target, if present. The original request future services borrowed-source
-   copies and validation during submission and response waiting.
+   It includes bandwidth and send-queue admission. The client reserves
+   bandwidth for read attachments before allocating the network waiter
+   with its source mailbox and write target, if present. Large RDMA payloads
+   reserve bandwidth separately during submission. The request future
+   handles source copies and validation while submitting and awaiting a reply.
 4. **Submit.** The transport binds the waiter before checking closure.
    A full queue waits for capacity, expiry or closure. The sender rechecks
    the request and advertises its remaining budget in milliseconds, rounded

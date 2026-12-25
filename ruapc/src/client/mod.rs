@@ -46,7 +46,8 @@ pub struct Client {
     /// the remaining deadline of the context (for nested RPCs issued while
     /// handling a request). The budget travels with the request so the
     /// server can drop work the client no longer waits for.
-    /// Network waiters share an expiry sweep, so notification can arrive late.
+    /// A matching reply can still complete the call after the deadline
+    /// until the expiry sweep removes the network waiter.
     /// The Linux SDK bounds the IPC exchange by `connect_timeout + timeout`,
     /// capped at the parent deadline.
     #[serde(with = "humantime_serde")]

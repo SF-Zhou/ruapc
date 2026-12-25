@@ -77,12 +77,12 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 ```
 
 The macro implements `EchoService` for `Client` and `ClientWithBuffers`. Import
-the service trait wherever you call its generated methods. Request and response
-types use Serde for serialization and `schemars::JsonSchema` for schemas.
-Service methods take `&self`, `&Context` and `&Request`, and return a result;
-custom error types must also implement `From<ruapc::Error>`. See the
-[service macro](https://docs.rs/ruapc-macro/latest/ruapc_macro/) for declaration
-rules and error handling.
+the service trait wherever you call its generated methods. The request, success
+and error types need Serde and `schemars::JsonSchema`.
+Service methods take `&self`, `&Context` and `&Request` and return a result.
+Custom errors must also implement `std::error::Error` and `From<ruapc::Error>`.
+See the [service macro](https://docs.rs/ruapc-macro/latest/ruapc_macro/)
+for declaration rules and error handling.
 
 `Context` holds shared runtime state and the selected endpoint. Reuse it or
 call `with_endpoint` to share connection pools. `Client` holds call settings.

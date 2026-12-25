@@ -18,9 +18,10 @@ nested calls and their [transport RPCs](rdma-capacity.md#large-payload-admission
 Custom `Router::add_method` callbacks manage their own execution and reporting.
 
 [HTTP listeners](endpoints.md#listener-modes) serve `/openapi.json` and
-`/rapidoc`, and route unary JSON POSTs at `/Service/method`. Framed calls
-use the same directory. Handlers still check the transport, request state
-and attachments. Routing does not authenticate callers.
+`/rapidoc`, and route unary JSON POSTs at `/Service/method`. The router
+matches the path without percent-decoding it. Framed calls use the same
+directory and carry the wire name directly. Handlers still check the
+transport, request state and attachments. Routing does not authenticate callers.
 
 For example, query a server listening on `127.0.0.1:8000` at the root path.
 
@@ -33,9 +34,14 @@ curl -s -H 'content-type: application/json' -d 'null' \
 ```
 
 Prefix the routes with `http_base_path` when configured. A unary request
-body larger than 64 MiB returns HTTP 413. A dispatched RPC normally returns
-HTTP 200 with a JSON `Result` envelope, including for handler errors.
-A JSON response encoding failure returns HTTP 500.
+body larger than 64 MiB returns HTTP 413. A JSON response encoding failure
+returns HTTP 500.
+
+Generated handlers normally return HTTP 200 with the JSON `Result<T, E>`
+declared in OpenAPI. Request decoding failures and handler panics also
+produce HTTP 200, but the `Err` contains a `ruapc::Error` even for custom `E`.
+Unary HTTP carries no framework-error flag. Typed clients use that flag
+to convert framework errors to `E`.
 
 ### Unary HTTP response timeout
 

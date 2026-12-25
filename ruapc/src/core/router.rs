@@ -89,8 +89,8 @@ impl Router {
     ///
     /// Normally called by [`#[service]`](crate::service). `name` is the wire name
     /// `Service/method`; `func` receives the context and undecoded payload.
-    /// Custom callbacks are responsible for scheduling, response delivery and
-    /// lifecycle metrics.
+    /// Custom callbacks manage scheduling, admission, replies and lifecycle
+    /// metrics. Returning `Err` from the callback sends no reply by itself.
     ///
     /// # Panics
     ///

@@ -37,8 +37,8 @@ pub(crate) struct MemoryRoutes {
     pub(crate) write_target: Option<Arc<WriteTarget>>,
 }
 
-/// Each wire ID binds once. Check the connection and deadline while the
-/// entry is locked. Local unary HTTP responses keep the binding unset.
+/// Each wire ID binds once. Binding returns the deadline for send admission.
+/// Local unary HTTP responses keep the binding unset.
 pub(crate) struct Binding {
     conn_id: Option<NonZeroU64>,
     pub(crate) deadline: Instant,
@@ -340,7 +340,8 @@ impl Waiter {
     ///
     /// Called by the socket `send` implementations right before queueing a
     /// request. Once bound, a different connection cannot take over the
-    /// same attempt. Completed and expired entries are ignored.
+    /// same attempt. Missing entries are ignored. Send admission checks
+    /// the deadline separately.
     pub fn bind_connection(&self, msgid: u64, conn_id: u64) {
         self.bind_connection_deadline(msgid, conn_id);
     }

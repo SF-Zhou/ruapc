@@ -74,17 +74,10 @@ pub struct Gid {
 }
 
 impl Gid {
-    /// Builds a `Gid` entry, returning `None` if the GID cannot be used to
-    /// communicate with remote peers.
-    ///
-    /// RoCE v2 GIDs are derived from the IP addresses assigned to the
-    /// associated net device. GIDs derived from loopback or IPv6 link-local
-    /// (`fe80::/10`) addresses are not routable and cannot be used to reach
-    /// remote hosts, so they are rejected.
-    ///
-    /// IB and RoCE v1 GIDs always use the link-local `fe80::/64` subnet
-    /// prefix by design (IB default subnet prefix / MAC-derived EUI-64), so
-    /// the link-local filter must not be applied to them.
+    /// For RoCE v2, rejects IPv6 loopback (`::1`) and unicast link-local
+    /// addresses (`fe80::/10`). IPv4-mapped addresses pass this check.
+    /// Other GID types pass unchanged. IB and RoCE v1 can legitimately
+    /// use the link-local prefix.
     pub fn usable(index: u8, gid: ibv_gid, gid_type: GidType) -> Option<Self> {
         let usable = match gid_type {
             GidType::RoCEv2 => {

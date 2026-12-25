@@ -167,9 +167,7 @@ impl ActiveDevice {
     /// Queries the hardware and returns a fresh snapshot of the device
     /// information (attributes, ports, and usable GIDs).
     ///
-    /// Unusable GIDs (e.g. RoCE v2 GIDs derived from loopback or link-local
-    /// addresses, see [`Gid::usable`]) are filtered out at collection time
-    /// and never appear in the returned snapshot.
+    /// Both query backends filter entries through [`Gid::usable`].
     pub fn query_device_info(&self) -> Result<DeviceInfo> {
         let device_attr = self.context.query_device()?;
 

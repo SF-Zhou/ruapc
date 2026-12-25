@@ -17,15 +17,19 @@ local protocol `RUAIPC16`.
 - With the default `metrics` feature, `ruapcd` and the demo `client` and `server`
   [export metrics to a collector](docs/metrics.md#collector-export) every second
   when both `METRICS_COLLECTOR_URL` and `METRICS_COLLECTOR_TOKEN` are set.
+  The exporter's TLS dependency requires a C compiler even without a
+  collector. Set `default-features = false` on `ruapc` to omit metrics.
 - The RDMA client starts [parallel handshakes](docs/rdma-connection.md#establishment-and-activation)
   and serves requests on the first verified QP. Placement and migration
   spread connections across local NICs while preserving remote coverage.
 
 ### Changed
 - **Breaking** `Context::remote_write` and `remote_write_all` now borrow
-  `&[Buffer]` and return `Result<WriteReceipt>`. Pass `&buffers` and reuse
-  the buffers directly. Remove calls to `WriteReceipt::source_buffers` and
-  `take_sources`. [Stream writes](docs/remote-memory.md#stream-transports-data-frames) copy
+  `&[Buffer]` and return `Result<WriteReceipt>`. Pass `&buffers` and keep
+  them on both success and failure. Remove calls to `WriteReceipt::source_buffers`
+  and `take_sources`. Handle `ruapc::Error` directly on write failure.
+  `remote_read` still returns `RemoteIoError` on failure.
+  [Stream writes](docs/remote-memory.md#stream-transports-data-frames) copy
   bytes into each queued frame. RDMA still reads registered buffers directly.
 - **Breaking** `MsgMeta::write_len` replaces `write_regions`. Destination
   boundaries, addresses and keys stay local. Replace
@@ -38,10 +42,12 @@ local protocol `RUAIPC16`.
 - **Breaking** `ruapc` and `ruapc-wire` no longer expose `MsgFlags` or
   `MsgMeta::flags`. Use `MsgMeta::request(...).with_timeout_ms(ms)`,
   `MsgMeta::response` or `request.response_to(kind)`. A zero budget expires
-  on arrival. [Payload codecs](ruapc-wire/README.md#metadata-and-payloads)
-  take `PayloadFormat`. The flags byte keeps its wire encoding.
-- **Breaking** IPC reply descriptors require a valid `ReplyHeader` in `header`,
-  even for an empty [callback READ acknowledgement](docs/rdma-manager.md#reverse-calls).
+  on arrival. In [`ruapc-wire`](ruapc-wire/README.md#metadata-and-payloads),
+  `EncodePayload::encode_payload` and `deserialize_payload` now take
+  `PayloadFormat`. The flags byte keeps its wire encoding.
+- **Breaking** IPC reply descriptors replace `flags` with `header: ReplyHeader`.
+  A successful [callback READ](docs/rdma-manager.md#reverse-calls) requires
+  an empty inline application reply marked as MessagePack.
   Borrowed writes from callbacks use nested RPCs.
 - **Breaking** In `rdma.peers`, rename `min_connections_per_remote_nic` to
   `connections_per_remote_nic`. The default is one connection per compatible
@@ -55,7 +61,8 @@ local protocol `RUAIPC16`.
   transparent huge pages for [ordinary pools](ruapc-bufpool/README.md#allocation)
   and [shared mappings](docs/rdma-manager.md#transparent-huge-pages).
 - **Breaking** Each Linux SDK state allocates and populates its own
-  [application pool](docs/rdma-manager.md#application-memory). Set
+  [application pool](docs/rdma-manager.md#application-memory). Review
+  [SDK container permissions](docs/rdma-manager.md#containers-and-process-lifetime). Set
   `buffer_pool_memory` on the client. To register the full pool at startup,
   enable `buffer_pool_preallocate` and use a positive multiple of 1 MiB.
   The daemon no longer caps aggregate application memory. Size its locked

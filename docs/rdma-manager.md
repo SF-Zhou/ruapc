@@ -506,8 +506,9 @@ A delayed submission can still use its original block. If all available
 slots run out before renewal, a new call returns `Overloaded`.
 
 The daemon checks block membership and increasing IDs within each slot
-before admission. A reservation allocates no network waiter. After connection
-acquisition and bandwidth admission, the first waiter uses the SDK's full ID.
+before admission. A reservation allocates no network waiter. The first waiter
+uses the SDK's full ID after connection acquisition and any read-attachment
+bandwidth admission.
 If an attempt that already allocated a waiter fails before transport
 acceptance, its retry gets a fresh network ID. The original ID still routes
 the SDK completion. Daemon control calls and retries draw from the same

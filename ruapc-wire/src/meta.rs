@@ -169,12 +169,10 @@ pub struct Metadata<M: Deref<Target = str>> {
     /// Zero is omitted and indicates no writable bytes.
     #[serde(skip_serializing_if = "is_default")]
     pub write_len: u64,
-    /// Remaining time budget of the request in milliseconds, set by the
-    /// client. The server derives a deadline from it on arrival (relative
-    /// budgets avoid clock-skew issues of absolute timestamps), drops the
-    /// request if it expires before execution, and shrinks the budget of
-    /// nested RPCs issued while handling it. Zero means the request is
-    /// already expired; messages without timeout semantics also use zero.
+    /// Remaining request budget in milliseconds. On arrival the server
+    /// derives a deadline that also caps nested calls. Generated handlers
+    /// skip requests that expire before execution. Zero means an expired
+    /// request. Messages without timeout semantics also use zero.
     #[serde(skip_serializing_if = "is_default")]
     pub timeout_ms: u32,
 }

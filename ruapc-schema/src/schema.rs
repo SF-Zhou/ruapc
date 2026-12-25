@@ -43,7 +43,8 @@ impl Default for SchemaRegistry {
 }
 
 impl SchemaRegistry {
-    /// Generates schemas for a method's request and complete wire response.
+    /// Generates schemas for a method's request and declared response.
+    /// Include any `Result` envelope in `Rsp`.
     pub fn register<Req: JsonSchema, Rsp: JsonSchema>(&mut self) -> MethodSchema {
         let generator = self.generator.get_mut().unwrap();
         MethodSchema {
