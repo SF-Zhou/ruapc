@@ -9,7 +9,8 @@ use crate::{Buffer, Error};
 /// Recovery after an error permits reuse, but does not establish valid contents.
 #[derive(Debug, Default)]
 pub enum BufferAvailability {
-    /// No buffer set was attached, or the set was already taken.
+    /// No owned set is present. Lent buffers return through their original
+    /// slots and report this state, as does an owned set after it is taken.
     #[default]
     NotAttached,
     /// The complete set is locally owned and available for reuse.
@@ -56,7 +57,7 @@ impl WriteReceipt {
         Self(())
     }
 
-    /// Pairs a completed write with an application response.
+    /// Pairs a completed write or explicit no-transfer result with a response.
     pub fn into_reply<T>(self, response: T) -> BufferReply<T> {
         BufferReply::new(response, BufferAvailability::NotAttached)
     }
@@ -66,9 +67,8 @@ impl WriteReceipt {
 ///
 /// A service declares `Result<BufferReply<T>, E>` and both its handler and client
 /// return that exact type through the same service trait. The handler constructs
-/// the reply from a completed [`WriteReceipt`]; its destinations are `NotAttached`
-/// because they belong to the client. The client receives the response together
-/// with the recovery state of its local destination buffers.
+/// the reply from a [`WriteReceipt`]. The client adds the recovery state of
+/// any owned destinations after decoding the response.
 ///
 /// Only `T` is serialized. Local buffers are never part of the wire payload.
 /// This type does not implement `Deserialize`: client calls attach their own
@@ -119,9 +119,9 @@ impl<T> BufferReply<T> {
 
     /// Recovery of this call's locally attached destination set.
     ///
-    /// Replies created from a [`WriteReceipt`] on the server report
-    /// [`BufferAvailability::NotAttached`]. On the client this reports the
-    /// availability of the destinations attached to the call.
+    /// The client reports the availability of owned destinations. Lent buffers
+    /// return to their original slots and report [`BufferAvailability::NotAttached`],
+    /// as do replies constructed on the server.
     #[must_use]
     pub fn destinations(&self) -> &BufferAvailability {
         &self.destinations
@@ -134,7 +134,7 @@ impl<T> BufferReply<T> {
     }
 }
 
-/// Shared service and client return alias following a completed remote write.
+/// Shared service and client result type for responses with destination recovery.
 pub type ResultBufferReply<T, E = Error> = Result<BufferReply<T>, E>;
 
 #[cfg(test)]

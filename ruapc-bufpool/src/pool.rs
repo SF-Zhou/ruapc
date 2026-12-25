@@ -188,17 +188,12 @@ impl BufferPool {
 
     /// Allocates a buffer asynchronously.
     ///
-    /// If the memory limit has been reached, waits for other buffers to be
-    /// freed. Freed capacity is handed off directly: the freeing task
-    /// allocates on behalf of the waiter and sends the buffer through the
-    /// waiter's channel, so waiters cannot lose races against concurrent
-    /// [`Self::allocate`] calls.
+    /// At the pool's local limit, waits for reusable capacity. The freeing
+    /// task allocates on behalf of the waiter and sends the buffer directly
+    /// to it, so concurrent [`Self::allocate`] calls cannot take that buffer.
     ///
-    /// Like [`Self::allocate`], pool growth (block creation and device
-    /// registration) happens outside the pool mutex. Note that it still runs
-    /// on the current thread and may block it for the duration of the device
-    /// registration; this only happens when the pool actually grows. Waiting
-    /// uses a runtime-independent future; no Tokio runtime is required.
+    /// Waiting needs no async runtime. Like [`Self::allocate`], growth and
+    /// registration run outside the pool mutex and can block the calling thread.
     ///
     /// # Errors
     ///
@@ -206,6 +201,7 @@ impl BufferPool {
     /// - `size` is 0 or exceeds 64 MiB
     /// - Backing allocation or device registration fails
     /// - Managed arenas cannot fit a contiguous buffer of the requested size
+    /// - The server's shared staging budget refuses growth (`OutOfMemory`)
     pub async fn async_allocate(self: &Arc<Self>, size: usize) -> Result<Buffer> {
         #[cfg(target_os = "linux")]
         if let Some(manager) = &self.manager {
@@ -351,7 +347,8 @@ impl BufferPool {
     }
 
     /// Free-list buddy nodes in size order: 1, 4, 16, and 64 MiB.
-    /// Excludes deferred merges and memory owned by the slab layer.
+    /// Counts free children at their current level until they merge.
+    /// Excludes memory owned by the slab layer.
     pub fn free_counts(&self) -> [usize; NUM_LEVELS] {
         let inner = self.inner.lock().expect("BufferPool mutex poisoned");
         std::array::from_fn(|i| inner.free_lists[i].len())

@@ -312,11 +312,7 @@ impl RdmaSocketPool {
             .is_some_and(|gid| gid.gid_type == GidType::RoCEv2)
     }
 
-    /// Selects a (local, remote) GID index pair for the given port pair.
-    ///
-    /// Both GID tables only contain usable GIDs — unusable ones (RoCE v2
-    /// loopback / link-local) are filtered out at collection time on each
-    /// side (see `query_device_info`).
+    /// Returns candidate GID index pairs from the two filtered port tables.
     fn match_gid_pairs(local_port: &Port, remote_port: &RdmaPortInfo) -> Vec<(u8, u8)> {
         let (local_gids, remote_gids) = (&local_port.gids[..], &remote_port.gids[..]);
         match local_port.port_attr.link_layer {

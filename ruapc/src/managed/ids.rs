@@ -1,5 +1,5 @@
-//! The daemon leases disjoint, slot-aligned ranges. The low bits of a full
-//! request ID identify the same client slot across all of a client's leases.
+//! The daemon leases disjoint, slot-aligned ranges to each lane. The low
+//! bits of a request ID select the same slot across that lane's leases.
 use super::protocol::{MAX_CALLS, invalid};
 use crate::Result;
 
@@ -21,7 +21,7 @@ pub(super) fn validate_start(start: u64) -> Result<()> {
 }
 
 // Bound the cost of clients asking for ranges without using them. Only
-// the start of each range is retained, at most 512 KiB per connection.
+// the start of each previous range is retained, at most 512 KiB per lane.
 #[cfg(feature = "rdma")]
 const MAX_PREVIOUS: usize = 1 << 16;
 

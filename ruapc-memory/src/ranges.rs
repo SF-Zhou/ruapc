@@ -2,7 +2,7 @@
 
 use crate::{CopyBatch, MAX_COPY_OPS, MemoryError, MemoryErrorKind, MemoryResult};
 
-/// A checked sequence of logical (offset, length) ranges. Ranges may overlap
+/// A sequence of logical (offset, length) ranges. Ranges may overlap
 /// or appear out of offset order. Empty ranges occupy no bytes.
 #[derive(Debug, Default)]
 pub struct RangeCursor {
@@ -128,6 +128,9 @@ impl RangeCursor {
 
 impl CopyBatch<'_> {
     /// Destination ranges in copy order for unpacking a stream of source bytes.
+    ///
+    /// This cursor has no destination size. Call [`Self::check_destination`]
+    /// before placing bytes into a particular space.
     pub fn destination_cursor(&self) -> RangeCursor {
         let ranges = self
             .ops()

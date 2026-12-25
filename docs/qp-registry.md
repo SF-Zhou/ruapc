@@ -1,12 +1,9 @@
 # QP routing and poller maintenance
 
-Each CQ poll thread owns a `HashMap<u32, ConnState>` keyed by the provider's
-local QP number. This connection map is separate from the verbs CQ's live
-identity registry: the former routes completions and maintains flow state;
-the latter prevents identity reuse while QPs or borrowed completions can
-still matter. This page owns routing and poll-loop scheduling; see
-[completion identities](wrid.md), [capacity](rdma-capacity.md), and
-[connection establishment](rdma-connection.md) for the adjacent contracts.
+Each completion queue (CQ) has one poll thread. Its `HashMap<u32, ConnState>`
+maps local QP numbers to connections and their flow state. The verbs layer
+maintains a separate [identity registry](wrid.md#live-qpn-leases-and-the-retired-floor)
+to prevent stale completions from affecting a replacement QP.
 
 ## Completion routing
 
@@ -23,9 +20,8 @@ connection peak, even when few connections remain.
 
 ## Initial-receive publication
 
-A QP can receive a completion before its connection reaches the poller's map:
-initial receives must be posted before the peer can send. Registration uses
-the shared inbox mutex as a publication barrier:
+A completion can arrive between posting the initial receives and adding
+the connection to the poller's map. The shared inbox mutex closes this race.
 
 1. Allocate receive buffers before taking the inbox mutex; verify the QP and
    reservation belong to this poller's CQ.
@@ -105,44 +101,31 @@ widens the allowed set or changes memory policy. Set the option to
 
 ## Receive dispatch
 
-The poll thread never parses RPC frames. One receive completion consumes one
-flow credit regardless of how many frames it contains. Received buffers are
-batched and handed to `rdma.polling.dispatch_workers` Tokio tasks (default 32)
-that walk the frames and dispatch messages. The flush threshold is 256 receive
-buffers; a CQ drain also flushes its remaining batch before returning.
+Each DATA receive completion consumes one flow credit, regardless of frame
+count. For receives of at most 1 KiB, the poller copies the frames out of
+registered storage for immediate buffer reuse. Larger receives retain the
+original buffer through dispatch. Maintenance posts available replacements
+in chains of up to 32 before checking for ACKs. A failed allocation leaves
+a deficit for timed retry without blocking ACKs. Closure discards unposted
+replacements.
 
-Each worker has an unbounded Tokio mpsc queue shared by the pollers. Each
-poller clone gets a home worker in round-robin order. Every batch goes to
-the first idle worker in a circular scan from home. A worker stays busy until
-it finishes its current batch. If all workers are busy, the poller uses the
-first worker with the fewest unfinished batches. If all have at least 32,
-a one-shot Tokio task handles the batch. Concurrent pollers may observe the
-same backlog before enqueueing, so queues can grow beyond 32. A failed send
-to a stopped worker drops the batch.
+Only Tokio tasks parse RPC frames. The poller hands off a batch at 256
+receive buffers and flushes any remainder at the end of each CQ drain.
+The pool shares `rdma.polling.dispatch_workers` workers (default 32) across
+pollers. Each has an unbounded Tokio channel.
 
-With a continuously ready queue a worker yields to Tokio after eight
-batches. Nonblocking receives can otherwise keep the runtime thread busy
-indefinitely, delaying handlers and other dispatch tasks on that thread.
-The worker finishes each batch and publishes the ready replies before
-yielding.
+Each poller scans from its assigned home worker and chooses the first
+idle worker, then the least busy if all are occupied. Load includes the
+batch in progress. If every worker has at least 32 unfinished batches, a
+one-shot task handles the new batch. Concurrent pollers can observe the
+same backlog, so queues can grow beyond 32. Sending to a stopped worker
+drops the batch.
 
-After a batch, a worker keeps checking its queue for `rdma.polling.dispatch_spin_us`
-(default 50 microseconds),
-yielding to the runtime between checks, before parking on the queue. Waking a
-parked worker from the poll thread costs a futex wake and thread wake-up
-latency in each direction of a round trip; a spinning worker registers no
-receiver waker, so the poller's enqueue wakes nothing. On a pinned 32-core
-mlx5 run this halves serial echo latency (about 25 to 14 microseconds) at a
-few percent of concurrent throughput. Zero disables this.
-
-Small received frame batches (up to 1 KiB total) are copied out so registered
-receive buffers can be reused promptly; larger batches retain the zero-copy
-path. This reduces receive-pool pressure without moving parsing onto the poller.
-A drain's replacement receives are queued and posted as linked chains (up to 32
-per provider call) when maintenance starts, before it publishes ACKs; the peer
-can only use those slots after such an ACK, so batching adds no
-receiver-not-ready retries. A closed connection drops its pending replacements
-instead of posting them.
+A worker flushes ready managed replies after each batch and yields to
+Tokio after eight consecutive batches. Once the queue empties, it checks
+for more work until `rdma.polling.dispatch_spin_us` (default 50 microseconds)
+has elapsed since the last batch, yielding between checks. This trades CPU
+time for fewer wakeups. Zero parks the worker immediately on an empty queue.
 
 ## Closing a connection
 

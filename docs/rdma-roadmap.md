@@ -1,13 +1,8 @@
 # RDMA session roadmap
 
-Keep requests moving on healthy paths while the client repairs failures and
-adapts to changing load. This plan describes proposed work. The
-[connection lifecycle](rdma-connection.md) defines current behavior.
-
-Today, the client opens paths in parallel, serves requests on the first
-verified QP and fills the remaining per-NIC targets in the background.
-Preserve that distinction between **ready to serve** and **fully populated**
-throughout the work below.
+The client already [opens paths in parallel](rdma-connection.md#establishment-and-activation)
+and serves requests on the first verified QP while filling the remaining
+per-NIC targets. The proposals below must preserve that behavior.
 
 | Priority | Goal | Evidence for moving forward |
 |---|---|---|
@@ -35,15 +30,17 @@ independent of the controller's setup lock.
 | `RdmaSession` | Admit and retire members within one generation, bind requests and route replies over surviving members. |
 | Physical path (`RdmaSocket`) | Own the NIC pair, QP, physical controls and transfer state through settlement. |
 
-**Start by writing a transition table and deterministic tests** before moving
-state. Hold a prepare reply, close the last member, open a new session
-and then release the old reply. Repeat with a delayed retirement notice after
-a slot has been reused. Check the session, slot, attempt and connection
-identities at the transitions where each applies.
+The [controller tests](../ruapc/src/rdma/rdma_socket_pool/reconcile.rs)
+already cover first-path readiness, hard failure during a planned move and
+reopening after the last member closes with a prepare still pending.
+[Migration tests](../ruapc/src/rdma/rdma_socket_pool/mod.rs) cover keeping
+the incumbent usable when its replacement fails.
 
-The tests should also show that a failed migration leaves the incumbent usable,
-a hard failure preempts a planned move and a waiter can use the first verified
-path while another handshake is blocked. Keep placement decisions in
+Before moving state, document the transitions and extend these tests. Delay
+a prepare reply until a new session has opened. Separately, delay a
+retirement notice until its slot has been reused. Verify that each event
+is checked against the applicable session, slot, attempt and connection
+identities. Keep placement decisions in
 [`ruapc-rdma-policy`](../ruapc-rdma-policy/README.md).
 
 ## Recovery under load
@@ -73,7 +70,7 @@ independently. A successful replacement does not authorize either release.
 
 ## Measured path performance
 
-The [current ranking](rdma-connection.md#logical-sessions) accounts for queue
+The [current ranking](rdma-connection.md#routing-within-a-session) accounts for queue
 pressure, port rates, bandwidth reservations and transfer size. Evaluate
 whether recent completion times and delivered bytes improve its estimates.
 Start by recording predictions alongside observations without changing routes.

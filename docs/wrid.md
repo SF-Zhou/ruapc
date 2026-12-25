@@ -16,12 +16,12 @@ and application buffer recovery, and [capacity](rdma-capacity.md) for CQ credits
 
 `WRID::{TYPE_BITS, SEQUENCE_BITS, MAX_SEQUENCE}` define 2 type bits and 62
 sequence bits, independent of CQ capacity. Encoding is `(sequence << 2) | type`.
-The four types are `Recv`, `SendData`, `SendImm` and `Read`. RQ has its own
-sequence stream; data SEND, standalone ACK and READ share SQ's stream.
-SQ and RQ may allocate the same sequence, so type remains part of the identity.
-Error completions need not contain a valid opcode; WRID type selects the
-ownership ledger even on that path. WRIDs are local verbs metadata and never
-appear in the RPC wire format.
+`Recv` uses the receive queue's sequence stream. `SendData`, `SendImm`
+and `Read` share the send queue's stream. `SendImm` covers both standalone
+ACKs and data SENDs with piggybacked ACKs.
+The two queues can allocate the same sequence. The WRID type selects the
+ownership ledger even on error, when the completion opcode may be invalid.
+WRIDs are local verbs metadata and never appear in RPC frames.
 
 ## Live QPN leases and the retired floor
 
@@ -87,18 +87,18 @@ this QP is still live.
 
 ## SEND/RECV slots and selective signaling
 
-`WrSlots` is a `SlotTable<WrBuffers>`: owned SEND/RECV buffers in
-power-of-two arrays indexed by sequence modulo capacity. Each occupied slot
-retains the full sequence. Insertion makes one claim attempt; an occupied or
-changing slot returns the untouched buffer with
-`WorkRequestSlotsExhausted`. It never overwrites a live buffer or waits for a
-completion that the posting thread may itself need to process. Removal
-requires an exact sequence match. The READ ledger reuses the same table for
-`Arc<ReadBatch>` values, but a READ must not be rejected for bookkeeping
-contention: a colliding sequence spills into a small locked fallback map keyed
-by the full sequence. READ removal tries the slot's exact tag first and
-consults the fallback only on a miss. `SlotTable::len` is a diagnostic
-snapshot that walks every slot; it is never completion evidence.
+`WrSlots` stores owned SEND and RECV buffers in separate power-of-two arrays
+indexed by sequence modulo capacity. Each slot retains the full sequence.
+Insertion makes one claim attempt. On contention, the table returns the
+uninserted buffer to the posting code. The public `send` and `recv` methods
+return `WorkRequestSlotsExhausted` and drop that buffer. They never overwrite a
+live buffer or wait for a completion the posting thread may need to process.
+
+The READ ledger uses a separate slot table of `Arc<ReadBatch>` values.
+On collision, the entry goes into a locked fallback map keyed by the full
+sequence. Removal requires an exact sequence match and consults the map
+only on a slot miss. `QueuePair::read_slot_spills` counts these insertions.
+Neither that counter nor `SlotTable::len` provides completion evidence.
 
 Selective SEND signaling relies on RC SQ ordering. The SQ posting mutex
 keeps allocation and provider posting in the same order, so a later completion
@@ -113,7 +113,7 @@ SEND-buffer sweep.
 
 ## Why the sequence does not wrap
 
-The last valid sequence is `2^62 - 1`; `2^62` is an exhausted sentinel.
+The last valid sequence is `2^62 - 1`. The exhausted sentinel is `2^62`.
 Allocation never wraps. Exhaustion returns `WorkRequestIdsExhausted`; an
 exhausted retired floor also rejects future QP registrations on that CQ.
 An empty registry does not reset the floor. Existing QPs retain their own
@@ -137,16 +137,19 @@ protocol is implemented.
 buffer-index/offset/length descriptors. It validates bounds, registration,
 scatter limits, overflow and destination overlap, then resolves local
 addresses and keys internally. Invalid plans return the input buffers without
-posting. Descriptors of all requests in a plan share one allocation. A
-non-cloneable `ReadPosting` cursor submits each request at most once to the
-preparing QP. Before the provider post, the QP records a private
-`Arc<ReadBatch>` in a sequence-indexed slot table; post failure rolls that
-record back. A completion matches the full sequence, so it cannot settle a
-newer request that reused the same slot index, and a READ whose slot is still
-held by an older in-flight READ is recorded in the fallback map instead of
-being rejected. Dropping the cursor accounts for unposted requests without
-releasing posted memory. For a plan created with `prepare_reads`,
-`ReadPosting::cancel` can recover buffers only before any request has posted.
+posting. A non-cloneable `ReadPosting` cursor lets the preparing QP submit
+each request at most once.
+
+Before posting a chain, the QP records one private `Arc<ReadBatch>` per
+WR. On partial acceptance it rolls back the first rejected WR (`bad_wr`)
+and the rest of the unposted suffix. If the provider returns a null or
+out-of-chain `bad_wr`, the ledger conservatively retains the entire chain.
+Some entries may never receive a completion. Treat that error as fatal
+to the QP.
+
+Dropping the cursor accounts for unposted requests without releasing posted
+memory. For a plan created with `prepare_reads`, `ReadPosting::cancel` can
+recover buffers only before any request has posted.
 
 After the unposted suffix is accounted for, destinations remain owned until
 every posted READ has a success/error/flush completion or the QP is destroyed.
@@ -173,9 +176,6 @@ QP. Dropping the status receiver does not discard the recovery path, and
 receiving an early failure does not authorize it to release memory. The core
 uses this form for every READ into a client's write destinations; see
 [destination ownership](safe-boundaries.md#completion-and-destination-ownership).
-
-`QueuePair::read_slot_spills` counts fallback-map use per QP for diagnosis; the
-fallback changes cost only, never ownership or ordering.
 
 This is a local destination guarantee. Application sources follow the separate
 [read validation and recovery contract](safe-boundaries.md#application-read-source-validation-and-recovery),

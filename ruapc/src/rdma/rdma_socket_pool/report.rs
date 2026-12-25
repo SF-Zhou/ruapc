@@ -10,8 +10,8 @@ use crate::Endpoint;
 use crate::rdma::{RdmaPathEntry, RdmaPathReport, StripePhase};
 
 impl RdmaSocketPool {
-    /// Snapshot of every live connection with its NIC pair and phase, plus
-    /// per-device connection counts and READ admission budgets.
+    /// Collect published outbound paths and live inbound paths. Device
+    /// counts and READ budgets are sampled separately.
     pub(crate) async fn path_report(&self) -> RdmaPathReport {
         let devices = self
             .devices

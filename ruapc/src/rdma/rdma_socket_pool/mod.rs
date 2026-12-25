@@ -44,9 +44,8 @@ pub(crate) struct Stripe {
     pub(crate) socket: Arc<RdmaSocket>,
 }
 
-/// RAII increment of one device's live-connection counter; decremented
-/// when the poll thread tears the connection down (the guard travels
-/// through [`RegisterConn`] into the poller's per-connection state).
+/// Counts a device connection from setup until the guard drops.
+/// [`RegisterConn`](crate::rdma::RegisterConn) passes the guard to the poller.
 pub(crate) struct ConnCountGuard {
     counts: Arc<Vec<AtomicUsize>>,
     index: usize,

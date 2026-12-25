@@ -110,9 +110,8 @@ pub struct RdmaPeerAdvertisement {
 impl RdmaPeerAdvertisement {
     /// Build an advertisement from the full device info list.
     ///
-    /// Only usable ports are advertised. GIDs unusable for communication
-    /// (RoCE v2 GIDs derived from loopback or IPv6 link-local addresses)
-    /// are already filtered out at collection time.
+    /// Only usable ports are advertised. Device discovery has already
+    /// filtered the GID tables.
     pub(crate) fn from_devices(
         devices: &[super::RdmaDevice],
         config: &RdmaSocketPoolConfig,

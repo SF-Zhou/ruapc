@@ -11,8 +11,9 @@ impl Context {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::MissingBufferInfo`](crate::ErrorKind::MissingBufferInfo)
-    /// if the request carries no read regions.
+    /// Returns [`ErrorKind::MissingBufferInfo`] for an empty region list or
+    /// [`ErrorKind::InvalidCopyOp`] for too many regions, an overflowing
+    /// region end address or a total length that exceeds `u64`.
     pub fn remote_read_space(&self) -> Result<RemoteSpace<'_>> {
         if self.msg_meta().read_regions.is_empty() {
             return Err(Error::new(
@@ -131,9 +132,8 @@ impl Context {
         transfer::write(self, &ops, source).await
     }
 
-    /// Produces an empty [`WriteReceipt`](crate::WriteReceipt) witness for
-    /// handler paths that have nothing to transfer, fulfilling a
-    /// `Result<BufferReply<T>, E>` contract without touching the network.
+    /// Returns a [`WriteReceipt`] for a handler that sends no buffer data.
+    /// Use [`WriteReceipt::into_reply`] to supply the application response.
     #[must_use]
     pub fn sent_nothing(&self) -> WriteReceipt {
         WriteReceipt::new()

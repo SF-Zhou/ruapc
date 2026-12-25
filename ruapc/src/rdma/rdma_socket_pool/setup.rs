@@ -15,8 +15,8 @@ use super::super::{RdmaService as _, rdma_service::DrainPathRequest};
 use super::{ConnCountGuard, PeerState, RdmaSocketPool};
 use crate::{Buffer, Error, ErrorKind, Result, State};
 
-// The poller stages at most this many more messages. Together the ingress
-// channel and its FIFO bound unposted business traffic to 2,048 messages.
+// The ingress channel and poller FIFO each hold this many entries.
+// A managed batch can put several RPC frames in one entry.
 const PENDING_SEND_CAPACITY: usize = 1024;
 
 /// Resources owned by one local endpoint before it is handed to the poller.

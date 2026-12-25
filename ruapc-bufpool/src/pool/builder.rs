@@ -25,9 +25,7 @@ const DEFAULT_MERGE_WATERMARKS: [usize; NUM_LEVELS] = [16, 8, 2, 0];
 
 /// Default starvation timeout for large async waiters.
 ///
-/// A waiter for a 4 MiB or larger buffer that has been queued longer than
-/// this triggers a subtree reservation, protecting capacity from being
-/// consumed by smaller allocations until the waiter can be satisfied.
+/// Waiters for 4 MiB or more become eligible for priority at this age.
 const DEFAULT_STARVATION_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Default number of empty slabs cached per slab size class.
@@ -125,11 +123,10 @@ impl BufferPoolBuilder {
     ///
     /// Waiters are normally served smallest-request-first, so under
     /// sustained small-allocation pressure a large waiter could starve.
-    /// When a waiter for a 4 MiB or larger buffer has been queued longer
-    /// than this timeout, the pool reserves a 64 MiB-aligned subtree for it:
-    /// free capacity inside the subtree is drained toward the waiter and
-    /// protected from other allocations until the request is satisfied.
-    /// At most one reservation is active at a time.
+    /// On frees, the pool checks waiters for 4 MiB or more against this
+    /// timeout. One eligible waiter gets priority, largest size class first.
+    /// When possible, the pool reserves a subtree of the requested size
+    /// and collects its free capacity for that waiter.
     ///
     /// Use `Duration::MAX` to disable starvation protection.
     #[must_use]
@@ -138,9 +135,9 @@ impl BufferPoolBuilder {
         self
     }
 
-    /// Sets the maximum memory limit for the pool.
-    ///
-    /// The limit should be a multiple of 64 MiB for optimal utilization.
+    /// Sets the pool budget in bytes. Ordinary pools grow in whole 64 MiB
+    /// blocks. Below 64 MiB, allocation fails with `OutOfMemory` and an
+    /// asynchronous allocation can wait indefinitely.
     #[must_use]
     pub const fn max_memory(mut self, max_memory: usize) -> Self {
         self.max_memory = max_memory;
