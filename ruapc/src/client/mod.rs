@@ -82,7 +82,8 @@ impl Client {
     ///
     /// Each request advertises the buffers' logical lengths as one concatenated
     /// read space for [`Context::remote_read`](crate::Context::remote_read).
-    /// Call [`Buffer::set_len`] after filling to expose exactly the valid bytes.
+    /// Call [`Buffer::set_len`] before filling through the mutable slice.
+    /// Expose only the bytes the peer may read.
     ///
     /// The reusable wrapper borrows the sources. Its request future services
     /// inline copies and post-READ validation while holding that borrow. Sources
@@ -141,10 +142,10 @@ impl Client {
     /// buffers to requests.
     ///
     /// The buffers form the same write space as with
-    /// [`with_write_buffers`](Self::with_write_buffers), but stay in the
-    /// caller's slots: a returned call has always moved the original buffers
-    /// back, waiting for any READ that still owns them. A dropped or forgotten
-    /// call can leave empty buffers in the slots instead; see
+    /// [`with_write_buffers`](Self::with_write_buffers). Each call moves the
+    /// buffers out of their slots and restores them before returning, even
+    /// on error. Recovery can exceed the RPC deadline. Dropping or forgetting
+    /// the call can leave the slots empty. See
     /// [`ClientWithBuffers::with_write_buffers_mut`].
     ///
     /// # Examples

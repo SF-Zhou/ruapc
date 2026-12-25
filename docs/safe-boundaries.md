@@ -1,28 +1,27 @@
 # Safety boundaries
 
-`ruapc`, `ruapc-memory`, `ruapc-rdma-policy` and `ruapc-wire` forbid unsafe
-Rust. Allocation, registration and verbs operations live in `ruapc-bufpool`
-and `ruapc-rdma`.
-Their safe interfaces retain posted local buffers until completion evidence
-or successful QP destruction permits reclamation. Application remote sources
-use the separate [validation and recovery contract](#application-read-source-validation-and-recovery)
-below. See [remote-memory usage](remote-memory.md) for the public API.
+`ruapc`, `ruapc-memory`, `ruapc-rdma-policy`, `ruapc-schema` and `ruapc-wire`
+forbid unsafe Rust. Allocation, registration and verbs operations live in
+`ruapc-bufpool` and `ruapc-rdma`. Their safe interfaces retain posted local
+buffers until completion evidence or successful QP destruction permits
+reclamation. Application read sources have a separate
+[validation and recovery contract](#application-read-source-validation-and-recovery).
+See [remote-memory usage](remote-memory.md) for the public API.
 
 ## Registration and byte access
 
 `BufferPool` owns an immutable ordered list of `Arc<dyn MemoryRegistrar>` and
 registers each new backing block in that order, outside the allocator lock.
-Buffer key lookups and QPs use zero-based positions in this list. These positions
-do not identify a pool or validate that a buffer belongs to a QP's protection
-domain; the runtime constructs its RDMA device list and registrar list together
-to keep their order aligned.
+Buffer key lookups and QPs use zero-based positions in this list. An index
+alone cannot identify a pool or validate a buffer's protection domain. The
+runtime builds its device and registrar lists together in the same order.
 
-Custom `MemoryRegistrar` implementations have an unsafe contract: registration
-grants no independent access to bytes owned by pool buffers, and deregistration
-must finish before backing memory is released. The pool drops registrations
-already created on partial failure and restores the allocation budget. It keeps
-registrars alive until all backing blocks have been released; each block drops
-its registrations before its memory.
+Implementing `MemoryRegistrar` is unsafe. A registrar may retain memory
+only to keep the registration alive. CPU and device access must respect each
+allocation's lifetime and borrowing rules. Dropping a registration must end
+all use of its region before returning. On partial failure the pool drops
+completed registrations and restores the growth budget. Registrars outlive
+the blocks, and each block drops its registrations before its backing memory.
 
 TCP, WebSocket and HTTP/2 need no memory registration. Their read regions
 contain logical buffer lengths with zero addresses and keys. Reverse reads
@@ -39,8 +38,8 @@ for [`remote_write`](#remote_write-and-transport-payloads). An `rkey` covers
 the entire registered block, so peers must still respect the advertised
 source ranges and lifetimes.
 
-The [buffer pool](../ruapc-bufpool/README.md#allocation) ensures that every
-new block is fully zero-initialized before registration or slice access,
+The [buffer pool](../ruapc-bufpool/README.md#allocation) zero-initializes
+new ordinary blocks before registration or slice access,
 even if the kernel rejects an optional transparent huge page hint.
 Reused buffers retain their contents. Mutable slices require exclusive
 access, and logical buffer lengths determine which bytes a transfer exposes.
@@ -59,66 +58,56 @@ Forgetting an owner can retain resources indefinitely.
 
 `ruapc-rdma` takes ownership of destination buffers, validates the concrete
 READ plan and derives local addresses and keys itself. CQ-issued tokens are
-the only completion authority; copied WRIDs and raw CQE metadata cannot
+the only completion authority. Copied WRIDs and raw CQE metadata cannot
 release buffers. See [WRID ownership](wrid.md) for token validation, posting
 cursors and reclamation, and [capacity](rdma-capacity.md) for permits and CQ
 retirement.
 
 Stream receivers hold the `WriteTarget` mutex during each synchronous copy
-or nonblocking read into destination slices.
-Under that same mutex, `WriteTarget` moves its entire destination vector into
-an owned READ plan and keeps the plan's recovery receiver in its place; no
-await separates the two. CPU copies and competing transfers that access bytes
-fail with `BuffersInUse` while the READ owns the vector. Empty and all-zero
-batches still validate the request, spaces and operations, then succeed
-without checkout.
+or nonblocking read into destination slices. Under the same mutex a direct
+RDMA transfer moves the whole destination vector into an owned READ plan and
+installs its recovery receiver without yielding. While the plan owns the set,
+CPU copies and competing READs fail with `BuffersInUse`. A validated zero-byte
+batch needs no checkout.
 
-Only that recovery receiver returns the vector. It resolves after all posted
-work settles or provider QP destruction succeeds, including when the transfer
-failed or its handler was cancelled, and for a plan that never posted. Early
-READ failure notification does not resolve it. The next access to the target
-restores a settled vector.
+The receiver returns the vector only after settlement, including on failure
+or cancellation. A plan that posted nothing can return it immediately.
+Early READ failure notification alone cannot return it. The next access
+restores a settled vector to the target. [Managed clients](#managed-client-ownership)
+use a sealed grant to recover the vector from the daemon.
 
-The original RPC seals the target on return or drop. A reverse handler
-holding an older target reference cannot start another READ or CPU write
-afterwards, so the final destination
-set can be returned even if such references still exist. A vector that a READ
-still owns is not returned: by default the call drops the recovery receiver
-and reports the set unavailable, and the QP releases the memory once the READ
-settles.
+Returning or dropping the original call seals the target. Even a handler
+holding an old reference can no longer start a READ or CPU copy. By default,
+if a direct READ still owns the vector, the call drops its recovery receiver
+and reports the set unavailable. The QP retains the buffers until settlement.
 
 With [`wait_for_write_buffers`](remote-memory.md#wait-for-write-destinations),
-the call awaits that receiver instead. If destinations remain unavailable
-after the configured grace period, it closes the connection (and its QP)
-executing the READ and waits without a further deadline. Waiting uses only a
-weak connection reference, so it does not itself prevent QP destruction. This
-guarantees local availability on a normally awaited return, not successful
-transfer contents or a remote completion lease for borrowed read sources. See
-the [API guide](remote-memory.md#wait-for-write-destinations) for return paths
-and cancellation behavior.
+the call awaits recovery. After the grace period it requests closure of the
+executing QP and waits without a further deadline. A weak connection reference
+lets the QP be destroyed while recovery waits. A return guarantees local
+availability only. It does not establish transfer success or completion of
+remote DMA against borrowed sources.
 
 [Lent write destinations](remote-memory.md#lend-write-destinations) use the
-same owned target. A call moves the buffers out of the caller's `&mut` slots
-and leaves empty buffers that own no memory, so the caller's borrow never
-covers bytes that a READ can write. Only buffers returned by the target or its
-recovery receiver are moved back. A call polled to completion always awaits
-that receiver, as above. A dropped call restores the slots only when that
-needs no wait, and a forgotten call leaves them empty while retaining the
-original buffers indefinitely.
+same target. A call replaces each buffer in its caller's `&mut` slots with an
+empty buffer that owns no memory. Only recovered buffers can move back, so
+the slots never alias memory a READ can write. A returning call always waits
+for recovery. A dropped call can restore the slots only without waiting.
+Forgetting a call while it holds the buffers leaves the slots empty.
 
 ## Large-payload source ownership
 
-Large RDMA requests and responses use transport-owned serialized source
-buffers and the built-in `RdmaService/offer` and `finish` RPCs.
-Publishing an offer installs the
-immutable source in its connection's transfer table in the same synchronous
-step that accepts the offer into the send queue. A send failure before that
-step is safe to retry. Once accepted, cancellation, request expiry and
-connection failure cannot trigger an automatic retry or return the source.
-Offer acknowledgements are supervised independently of the business call.
-An acknowledgement failure, expiry or supervision shutdown closes the
-connection without releasing its unconfirmed sources. These tasks hold only
-weak socket references so they cannot delay provider QP destruction.
+Large RDMA requests and responses use transport-owned serialized sources
+and the built-in `RdmaService/offer` and `RdmaService/finish` RPCs. The sender
+installs the immutable source in its transfer table in the same synchronous
+step that accepts the offer into the send queue. Only failures before that
+step permit retry. After acceptance, cancellation, expiry and connection
+failure cannot return the source or trigger a retry.
+
+A separate task supervises the offer acknowledgement. A missing or failed
+acknowledgement or a stopped supervisor closes the connection and leaves
+unconfirmed sources in the table. The task holds only a weak socket
+reference, so it cannot delay provider QP destruction.
 
 The receiving connection validates the advertised length, region bounds and
 allocation budget before posting an owned READ plan. It calls `finish` only
@@ -130,50 +119,41 @@ original waiter's binding and deadline. An application request can be bound
 to the session even though its offer and finish use a specific QP. The receiver
 dispatches only after a positive reply and another request-deadline check.
 
-The public RDMA send API rejects application-generated requests for these two
-reserved methods. Only transport code can send them, after source publication
-or READ completion; a raw RPC call cannot fabricate completion evidence.
-
-Transfer IDs are connection-scoped and never wrap. Receiver replay tracking
-persists for the connection's lifetime, including after completed transfers
-leave the active table. The two methods share ordinary RPC framing, routing,
-response correlation and discovery. Their handlers reject non-RDMA transports;
-incoming message dispatch is internal to the runtime. They share the same
-`max_inflight_requests` cap as other RPCs; see
+The public RDMA send API reserves both methods for the transport. Their
+handlers require a physical RDMA binding and share RPC framing, routing,
+response correlation, discovery and the `max_inflight_requests` cap with
+other methods. Transfer IDs are connection-scoped and never wrap. Replay
+tracking lasts for the connection's lifetime. See
 [admission and cleanup](rdma-capacity.md#large-payload-admission-and-cleanup)
 for capacity requirements during nested calls.
 
-Cancelling a receive task, abandoning a posted READ, or failing confirmation
-moves the connection to ERR. Unconfirmed sources remain owned until provider
-QP destruction succeeds; `RdmaSocket` destroys its QP before its transfer
-table. Transfer cleanup deadlines close a connection rather than releasing
-memory on a timer. A successful offer response acknowledges the receive task,
-not READ completion. Peers must honor the advertised-memory protocol: a finish
-RPC asserts that the peer has settled its READs and is not itself a local
-CQ-issued completion token. Access to
-registration keys is a trust boundary, even with this source-retention
-protocol.
+Cancelling a receive task, abandoning a posted READ or failing confirmation
+moves the connection to ERR. A cleanup timeout closes the connection.
+`RdmaSocket` destroys its QP before dropping the table, retaining all
+unconfirmed sources until provider QP destruction succeeds.
+
+A successful offer response acknowledges only the start of a receive task.
+A `finish` RPC is the peer's assertion that its READs have settled. It carries
+no local CQ-issued completion token. Giving peers registration keys requires
+trust in their adherence to this protocol.
 
 <a id="application-read-source-limitation"></a>
 
 ## Application read-source validation and recovery
 
 `ReadSource<'a>` borrows an immutable `&'a [Buffer]` and caches its logical
-layout. Constructing a source or attachment is infallible; the RPC checks read
-and write attachment region limits before connection acquisition and source
-publication. Local copy operations and transfer preparation validate their
-layouts before accessing bytes, including empty batches. The client wrapper
-borrows these buffers; ownership remains with the caller. The original request
-future handles source operations while it is polled. The waiter stores only a
-control-message route, never a source reference
-or address that a background CPU reader can dereference.
+layout. The RPC checks both attachment counts before acquiring a connection
+or publishing a source. Local copies and transfer preparation check layouts
+before accessing bytes, even for empty batches. Only the original request
+future can service a source operation while polled. The waiter stores a
+control route with no source pointer a background CPU task can dereference.
 
 `read_inline` accepts the original request ID and ordered source ranges.
 The decoder limits the list to `MAX_COPY_OPS` entries. Before queueing work,
 the handler checks each nonempty range against the source and the sum of the
-lengths for overflow.
-For each piece it reserves the frame's wire bytes, allocates storage for
-the header and payload, and keeps the buffer and its byte permit together.
+lengths for overflow. For each piece the handler encodes the frame header,
+reserves the full wire byte count and allocates payload space. It keeps the
+buffer and its byte permit together.
 The source mailbox receives the ranges and a weak handle to that pair.
 Cancelling the handler before the pair is claimed releases both resources,
 even if the borrowing request future has been forgotten.
@@ -188,45 +168,47 @@ The reader holds the destinations and a cursor into its own validated copy
 plan. It assigns each packed frame the next spans in operation order, then
 counts the actual bytes written there. An explicit-range frame, a packed
 frame beyond the remaining plan, or a successful response before every
-destination is filled fails the read. Dropping the
-owning call seals its target, revoking access even from an already routed
-frame. Bytes placed before failure follow the usual error-buffer rules.
+planned byte arrives fails the read. Dropping the owning call seals its
+target, revoking access even from an already routed frame. Bytes placed
+before failure follow the usual error-buffer rules.
 
 ### Routes belong to the request's connection
 
-The waiter entry holds a request's source route and write target from the
-moment its ID exists. Every access requires both the request ID and the
-connection binding. `Context::msg_meta()` gives handlers read-only access to
-the incoming metadata, including the request ID used for replies and transfers.
-Streams use the exact TCP, WebSocket or HTTP/2 stream.
-An RDMA application request uses its [logical session](rdma-connection.md#logical-sessions).
-Responses and reverse RPCs may use another member of that session. A new
-session to the same endpoint has a different binding. Probes, their source
-validation and transport payload controls use the exact physical QP.
+The waiter stores the source route and write target when allocating the
+request ID. Using either requires a matching ID and connection binding.
+`Context::msg_meta()` gives handlers read-only access to the incoming
+metadata, including the request ID.
 
-Before an attachment READ on a different remote registration domain or port, the reader calls
-`RdmaService/read_regions` on that QP. The receiver checks the request ID
-against the receiving QP's session and asks the original borrowing future
-for admission on the selected port and addresses and keys on its registered device. The reader requires the same
-ordered region lengths. This also applies to the reverse request implementing
-`remote_write`. An unpolled future cannot export new keys. Re-export does
-not validate the result of a READ or transfer ownership of posted work.
+- Streams use the exact TCP, WebSocket or HTTP/2 stream.
+- RDMA application calls use a [logical session](rdma-connection.md#logical-sessions).
+  Responses and reverse RPCs can use another member of the session. A new
+  session to the same endpoint has a different binding.
+- RDMA health probes, their source validation and large-payload controls
+  use the exact physical QP.
 
-Request IDs are sequential and easy to guess. A reverse RPC from another
-connection or from a unary HTTP exchange gets the same `Timeout` as one for
-a missing request. A data frame from elsewhere is consumed without writing
-anything and its acknowledgement, if requested, carries that error. These
-checks do not authenticate the peer.
+The handler retains the ingress QP's remote registration domain and port
+even after QP destruction. A sibling with the same domain and port can
+reuse the keys and bandwidth reservation. Before a READ on a different
+domain or port, the reader calls `RdmaService/read_regions` on the selected
+QP. The peer checks the ID against that QP's session and obtains bandwidth
+admission for the selected port. Exporting fresh keys requires polling the
+original borrowing future. The ordered region lengths must match the original
+list. This also applies to the reverse request behind
+`remote_write`. Fresh keys provide no READ completion or validation evidence.
 
-Each network response, including an explicit write frame's acknowledgement,
-completes its waiter only when the message ID and connection ID both match.
-A response on another connection leaves the waiter pending. Locally generated
-unary HTTP responses complete their own unbound waiters.
+IDs are predictable. A failed route lookup gives `Timeout` for a missing
+request, wrong connection or unary HTTP exchange. A method can reject
+invalid metadata before lookup. For example, `read_into_target` returns
+`MissingBufferInfo` if read regions are absent. An unmatched data frame is
+consumed without writing and its acknowledgement, if requested, reports
+`Timeout`. These checks do not authenticate the peer.
 
-A receive loop answers a write frame immediately if its send queue has room.
-It can hand up to 1024 replies per connection to tasks while it continues
-reading. If another acknowledgement would exceed that limit, the connection
-closes.
+A network response, including a write acknowledgement, must match both
+the message ID and connection binding to complete a waiter. Locally
+generated unary HTTP responses complete their own unbound waiters.
+Stream receive loops share a [deferral limit](../DESIGN.md#message-ownership-and-framing)
+between write acknowledgements and rejections. Exceeding it closes the
+connection.
 
 ### Read first, then validate
 
@@ -243,45 +225,27 @@ source borrow. Background waiter membership alone cannot answer positively.
 Assuming no request-ID reuse during the READ and validation window, a positive
 answer after READ completion proves that the original source remained immutable
 through that READ. Later source reuse cannot change the completed copy. Each
-completed READ batch needs its own subsequent probe; a previous answer cannot
-validate later READs.
+completed READ batch needs its own subsequent probe.
 
-Source operations honor the earlier of the original request's deadline and the
-reverse RPC's deadline, and reject expiry before accessing the source or
-validating it. Connection failure and waiter removal prevent new route lookups;
-already-routed operations still require the original future to be polled.
-The validity proof still depends on the live source borrow, not the clock or
-waiter membership alone. A positive probe is not a local CQ-issued completion
-token or a remote DMA completion lease.
+Source operations reject expiry at the earlier of the original request's
+deadline and the reverse RPC's deadline. Removing the waiter prevents
+new route lookups. Already routed operations still require the original
+future to be polled. A positive probe grants no remote DMA completion lease.
 
-The validation protocol assumes that a request ID cannot be reused while
-an earlier request or probe can still affect the result. The waiter in each
-`State` allocates IDs from a checked `u64` sequence. It skips all
-[blocks leased to local clients](rdma-manager.md#request-identity), including
-unused IDs after disconnect. Exhaustion rejects another block and a direct
-allocation at the end of the sequence panics before wraparound. The same
-numeric ID can exist in a different state. Connection binding and a positive
-answer from the borrowing future remain essential.
-
-Planned follow-up: once Rust stabilizes `!Forget` with the required destruction
-guarantees, make borrowing request futures non-forgettable and simplify
-post-READ `msgid` validation to a direct check of the original source's waiter,
-avoiding the extra handoff to the source future. The constraint must survive
-public future wrappers and cover safe ways to skip cleanup. Every completion,
-cancellation and error path must
-synchronously revoke validation eligibility before releasing the source borrow,
-with validation ordered against revocation. READ completion must still precede
-the probe, and the same request-ID non-reuse assumption applies. This plan
-concerns `msgid` validation; inline copies still require protected source access.
-Until then, the future-driven protocol above remains required.
+The waiter in each `State` allocates IDs from a checked `u64` sequence. It
+skips all [blocks leased to local clients](rdma-manager.md#request-identity),
+including unused IDs after disconnect. Exhaustion rejects new block leases,
+and direct allocation panics before wraparound. Different states can issue
+the same numeric ID, so connection binding and a fresh answer from the
+borrowing future remain essential.
 
 ### Cancellation, forgetting and source reuse
 
 The source borrow is **not a remote DMA completion lease**. Timeout,
 cancellation or failure can end the original request before an already posted
 remote READ finishes. Once no wrapper or future borrows the source, the caller
-can mutate or release its buffers without waiting for that READ. For example,
-while the backing storage remains registered:
+can mutate or release its buffers without waiting for that READ. The following
+sequence illustrates the risk while the backing storage remains registered.
 
 | Step | Source peer | Reader |
 |---|---|---|
@@ -292,7 +256,7 @@ while the backing storage remains registered:
 
 Forgetting a future with safe `mem::forget` can also end the caller's borrow
 without running its cleanup. A stale waiter or control route does not grant
-source access: the forgotten future is no longer polled, so it cannot perform
+source access. The forgotten future is no longer polled, so it cannot perform
 an inline copy or produce a new positive validation answer. Probe requests may
 instead wait until their deadlines, and forgotten resources can remain leaked.
 An answer produced before forgetting remains valid only for the READ batch that
@@ -301,7 +265,8 @@ had already completed before that probe.
 An unsuccessful probe, including a probe RPC error, can return completed
 destinations in `RemoteIoError`. Its `recovered_buffers()`,
 `take_recovered_buffers()` and `into_parts()` expose their bytes without clearing
-them. Recovery permits reuse, **not acceptance as a valid transfer result**.
+them. **Treat recovered bytes as invalid transfer results.** The buffers
+can be reused.
 
 This protocol assumes cooperating peers. It rejects invalid read results but
 does not prevent a failed READ from fetching bytes written after source reuse
@@ -350,17 +315,17 @@ The wakeup bit shares the cursor word so a waiter either observes progress
 or arms the next publication. The socket wakeup itself conveys no ownership
 or DMA completion evidence. IPC never borrows slices into recycled slots.
 
-A managed client allocates and populates each application block before
-sharing it. The daemon registers the data area in the same device order
-as its RDMA pool. Attachment descriptors use an
-arena ID, offset and logical length. The daemon resolves these only in the
+The SDK allocates and populates each application block before sharing it.
+The daemon registers its data in the same device order as the RDMA pool.
+Descriptors carry an arena ID, offset, logical length and grant generation
+(zero for a borrowed read source). The daemon looks them up only in the
 sending connection's arena table and derives keys for the selected path.
 The descriptor alone supplies no CPU access to borrowed sources. The
 [buffer pool](../ruapc-bufpool/README.md#managed-pools-on-linux) owns mapping,
 sealing and atomic grant details.
 
-Request staging retires as a complete idle pool. The SDK
-must account for every byte in public free nodes. Under its arena table
+Staging retires only as a complete idle pool. The SDK must account for
+every byte on its public free lists. Under its arena table
 write lock the daemon independently checks that it exclusively owns every
 staging arena. Each imported vector belongs to one pool. Its claim holds
 the head and every other arena in that vector, including their registrations
@@ -388,21 +353,19 @@ Exporting a key supplies no completion evidence.
   allocation only after forwarding has ended and a new exclusive claim
   succeeds. The SDK checks the receipt's generation and length and
   recovers the grant before exposing bytes.
-- **Daemon RX storage.** A separate [per-state mapping](../ruapc-bufpool/README.md#managed-pools-on-linux)
-  has a read-only data prefix on the SDK side. The daemon checks the
-  request ID and connection before choosing the pool. An offer transfers
-  the allocation to the owned READ plan. Publication requires successful
-  READ completion and positive finish confirmation. A SEND can instead
-  copy a complete demultiplexed payload into an available allocation.
-  Only the completion matching the current waiter, connection and route
-  can commit its publication. A racing loss or a local enqueue failure
-  revokes an unclaimed publication. If a reader has already acquired the
-  bytes, only the last view can return the allocation. The SDK validates
-  offset, generation and length and takes the publication **before**
-  matching the ticket, so a late reply also returns its storage. An idle
-  sweep can deregister the whole pool only after all readers and DMA
-  holds have released their allocations. A surviving view retains the
-  mapping across disconnect. No SDK allocator can reuse its backing.
+- **Daemon RX storage.** Each SDK state maps [RX data](../ruapc-bufpool/README.md#manager-owned-replies)
+  read-only. The daemon checks the waiter and connection before selecting
+  that pool. An offered response can use an owned READ plan. Publishing it
+  requires successful completion and positive `finish` confirmation. A SEND
+  can copy its payload to an available allocation. On a miss the daemon can
+  deliver via the ring and warm the pool in the background, returning the
+  warmup buffer before releasing the maintenance lock.
+  A mismatched waiter, connection or route, or an enqueue failure, revokes
+  an unclaimed publication. The SDK checks the offset, generation and
+  length and takes the publication **before** matching the ticket. This
+  lets it release late replies. Only the last view can return an acquired
+  allocation, even after disconnect. Idle deregistration requires all
+  readers and DMA holds to release their allocations.
 - **Borrowed sources.** The original call publishes the initial read ranges.
   A post-READ validation or a request to export keys on a replacement path
   needs a fresh round trip through the original borrowing future. Its mailbox
@@ -410,20 +373,21 @@ Exporting a key supplies no completion evidence.
   forgetting the future leaves it unable to answer. A connection, waiter,
   descriptor or delayed answer to another probe cannot validate a new READ.
   The same source-reuse limitations described above apply across processes.
-- **Destination vectors.** The client moves the whole vector into a grant,
-  leaving lent slots empty. One shared atomic word orders a daemon claim
-  against the owner's seal. A claim imports only the exact ordered vector.
+- **Destination vectors.** For a nonempty write space the client moves
+  the whole vector into a grant. Sets totaling zero bytes stay in the SDK.
+  One shared atomic word orders a daemon claim against the owner's seal.
+  A claim imports only the exact ordered vector.
   The final imported buffer releases the claim, so a posted READ retains
   ownership until actual settlement. A later claim is possible only before
   sealing. Cancellation is safe even if its IPC notification is delayed.
 - **Recovery.** A failed call may expose recovered memory without valid
   results. The client can request closure of a pending READ's path after
-  grace expires. Only a released claim authorizes recovery. Abandoning
-  recovery preserves the hold. A single SDK task per state checks outstanding
-  sealed grants across lanes and both pools on one timer. It returns recovered
-  vectors to waiting calls and releases abandoned ones, even after the link
-  closes. If the task stops with a live waiter, the waiter resumes checking
-  the same sealed grant. An abandoned allocation may remain held indefinitely
+  grace expires. Recovery requires a sealed grant with no outstanding
+  claim. Abandoning recovery preserves the hold. One SDK task per state
+  checks sealed grants across lanes and both pools on one timer. It returns
+  recovered vectors to waiting calls and releases abandoned ones, even after
+  the link closes. If the task stops, a live waiter resumes checking the
+  same sealed grant. An abandoned allocation may remain held indefinitely
   if the runtime stops before settlement. Losing the daemon terminates live
   clients. Restart creates fresh connections and arenas.
 - **Callbacks.** The callback token resolves the original session. The daemon
@@ -444,7 +408,6 @@ in [client attachments](../ruapc/src/client/with_buffers.rs),
 Run the checks in [CONTRIBUTING.md](../CONTRIBUTING.md). Relevant tests cover
 registration rollback, overlap and overflow, partial posting, cancelled READs,
 completion identity, exclusive write targets, large-payload framing and
-confirmation, and buffer recovery. Compile-fail
-rustdoc examples check that safe callers cannot construct completion proofs or
-implement an unaudited registrar. Tests exercise these contracts; they do not
-constitute a proof of soundness or a performance guarantee.
+confirmation and buffer recovery. Compile-fail rustdoc examples check that
+safe callers cannot construct completion proofs or implement an unaudited
+registrar.

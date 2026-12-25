@@ -36,7 +36,8 @@ impl RdmaSocketPoolConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct RdmaConnectionTuningConfig {
     pub qp: RdmaQueuePairConfig,
-    /// Number of pre-posted receives. The send window is half this value.
+    /// Requested receive depth. The data SEND window is half the negotiated
+    /// depth, rounded down to a minimum of one work request.
     pub recv_queue_len: u32,
     pub pkey_index: u16,
     /// Selective signaling interval. Must be nonzero.
@@ -376,11 +377,12 @@ pub struct RdmaRemoteMemoryConfig {
     /// Shared in-flight READ work requests per local NIC across all ports
     /// and QPs. Defaults to 32. Every WR in a chain consumes one credit.
     pub max_inflight_read_wrs: u32,
-    /// Sustained remote I/O payload rate as a fraction of active port
-    /// bandwidth, independently per direction. Defaults to 0.95. Zero
+    /// Sustained remote I/O payload rate as a fraction of link speed,
+    /// independently per port and direction. Defaults to 0.95. Zero
     /// disables bandwidth shaping and keeps the READ concurrency limit.
     pub bandwidth_limit_ratio: f64,
-    /// Bandwidth burst tolerance in milliseconds. The minimum is 1 ms.
+    /// Burst tolerance in milliseconds. The default of zero uses the 1 ms
+    /// minimum. A burst always allows at least one complete reservation.
     pub bandwidth_limit_burst_ms: u64,
     /// Maximum bandwidth-budget wait. Zero rejects immediately.
     pub bandwidth_limit_max_wait_ms: u64,

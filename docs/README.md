@@ -1,15 +1,18 @@
 # Documentation
 
-Start with the [crate quick start](../ruapc/README.md#quick-start). For public API details,
-run `cargo doc -p ruapc --no-deps --open`.
+Start with the [crate quick start](../ruapc/README.md#quick-start) for a
+TCP service or the [project example](../README.md#example) for remote
+memory.
+
+Run `cargo doc -p ruapc --no-deps --open` for the local API reference.
+Add `--features rdma` to include direct RDMA APIs.
 
 ## Use and operate RuaPC
 
 | Task | Guide |
 |---|---|
-| Understand the service and remote-memory design through a complete example | [Project README](../README.md#example) |
-| Define a service and make a typed call | [Quick start](../ruapc/README.md#quick-start) |
 | Address one server through multiple equivalent addresses | [Server endpoints](endpoints.md) |
+| Configure RDMA paths and diagnose connection failures | [Connection lifecycle](rdma-connection.md) |
 | Share RDMA resources across Linux client processes and containers | [Client communication manager](rdma-manager.md) |
 | Run examples, HTTP calls or verified load tests | [Demo](../ruapc-demo/README.md) |
 | Attach buffers, copy logical ranges and recover memory | [Remote memory](remote-memory.md) |
@@ -22,7 +25,7 @@ run `cargo doc -p ruapc --no-deps --open`.
 | Set up a development or test environment | [Contributing](../CONTRIBUTING.md) |
 | Compare RPC latency and remote-memory throughput on two physical hosts | [Benchmark results](benchmark-results.md) |
 | Run benchmark harnesses and compare builds | [Measurement guide](benchmark.md) |
-| Monitor RPC throughput, latency and failures | [RPC metrics](metrics.md) |
+| Record and export throughput, latency and failures | [RPC metrics](metrics.md) |
 | Upgrade between releases | [Changelog](../CHANGELOG.md) |
 
 ## Implementation contracts
@@ -38,7 +41,8 @@ Each guide owns a distinct part of the design. Start at
 | Built-in RPCs, discovery and payload transfer methods | [Built-in services](builtin-services.md) |
 | RDMA bootstrap, negotiation, paths and peer maintenance | [Connection lifecycle](rdma-connection.md) |
 | WRIDs, completion authority and QPN reuse | [Completion identity](wrid.md) |
-| Queue/byte budgets, READ admission and CQ credit retirement | [Capacity](rdma-capacity.md) |
+| Stream queues, byte budgets and batching | [Stream admission](../DESIGN.md#stream-admission-and-batching) |
+| RDMA queues, READ admission and CQ credit retirement | [Capacity](rdma-capacity.md) |
 | Managed submissions, scheduling, grant reuse and RPC completions | [Virtual queues](rdma-manager.md#virtual-queues) |
 | CQ routing, dispatch, bounded drains and shutdown | [Poller](qp-registry.md) |
 | Service declaration rules and generated API | [Service macro](../ruapc-macro/src/lib.rs) |
@@ -50,13 +54,13 @@ path ownership, failure recovery and scheduling, with validation criteria.
 
 ## Maintaining the docs
 
-Update the guide that owns a contract; other pages should summarize it and
-link there. Keep the root [README](../README.md) focused on the project's core
+Update the guide that owns a contract. Summarize and link to it elsewhere.
+Keep the root [README](../README.md) focused on the project's core
 design, illustrated by a complete service and remote-memory example. Crate
-READMEs cover installation, first use and their APIs; DESIGN covers module
-responsibilities, and rustdoc covers each caller's obligations.
+READMEs cover installation, first use and APIs. DESIGN maps modules to
+responsibilities. Rustdoc covers caller obligations.
 The [core crate README](../ruapc/README.md) owns the minimal service quick start
-and is published on crates.io; use absolute links there. Cross-reference the
+and is published on crates.io. Use absolute links there. Cross-reference the
 two introductions and keep their examples complementary. Avoid copying
 configuration tables, protocol proofs or validation commands between these layers.
 

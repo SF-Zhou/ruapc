@@ -6,9 +6,11 @@ libibverbs or RDMA device.
 
 ## Choosing a path
 
-Supply compatible NIC pairs for one peer and two random draws. Reusing the
-same inputs, including candidate order and draws, reproduces the decision.
-The returned index refers to the original candidate slice.
+Pass `choose_path` a slice of compatible NIC pairs for one peer and two
+random draws. It returns the selected index in the original slice, or
+`None` if no candidate meets the required NIC and subnet constraints.
+Reusing the inputs, including candidate order and draws, reproduces the
+decision.
 
 ```rust
 use std::collections::HashSet;
@@ -41,11 +43,12 @@ assert_eq!(selected, Some(1));
 
 ## Planning concurrent connections
 
-Use `assignment::plan_additions` to choose a group of paths. Include active
-and already reserved connections in the session counts. Exclude remote NICs
-in backoff from the candidates. The result contains indices into the original
-candidate slice, in launch order. Requests can use each connection once it
-passes verification, independently of the other handshakes.
+Use `assignment::plan_additions` to choose several paths in launch order.
+Exclude remote NICs in backoff from the candidates, but include every
+active or reserved connection in the session counts and
+`AdditionPlan::existing_remotes`. Supply one remote name per connection,
+including repeats. The `route_uses` callback counts those connections for
+each exact port and GID pair.
 
 The planner covers remote NICs before filling the total connection target.
 For each remote it keeps the preferred usable routes. It can rearrange
@@ -62,15 +65,17 @@ For example, suppose each remote needs one connection.
 | R2 | L0, L1 | L1 |
 
 R0 is the only remote that can use L2. When assigning R2, the planner can
-free L1 by moving R0 to L2. Even with only one free handshake slot, it
-returns R0 on L2 first. The planner looks ahead by up to 64 additions or
-one round across all eligible remote NICs, whichever is larger. The active
-cap still applies. Replan after failures and as more slots become available.
+free L1 by moving R0 to L2. Even with `limit = 1`, it returns R0 on L2
+first. The planning horizon is the larger of 64 additions and one round
+across eligible remote NICs, subject to the active cap. The result contains
+at most `limit` indices into the original candidate slice. Replan after
+failures and as more slots become available.
 
 ## Moving active connections
 
-At the active cap, use `coverage::next_connection_action` to find a redundant
-connection that can restore remote coverage. For optional migration, remove
+At the active cap, `coverage::next_connection_action` can return
+`ReplaceCoverage` with the names of the target and donor NICs. The caller
+chooses which connection to move. For optional migration, remove
 unreachable and penalized pairs before calling `retain_preferred_paths_per_remote`.
 Give `rebalance::choose_rebalance` all healthy stripes and the remaining
 replacements in order. Its indices identify one stripe and one candidate.

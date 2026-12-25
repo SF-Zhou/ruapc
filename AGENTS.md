@@ -8,11 +8,12 @@ Use [DESIGN.md](DESIGN.md) for crate/module ownership and
 
 ## Implementation constraints
 
-- Use enum dispatch for transport selection (`Socket`, `SocketPool`,
-  `HttpSocket`) and statically dispatched futures. Application service closures
-  and device registration are explicit trait-object extension boundaries.
-- `ruapc`, `ruapc-memory`, `ruapc-rdma-policy` and `ruapc-wire` forbid unsafe
-  code. Allocation, registration and verbs operations belong in
+- Use enum dispatch for transport selection (`Transport` in `SocketPool`,
+  `Socket` and `HttpSocket`) and statically dispatched futures. Application
+  service closures and device registration are explicit trait-object extension
+  boundaries.
+- `ruapc`, `ruapc-memory`, `ruapc-rdma-policy`, `ruapc-schema` and `ruapc-wire`
+  forbid unsafe code. Allocation, registration and verbs operations belong in
   `ruapc-bufpool` / `ruapc-rdma`.
   Safe APIs must enforce memory ownership and completion evidence, not accept
   caller-supplied lifetime promises.
@@ -21,8 +22,8 @@ Use [DESIGN.md](DESIGN.md) for crate/module ownership and
   RDMA device list in the same order. Stream transports need no registration.
   Custom registrars must uphold their unsafe registration contract.
 - Keep metadata in named-field MessagePack. Add compatible fields with
-  `#[serde(default)]` and `skip_serializing_if`. `UseMessagePack` selects the
-  payload decoder only; default clients use MessagePack, otherwise JSON.
+  `#[serde(default)]` and `skip_serializing_if`. `MsgMeta::payload_format()`
+  selects the payload codec. Clients default to MessagePack and can opt into JSON.
 - Message metadata, payload codecs, direct serialization and framing belong in
   `ruapc-wire`, which reports codec errors and does not depend on verbs. Keep
   RPC error types and owned `Message` / `Payload` APIs in `ruapc`, converting

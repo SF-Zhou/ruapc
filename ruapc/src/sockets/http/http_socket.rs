@@ -16,9 +16,12 @@ use crate::{
     sockets::{ChannelConnection, Outbound, OutboundQueue, lifecycle::DuplexSocket},
 };
 
+/// HTTP reply path or bidirectional RPC stream.
 #[derive(Clone, Debug)]
 pub enum HttpSocket {
+    /// Reply to one unary HTTP request by its local message ID.
     ForResponse(u64),
+    /// Send requests and responses on the same HTTP/2 stream.
     Stream(StreamSocket),
 }
 

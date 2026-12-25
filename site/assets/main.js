@@ -199,17 +199,17 @@
   const copyCodeButton = document.querySelector("[data-copy-panel]");
   const codeMeta = {
     define: {
-      file: "src/service.rs",
+      file: "src/main.rs",
       status: "typed client + dispatch + BufferReply",
       copyLabel: "Copy the define example",
     },
     handle: {
-      file: "src/service.rs",
-      status: "READ → transform → WRITE",
+      file: "src/main.rs",
+      status: "remote_read → transform → remote_write",
       copyLabel: "Copy the handler example",
     },
     call: {
-      file: "src/client.rs",
+      file: "src/main.rs",
       status: "same method · any transport",
       copyLabel: "Copy the call example",
     },

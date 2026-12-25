@@ -1,52 +1,40 @@
 # Benchmarks
 
-See the [two-host benchmark results](benchmark-results.md) for measured echo
-latency, RPC rates and verified remote-memory throughput on physical hardware.
-This guide describes workloads, measurement controls and comparisons.
-For a separately running server and client, use the
-[demo load commands](../ruapc-demo/README.md#load-testing). The
+Use the [demo client and server](../ruapc-demo/README.md#load-testing) for
+two-host measurements. The [published results](benchmark-results.md) include
+echo latency, RPC rates and verified remote-memory throughput. The
 [paired manager benchmark](../ruapc-demo/README.md#comparing-direct-and-managed-rdma)
-compares direct and shared RDMA with verified calls in separate processes.
+compares direct and shared RDMA in separate processes on one Linux host.
+The Cargo harnesses below isolate RPC and component costs.
 
 <a id="allocator"></a>
 
 ## Process allocator
 
-Every Cargo benchmark target installs
-[`tikv-jemallocator`](https://crates.io/crates/tikv-jemallocator) as the process
-global allocator; the published crates never select one. The harnesses are
-separate binaries, but they link one allocator build with the same default
-configuration, so their allocation costs rest on one baseline. The
-[demo measurements](#demo-measurements) use the system allocator.
-Keep allocator choice fixed when comparing builds.
+Every Cargo benchmark installs
+[`tikv-jemallocator`](https://crates.io/crates/tikv-jemallocator) as its
+global allocator. The [demo binaries](#demo-measurements) use the system
+allocator. The libraries leave allocator selection to the application.
 
-With the default features the crate prefixes jemalloc's symbols with `_rjem_`,
-so runtime options come from `_RJEM_MALLOC_CONF` rather than `MALLOC_CONF`; for
-example `_RJEM_MALLOC_CONF=narenas:1`. Defaults are the crate defaults:
-`background_threads_runtime_support` is compiled in and background threads stay
-disabled at run time. Record any allocator override with the raw output and
-keep it identical when comparing versions; the workload variables documented
-below only select cases, they never change the allocator.
-
-Harnesses that allocate through the global allocator measure jemalloc as well.
-In [`initialization`](../ruapc-bufpool/benches/initialization.rs) the control
-cases and `AlignedMemory` both allocate through jemalloc with the same 64 MiB,
-2 MiB-aligned layout.
+With the default jemalloc features, runtime options use
+`_RJEM_MALLOC_CONF`, for example `_RJEM_MALLOC_CONF=narenas:1`.
+Background thread support is compiled in and disabled at run time.
+Keep allocator settings fixed across builds and record any overrides.
 
 <a id="how-to-run"></a>
 <a id="remote-memory-and-allocation"></a>
 
 ## RPC harnesses
 
-Run from the workspace root:
+Run the harnesses from the workspace root.
 
 ```bash
 cargo bench -p ruapc --bench echo
 cargo bench -p ruapc --bench remote_memory
 ```
 
-Both harnesses run a UNIFIED server and client in one process, measuring
-TCP, WebSocket and HTTP with MessagePack payloads by default. Add
+Both harnesses run a `ListenMode::UNIFIED` server and client in one process.
+By default they measure TCP, WebSocket and HTTP with MessagePack payloads. Add
 `--features rdma` to either command to include RDMA. This requires the
 [libibverbs build prerequisites](../CONTRIBUTING.md#prerequisites), a usable
 device and sufficient locked-memory allowance.
@@ -61,18 +49,18 @@ that output and any recorder settings with the results.
 | `echo`, concurrent | 16 B payload, 64 or 1,024 tasks | 256,000 requests per case, split evenly across tasks |
 | [`remote_memory`](../ruapc/benches/remote_memory.rs) | Serial 64 KiB and 1 MiB reads/writes with full-pattern verification, including fragmented stream writes | 8 warmups; 512 measured requests for 64 KiB, 128 for 1 MiB |
 
-Echo also runs concurrent RDMA cases with one endpoint containing two bootstrap
-addresses on the same server. Both addresses share one peer's stripe set.
-Its pool limit is 1 GiB per context and its Tokio worker count uses the runtime
-default. Remote memory uses 512 MiB per context and four runtime workers.
-Keep these settings fixed across compared versions.
+Echo also runs concurrent RDMA cases with a two-address endpoint on the same
+server. The group has its own session, separate from the single-address case.
+Echo uses a 1 GiB pool per side and Tokio's default worker count. Remote
+memory uses 512 MiB per side and four workers.
+
 The remote-memory client loop runs in `Runtime::block_on` on the calling
 thread. Borrowed read sources are serviced by that loop's request future, so
 the measurement includes waking the calling thread for inline copies and RDMA
 validation. Running the loop in a spawned worker task changes these scheduling
-costs; record that as a separate workload when comparing results.
+costs. Record it as a separate workload.
 
-The harnesses read these controls before timing:
+The harnesses read these controls before timing.
 
 | Environment variable | Effect |
 |---|---|
@@ -92,22 +80,23 @@ RUAPC_BENCH_WARMUP_ITERS=1000 RUAPC_BENCH_SERIAL_ITERS=5000 \
 ```
 
 Echo skips any transport whose probe fails. Remote memory skips failed RDMA
-probes and aborts on TCP/WS/HTTP probe failure. Retain every skip in results:
-a successful process exit does not mean every transport was measured.
+probes and aborts on TCP/WS/HTTP probe failure. Check the output for skipped
+cases even after a successful exit.
 
-Echo consumes successful responses with `black_box` without comparing contents.
-Concurrent timing includes task creation; its `us/op` divides total wall time
-by requests per task, not individual latency samples. Remote-memory timing
-excludes setup, initial registration and warmup, and reuses sources and write
-destinations. It includes full-pattern verification and per-call
-`remote_read_all` destination allocation. The `remote_read_all` and
-`remote_write_all` cases use one full-span operation with one source and one
-destination buffer. The additional `remote_write/32` stream case copies 32 equal-sized
-source buffers into one destination using 32 consecutive, disjoint operations.
-Compare it with the single-buffer write at the same size and transport to
-measure the cost of fragmentation. Both cases copy the borrowed source
-bytes into [owned data frames](remote-memory.md#stream-transports-data-frames).
-The standalone memory benchmarks isolate copy and planning costs.
+Echo passes responses to `black_box` without comparing contents. Concurrent
+timing includes task creation. `kops/s` uses total completed calls, while
+`us/op` divides elapsed time by requests **per task**. Use the demo for
+[latency percentiles](#demo-measurements).
+
+Remote-memory timing includes full-pattern verification and per-call
+`remote_read_all` destination allocation. It excludes setup, initial
+registration and warmup. Sources and write destinations are reused.
+The `remote_read_all` and `remote_write_all` cases each use one source,
+one destination and one full-span operation. To measure fragmentation,
+compare the single-buffer stream write with `remote_write/32` at the same
+size. The latter copies 32 equal-sized source buffers into one destination
+using 32 consecutive operations. Both stream cases copy borrowed bytes
+into [owned data frames](remote-memory.md#stream-transports-data-frames).
 
 ## Wire codecs
 
@@ -115,23 +104,20 @@ The standalone memory benchmarks isolate copy and planning costs.
 cargo bench -p ruapc-wire --bench codec
 ```
 
-This device-free harness calls the wire crate's public APIs from a separate
-benchmark crate, including the optimization boundary between those crates.
-The wire crate has no verbs dependency, so this build needs no RDMA libraries
-or device. Owned `Message` / `Payload` adapters and the runtime's RDMA support
-are exercised by the RPC harnesses.
+This harness calls the wire crate's public APIs without RDMA libraries or a
+device. The [RPC harnesses](#rpc-harnesses) exercise the runtime's owned
+`Message` and `Payload` adapters.
 
 | Cases | Workload and timed operations |
 |---|---|
 | `encode/{msgpack,json}/{16,4096}B` | Metadata and string payload serialized into a complete stream frame; includes final allocation, growth and destruction |
 | `decode/{msgpack,json}/{16,4096}B` | Pre-encoded body cloned, metadata parsed and string payload decoded; includes owned allocations and destruction, excludes stream-header parsing |
 | `regions/{encode,decode}/{0+0B,1+4096B,16+65536B}` | Encode or decode a 16 B MessagePack string with the indicated read region count and total write length. Decoding includes read region allocation and destruction. |
-| `chunks/{whole,header_split,body_split}/4096B` | A fresh stream decoder per operation; input chunks share storage, only fragmented frames need assembly allocation/copying |
+| `chunks/{whole,header_split,body_split}/4096B` | A fresh stream decoder per operation. Whole and split-header cases reuse body storage. Only the split-body case allocates and copies for assembly. |
 | `frame/decode/4_frames` | Four aggregated ordinary frames delivered to a `black_box` callback; excludes metadata parsing, verbs and RPC dispatch |
 
-Fixtures and correctness checks are outside timing. Results are amortized wall
-time in `ns/op`, not latency distributions or end-to-end RPC costs. Use the RPC
-harnesses to verify effects on actual transports.
+Fixtures and correctness checks are outside timing. Results report amortized
+wall time in `ns/op`.
 The harness also prints inline sizes for `MsgMeta`, `read_regions`, `write_len` and
 `RemoteBufferInfo`. These sizes exclude heap allocations, including container
 headers stored alongside nonempty region arrays.
@@ -153,25 +139,20 @@ comparing versions.
 cargo bench -p ruapc-memory --bench planning
 ```
 
-This device-free harness calls the memory crate's public APIs from a separate
-benchmark crate. Each timed batch creates a `CopyBatch`, calls its `plan_chunks`
-method and destroys the resulting plan. Batch construction checks operation
-structure; planning checks source and destination bounds against the supplied
-layouts. It includes the crate boundary, and requires neither
-the RPC runtime nor RDMA build libraries or a device.
+Each timed batch creates a `CopyBatch`, calls `plan_chunks` and destroys the
+plan. Construction checks operation structure. Planning checks source and
+destination bounds against the supplied layouts. Neither memory harness
+requires the RPC runtime, RDMA libraries or a device.
 
-Every fixture describes 1 MiB of logical memory, without allocating or copying
-payload buffers. The 12 cases combine operation counts of 1, 64 and 1024;
-source/destination region counts of 1/1 and 4/64; and scatter limits of 1 and 16.
-Operations cover the destination once in a permuted order. The 4/64 layout uses
-unequal destination segments to exercise crossings of segment boundaries.
+Each fixture describes 1 MiB of logical memory without allocating payload
+buffers. The 12 cases combine 1, 64 or 1024 operations with 1/1 or 4/64
+source/destination regions and a scatter limit of 1 or 16. Operations cover
+the destination once in a permuted order. The 4/64 layout uses unequal
+destination segments to exercise boundary crossings.
 
-Fixture construction and checks of every planned source/destination slice are
-outside timing. Warmup precedes each repeat. Timing includes validation, plan
-allocations and destruction, but excludes layout construction, buffer copies,
-registration, posting, completions and RPCs. `ns_per_batch` is elapsed wall time
-divided by whole batches, **not latency samples** or time per individual
-`CopyOp`. Raw elapsed nanoseconds and iteration counts accompany every sample.
+Fixture and layout construction and checks of planned slices are untimed.
+Warmup precedes each repeat. Both memory harnesses report elapsed nanoseconds,
+iteration count and `ns_per_batch` (elapsed time divided by whole batches).
 
 | Environment variable | Effect |
 |---|---|
@@ -181,10 +162,6 @@ divided by whole batches, **not latency samples** or time per individual
 | `RUAPC_MEMORY_BENCH_FILTER` | Case-name substring; unset runs all 12 cases |
 
 For example, `RUAPC_MEMORY_BENCH_FILTER=ops=1024` selects the largest batches.
-Pin CPU and memory externally, run compared binaries serially, and keep allocator
-settings, fixtures and iteration counts identical. Use the RPC harnesses to
-check effects on complete transfers; planning costs alone do not predict RPC
-latency or throughput.
 
 ### CPU copies
 
@@ -194,7 +171,7 @@ cargo bench -p ruapc-memory --bench copy
 
 This harness copies actual bytes through the public gather/scatter helpers.
 Its 108 cases combine 64 KiB and 1 MiB copied payloads, 1/64/1024 operations,
-1/1 or 4/64 source/destination regions, and these nine paths:
+1/1 or 4/64 source/destination regions, and nine paths.
 
 | Path | Timed work |
 |---|---|
@@ -206,27 +183,17 @@ Its 108 cases combine 64 KiB and 1 MiB copied payloads, 1/64/1024 operations,
 | `gather/cached_validate_copy`, `scatter/cached_validate_copy` | Construct a batch and copy through a reused `BufferSet` |
 | `receiver/validate_copy` | Construct a batch, acquire one uncontended mutex, and scatter into a reused `BufferSet` |
 
-Raw paths build the local layout inside every timed copy. Cached paths and the
-receiver construct the `BufferSet` and its layout before timing; they measure
-repeated use of an already prepared buffer set. Both families check the actual
-source bounds for gather, or destination bounds and packed length for scatter.
-Compare these scopes separately: excluding reusable layout preparation does not
-measure the cost of a complete attachment or one-shot transfer. Gather always
-includes packed-output allocation and destruction.
+Raw paths build the local layout on each copy. Cached paths and the receiver
+prepare it before timing. Gather checks source bounds and includes allocation
+and destruction of packed output. Scatter checks destination bounds and packed
+length. The receiver models only a CPU copy into an available target. Use the
+RPC harnesses for lookup, admission, dispatch and DMA ownership costs.
 
-The receiver case models the CPU-copy portion of writing received bytes into
-an available target with an uncontended mutex. It excludes request lookup,
-admission, RPC dispatch, unavailable-target handling and DMA ownership. Use the
-RPC harness for those runtime costs.
-
-The operations use a permuted destination order with 16 bytes of untouched space
-around each operation. Logical spaces are therefore larger than the reported
-copied payload. Fixture setup allocates sources and destinations from one 64 MiB
-pool without registered devices. Sources contain a deterministic byte pattern;
-every gathered byte and every destination byte, including untouched gaps, is
-checked before and after measurement. Fixtures, allocation of pool buffers and
-these correctness checks are outside timing. Scatter destinations are reused
-without clearing between batches. These are warm, serial CPU-copy workloads.
+Each operation leaves 8 bytes untouched on either side and writes in a
+permuted destination order. Reported payload size excludes these gaps.
+The harness allocates buffers from one unregistered 64 MiB pool and checks
+the byte pattern, including untouched destination gaps, before and after
+timing. It reuses scatter destinations without clearing them between batches.
 
 | Environment variable | Effect |
 |---|---|
@@ -236,11 +203,8 @@ without clearing between batches. These are warm, serial CPU-copy workloads.
 | `RUAPC_COPY_BENCH_FILTER` | Case-name substring; unset runs all 108 cases |
 
 For example, `RUAPC_COPY_BENCH_FILTER=receiver` selects the receiver model.
-Output includes raw elapsed nanoseconds and iteration counts. `ns_per_batch`
-reports amortized wall time for one complete batch, not individual latency
-samples or time per copied byte. Keep the same fixture and allocator settings
-when comparing implementations, and use actual error types in any old-code
-adapter because changing `Result` layout can affect successful paths too.
+When adapting older code, preserve its error types. Changes to `Result`
+layout can affect successful paths too.
 
 ## RDMA ownership harnesses
 
@@ -249,12 +213,10 @@ cargo bench -p ruapc-rdma --features bench-internals --bench buffer_stash
 cargo bench -p ruapc-rdma --features bench-internals --bench read_bookkeeping
 ```
 
-These standalone harnesses require the libibverbs build prerequisites but no
-RDMA device. The `bench-internals` feature exposes internal measurement
-components through a hidden `bench_support` module. They own only buffers
-created for the measurement; they cannot access a real QP's retained buffers
-or construct CQ completion proofs. Treat these interfaces as benchmark support,
-not as an application API.
+These harnesses require the libibverbs build prerequisites but no RDMA device.
+The `bench-internals` feature exposes a hidden `bench_support` module for
+measurements. It cannot access a QP's retained buffers or issue CQ completion
+proofs.
 
 | Harness | Workload | Timed operations |
 |---|---|---|
@@ -264,41 +226,30 @@ not as an application API.
 | `buffer_stash`, producer/consumer | Two threads, two batches of 32 buffers; slot transfer and a handoff-only control | Ownership roundtrip including two channel messages per batch and scheduling |
 | [`read_bookkeeping`](../ruapc-rdma/benches/read_bookkeeping.rs) | WR group sizes 1/8/32; prepare also varies 1/4/32 scatter segments | Separately measures plan validation, batch creation, ledger insert/remove and final completion notification |
 
-The slot cases preallocate and reuse buffers and gather containers; they do not
-measure buffer allocation/free. The collision case deliberately maps a new
-sequence onto an occupied slot and checks that ownership is returned. Churn
-measures collisions under a synthetic posting/retirement schedule; its peak
-capacity counts only buffers actually in slots, excluding unused fixture buffers
-and pool caches. Neither case estimates collision frequency in a live QP.
-Sweep timings include staging
-and recycling, so dense/sparse results are not pure traversal costs.
+Slot cases reuse buffers and gather containers. The collision case checks
+that an occupied slot returns ownership to the caller. Churn uses a synthetic
+schedule and reports peak capacity only for buffers in slots. Sweep timing
+includes staging and recycling.
 
-READ preparation supplies a constant lkey and excludes input-plan construction
-and output destruction. Batch creation includes the actual Arc/oneshot
-allocations. Ledger cases measure the real sequence-indexed slot table,
-Arc traffic, the per-WR acceptance store and nonfinal completion accounting
-using one long-lived batch; the two-thread version allows 64 WRs in flight and
-includes atomic publication/backpressure plus the acceptance/completion
-contention on that shared batch. `ledger/lifecycle` includes one short batch's
-creation and final notification while recycling
-its buffers; `ledger/spill` forces the collision fallback with a two-slot table,
-asserts that the fallback actually ran, and is not a normal-path cost. These
-cases exclude the core's deadline registry, SQ posting mutex, provider calls
-and CQ polling. A sequence
-reaches the fallback only when an older READ stays in flight across a full
-table of later SQ sequences, so production frequency depends on the workload;
-`QueuePair::read_slot_spills` reports it per QP. Final-completion cases prebuild
-batches and measure the final accounting plus oneshot extraction, with either
-an unpolled receiver or a counting waker; no executor runs.
-The shared ledger batch concentrates reference-count and countdown contention;
-its throughput is not the throughput or latency of independent READ batches.
-Prebuilt chunks also affect cache residency, and loop/container/clock overhead
-remains in the measurements. Do not add component timings to predict RPC cost.
+READ case names specify per-batch or per-WR accounting.
 
-Thread startup, affinity, warmup and final destruction stay outside timing.
-Output reports total wall time divided by operations, **not latency samples**.
-READ case names specify per-batch or per-WR accounting. Handoff controls show
-harness overhead but must not be mechanically subtracted from other cases.
+- Preparation uses a constant lkey and excludes input-plan construction
+  and output destruction. Batch creation includes `Arc` and oneshot allocations.
+- Serial and threaded ledger cases share one long-lived batch across WRs.
+  They include slot access, reference counting, acceptance and nonfinal
+  completion. The threaded case allows 64 WRs in flight and includes
+  publication, backpressure and contention on the shared batch.
+- `ledger/lifecycle` times creation through final notification for a short
+  batch with recycled buffers. `ledger/spill` forces a collision in a
+  two-slot table. For actual collision counts, use
+  `QueuePair::read_slot_spills`.
+- Final-completion cases measure accounting and oneshot extraction on
+  prebuilt batches with an unpolled receiver or counting waker.
+
+Results report wall time divided by operations. Timing excludes thread
+startup, affinity, warmup, the core deadline registry, SQ posting mutex,
+provider calls and CQ polling. Handoff controls show harness overhead.
+Measure whole RPCs separately to account for contention and scheduling.
 
 | Environment variable | Effect |
 |---|---|
@@ -308,18 +259,14 @@ harness overhead but must not be mechanically subtracted from other cases.
 | `RUAPC_RDMA_BENCH_FILTER` | Case-name substring; unset runs all cases. |
 | `RUAPC_RDMA_BENCH_CPU_BASE=N` | On Linux, pin the main thread to CPU N and the completion thread to N+1. |
 
-For example, bind memory to the chosen cores' NUMA node and measure just the
-READ ledger:
+This example binds memory to the chosen cores' NUMA node and measures only
+the READ ledger.
 
 ```bash
 RUAPC_RDMA_BENCH_CPU_BASE=96 RUAPC_RDMA_BENCH_FILTER=read/ledger \
   numactl --membind=1 cargo bench -p ruapc-rdma --features bench-internals \
   --bench read_bookkeeping
 ```
-
-Use the RPC harnesses above to validate effects on real hardware. In particular,
-direct multi-threaded slot access does not measure contention on the real SQ
-posting mutex, and device-free bookkeeping does not establish end-to-end gains.
 
 ## Allocator harnesses
 
@@ -331,49 +278,47 @@ cargo bench -p ruapc-bufpool --bench handoff
 cargo bench -p ruapc-bufpool --bench async_handoff
 ```
 
-These harnesses need no RDMA libraries or device:
+These harnesses need no RDMA libraries or device.
 
 - [`async_handoff`](../ruapc-bufpool/benches/async_handoff.rs) fills a 64 MiB pool
   with one buffer, polls an asynchronous allocation to Pending, then either
   hands the released buffer to that waiter or cancels the waiter before freeing
-  and synchronously reacquiring it. The armed waker counts notifications; no
-  executor runs and no payload bytes are touched. Pool creation, initial
-  allocation, warmup and final destruction are untimed. `RUAPC_BENCH_ITERS`
+  and synchronously reacquiring it. A waker counts notifications without
+  an executor or payload access. Pool creation, initial allocation, warmup
+  and final destruction are untimed. `RUAPC_BENCH_ITERS`
   (100000), `RUAPC_BENCH_WARMUP` (1000) and `RUAPC_BENCH_REPEATS` (5) accept
   positive counts. `RUAPC_BENCH_SLAB_HISTORY=1` allocates and frees a 64 KiB chunk
   before the initial whole-pool allocation, which reclaims its cached slab.
-  This preparation is untimed; it measures the same waiter cycle in a pool
-  that has previously used slabs. The default is 0 and output records the mode.
-  Pin the process and memory externally. `ns/op` is amortized wall time for
-  the entire registration/delivery or cancellation cycle.
+  This untimed preparation defaults to off (0). `ns/op` covers the entire
+  waiter registration and delivery or cancellation cycle.
 - [`lazy_merge`](../ruapc-bufpool/benches/lazy_merge.rs) compares eager and default
   lazy merging under churn, bursts, mixed sizes and demand for larger blocks.
 - [`contention`](../ruapc-bufpool/benches/contention.rs) churns 64 KiB slab buffers
   and 1 MiB buddy buffers across 1, 2, 4, 8 and 16 threads. Each worker performs
   one million allocate/free pairs after warmup. `M ops/s` counts allocation and
-  free separately; `ns per alloc+free` is wall time divided by pairs per thread,
-  not an individual-operation latency distribution.
-- [`initialization`](../ruapc-bufpool/benches/initialization.rs) compares 64 MiB
-  backing allocation and first full write. The `Global` allocator control cases
-  measure the process global allocator's large-allocation path directly,
-  `AlignedMemory` cases measure the pool's owning block type through the same
-  allocator, and the last case adds the first full write. This measures
-  allocation and initial writes outside hot pool reuse and registration.
+  free separately. `ns per alloc+free` divides wall time by pairs per thread.
+- [`initialization`](../ruapc-bufpool/benches/initialization.rs) compares
+  uninitialized and zeroed `Global` allocations with `AlignedMemory::new`.
+  A fourth case adds a first full write to the `AlignedMemory` allocation.
+  All cases allocate 64 MiB through
+  jemalloc, aligned to 2 MiB on 64-bit targets and 4 KiB elsewhere.
+  The harness uses the default allocation path without explicit
+  [THP hints](../ruapc-bufpool/README.md#allocation), reuse or registration.
 - [`handoff`](../ruapc-bufpool/benches/handoff.rs) compares same-thread
   allocation/free, producer allocation with consumer-thread free, and a
   preallocated-buffer handoff control. Cases use 16 KiB/64 KiB/1 MiB buffers,
   groups of 1/4/16 buffers, and thread caches enabled/disabled. Each case uses a
   fresh 512 MiB pool, 128 warmup batches and 2000 measured batches. Two reusable
-  batches bound in-flight memory; each bounded-channel message carries eight
+  batches bound in-flight memory. Each bounded-channel message carries eight
   groups. Container capacity is reused. Timing waits for all measured batches
   to return and excludes thread startup, affinity, initial allocation, warmup
   and final destruction. There is no payload copying or device registration.
-  `ns/buffer` is an amortized wall-time cost, not a latency distribution.
+  `ns/buffer` reports amortized wall time.
 
 Contention accepts `RUAPC_BENCH_SIZE` (65536 or 1048576 bytes) and
 `RUAPC_BENCH_THREADS` (1, 2, 4, 8 or 16) to select a case in a fresh process.
 On Linux, `RUAPC_BENCH_CPU_BASE=N` pins worker `i` to CPU `N+i` and the coordinator
-to `N+16`; for example, base 96 uses coordinator CPU 112. Choose available
+to `N+16`. For example, base 96 uses coordinator CPU 112. Choose available
 physical cores and bind memory to their NUMA node. A process-wide CPU mask still
 permits workers to migrate between cores. Keep pool lifecycle and allocation
 history equivalent across runs.
@@ -384,8 +329,7 @@ Handoff accepts `RUAPC_BENCH_ITERS` (positive batch count), `RUAPC_BENCH_SIZE`
 `cross_thread` or `reuse`). Unset selectors run all combinations. Its
 `RUAPC_BENCH_CPU_BASE=N` pins the producer to N and consumer to N+1, unlike
 contention's coordinator convention. The `reuse` mode moves preallocated
-buffers through the same channels without allocating/freeing them; it is a
-synchronization control, not a quantity to subtract mechanically.
+buffers through the same channels to isolate synchronization overhead.
 
 ```bash
 RUAPC_BENCH_ITERS=20000 RUAPC_BENCH_SIZE=65536 \
@@ -397,16 +341,12 @@ RUAPC_BENCH_ITERS=20000 RUAPC_BENCH_SIZE=65536 \
 ## Demo measurements
 
 The [demo client](../ruapc-demo/README.md#load-testing) reports latency
-percentiles in `--bench` mode and supports remote server endpoints. Its CLI
-guide defines warmup, duration, exit status and verification behavior.
-Workers prepare payloads, buffers and histograms before timing. Read/write
-latency includes server CRC calculation, write-pattern generation, client
-verification and per-call server allocation; MiB/s counts successful logical
-payload bytes, not network traffic. These costs differ from the reusable write
-sources in the `remote_memory` harness.
-The demo also constructs its borrowed read attachment on each call. The
-`remote_memory` harness reuses that wrapper and its cached layout, so it
-excludes attachment construction from the timed read loop.
+percentiles in `--bench` mode. Workers prepare payloads, buffers and
+histograms before timing. Read/write latency includes per-call server
+allocation, CRC calculation and client verification. Writes also include
+pattern generation. MiB/s counts successful logical payload bytes. The
+demo builds read attachments on every call. The `remote_memory` harness
+reuses the read wrapper, its cached layout and server write sources.
 
 For stream writes, compare server CPU time per MiB alongside throughput and
 tail latency. Divide the server process's user and system CPU time by the
@@ -423,7 +363,7 @@ comparing workloads.
 
 For RDMA, select the same device in both versions and bind CPU and memory to
 its NUMA node. Automatic selection across multiple NICs or cross-node DMA can
-produce differences unrelated to the code. Inspect the topology first:
+produce differences unrelated to the code. Inspect the topology first.
 
 ```bash
 cat /sys/class/infiniband/mlx5_0/device/numa_node
@@ -440,12 +380,12 @@ RUAPC_BENCH_TRANSPORT=RDMA RUAPC_BENCH_RDMA_DEVICE=mlx5_0 \
 
 Use identical benchmark sources and dependency locks. Build both versions
 before sampling, then run them sequentially in alternating order on the same
-CPU cores, NUMA node and RDMA device. Retain every sample, including skipped
-cases, rather than selecting only the best run.
+CPU cores, NUMA node and RDMA device. Retain every sample and report skipped
+cases.
 
 For crate extraction, keep feature sets identical and exercise the new public
-API from another crate. If a microbenchmark regresses, profile the hot path:
-linking can change the instruction alignment of otherwise identical library
+API from another crate. If a microbenchmark regresses, profile the hot path.
+Linking can change the instruction alignment of otherwise identical library
 code. A diagnostic executable containing both implementations can help separate
 that effect from the new crate boundary. Retain the separate-binary results and
 verify the final change with end-to-end RPC measurements as well.

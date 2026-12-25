@@ -158,11 +158,10 @@ pub struct Metadata<M: Deref<Target = str>> {
     /// Top-level calls and responses omit this field. A parent ID must be nonzero.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_msgid: Option<NonZeroU64>,
-    /// Regions of the sender's registered memory the receiver may *read*
-    /// (RDMA READ or reverse-RPC copy). In order, they form one logical
-    /// contiguous space. Attached by `Client::with_read_buffers`; also
-    /// used by the reverse `MemoryService/read_into_target` request to advertise the
-    /// server's source buffers.
+    /// Ordered source regions forming one logical read space. Streams use
+    /// the lengths for reverse copies. RDMA also uses registration details.
+    /// Both `Client::with_read_buffers` and the reverse
+    /// `MemoryService/read_into_target` request advertise sources here.
     #[serde(skip_serializing_if = "ThinVec::is_empty")]
     pub read_regions: ThinVec<RemoteBufferInfo>,
     /// Total logical length in bytes of the sender's write destinations.

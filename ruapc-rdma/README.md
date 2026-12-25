@@ -34,32 +34,27 @@ cargo build -p ruapc-rdma
 cargo run -p ruapc-rdma --features bin --bin ibv_devinfo -- -v
 ```
 
-Device snapshots support serde and JSON Schema. Capability masks use typed
-`enumflags2::BitFlags`; GIDs are classified as IB, RoCE v1 or RoCE v2.
+Device snapshots support Serde and JSON Schema. Capability masks use
+`enumflags2::BitFlags`. GID types include IB, RoCE v1, RoCE v2 and
+`GidType::Other` for unrecognized values.
 
 ### GID query backends
 
-By default, `Context::query_gid_entry` queries a GID and its type together with the
-kernel's `QUERY_GID_ENTRY` ioctl. Device snapshots use the device-wide
-`QUERY_GID_TABLE` ioctl, so collecting every port's GIDs needs one ioctl
-instead of one per index; `query_gid` and `query_gid_type` also try the
-per-index ioctl first. The implementation does not require
-`ibv_query_gid_ex`, so it can use a newer kernel with older libibverbs
-releases, including rdma-core v28 from Ubuntu 20.04. Both methods were
-introduced in Linux 5.10; older kernels need a backport or the legacy
-fallback.
+The default backend works without `ibv_query_gid_ex`. It uses the kernel's
+`QUERY_GID_ENTRY` ioctl for `Context::query_gid_entry`, `query_gid` and
+`query_gid_type`. The first method returns the GID and its type together.
+Device snapshots try one device-wide `QUERY_GID_TABLE` ioctl. If that query
+fails or is unavailable, they query each index separately. Snapshots skip
+failed entries and apply `Gid::usable` filtering.
 
-The ioctl requires a driver ID. Discovery uses RDMA netlink and checks the
-returned character-device identity against the opened uverbs FD. If discovery
-is unavailable, or the ioctl returns `ENOTTY` / `EPROTONOSUPPORT`, queries fall
-back to `ibv_query_gid` and sysfs GID types; snapshots then query each GID
-index separately, and a `QUERY_GID_TABLE` response that does not fit falls
-back the same way. Driver IDs and unsupported-method results are cached per
-context; transient discovery failures can be retried after a one-second
-cooldown. Other ioctl errors, including empty GID entries, do not fall back.
-Native InfiniBand ports need no sysfs type file; Ethernet ports still require
-one on the legacy path. The inspection CLI's optional `board_id` remains a
-sysfs query.
+Driver discovery uses RDMA netlink and checks the character-device identity
+against the opened uverbs file descriptor. If discovery fails or an ioctl
+returns `ENOTTY` or `EPROTONOSUPPORT`, per-index queries use `ibv_query_gid`
+and read Ethernet GID types from sysfs. InfiniBand needs no type file.
+Other per-index ioctl errors, including empty entries, propagate directly.
+Each context caches driver IDs and unsupported-method results and retries
+transient discovery failures after one second. The CLI's optional
+`board_id` comes from sysfs.
 
 Enable the optional `ibv-query-gid-ex` feature to use libibverbs' public
 `ibv_query_gid_ex` and `ibv_query_gid_table` APIs directly:
@@ -103,49 +98,36 @@ and accepts completions only from that CQ and QPN. `QueuePair::send` and
 READ destinations. The crate also supports gather-list sends and selective
 signaling; a signaled completion can reclaim preceding unsignaled SENDs.
 
-Use `CompletionQueue::poll_batch` with reusable `CompletionBatch` storage and
-pass each CQ-issued `Completion` to `QueuePair::complete`. The borrowed proof
-is non-cloneable and checked against the originating CQ, hardware QPN and QP
-sequence floor. Raw metadata from `CompletionQueue::poll` cannot authorize
-buffer recovery. Applications sharing a CQ route completions by `qp_num()`.
+Use `CompletionQueue::poll_batch` with reusable `CompletionBatch` storage.
+Route each `Completion` by `qp_num()` and pass it to `QueuePair::complete`
+with a `CompletionCursor` dedicated to that QP. The non-cloneable token is
+checked against the originating CQ, hardware QPN and QP sequence floor.
+Raw metadata from `CompletionQueue::poll` cannot authorize buffer recovery.
 
-`CompletionQueue::capacity()` reports the provider's CQE capacity, not a QP
-count limit. Applications must bound outstanding completions themselves.
-SEND/RECV buffers use a bounded slot array; slot exhaustion rejects the new
-submission without replacing an existing buffer. READ batches use a separate
-sequence-indexed slot table; a sequence colliding with an older in-flight READ
-spills into a tiny fallback map instead of rejecting the READ, and
-`QueuePair::read_slot_spills` reports how often that happened. Non-wrapping
-sequences and CQ-owned QPN leases prevent stale completion reuse; see
-[completion identity and posting](../docs/wrid.md) for the detailed contract and
-[RuaPC's CQ budgeting](../docs/rdma-capacity.md) for the RPC layer's admission
-and retirement policy.
+`CompletionQueue::capacity()` reports the provider's completion entry
+count. Applications must bound outstanding completions. SEND and RECV
+slot exhaustion rejects a new submission. A colliding READ entry spills
+into a fallback map, counted by `QueuePair::read_slot_spills`. See
+[completion identity and posting](../docs/wrid.md) and
+[RuaPC's CQ budget](../docs/rdma-capacity.md).
 
 ## READ lifetime
 
-`prepare_reads` validates destination buffer indices, bounds and overlap, then
-resolves local addresses and registration keys internally. Its non-cloneable
-`ReadPosting` cursor posts each request once, only to the preparing QP. Dropping
-the cursor accounts for its unposted suffix while the QP retains posted work.
-For `prepare_reads`, explicit cancellation before any post can recover the
-destination vector.
+Both preparation methods take ownership of the destination vector, validate
+indices, bounds and overlap, and resolve local addresses and keys. Validation
+errors return the vector. On success, pass the non-cloneable `ReadPosting`
+cursor to the same QP's `post_read` or `post_reads`. A chain can be partly
+accepted even on error. Drop the cursor to account for its unposted suffix.
 
-Preparation also returns a concrete, runtime-independent `ReadCompletion`
-future. It yields `Result<Vec<Buffer>, ReadFailure>`; `try_recv` checks for a
-ready result without waiting. This crate and its production dependencies do
-not require Tokio. `ReadPosting::handle` provides a weak `ReadHandle` for
-observing progress or notifying failure without granting completion authority.
-The application owns deadline and connection-failure policy; RuaPC implements
-it in its [READ admission and failure layer](../docs/rdma-capacity.md#read-admission-and-failure).
+| Preparation method | Completion and buffer recovery |
+|---|---|
+| `prepare_reads` | `ReadCompletion` yields `Result<Vec<Buffer>, ReadFailure>`. Before any post, `ReadPosting::cancel` can return the vector directly. |
+| `prepare_recoverable_reads` | `ReadStatus` yields `Result<(), ReadFailure>`. `ReadRecovery` independently returns the full vector after settlement, including on failure or cancellation before posting. |
 
-Use `prepare_recoverable_reads` to keep destination recovery separate from
-the transfer result. It returns the same posting cursor plus `ReadStatus`
-(`Result<(), ReadFailure>`) and `ReadRecovery` (`Vec<Buffer>`) futures. Status
-can report failure immediately; recovery waits for all posted work to settle
-or successful QP destruction, then returns the full vector even after failure.
-Cancellation before posting also returns buffers through `ReadRecovery`.
-Neither future keeps the batch or QP alive. Recovered failed-transfer bytes
-remain readable but are not valid transfer results.
+These futures support `try_recv` and require no Tokio runtime.
+`ReadPosting::handle` provides a weak `ReadHandle` for observation and
+early failure notification. It cannot settle work. Applications own
+[deadline and connection-failure policy](../docs/rdma-capacity.md#read-admission-and-failure).
 
 Timeout or connection failure can notify a receiver before DMA has stopped.
 Posted destinations remain owned until all posted READs complete or the provider
@@ -154,19 +136,19 @@ them early; forgetting an owner can retain resources indefinitely. Destruction
 also releases remaining unsignaled SENDs. Failure to destroy a QP aborts the
 process before memory still accessible to DMA can be released.
 
-These guarantees cover local destinations; remote addresses and keys provide
-no source-side completion lease. RuaPC validates `remote_read` results after
-READ completion under the immutable-source and original-request-ID contract.
-That validation does not make source recovery wait for DMA, and readable error
-destinations are not valid transfer results. See
+Recovered bytes after failure are readable but invalid as transfer results.
+Remote addresses and keys provide no source-side completion lease. RuaPC
+validates `remote_read` results after READ completion. Source reuse after
+failure can precede remote DMA completion. See
 [application read validation and recovery](../docs/safe-boundaries.md#application-read-source-validation-and-recovery)
 for the proof and `remote_write`'s separate reverse-RPC completion path.
 
 ## Registration and FFI
 
-`ActiveDevice` implements `ruapc_bufpool::MemoryRegistrar` in
-[`buffer_registration.rs`](src/buffer_registration.rs). `MemoryRegion` retains
-memory and its protection domain, while queue operations enforce DMA lifetimes.
+`ActiveDevice` implements [`ruapc_bufpool::MemoryRegistrar`](src/buffer_registration.rs)
+and registers buffers for local writes and remote reads. `QueuePair::connect`
+enables only READ for remote one-sided access. `MemoryRegion` retains memory
+and its protection domain, while queue operations enforce DMA lifetimes.
 Pass shared active devices directly to `BufferPoolBuilder::new`; a QP's
 `device_index` is the position of its device in that pool's registrar vector.
 The index is local to the pool and carries no cross-pool identity check.
