@@ -5,7 +5,7 @@ authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-description = "macro for ruapc service"
+description = "Service attribute macro for RuaPC router registration and typed clients"
 keywords = ["rpc", "macro", "proc-macro"]
 categories = ["development-tools"]
 license.workspace = true
@@ -24,7 +24,6 @@ syn.workspace = true
 ruapc = { path = "../ruapc", default-features = false }
 schemars.workspace = true
 serde.workspace = true
-tokio.workspace = true
 trybuild.workspace = true
 
 [lints]
