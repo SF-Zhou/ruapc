@@ -12,6 +12,10 @@ use rustix::mm::{self, MapFlags, ProtFlags};
 use super::invalid;
 use crate::aligned::ALIGN;
 
+// Unrelated allocations (e.g. thread stacks) can take a hint. Bound retries
+// in case the kernel consistently ignores it.
+const MAX_PLACEMENT_ATTEMPTS: usize = 64;
+
 /// Owns exactly the file mapping. The arena and ring protocols separately
 /// govern access to the bytes.
 pub(super) struct SharedMapping {
@@ -22,19 +26,20 @@ pub(super) struct SharedMapping {
 impl SharedMapping {
     /// Map the file at offset zero and an aligned virtual address.
     pub(super) fn new(fd: &OwnedFd, len: usize) -> Result<Self> {
+        Self::place(fd, len, |addr| addr.is_multiple_of(ALIGN))
+    }
+
+    fn place(fd: &OwnedFd, len: usize, mut accept: impl FnMut(usize) -> bool) -> Result<Self> {
         // Concurrent probes otherwise repeatedly claim each other's hints.
         // Serialize only address selection and mmap, never IPC or registration.
         static PLACEMENT: Mutex<()> = Mutex::new(());
-        // Unrelated allocations (e.g. thread stacks) can still take a hint.
-        // Bound retries in case the kernel consistently ignores it.
-        const MAX_ATTEMPTS: usize = 64;
         let total = len
             .checked_add(ALIGN)
             .ok_or_else(|| invalid("oversized mapping"))?;
         // A failed MAP_FIXED can already have removed part of the reservation.
         // Cleaning up the whole range could unmap another thread's new stack.
         // Instead, release the probe first and use the address only as a hint.
-        for _ in 0..MAX_ATTEMPTS {
+        for _ in 0..MAX_PLACEMENT_ATTEMPTS {
             let _placement = PLACEMENT.lock().unwrap();
             // SAFETY: the temporary, inaccessible mapping is exclusively ours.
             // No pointer into it is used after munmap.
@@ -50,7 +55,7 @@ impl SharedMapping {
                 hint
             };
             let mapping = Self::map(fd, len, hint)?;
-            if mapping.data.as_ptr().addr().is_multiple_of(ALIGN) {
+            if accept(mapping.data.as_ptr().addr()) {
                 return Ok(mapping);
             }
             // Another mapping won the race. Drop only the range we received.
@@ -116,12 +121,45 @@ mod tests {
 
     use super::*;
 
+    fn sealed_page() -> OwnedFd {
+        let fd = fs::memfd_create(c"test", MemfdFlags::ALLOW_SEALING).unwrap();
+        fs::ftruncate(&fd, page_size() as u64).unwrap();
+        fs::fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW).unwrap();
+        fd
+    }
+
+    #[test]
+    fn placement_retries_are_bounded_and_release_rejected_mappings() {
+        let fd = sealed_page();
+        let len = page_size();
+        // Control acceptance without relying on the kernel ignoring a hint.
+        let mut attempts = 0;
+        SharedMapping::place(&fd, len, |_| {
+            attempts += 1;
+            attempts == MAX_PLACEMENT_ATTEMPTS
+        })
+        .unwrap();
+        assert_eq!(attempts, MAX_PLACEMENT_ATTEMPTS);
+
+        let mut attempts = 0;
+        let result = SharedMapping::place(&fd, len, |_| {
+            attempts += 1;
+            false
+        });
+        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::AddrNotAvailable));
+        assert_eq!(attempts, MAX_PLACEMENT_ATTEMPTS);
+
+        // F_SEAL_WRITE fails if any writable shared mapping survived.
+        fs::fcntl_add_seals(&fd, SealFlags::WRITE).unwrap();
+        assert!(
+            matches!(SharedMapping::new(&fd, len), Err(e) if e.kind() == ErrorKind::PermissionDenied)
+        );
+    }
+
     #[test]
     fn occupied_hint_survives_success_and_failure() {
-        let fd = fs::memfd_create(c"test", MemfdFlags::ALLOW_SEALING).unwrap();
+        let fd = sealed_page();
         let len = page_size();
-        fs::ftruncate(&fd, len as u64).unwrap();
-        fs::fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW).unwrap();
 
         // Simulate a thread taking the suggested address before mmap.
         // Both a successful mapping and a rejected one must leave it intact.
