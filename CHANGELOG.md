@@ -12,13 +12,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   when both `METRICS_COLLECTOR_URL` and `METRICS_COLLECTOR_TOKEN` are set.
 
 ### Changed
+- **Breaking** `ruapc` and `ruapc-wire` no longer expose `MsgFlags` or
+  `MsgMeta::flags`. Construct messages with `MsgMeta::request`,
+  `MsgMeta::response` or `request.response_to(kind)`. Payload codecs take
+  `PayloadFormat` and IPC reply descriptors carry a `ReplyHeader` in
+  `header`. The [network encoding](ruapc-wire/README.md) is unchanged.
+- **Breaking** Upgrade the Linux SDK and `ruapcd` together. Local protocol
+  `RUAIPC16` requires a valid response header even for an empty
+  [callback READ acknowledgement](docs/rdma-manager.md#reverse-calls).
 - **Breaking** Requests now advertise the total destination length in
   `MsgMeta::write_len`. Replace `ctx.remote_write_space()?.total_len()` with
   `ctx.remote_write_len()?`. Destination boundaries, addresses and keys stay
   local. A zero length means [no write space](docs/remote-memory.md#spaces-and-copy-operations).
-  Upgrade both peers together for calls with write attachments. The Linux SDK
-  and `ruapcd` require local protocol `RUAIPC15` for the new callback metadata
-  and must be upgraded together.
+  Upgrade both peers together for calls with write attachments.
 - **Breaking** Add `buffer_pool_thp: false` to exhaustive `SocketPoolConfig`
   literals or use `..Default::default()` to keep the existing allocation
   behavior. On 64-bit Linux, set `buffer_pool_thp` to `true` to request
@@ -47,6 +53,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   The daemon no longer caps aggregate application memory. It releases
   unused arenas on disconnect while preserving outstanding DMA holds.
   Borrowed writes from callbacks use [nested RPCs](docs/rdma-manager.md#reverse-calls).
+
+### Fixed
+- The Linux SDK now stops waiting for IPC queue space when a
+  [callback response](docs/rdma-manager.md#reverse-calls) reaches its deadline.
 
 ## [0.2.0-alpha.10] - 2026-12-21
 

@@ -369,7 +369,10 @@ impl std::fmt::Debug for State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Message, MsgFlags, MsgMeta, Payload, SocketPoolConfig, sockets::tcp::TcpSocket};
+    use crate::{
+        Message, MsgMeta, Payload, PayloadFormat, ReplyKind, SocketPoolConfig,
+        sockets::tcp::TcpSocket,
+    };
     use std::time::Duration;
 
     #[cfg(feature = "rdma")]
@@ -462,13 +465,8 @@ mod tests {
         use ruapc_wire::frame::{HEADER_LEN, encode};
 
         let name = "DynamicService/long_method";
-        let meta = MsgMeta {
-            method: name.into(),
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            msgid: 1,
-            timeout_ms: 1000,
-            ..Default::default()
-        };
+        let meta =
+            MsgMeta::request(name.into(), 1, PayloadFormat::MessagePack).with_timeout_ms(1000);
         let body = encode(&meta, &()).unwrap().slice(HEADER_LEN..);
         let mut names = Vec::new();
         for _ in 0..2 {
@@ -510,11 +508,7 @@ mod tests {
         let other = tcp_socket();
         let response = |msgid| {
             Message::new(
-                MsgMeta {
-                    msgid,
-                    flags: MsgFlags::IsRsp,
-                    ..Default::default()
-                },
+                MsgMeta::response(msgid, PayloadFormat::Json, ReplyKind::Application),
                 Payload::Empty,
             )
         };
@@ -542,15 +536,8 @@ mod tests {
         let tcp_socket = TcpSocket::new(tx);
         let socket = Socket::TCP(tcp_socket);
 
-        // A message with flags = 0 is neither IsReq nor IsRsp → triggers the warn! branch.
-        let msg = Message {
-            meta: MsgMeta {
-                method: "any/method".into(),
-                flags: MsgFlags::empty(),
-                ..Default::default()
-            },
-            payload: Payload::Empty,
-        };
+        // Default metadata has neither a request nor a response marker.
+        let msg = Message::default();
 
         let result = state.handle_recv(&socket, msg);
         assert!(result.is_ok());

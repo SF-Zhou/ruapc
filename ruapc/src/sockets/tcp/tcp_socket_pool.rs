@@ -254,7 +254,9 @@ mod tests {
 
     use super::*;
     use crate::sockets::lifecycle::DuplexSocket;
-    use crate::{Context, MsgFlags, MsgMeta, RawStream, SocketPoolConfig, sockets::AcquireOptions};
+    use crate::{
+        Context, MsgMeta, PayloadFormat, RawStream, SocketPoolConfig, sockets::AcquireOptions,
+    };
 
     #[test]
     fn partial_vectored_writes_release_only_complete_frames() {
@@ -398,11 +400,7 @@ mod tests {
         // One queued request makes the send loop attempt the failing write. The
         // response receiver stays bound: teardown eagerly fails it.
         let (msgid, response) = ctx.state.waiter.alloc(Duration::from_secs(10));
-        let mut meta = MsgMeta {
-            msgid,
-            flags: MsgFlags::IsReq,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::request(Default::default(), msgid, PayloadFormat::Json);
         Socket::from(&socket)
             .send(&mut meta, &(), &ctx.state)
             .await

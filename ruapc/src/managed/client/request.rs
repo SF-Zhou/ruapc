@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use super::Reclaimer;
 use crate::{
-    Buffer, BufferPool, MsgFlags, Result,
+    Buffer, BufferPool, PayloadFormat, Result,
     managed::{
         Grant,
         protocol::{HEADROOM, MAX_TAIL, MIN_SPLIT, SHARE_AT, invalid},
@@ -22,7 +22,7 @@ use crate::{
 
 pub(super) fn encode(
     value: &impl Serialize,
-    flags: MsgFlags,
+    format: PayloadFormat,
     pool: &Arc<BufferPool>,
     reclaimer: &Reclaimer,
 ) -> Result<(Bytes, Option<Grant>)> {
@@ -31,7 +31,7 @@ pub(super) fn encode(
         inline: Vec::with_capacity(64),
         shared: None,
     };
-    value.encode_payload(flags, &mut writer)?;
+    value.encode_payload(format, &mut writer)?;
     match writer.shared {
         Some(buffer) => {
             let grant = WriteGrant::new(vec![buffer]).map_err(|(error, _)| invalid(error))?;
@@ -150,11 +150,11 @@ mod tests {
     #[tokio::test]
     async fn small_calls_skip_growth_and_large_calls_expose_only_the_encoded_body() {
         let (pool, server) = pair(4 << 20);
-        for flags in [MsgFlags::empty(), MsgFlags::UseMessagePack] {
+        for format in [PayloadFormat::Json, PayloadFormat::MessagePack] {
             for size in [12, SHARE_AT, MIN_SPLIT, 1 << 20] {
                 let value = "q".repeat(size);
-                let expected = crate::managed::protocol::payload(&value, flags).unwrap();
-                let (tail, grant) = encode(&value, flags, &pool, &Reclaimer::new()).unwrap();
+                let expected = crate::managed::protocol::payload(&value, format).unwrap();
+                let (tail, grant) = encode(&value, format, &pool, &Reclaimer::new()).unwrap();
                 if size < SHARE_AT {
                     assert!(grant.is_none());
                     assert_eq!(tail, expected);
@@ -206,7 +206,7 @@ mod tests {
         let (pool, server) = pair(1 << 20);
         let (_, grant) = encode(
             &"x".repeat(512 << 10),
-            MsgFlags::UseMessagePack,
+            PayloadFormat::MessagePack,
             &pool,
             &Reclaimer::new(),
         )

@@ -573,8 +573,8 @@ mod session_tests {
 
     use super::{connect::PathFailure, placement::gid_ip};
     use crate::{
-        BufferPool, Client, Context, Endpoint, ErrorKind, Message, MsgFlags, MsgMeta, Result,
-        ResultBufferReply, Router, Server, Socket, SocketPoolConfig, Transport,
+        BufferPool, Client, Context, Endpoint, ErrorKind, Message, MsgMeta, PayloadFormat,
+        ReplyKind, Result, ResultBufferReply, Router, Server, Socket, SocketPoolConfig, Transport,
         core::ContextEndpoint,
         rdma::{
             RdmaSocket, RdmaSubnetDomains, RdmaSubnetPolicy,
@@ -878,7 +878,7 @@ mod session_tests {
         assert!(stale.state.is_ok());
         let (call, gate) = fixture.start(11).await;
         assert_eq!(gate.inbound, paths[1].1.conn_id);
-        assert!(gate.request.flags.contains(MsgFlags::PreferRdmaIngress));
+        assert!(gate.request.prefer_rdma_ingress());
         gate.resume.send(()).unwrap();
         assert_eq!(
             timeout(WAIT, call).await.unwrap().unwrap().unwrap(),
@@ -894,7 +894,7 @@ mod session_tests {
         .unwrap();
         assert!(!stale.state.is_ok());
         let (call, gate) = fixture.start(7).await;
-        assert!(!gate.request.flags.contains(MsgFlags::PreferRdmaIngress));
+        assert!(!gate.request.prefer_rdma_ingress());
         gate.resume.send(()).unwrap();
         assert_eq!(
             timeout(WAIT, call).await.unwrap().unwrap().unwrap(),
@@ -940,11 +940,7 @@ mod session_tests {
                 .pending_on_connection(msgid, client.session.conn_id)
         );
         let fake = Message {
-            meta: MsgMeta {
-                msgid,
-                flags: (gate.request.flags - MsgFlags::IsReq) | MsgFlags::IsRsp,
-                ..Default::default()
-            },
+            meta: gate.request.response_to(ReplyKind::Application),
             ..Default::default()
         };
         state
@@ -1159,13 +1155,12 @@ mod session_tests {
         packed.set_len(0);
         for (msgid, len) in [(first, 3u32), (cancelled, 4), (expired, 5), (last, 6)] {
             waiter.bind_connection(msgid, out.session.conn_id);
-            let meta = MsgMeta {
-                method: "SessionRpc/gated_reply".into(),
-                flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
+            let meta = MsgMeta::request(
+                "SessionRpc/gated_reply".into(),
                 msgid,
-                timeout_ms: 10_000,
-                ..Default::default()
-            };
+                PayloadFormat::MessagePack,
+            )
+            .with_timeout_ms(10_000);
             ruapc_wire::frame::append_message(&mut packed, &meta, &len).unwrap();
         }
         // Model a sender paused between the final state check and slot.send.
@@ -1759,13 +1754,13 @@ mod session_tests {
         let paths = fixture.connect(&fixture.endpoint).await;
         let (source_path, reader) = &paths[0];
         let source = fixture.context.state.buffer_pool.allocate(64).unwrap();
-        let meta = MsgMeta {
-            flags: MsgFlags::IsReq,
-            read_regions: Socket::RDMA(source_path.clone())
+        let meta = {
+            let mut meta =
+                MsgMeta::request(Default::default(), 0, PayloadFormat::Json).with_timeout_ms(5000);
+            meta.read_regions = Socket::RDMA(source_path.clone())
                 .export_regions(std::slice::from_ref(&source))
-                .unwrap(),
-            timeout_ms: 5000,
-            ..Default::default()
+                .unwrap();
+            meta
         };
         let ctx = Context::server_ctx(fixture.server.state(), Socket::RDMA(reader.clone()), meta);
         for (_, path) in &paths {
@@ -1912,11 +1907,7 @@ mod session_tests {
             .unwrap();
         let (msgid, response) = state.waiter.alloc(WAIT * 3);
         state.waiter.bind_connection(msgid, client.session.conn_id);
-        let mut meta = MsgMeta {
-            msgid,
-            flags: MsgFlags::IsRsp | MsgFlags::UseMessagePack,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::response(msgid, PayloadFormat::MessagePack, ReplyKind::Application);
         let payload = "y".repeat(64 * 1024);
         let hint = Arc::downgrade(server);
         let mut send = Box::pin(server.session.respond(
@@ -1977,11 +1968,7 @@ mod session_tests {
             .state
             .waiter
             .bind_connection(msgid, client.session.conn_id);
-        let mut meta = MsgMeta {
-            msgid,
-            flags: MsgFlags::IsRsp | MsgFlags::UseMessagePack,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::response(msgid, PayloadFormat::MessagePack, ReplyKind::Application);
         let payload = CloseDuringSerialize {
             path: origin,
             text: "z".repeat(64 * 1024),
@@ -2528,11 +2515,7 @@ mod session_tests {
         let state = &fixture.context.state;
         let (msgid, response) = state.waiter.alloc(WAIT);
         state.waiter.bind_connection(msgid, out.session.conn_id);
-        let mut meta = MsgMeta {
-            msgid,
-            flags: MsgFlags::IsRsp | MsgFlags::UseMessagePack,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::response(msgid, PayloadFormat::MessagePack, ReplyKind::Application);
         let hint = Arc::downgrade(incoming);
         let mut send = Box::pin(incoming.session.respond(
             &hint,

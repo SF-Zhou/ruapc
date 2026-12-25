@@ -5,13 +5,23 @@ It has no dependency on the RPC runtime, an async executor or `ruapc-rdma`.
 `ruapc` retains its message storage types and RPC error envelope, and maps
 `CodecError` into its existing error categories.
 
-Metadata always uses named-field MessagePack. Payloads use MessagePack when
-`MsgFlags::UseMessagePack` is set, and JSON otherwise. See the
+Metadata always uses named-field MessagePack. `MsgMeta::payload_format()` selects
+MessagePack or JSON for the payload. Pass that format to `deserialize_payload`
+and custom `EncodePayload` implementations. See the
 [wire format](../DESIGN.md#message-ownership-and-framing) for frame layouts.
 Message metadata and MessagePack payloads are decoded with the shared
 `MAX_DECODE_DEPTH` nesting limit, so every
 transport applies the same bound to structure this crate parses; JSON payloads
 are bounded internally by `serde_json` at the same depth.
+
+Build requests with `MsgMeta::request(method, msgid, format)`. Use
+`request.response_to(kind)` to keep the request ID, payload format, RDMA
+routing and unknown extension bits. The response omits request-only fields.
+For a managed callback, `request.make_reply_header(kind)` builds a compact
+`ReplyHeader`. To forward an existing reply, `reply.reply_header()` returns
+`Some(header)` with the original byte. Requests and messages with missing
+or conflicting direction bits return `None`. IPC reply descriptors and named
+callback responses enforce the same direction check when decoded.
 
 `MsgMeta::serialize_to` uses the generic `SendMsg` storage interface to write
 directly into a destination and backfill lengths. It returns `Result<(), M::Error>`;

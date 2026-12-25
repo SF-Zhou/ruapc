@@ -8,7 +8,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::{ConnectionLifecycle, Outbound, SendRequest, reserve_send, send_queue::wait_for_slot};
-use crate::{Error, ErrorKind, MsgFlags, MsgMeta, Result, Waiter, msg::frame};
+use crate::{Error, ErrorKind, MsgMeta, ReplyKind, Result, Waiter, msg::frame};
 
 /// Wire-byte budget shared by producers preparing payloads, queued frames,
 /// and the carrier writing them. A frame can own 1 MiB of gathered bytes:
@@ -344,8 +344,8 @@ impl ResponseSlot<'_> {
     // An encoding failure has not consumed the slot. Reuse it for one
     // bounded framework error and report the original failure to metrics.
     #[cold]
-    fn encoding_failed(self, mut meta: MsgMeta, error: Error) -> Result<()> {
-        meta.flags.insert(MsgFlags::IsFrameworkError);
+    fn encoding_failed(self, meta: MsgMeta, error: Error) -> Result<()> {
+        let meta = meta.response_to(ReplyKind::FrameworkError);
         self.send(&meta, &Err::<(), _>(Error::kind(error.kind.clone())))?;
         Err(error)
     }
@@ -417,7 +417,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        Context, Message, MsgFlags, Socket, SocketPoolConfig,
+        Context, Message, PayloadFormat, ReplyKind, Socket, SocketPoolConfig,
         msg::frame::parse_message,
         sockets::{tcp::TcpSocket, test_util::Sent},
     };
@@ -437,10 +437,7 @@ mod tests {
         let mut channel = ChannelConnection::new(sender, "test");
         let capacity = SMALL_MESSAGE_BYTES * 2;
         channel.message_bytes = Arc::new(Semaphore::new(capacity));
-        let meta = MsgMeta {
-            flags: MsgFlags::IsRsp | MsgFlags::UseMessagePack,
-            ..Default::default()
-        };
+        let meta = MsgMeta::response(0, PayloadFormat::MessagePack, ReplyKind::Application);
         let slot = async || channel.reserve_response(None).await.unwrap();
         let large = "x".repeat(SMALL_MESSAGE_BYTES);
         slot().await.send(&meta, &large).unwrap();
@@ -477,9 +474,8 @@ mod tests {
             .message_bytes
             .try_acquire_many(MAX_QUEUED_MESSAGE_BYTES as u32)
             .unwrap();
-        for format in [MsgFlags::UseMessagePack, MsgFlags::empty()] {
-            let mut meta = request_meta(42);
-            meta.flags |= format;
+        for format in [PayloadFormat::MessagePack, PayloadFormat::Json] {
+            let meta = MsgMeta::request(Default::default(), 42, format).with_timeout_ms(10_000);
             let mut ctx = Context::server_ctx(&base.state, &socket, meta);
             // Occupy the queue and line up a competing sender after the reply.
             // Releasing the reply slot to reacquire it would let that sender
@@ -494,10 +490,9 @@ mod tests {
             assert!(futures_util::poll!(&mut reply).is_ready());
             assert!(futures_util::poll!(&mut next).is_pending());
             let reply = Sent::decode(rx.try_recv().unwrap()).message();
-            assert_eq!(reply.meta.msgid, 42);
             assert_eq!(
-                reply.meta.flags,
-                MsgFlags::IsRsp | MsgFlags::IsFrameworkError | format
+                reply.meta,
+                MsgMeta::response(42, format, ReplyKind::FrameworkError)
             );
             let result: Result<String> = reply.payload.deserialize(&reply.meta).unwrap();
             assert_eq!(result.unwrap_err().kind, ErrorKind::Overloaded);
@@ -571,12 +566,7 @@ mod tests {
     }
 
     fn request_meta(msgid: u64) -> MsgMeta {
-        MsgMeta {
-            msgid,
-            flags: MsgFlags::IsReq,
-            timeout_ms: 10_000,
-            ..Default::default()
-        }
+        MsgMeta::request(Default::default(), msgid, PayloadFormat::Json).with_timeout_ms(10_000)
     }
 
     fn data_frame(bytes: usize) -> Outbound {
@@ -824,10 +814,7 @@ mod tests {
         let slot = channel.reserve_response(None).await.unwrap();
         assert_eq!(channel.waiting_replies.available_permits(), 1);
         slot.send(
-            &MsgMeta {
-                flags: MsgFlags::IsRsp,
-                ..Default::default()
-            },
+            &MsgMeta::response(0, PayloadFormat::Json, ReplyKind::Application),
             &(),
         )
         .unwrap();
@@ -882,7 +869,7 @@ mod tests {
                 .unwrap();
             assert!(response.byte_len() < 1024);
             let msg = Sent::decode(response).message();
-            assert!(msg.meta.flags.contains(MsgFlags::IsFrameworkError));
+            assert!(msg.meta.is_framework_error());
             let result: Result<()> = msg.payload.deserialize(&msg.meta).unwrap();
             let error = result.unwrap_err();
             assert_eq!(error.kind, ErrorKind::Overloaded);
@@ -1040,11 +1027,7 @@ mod tests {
     async fn responses_do_not_use_local_waiter_deadlines() {
         let waiter = Waiter::default();
         let (msgid, _response) = waiter.alloc(Duration::ZERO);
-        let mut meta = MsgMeta {
-            msgid,
-            flags: MsgFlags::IsRsp,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::response(msgid, PayloadFormat::Json, ReplyKind::Application);
         let (connection, mut receiver) = full_queue();
         {
             let sending = connection.send(&mut meta, &waiter, |meta| {

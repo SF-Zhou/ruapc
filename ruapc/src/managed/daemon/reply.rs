@@ -2,7 +2,7 @@
 //! buffer. The final Bytes owner in the SDK returns it to the daemon.
 use super::{Attachments, Completion, Peer};
 use crate::{
-    Buffer, BufferPool, MsgFlags, MsgMeta, Payload, Waiter,
+    Buffer, BufferPool, MsgMeta, Payload, ReplyHeader, Waiter,
     managed::protocol::{Control, Descriptor, Op, SHARE_AT, SHARE_SEND_REPLY_AT, invalid},
 };
 use ruapc_bufpool::managed::rx;
@@ -129,16 +129,16 @@ impl Attachments {
     // Reuse a settled TX grant only if it is still claimable. A rendezvous
     // never waits on that grant or depends on a predicted reply size.
     pub(super) fn place(&self, completion: Completion) -> Completion {
-        if let Completion::Inline(message) = &completion
+        if let Completion::Inline { header, payload } = &completion
             && let Some(request) = self.request
-            && message.payload.len() >= SHARE_AT
-            && message.payload.len() as u64 <= request.len
+            && payload.len() >= SHARE_AT
+            && payload.len() as u64 <= request.len
             && let Ok(mut buffers) = self.peer.arenas.claim(&[request])
         {
-            let len = message.payload.len();
-            buffers[0][..len].copy_from_slice(&message.payload);
+            let len = payload.len();
+            buffers[0][..len].copy_from_slice(payload);
             return Completion::Shared {
-                flags: message.meta.flags,
+                header: *header,
                 receipt: Receipt::Reused {
                     grant: request.grant,
                     len: len as u32,
@@ -180,15 +180,14 @@ impl Attachments {
 impl Peer {
     pub(super) fn respond(&self, id: u64, result: crate::Result<Completion>) {
         let (control, body, published) = match result {
-            Ok(Completion::Inline(m)) => {
-                let flags = m.meta.flags;
-                if let Some(receipt) = self.replies.copy(&m.payload) {
-                    receipt.frame(id, flags)
+            Ok(Completion::Inline { header, payload }) => {
+                if let Some(receipt) = self.replies.copy(&payload) {
+                    receipt.frame(id, header)
                 } else {
-                    (Op(Descriptor::Reply { id, flags }), m.payload, None)
+                    (Op(Descriptor::Reply { id, header }), payload, None)
                 }
             }
-            Ok(Completion::Shared { flags, receipt }) => receipt.frame(id, flags),
+            Ok(Completion::Shared { header, receipt }) => receipt.frame(id, header),
             Err(error) => (Control::Failed { id, error }, Payload::Empty, None),
         };
         match self.tx.send_received(control, body) {
@@ -204,12 +203,12 @@ impl Peer {
 }
 
 impl Receipt {
-    fn frame(self, id: u64, flags: MsgFlags) -> (Control, Payload, Option<rx::Publication>) {
+    fn frame(self, id: u64, header: ReplyHeader) -> (Control, Payload, Option<rx::Publication>) {
         match self {
             Self::Reused { grant, len } => (
                 Op(Descriptor::SharedReply {
                     id,
-                    flags,
+                    header,
                     grant,
                     len,
                 }),
@@ -221,7 +220,7 @@ impl Receipt {
                 (
                     Op(Descriptor::RxReply {
                         id,
-                        flags,
+                        header,
                         generation,
                         offset,
                         len,

@@ -282,10 +282,10 @@ mod tests {
     use std::process::{Command, Stdio};
 
     #[tokio::test]
-    async fn ipc14_is_rejected_before_sending_the_growth_descriptor() {
+    async fn ipc15_is_rejected_before_sending_the_growth_descriptor() {
         let ctx = Context::create(&SocketPoolConfig::stream_only()).unwrap();
         let (mut client, daemon) = UnixStream::pair().unwrap();
-        client.write_all(b"RUAIPC14").unwrap();
+        client.write_all(b"RUAIPC15").unwrap();
         client.shutdown(Shutdown::Write).unwrap();
 
         let Err(error) = handshake(
@@ -296,7 +296,7 @@ mod tests {
             1,
             None,
         ) else {
-            panic!("accepted an SDK with the old callback metadata");
+            panic!("accepted an SDK using the old callback READ acknowledgement");
         };
         assert_eq!(error.kind, ErrorKind::InvalidArgument);
         assert_eq!(

@@ -469,27 +469,22 @@ mod tests {
     #[tokio::test]
     async fn unknown_method_replies_immediately_on_a_writable_stream() {
         use crate::{
-            MsgFlags, MsgMeta, Socket, SocketPoolConfig, sockets::test_util::Sent, tcp::TcpSocket,
+            MsgMeta, PayloadFormat, ReplyKind, Socket, SocketPoolConfig, sockets::test_util::Sent,
+            tcp::TcpSocket,
         };
         use ruapc_wire::frame::{HEADER_LEN, encode};
         let base = Context::create(&SocketPoolConfig::stream_only()).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let socket = Socket::TCP(TcpSocket::new(tx));
-        let meta = MsgMeta {
-            method: "UnknownSvc/missing".into(),
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            msgid: 42,
-            timeout_ms: 30_000,
-            ..Default::default()
-        };
+        let meta = MsgMeta::request("UnknownSvc/missing".into(), 42, PayloadFormat::MessagePack)
+            .with_timeout_ms(30_000);
         let body = encode(&meta, &()).unwrap().slice(HEADER_LEN..);
         base.state.handle_frame(&socket, body).unwrap();
         assert!(!base.state.router.has_method(&meta.method));
         let msg = Sent::decode(rx.try_recv().unwrap()).message();
-        assert_eq!(msg.meta.msgid, 42);
         assert_eq!(
-            msg.meta.flags,
-            MsgFlags::IsRsp | MsgFlags::UseMessagePack | MsgFlags::IsFrameworkError
+            msg.meta,
+            MsgMeta::response(42, PayloadFormat::MessagePack, ReplyKind::FrameworkError)
         );
         let result: Result<()> = msg.payload.deserialize(&msg.meta).unwrap();
         assert_eq!(result.unwrap_err().kind, ErrorKind::InvalidArgument);

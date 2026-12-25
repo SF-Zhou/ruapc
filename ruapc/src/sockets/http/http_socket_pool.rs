@@ -384,7 +384,7 @@ mod tests {
 
     use super::*;
     use crate::sockets::test_util::{data_frame, pending_write_space};
-    use crate::{MsgFlags, MsgMeta, sockets::Outbound};
+    use crate::{MsgMeta, PayloadFormat, ReplyKind, sockets::Outbound};
 
     const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -445,12 +445,7 @@ mod tests {
 
     fn close_request() -> Bytes {
         crate::msg::frame::encode(
-            &MsgMeta {
-                method: "Test/close".into(),
-                flags: MsgFlags::IsReq,
-                timeout_ms: 30_000,
-                ..Default::default()
-            },
+            &MsgMeta::request("Test/close".into(), 0, PayloadFormat::Json).with_timeout_ms(30_000),
             &(),
         )
         .unwrap()
@@ -690,11 +685,7 @@ mod tests {
         for value in ["one", "two", "three"] {
             let (msgid, reply) = state.waiter.alloc(Duration::from_secs(10));
             state.waiter.bind_connection(msgid, conn_id);
-            let mut meta = MsgMeta {
-                msgid,
-                flags: MsgFlags::IsRsp,
-                ..Default::default()
-            };
+            let mut meta = MsgMeta::response(msgid, PayloadFormat::Json, ReplyKind::Application);
             socket.send(&mut meta, &value, &state).await.unwrap();
             replies.push((value, reply));
         }

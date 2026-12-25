@@ -1,6 +1,6 @@
 //! Serialization directly into transport-owned storage.
 
-use super::{MsgFlags, MsgMeta};
+use super::{MsgMeta, PayloadFormat};
 use crate::{Buffer, CodecError, CodecErrorKind, CodecResult};
 use bytes::BytesMut;
 use serde::Serialize;
@@ -53,15 +53,14 @@ pub trait SendMsg {
 /// A typed value or the encoded bytes of a value relayed by a transport.
 pub trait EncodePayload {
     /// Writes just the payload, without metadata or lengths.
-    fn encode_payload(self, flags: MsgFlags, writer: impl Write) -> CodecResult<()>;
+    fn encode_payload(self, format: PayloadFormat, writer: impl Write) -> CodecResult<()>;
 }
 
 impl<P: Serialize> EncodePayload for &P {
-    fn encode_payload(self, flags: MsgFlags, mut writer: impl Write) -> CodecResult<()> {
-        if flags.contains(MsgFlags::UseMessagePack) {
-            rmp_serde::encode::write_named(&mut writer, self)?;
-        } else {
-            serde_json::to_writer(writer, self)?;
+    fn encode_payload(self, format: PayloadFormat, mut writer: impl Write) -> CodecResult<()> {
+        match format {
+            PayloadFormat::Json => serde_json::to_writer(writer, self)?,
+            PayloadFormat::MessagePack => rmp_serde::encode::write_named(&mut writer, self)?,
         }
         Ok(())
     }
@@ -72,7 +71,7 @@ impl<P: Serialize> EncodePayload for &P {
 pub struct EncodedPayload<'a>(pub &'a [u8]);
 
 impl EncodePayload for EncodedPayload<'_> {
-    fn encode_payload(self, _: MsgFlags, mut writer: impl Write) -> CodecResult<()> {
+    fn encode_payload(self, _: PayloadFormat, mut writer: impl Write) -> CodecResult<()> {
         writer
             .write_all(self.0)
             .map_err(|e| CodecError::new(CodecErrorKind::SerializeFailed, e.to_string()))
@@ -81,9 +80,9 @@ impl EncodePayload for EncodedPayload<'_> {
 
 // A relayed payload can span disjoint shared and inline storage.
 impl<const N: usize> EncodePayload for [EncodedPayload<'_>; N] {
-    fn encode_payload(self, flags: MsgFlags, mut writer: impl Write) -> CodecResult<()> {
+    fn encode_payload(self, format: PayloadFormat, mut writer: impl Write) -> CodecResult<()> {
         for segment in self {
-            segment.encode_payload(flags, &mut writer)?;
+            segment.encode_payload(format, &mut writer)?;
         }
         Ok(())
     }
@@ -91,7 +90,8 @@ impl<const N: usize> EncodePayload for [EncodedPayload<'_>; N] {
 
 impl MsgMeta {
     /// Starts a new message with [`SendMsg::prepare`], writes named-field
-    /// MessagePack metadata and a flag-selected payload, then backfills lengths.
+    /// MessagePack metadata and the payload in [`Self::payload_format`], then
+    /// backfills lengths.
     /// Propagates storage, encoding and framing errors.
     ///
     /// Reusing `msg` replaces its previous message, including after a failed
@@ -113,7 +113,7 @@ impl MsgMeta {
         self.encode_to(msg.writer())?;
 
         let payload_offset = msg.size();
-        payload.encode_payload(self.flags, msg.writer())?;
+        payload.encode_payload(self.payload_format(), msg.writer())?;
 
         msg.finish(meta_offset, payload_offset)?;
 

@@ -255,7 +255,7 @@ mod tests {
     use super::*;
 
     use crate::{
-        MAX_COPY_OPS, MsgMeta, Socket, SocketPoolConfig,
+        MAX_COPY_OPS, MsgMeta, PayloadFormat, Socket, SocketPoolConfig,
         msg::frame::{DataPlacement, MAX_DATA_LEN},
         remote_memory::serve_read_source,
         sockets::{Outbound, test_util::Sent},
@@ -298,15 +298,9 @@ mod tests {
         let (sender, queue) = tokio::sync::mpsc::channel(64);
         let socket = TcpSocket::new(sender);
         let conn_id = socket.conn_id();
-        let ctx = Context::server_ctx(
-            state,
-            Socket::TCP(socket),
-            MsgMeta {
-                msgid: 77,
-                timeout_ms: 30_000,
-                ..Default::default()
-            },
-        );
+        let meta =
+            MsgMeta::request(Default::default(), 77, PayloadFormat::Json).with_timeout_ms(30_000);
+        let ctx = Context::server_ctx(state, Socket::TCP(socket), meta);
         (ctx, conn_id, queue)
     }
 
@@ -323,24 +317,21 @@ mod tests {
         let ContextEndpoint::Connected(socket) = &ctx.endpoint else {
             unreachable!()
         };
-        Context::server_ctx(
-            &ctx.state,
-            socket,
-            MsgMeta {
-                read_regions: [RemoteBufferInfo {
-                    addr: 0x1000,
-                    len: 4,
-                    ..Default::default()
-                }]
-                .into(),
-                ..ctx.msg_meta().clone()
-            },
-        )
+        Context::server_ctx(&ctx.state, socket, {
+            let mut meta = ctx.msg_meta().clone();
+            meta.read_regions = [RemoteBufferInfo {
+                addr: 0x1000,
+                len: 4,
+                ..Default::default()
+            }]
+            .into();
+            meta
+        })
     }
 
     #[tokio::test]
     async fn inline_read_bounds_range_deserialization_in_both_codecs() {
-        use crate::{MsgFlags, msg::frame, sockets::test_util::deliver};
+        use crate::{msg::frame, sockets::test_util::deliver};
 
         let schema = schemars::schema_for!(ReadInlineRequest);
         assert_eq!(
@@ -364,21 +355,15 @@ mod tests {
         ctx.state.waiter.bind_connection(request_id, conn_id);
 
         for (codec, decode_error) in [
-            (MsgFlags::UseMessagePack, ErrorKind::DeserializeFailed),
-            (MsgFlags::empty(), ErrorKind::SerdeJsonError),
+            (PayloadFormat::MessagePack, ErrorKind::DeserializeFailed),
+            (PayloadFormat::Json, ErrorKind::SerdeJsonError),
         ] {
             for count in [MAX_COPY_OPS, MAX_COPY_OPS + 1] {
                 let request = ReadInlineRequest {
                     ranges: vec![(0, 0); count],
                     request_id,
                 };
-                let meta = MsgMeta {
-                    method: READ_INLINE.into(),
-                    flags: MsgFlags::IsReq | codec,
-                    msgid: 77,
-                    timeout_ms: 5_000,
-                    ..Default::default()
-                };
+                let meta = MsgMeta::request(READ_INLINE.into(), 77, codec).with_timeout_ms(5_000);
                 let frame = frame::encode(&meta, &request).unwrap();
                 deliver(&ctx.state, socket, frame.into(), 1);
                 let response = Sent::decode(
@@ -395,7 +380,7 @@ mod tests {
                 if count == MAX_COPY_OPS {
                     result.unwrap();
                 } else {
-                    assert!(response.meta.flags.contains(MsgFlags::IsFrameworkError));
+                    assert!(response.meta.is_framework_error());
                     let error = result.unwrap_err();
                     assert_eq!(error.kind, decode_error);
                     assert!(error.msg.contains(&MAX_COPY_OPS.to_string()));

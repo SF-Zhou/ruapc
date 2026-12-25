@@ -16,9 +16,7 @@ use ruapc_wire::RdmaBinding;
 use tokio::sync::{Notify, mpsc::Sender};
 
 use super::{RdmaBandwidthLimiter, RdmaService, RdmaSocket, RdmaState, SendReservations};
-use crate::{
-    Buffer, Client, Error, ErrorKind, MsgFlags, MsgMeta, Result, State, Waiter, task::next_conn_id,
-};
+use crate::{Buffer, Client, Error, ErrorKind, MsgMeta, Result, State, Waiter, task::next_conn_id};
 
 /// Observe load without taking a strong reference to every socket or QP.
 /// Only the selected socket can authorize an actual submission.
@@ -527,8 +525,8 @@ impl RdmaSession {
         deadline: Option<Instant>,
     ) -> Result<()> {
         let mut reservations = SendReservations::default();
-        let prefer_ingress = meta.flags.contains(MsgFlags::PreferRdmaIngress);
-        meta.flags.remove(MsgFlags::PreferRdmaIngress);
+        let prefer_ingress = meta.prefer_rdma_ingress();
+        meta.set_prefer_rdma_ingress(false);
         loop {
             let origin = if prefer_ingress || !self.multiple.load(Ordering::Relaxed) {
                 self.preferred_ingress(origin)

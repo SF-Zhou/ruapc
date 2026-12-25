@@ -842,7 +842,7 @@ mod tests {
     use ruapc_rdma::{QueuePair, ibv_qp_attr, ibv_qp_attr_mask, ibv_qp_state};
 
     use crate::{
-        BufferPool, MsgFlags, MsgMeta, Router, SocketPoolConfig, TaskSupervisor,
+        BufferPool, MsgMeta, PayloadFormat, Router, SocketPoolConfig, TaskSupervisor,
         rdma::{
             ConnCountGuard, RdmaBandwidthLimiter, RdmaConnectionConfig, RdmaDevice, RdmaNicInfo,
             RdmaPathInfo, RdmaQueuePairConfig, RdmaSocketConfig, SendPermit,
@@ -2209,12 +2209,7 @@ mod tests {
         let mut pending = HashMap::new();
         for socket in &probe.stopped {
             let (msgid, waiter) = state.waiter.alloc(Duration::from_secs(30));
-            let mut meta = MsgMeta {
-                msgid,
-                method: "Echo/run".into(),
-                flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-                ..Default::default()
-            };
+            let mut meta = MsgMeta::request("Echo/run".into(), msgid, PayloadFormat::MessagePack);
             socket
                 .send_on_path(
                     ruapc_wire::RdmaBinding::Session,
@@ -2500,11 +2495,7 @@ mod tests {
         fill_blocked_send_stages(&mut poll_loop, &socket, &pool);
 
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
-        let mut meta = MsgMeta {
-            msgid,
-            flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::request(Default::default(), msgid, PayloadFormat::MessagePack);
         let mut sending = Box::pin(socket.send(&mut meta, &27, &state));
         assert!(futures_util::poll!(sending.as_mut()).is_pending());
 
@@ -2564,11 +2555,7 @@ mod tests {
             assert!(poll_loop.drain_incoming(false));
             fill_blocked_send_stages(&mut poll_loop, &socket, &pool);
             let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
-            let mut meta = MsgMeta {
-                msgid,
-                flags: MsgFlags::IsReq | MsgFlags::UseMessagePack,
-                ..Default::default()
-            };
+            let mut meta = MsgMeta::request(Default::default(), msgid, PayloadFormat::MessagePack);
             let mut sending = Box::pin(socket.send(&mut meta, &27, &state));
             assert!(futures_util::poll!(sending.as_mut()).is_pending());
 
@@ -2663,10 +2650,7 @@ mod tests {
         };
         // Saturate the wire timeout so test preemption cannot change it.
         let deadline = Instant::now() + Duration::from_secs(u64::from(u32::MAX));
-        let mut meta = crate::MsgMeta {
-            method: "Echo/echo".into(),
-            ..Default::default()
-        };
+        let mut meta = MsgMeta::request("Echo/echo".into(), 0, PayloadFormat::Json);
         let mut grants = issue();
         if immediate {
             assert!(

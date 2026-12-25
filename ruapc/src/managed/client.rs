@@ -13,8 +13,8 @@ use super::{
     watchdog::{Monitor, manager_lost},
 };
 use crate::{
-    Buffer, BufferPool, Client, Context, ErrorKind, Message, MethodName, MsgFlags, MsgMeta,
-    RemoteIoError, Result, SocketPoolConfig, State,
+    Buffer, BufferPool, Client, Context, ErrorKind, Message, MethodName, PayloadFormat,
+    RemoteIoError, ReplyHeader, Result, SocketPoolConfig, State,
     client::ReadAttachment,
     core::ContextEndpoint,
     remote_memory::{ReadSource, WriteTarget, WriteTargetOwner, transfer::PreparedRead},
@@ -513,12 +513,8 @@ impl Manager {
         } else {
             Vec::new()
         };
-        let flags = if client.use_msgpack {
-            MsgFlags::UseMessagePack
-        } else {
-            MsgFlags::empty()
-        };
-        let (data, grant) = request::encode(req, flags, &link.staging, &link.reclaimer)?;
+        let format = PayloadFormat::from_use_msgpack(client.use_msgpack);
+        let (data, grant) = request::encode(req, format, &link.staging, &link.reclaimer)?;
         let shared = grant.as_ref().map(|grant| grant.regions()[0]);
         let len = request_len(shared.as_ref(), data.len())?;
         let _slot = self.slots.acquire(request_slots(len))?;
@@ -572,27 +568,21 @@ impl Manager {
         let response = link.deadlines.run(&ticket, end.into(), exchange).await?;
         #[cfg(all(feature = "rdma", feature = "test-support"))]
         let from_shared = !matches!(response, reply::Response::Inline(..));
-        let (flags, body) = match response {
-            reply::Response::Inline(flags, data) | reply::Response::Rx(flags, data) => {
-                (flags, data)
+        let (header, body) = match response {
+            reply::Response::Inline(header, data) | reply::Response::Rx(header, data) => {
+                (header, data)
             }
             reply::Response::Reused {
-                flags,
+                header,
                 generation,
                 len,
-            } => (flags, reply::recover(grant, generation, len)?),
+            } => (header, reply::recover(grant, generation, len)?),
         };
         #[cfg(all(feature = "rdma", feature = "test-support"))]
         if from_shared {
             link.shared_replies.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(Message::new(
-            MsgMeta {
-                flags,
-                ..Default::default()
-            },
-            body.into(),
-        ))
+        Ok(Message::new(header.into_meta(0), body.into()))
     }
 
     #[cfg(all(feature = "rdma", feature = "test-support"))]
@@ -635,10 +625,7 @@ impl Manager {
             )
             .await
             .map_err(|_| ErrorKind::Timeout)??;
-            if !matches!(response, reply::Response::Inline(..)) {
-                return Err(invalid("unexpected shared reply for callback READ"));
-            }
-            Ok(())
+            response.check_read_ack()
         }
         .await;
         match (transfer, target.seal_now()) {
@@ -651,18 +638,13 @@ impl Manager {
     pub(crate) async fn respond(
         &self,
         callback: CallbackRoute,
-        flags: MsgFlags,
+        header: ReplyHeader,
         response: &impl Serialize,
+        deadline: Instant,
     ) -> Result<()> {
         self.links[callback.lane]
             .tx
-            .send(
-                Control::Respond {
-                    token: callback.token,
-                    flags,
-                },
-                payload(response, flags)?,
-            )
+            .send_callback_reply(callback.token, header, response, deadline)
             .await
     }
 }
@@ -707,23 +689,23 @@ impl Link {
     fn receive(self: &Arc<Self>, state: &Weak<State>, control: Control, data: Bytes) -> Result<()> {
         match control {
             Control::Ids { start } if data.is_empty() => self.calls.install(start)?,
-            Op(Descriptor::Reply { id, flags }) => {
+            Op(Descriptor::Reply { id, header }) => {
                 self.calls
-                    .complete(id, Ok(reply::Response::Inline(flags, data)));
+                    .complete(id, Ok(reply::Response::Inline(header, data)));
             }
             Control::Failed { id, error } => {
                 self.calls.complete(id, Err(error));
             }
             Op(Descriptor::SharedReply {
                 id,
-                flags,
+                header,
                 grant,
                 len,
             }) => {
                 self.calls.complete(
                     id,
                     Ok(reply::Response::Reused {
-                        flags,
+                        header,
                         generation: grant,
                         len: len as usize,
                     }),
@@ -731,7 +713,7 @@ impl Link {
             }
             Op(Descriptor::RxReply {
                 id,
-                flags,
+                header,
                 generation,
                 offset,
                 len,
@@ -740,7 +722,7 @@ impl Link {
                 // slot, including when cancellation has withdrawn the ticket.
                 let body = self.rx.take(generation, offset, len).map_err(invalid)?;
                 self.calls
-                    .complete(id, Ok(reply::Response::Rx(flags, body)));
+                    .complete(id, Ok(reply::Response::Rx(header, body)));
             }
             Op(Descriptor::Probe { id, token, by }) => {
                 let source = self
@@ -795,6 +777,7 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReplyKind;
 
     #[tokio::test]
     async fn only_the_borrower_confirms_live_probes_and_drop_refuses_the_rest() {
@@ -933,7 +916,7 @@ mod tests {
                 &Weak::new(),
                 Op(Descriptor::RxReply {
                     id,
-                    flags: MsgFlags::IsRsp,
+                    header: ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
                     generation,
                     offset,
                     len,

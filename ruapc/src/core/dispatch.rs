@@ -151,7 +151,7 @@ mod tests {
     #[cfg(feature = "metrics")]
     use crate::test_utils::{DebugValue, TestRecorder};
     use crate::{
-        Context, MsgFlags, MsgMeta, Socket, SocketPoolConfig,
+        Context, MsgMeta, PayloadFormat, Socket, SocketPoolConfig,
         sockets::{MAX_DEFERRED_RESPONSES, Outbound, tcp::TcpSocket, test_util::Sent},
     };
 
@@ -192,13 +192,8 @@ mod tests {
         let base = Context::create(config).unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let socket = Socket::TCP(TcpSocket::new(tx));
-        let meta = MsgMeta {
-            method: "TestSvc/x".into(),
-            flags: MsgFlags::IsReq,
-            msgid: 1,
-            timeout_ms,
-            ..Default::default()
-        };
+        let meta = MsgMeta::request("TestSvc/x".into(), 1, PayloadFormat::Json)
+            .with_timeout_ms(timeout_ms);
         (Context::server_ctx(&base.state, socket, meta), rx)
     }
 
@@ -431,7 +426,7 @@ mod tests {
         dispatch();
         // A writable queue accepts the rejection before dispatch returns.
         let reply = Sent::decode(queue.try_recv().unwrap()).message();
-        assert!(reply.meta.flags.contains(MsgFlags::IsFrameworkError));
+        assert!(reply.meta.is_framework_error());
         let result: crate::Result<()> = reply.payload.deserialize(&reply.meta).unwrap();
         assert_eq!(result.unwrap_err().kind, ErrorKind::Overloaded);
         tokio::task::yield_now().await;

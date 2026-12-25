@@ -108,7 +108,7 @@ group or a retry avoiding a failed NIC also preserves ordinary selection.
 The [device window](rdma-manager.md#capacity) uses separate congestion
 signals shared across QPs.
 
-Grouped submissions use the `PreferRdmaIngress` flag to ask the peer to
+Grouped submissions use the ingress preference to ask the peer to
 send replies and reverse calls on the ingress QP while it remains healthy.
 Session binding and failover still apply.
 
@@ -128,7 +128,7 @@ Repair proceeds independently of both notices.
 
 A new request can reach the peer ahead of its retirement
 notice. While any retirement remains unacknowledged, the detecting side
-sets `PreferRdmaIngress` on new session requests and on requests moved
+sets the ingress preference on new session requests and on requests moved
 from a failed QP's software queue. This reduces the chance of sending
 the response down a path that only the requester knows has failed.
 A lost acknowledgement leaves the preference in effect for that session.

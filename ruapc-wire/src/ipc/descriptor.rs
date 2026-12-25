@@ -8,7 +8,7 @@ use ruapc_bufpool::managed::Region;
 use serde::de::DeserializeOwned;
 
 use super::{PREFIX, check, complete, decode, take_payload};
-use crate::{CodecErrorKind, CodecResult, MsgFlags};
+use crate::{CodecErrorKind, CodecResult, ReplyHeader};
 
 const SUBMIT: u8 = 0x80;
 const REPLY: u8 = 0x81;
@@ -66,18 +66,18 @@ pub enum Descriptor {
     /// Invoke an installed template.
     Submit { template: u16, request: Submission },
     /// The response body follows the descriptor.
-    Reply { id: u64, flags: MsgFlags },
+    Reply { id: u64, header: ReplyHeader },
     /// The response is in the caller's grant. No inline bytes follow.
     SharedReply {
         id: u64,
-        flags: MsgFlags,
+        header: ReplyHeader,
         grant: u64,
         len: u32,
     },
     /// A daemon-owned RX allocation. The generation can be consumed once.
     RxReply {
         id: u64,
-        flags: MsgFlags,
+        header: ReplyHeader,
         generation: u64,
         offset: u32,
         len: u32,
@@ -170,13 +170,13 @@ impl Descriptor {
                 }
                 (SUBMIT, options, template)
             }
-            Self::Reply { id, flags } => {
+            Self::Reply { id, header } => {
                 dst.put_u64(id);
-                (REPLY, flags.bits(), 0)
+                (REPLY, header.options(), 0)
             }
             Self::SharedReply {
                 id,
-                flags,
+                header,
                 grant,
                 len,
             } => {
@@ -184,11 +184,11 @@ impl Descriptor {
                 dst.put_u64(grant);
                 dst.put_u32(len);
                 dst.put_u32(0);
-                (SHARED_REPLY, flags.bits(), 0)
+                (SHARED_REPLY, header.options(), 0)
             }
             Self::RxReply {
                 id,
-                flags,
+                header,
                 generation,
                 offset,
                 len,
@@ -197,7 +197,7 @@ impl Descriptor {
                 dst.put_u64(generation);
                 dst.put_u32(offset);
                 dst.put_u32(len);
-                (RX_REPLY, flags.bits(), 0)
+                (RX_REPLY, header.options(), 0)
             }
             Self::Probe { id, token, by } => {
                 dst.put_u64(id);
@@ -282,6 +282,7 @@ where
 
     let mut src = &input[PREFIX..head];
     let id = src.get_u64();
+    let reply_header = || ReplyHeader::from_options(options).ok_or(CodecErrorKind::InvalidFrame);
     let item = match op {
         SUBMIT => {
             let connect_by = src.get_u64();
@@ -312,14 +313,14 @@ where
         }
         RX_REPLY => Descriptor::RxReply {
             id,
-            flags: MsgFlags::from_bits_retain(options),
+            header: reply_header()?,
             generation: src.get_u64(),
             offset: src.get_u32(),
             len: src.get_u32(),
         },
         REPLY => Descriptor::Reply {
             id,
-            flags: MsgFlags::from_bits_retain(options),
+            header: reply_header()?,
         },
         SHARED_REPLY => {
             let grant = src.get_u64();
@@ -329,7 +330,7 @@ where
             }
             Descriptor::SharedReply {
                 id,
-                flags: MsgFlags::from_bits_retain(options),
+                header: reply_header()?,
                 grant,
                 len,
             }
@@ -408,6 +409,43 @@ mod tests {
     }
 
     #[test]
+    fn reply_header_keeps_wire_options_and_unknown_bits() {
+        // A MessagePack framework error from a newer peer with extension bit 7.
+        let bytes = [0x81, 0x8e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 42];
+        let mut input = BytesMut::from(bytes.as_slice());
+        let (Control::Fixed(Descriptor::Reply { id, header }), _) =
+            decode_frame(&mut input).unwrap().unwrap()
+        else {
+            panic!("expected an inline reply")
+        };
+        let meta = header.into_meta(id);
+        assert!(meta.is_rsp() && !meta.is_req() && meta.is_framework_error());
+        assert_eq!(meta.payload_format(), crate::PayloadFormat::MessagePack);
+        let reply = Descriptor::Reply {
+            id: meta.msgid,
+            header: meta.reply_header().unwrap(),
+        };
+        assert_eq!(reply.encode(0, &mut [0; 16]).unwrap(), bytes);
+    }
+
+    #[test]
+    fn all_reply_descriptors_require_an_unambiguous_response_direction() {
+        for op in [REPLY, SHARED_REPLY, RX_REPLY] {
+            for flags in [0, 1, 3, 4, 0xff] {
+                let mut input = BytesMut::zeroed(32);
+                input[0] = op;
+                input[1] = flags;
+                let before = input.clone();
+                assert_eq!(
+                    decode_frame::<Control>(&mut input).unwrap_err().kind,
+                    CodecErrorKind::InvalidFrame
+                );
+                assert_eq!(input, before);
+            }
+        }
+    }
+
+    #[test]
     fn fixed_and_named_frames_share_boundaries_at_every_fragment() {
         let source = Region {
             arena: 1,
@@ -457,12 +495,15 @@ mod tests {
         roundtrip(submit(None), 32, b"tiny");
         roundtrip(submit(Some(source)), 64, b"tail");
 
-        let flags = MsgFlags::IsRsp | MsgFlags::UseMessagePack;
-        roundtrip(Descriptor::Reply { id: 0, flags }, 16, b"reply");
+        let header = ReplyHeader::new(
+            crate::PayloadFormat::MessagePack,
+            crate::ReplyKind::Application,
+        );
+        roundtrip(Descriptor::Reply { id: 0, header }, 16, b"reply");
         roundtrip(
             Descriptor::RxReply {
                 id: 8,
-                flags,
+                header,
                 generation: 9,
                 offset: 4096,
                 len: 15,
@@ -474,7 +515,7 @@ mod tests {
         roundtrip(
             Descriptor::SharedReply {
                 id: 3,
-                flags,
+                header,
                 grant: u64::MAX,
                 len: 17,
             },
@@ -512,7 +553,7 @@ mod tests {
         let cancel = Descriptor::Cancel { id: 7 };
         let reply = Descriptor::SharedReply {
             id: 1,
-            flags: MsgFlags::IsRsp,
+            header: ReplyHeader::new(crate::PayloadFormat::Json, crate::ReplyKind::Application),
             grant: 8,
             len: 20,
         };

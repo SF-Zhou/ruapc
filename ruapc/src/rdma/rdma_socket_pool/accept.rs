@@ -502,6 +502,7 @@ impl RdmaSocketPool {
 mod tests {
     use super::*;
     use crate::{Context, SocketPoolConfig, rdma::test_utils::RdmaConnection};
+    use crate::{MsgMeta, PayloadFormat, ReplyKind};
 
     const LEASE_DURATION: Duration = Duration::from_secs(30);
 
@@ -829,11 +830,7 @@ mod tests {
         let (msgid, response) = server.waiter.alloc(LEASE_DURATION);
         server.waiter.bind_connection(msgid, socket.session.conn_id);
         let reply = || crate::Message {
-            meta: crate::MsgMeta {
-                flags: crate::MsgFlags::IsRsp,
-                msgid,
-                ..Default::default()
-            },
+            meta: MsgMeta::response(msgid, PayloadFormat::Json, ReplyKind::Application),
             ..Default::default()
         };
         let carrier = crate::Socket::RDMA(socket.clone());
@@ -847,11 +844,7 @@ mod tests {
                 .pending_on_connection(msgid, socket.session.conn_id)
         );
         let mut offer = crate::Message {
-            meta: crate::MsgMeta {
-                flags: crate::MsgFlags::IsReq,
-                method: "RdmaService/offer".into(),
-                ..Default::default()
-            },
+            meta: MsgMeta::request("RdmaService/offer".into(), 0, PayloadFormat::Json),
             ..Default::default()
         };
         offer.meta.set_rdma_binding(ruapc_wire::RdmaBinding::Path);

@@ -26,7 +26,7 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use ruapc_bufpool::{MemoryKey, RemoteBufferInfo};
-use ruapc_wire::{CodecError, MsgFlags, MsgMeta, deserialize_payload, frame, parse_body};
+use ruapc_wire::{CodecError, MsgMeta, PayloadFormat, deserialize_payload, frame, parse_body};
 
 // Measurements pin jemalloc as the process allocator so samples are comparable
 // across hosts; see docs/benchmark.md#allocator.
@@ -92,18 +92,12 @@ fn read_usize(name: &str, default: usize) -> usize {
 }
 
 fn metadata(msgpack: bool) -> MsgMeta {
-    MsgMeta {
-        method: "Echo/echo".into(),
-        flags: MsgFlags::IsReq
-            | if msgpack {
-                MsgFlags::UseMessagePack
-            } else {
-                MsgFlags::empty()
-            },
-        msgid: 42,
-        timeout_ms: 1_500,
-        ..Default::default()
-    }
+    MsgMeta::request(
+        "Echo/echo".into(),
+        42,
+        PayloadFormat::from_use_msgpack(msgpack),
+    )
+    .with_timeout_ms(1_500)
 }
 
 fn benchmark_messages(config: &Config) -> usize {
@@ -119,7 +113,7 @@ fn benchmark_messages(config: &Config) -> usize {
             owned.advance(payload_offset);
             assert_eq!(parsed_meta, meta);
             assert_eq!(
-                deserialize_payload::<String>(&owned, parsed_meta.flags).unwrap(),
+                deserialize_payload::<String>(&owned, parsed_meta.payload_format()).unwrap(),
                 payload
             );
             drop(parsed_meta);
@@ -135,7 +129,8 @@ fn benchmark_messages(config: &Config) -> usize {
                 let (parsed_meta, payload_offset) = parse_body(&owned).unwrap();
                 owned.advance(payload_offset);
                 let decoded =
-                    deserialize_payload::<String>(&owned, black_box(&parsed_meta).flags).unwrap();
+                    deserialize_payload::<String>(&owned, black_box(&parsed_meta).payload_format())
+                        .unwrap();
                 drop(black_box(decoded));
                 drop(parsed_meta);
                 drop(owned);
@@ -167,7 +162,8 @@ fn benchmark_regions(config: &Config) -> usize {
         let (parsed_meta, payload_offset) = parse_body(&body).unwrap();
         assert_eq!(parsed_meta, meta);
         assert_eq!(
-            deserialize_payload::<String>(&body[payload_offset..], parsed_meta.flags).unwrap(),
+            deserialize_payload::<String>(&body[payload_offset..], parsed_meta.payload_format())
+                .unwrap(),
             payload
         );
         drop(parsed_meta);
@@ -182,7 +178,8 @@ fn benchmark_regions(config: &Config) -> usize {
             let (parsed_meta, payload_offset) = parse_body(&owned).unwrap();
             owned.advance(payload_offset);
             let decoded =
-                deserialize_payload::<String>(&owned, black_box(&parsed_meta).flags).unwrap();
+                deserialize_payload::<String>(&owned, black_box(&parsed_meta).payload_format())
+                    .unwrap();
             drop(black_box(decoded));
             drop(parsed_meta);
             drop(owned);

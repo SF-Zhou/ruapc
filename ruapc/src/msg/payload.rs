@@ -104,24 +104,14 @@ impl Payload {
         }
     }
 
-    /// Deserializes the payload into a specific type.
-    ///
-    /// This method handles different serialization formats based on message flags.
-    /// It supports JSON (default) and MessagePack.
-    ///
-    /// # Type Parameters
-    ///
-    /// * `P` - The type to deserialize into
-    ///
-    /// # Arguments
-    ///
-    /// * `meta` - Message metadata containing flags indicating the serialization format
+    /// Decodes JSON or MessagePack according to [`MsgMeta::payload_format`].
+    /// An empty payload decodes as JSON `null` in either format.
     ///
     /// # Errors
     ///
     /// Returns an error if deserialization fails.
     pub fn deserialize<P: for<'c> Deserialize<'c>>(&self, meta: &MsgMeta) -> Result<P> {
-        ruapc_wire::deserialize_payload(self.as_slice(), meta.flags).map_err(Into::into)
+        ruapc_wire::deserialize_payload(self.as_slice(), meta.payload_format()).map_err(Into::into)
     }
 }
 
@@ -171,7 +161,7 @@ impl From<Buffer> for Payload {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MsgFlags;
+    use crate::PayloadFormat;
     use bytes::Bytes;
 
     fn json_meta() -> MsgMeta {
@@ -179,10 +169,7 @@ mod tests {
     }
 
     fn msgpack_meta() -> MsgMeta {
-        MsgMeta {
-            flags: MsgFlags::UseMessagePack,
-            ..Default::default()
-        }
+        MsgMeta::request(Default::default(), 0, PayloadFormat::MessagePack)
     }
 
     #[test]
