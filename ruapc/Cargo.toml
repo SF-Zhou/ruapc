@@ -22,7 +22,6 @@ metrics = [
     "dep:metrics-exporter-summary",
     "dep:metrics-summary-protocol",
     "dep:metrics-summary-sink-remote",
-    "dep:metrics-util",
 ]
 # Internal fixtures for integration tests.
 test-support = []
@@ -151,5 +150,4 @@ required-features = ["rdma"]
 libc = { workspace = true, optional = true }
 # The collector test decodes and acknowledges batches using the sink's protocol.
 metrics-summary-protocol = { workspace = true, optional = true }
-metrics-util = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["time", "net", "rand", "process"] }
