@@ -153,8 +153,7 @@ pub fn recv_stream(control: &UnixStream) -> Result<UnixStream> {
 }
 
 enum Backing {
-    // Owns the entire reservation, including alignment padding. Registration
-    // covers only the data prefix. The unregistered tail holds grant slots.
+    // Registration covers only the data prefix. The tail holds grant slots.
     Mapping {
         _mapping: SharedMapping,
     },

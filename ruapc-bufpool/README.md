@@ -160,6 +160,10 @@ before touching one byte per system page, including any partial last page.
 Other errors propagate to the caller. The client sends the descriptor
 via `SCM_RIGHTS` only after population succeeds.
 
+For aligned mappings, the pool suggests a free address and checks the
+address Linux returns. It retries if the result is misaligned. Only address
+selection and mapping are serialized across pools in the same process.
+
 The server checks the seals, file size and allocated block
 count, maps the file, seals it against future writable mappings and checks
 for empty grant slots. It registers the data in device order before

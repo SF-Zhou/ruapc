@@ -775,9 +775,10 @@ mod tests {
         let (app, staging, worker) = staged_pair(&server, &budget);
         let barrier = Barrier::new(5);
         thread::scope(|scope| {
+            let mut workers = Vec::new();
             for (lane, size) in [8, 64 << 10, 256 << 10, SIZE_1MIB].into_iter().enumerate() {
                 let (barrier, staging, server) = (&barrier, &staging, &server);
-                scope.spawn(move || {
+                workers.push(scope.spawn(move || {
                     barrier.wait();
                     for tag in 0..64_u8 {
                         let mut block = staging.allocate(size).unwrap();
@@ -793,12 +794,17 @@ mod tests {
                         drop(returned);
                         thread::yield_now();
                     }
-                });
+                }));
             }
             barrier.wait();
             for _ in 0..128 {
                 staging.release_idle_staging().unwrap();
                 thread::yield_now();
+            }
+            // Implicit scope joins can return while TLS destructors still
+            // hold chunks in transit from a worker's cache to the pool.
+            for worker in workers {
+                worker.join().unwrap();
             }
         });
         staging.release_idle_staging().unwrap();

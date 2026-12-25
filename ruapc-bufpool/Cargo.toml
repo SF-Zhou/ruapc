@@ -12,6 +12,7 @@ license.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bytes.workspace = true
+libc.workspace = true
 rustix = { workspace = true, features = ["net", "fs", "mm", "param"] }
 
 [dependencies]
@@ -24,8 +25,6 @@ serde.workspace = true
 # Installed as the process allocator by every benchmark harness.
 tikv-jemallocator.workspace = true
 tokio.workspace = true
-# Benchmarks pin worker affinity; the library no longer allocates through libc.
-libc.workspace = true
 
 [[bench]]
 name = "lazy_merge"
