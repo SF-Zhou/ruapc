@@ -6,5 +6,5 @@ registration and implementations of the trait for `Client` and
 `ClientWithBuffers`.
 
 See the [quick start](https://github.com/SF-Zhou/ruapc/blob/main/ruapc/README.md#quick-start)
-for a complete service and the [macro reference](https://docs.rs/ruapc-macro/latest/ruapc_macro/)
+for a complete service and the [macro reference](https://docs.rs/ruapc-macro/0.2.0-alpha.11/ruapc_macro/)
 for method signatures, wire names and return types.

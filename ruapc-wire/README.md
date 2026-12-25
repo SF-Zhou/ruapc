@@ -2,7 +2,7 @@
 
 `ruapc-wire` encodes RPC messages, transport frames and local manager IPC.
 It needs no async executor, verbs library or transport feature. The
-[`ruapc` runtime](../DESIGN.md#message-ownership-and-framing) owns
+[`ruapc` runtime](https://github.com/SF-Zhou/ruapc/blob/main/DESIGN.md#message-ownership-and-framing) owns
 `Message` and `Payload` storage and converts `CodecError` into RPC errors.
 
 ## Metadata and payloads
@@ -13,6 +13,8 @@ Metadata uses named-field MessagePack. `MsgMeta::payload_format()` selects
 MessagePack or JSON for the payload.
 
 - `method` is a UTF-8 string on the wire and a shared `MethodName` in Rust.
+  The [service macro and router](https://github.com/SF-Zhou/ruapc/blob/main/docs/builtin-services.md#discovery-and-dispatch)
+  enforce service naming rules. The codec preserves the name as supplied.
 - `read_regions` describes each readable buffer in order. `write_len` gives
   only the total writable bytes. Zero omits the field. The sender keeps
   destination boundaries, addresses and keys local.
@@ -46,7 +48,7 @@ propagates unchanged. Earlier callbacks may already have run.
 
 ## Transport frames
 
-The [wire format](../DESIGN.md#message-ownership-and-framing) defines the
+The [wire format](https://github.com/SF-Zhou/ruapc/blob/main/DESIGN.md#message-ownership-and-framing) defines the
 layouts, carrier rules and batch limits. Choose the API by input or storage.
 
 | Operation | API |
@@ -68,17 +70,17 @@ encoded as `[offset, len]`. Their lengths must sum to the raw byte count.
 and `decode_frame` return `Frame::Data` as soon as the head is complete.
 The caller takes the indicated byte count, possibly across chunks.
 `parse_message`, `FrameDecoder::decode` and the aggregate decoders reject
-data frames. The runtime checks the [target and placement](../docs/remote-memory.md#stream-transports-data-frames).
+data frames. The runtime checks the [target and placement](https://github.com/SF-Zhou/ruapc/blob/main/docs/remote-memory.md#stream-transports-data-frames).
 
 RDMA SENDs carry ordinary message frames. Larger serialized payloads use
-[offer and finish RPCs](../docs/builtin-services.md#payload-transfer).
-The runtime owns transfer state and [completion validation](../docs/safe-boundaries.md).
+[offer and finish RPCs](https://github.com/SF-Zhou/ruapc/blob/main/docs/builtin-services.md#payload-transfer).
+The runtime owns transfer state and [completion validation](https://github.com/SF-Zhou/ruapc/blob/main/docs/safe-boundaries.md).
 
 ## Local manager IPC
 
 `ipc::header` and `ipc::decode` frame named MessagePack controls and inline
 payload bytes. On Linux, `ipc::decode_frame` also recognizes binary
-[ring descriptors](../docs/rdma-manager.md#data-flow-and-resource-sizing).
+[ring descriptors](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-manager.md#data-flow-and-resource-sizing).
 The payload retains its original encoding.
 
 Use `request.make_reply_header(kind)` to answer a callback. To forward a
@@ -88,4 +90,4 @@ IPC reply descriptors and named callback responses check the same direction
 when decoded.
 
 Run `cargo test -p ruapc-wire` for standalone tests. The
-[codec benchmark](../docs/benchmark.md#wire-codecs) measures the public APIs.
+[codec benchmark](https://github.com/SF-Zhou/ruapc/blob/main/docs/benchmark.md#wire-codecs) measures the public APIs.

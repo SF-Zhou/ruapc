@@ -15,24 +15,28 @@
 //!
 //! ## Names
 //!
-//! The Rust trait name is the default service name. The override below
-//! registers `Control/ping`.
+//! The wire name is `Service/method`. The service defaults to the trait name
+//! and the method comes from its Rust identifier. Both omit any `r#` prefix.
+//! Set `name` to keep the wire name stable when renaming the trait. Here
+//! both the client and `ruapc_export` use `Control.v1/ping`.
 //!
 //! ```rust
-//! use ruapc::{Context, Result};
+//! use ruapc::{Client, Context, Result};
 //!
-//! #[ruapc::service(name = "Control")]
+//! #[ruapc::service(name = "Control.v1")]
 //! pub trait ControlService {
 //!     async fn ping(&self, ctx: &Context, req: &()) -> Result<()>;
 //! }
+//!
+//! assert_eq!(<Client as ControlService>::NAME, "Control.v1");
 //! ```
 //!
-//! Service names are literal URL path segments. Use one or more ASCII
-//! letters, digits or `-._~`. The names `.` and `..` are reserved. If the
-//! trait name falls outside these rules, set `name` explicitly.
-//! All registered methods are included in the router's method directory and
-//! OpenAPI output. Unary HTTP matches the path without percent-decoding it.
-//! The macro reserves the method names `ruapc_export` and `ruapc_request`.
+//! The macro checks the service name after applying the override. It must
+//! contain one or more ASCII letters, digits or characters from `-._~`.
+//! The names `.` and `..` are reserved because URL parsers normalize them.
+//!
+//! The macro reserves `ruapc_export` and `ruapc_request`. For unary HTTP,
+//! choose method names that need no escaping. The router matches the raw path.
 //!
 //! ## Method contract
 //!
@@ -40,16 +44,15 @@
 //! and `&Request` arguments and an explicit result type. Generic parameters,
 //! where clauses, default bodies, and unsafe traits or methods are unsupported.
 //! Return types may be `Result<T, E>` or aliases, including `ruapc::Result<T>`.
-//! The generated call traits enforce serialization, schema, and error bounds.
-//! Custom errors must implement `std::error::Error` and `From<ruapc::Error>`.
-//! Typed clients use this conversion for local failures and marked
-//! framework error responses, such as overload,
-//! request decoding failures, or handler panics. Handler-returned errors are
-//! deserialized directly as `E`. Receiving framework errors as custom errors
-//! requires a server that emits the framework error flag.
+//! The request, application response and error types need Serde and
+//! `schemars::JsonSchema`. Custom errors also implement `std::error::Error`
+//! and `From<ruapc::Error>`. Typed clients use this conversion for local
+//! failures and replies marked as framework errors, including overload,
+//! request decoding failures and handler panics. They deserialize errors
+//! returned by the handler directly as `E`.
 //!
 //! Methods become `fn -> impl Future<Output = ...> + Send`. Implementations
-//! may still use `async fn`; the compiler checks that their futures are `Send`.
+//! may still use `async fn`. The compiler checks that their futures are `Send`.
 //!
 //! ## Responses with buffers
 //!

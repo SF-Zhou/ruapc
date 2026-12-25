@@ -128,10 +128,9 @@ remote completion and recovered bytes are invalid as transfer results. See
 
 ## Load testing
 
-Choose one load mode. `--stress` reports periodic completion rates and
-failure counts. `--bench` reports successful-call latency in microseconds
-(mean, min, max and percentiles) at the end. Both report final success and
-failure counts and successful requests per second.
+Choose one load mode. `--stress` reports periodic QPS including failures
+and a separate failure count. `--bench` reports latency for successful calls
+in microseconds (mean, min, max and percentiles).
 
 ```bash
 # Fixed-concurrency load with no warmup
@@ -152,24 +151,26 @@ cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 \
 ```
 
 In bench mode `--secs` includes warmup and must exceed `--warmup-secs`.
-These examples allow 2 seconds of warmup and 8 seconds of measurement.
-Stress mode has no warmup. By default each coroutine starts the next call
-as soon as the previous one completes. The start time determines whether a
-call counts. The final `measured` duration excludes warmup and includes time
-to finish outstanding calls. Throughput divides successful measured calls
-by that duration. Any failure, even during warmup, makes the client exit
-with a nonzero status.
+These examples allow 2 seconds of warmup and 8 seconds to issue measured
+calls. Stress mode has no warmup. Both modes set `Client::timeout` to
+5 seconds. One-shot calls use the 1-second default.
+
+By default each coroutine starts a call as soon as the previous one finishes.
+The start time determines whether a call counts. Both modes divide successful
+calls by `measured` seconds for the final `req/s`. This duration excludes
+warmup and includes time to finish outstanding calls. Any failure, even
+during warmup, causes a nonzero exit.
 
 With `--bench --offered-rps N`, one process schedules N arrivals per second
 on a fixed timeline and distributes them round-robin across its coroutines.
 Warmup and latency use the **scheduled arrival**. A late coroutine takes
 only its latest due arrival and skips any earlier missed turns. The client
 stops issuing at the end of the window. The `arrivals` line reports the
-scheduled count, unissued arrivals and P99 delay before dispatch. Unissued
-arrivals never called the service and contribute no latency sample. Check
-them alongside throughput and latency under overload. Pacing yields to
-Tokio near each deadline and costs CPU. Compare paced runs at the same
-rate and concurrency.
+scheduled count, unissued arrivals and P99 delay before dispatch. Dispatch
+delay includes calls that fail. Unissued arrivals contribute to neither
+histogram. Check their count alongside throughput and latency under overload.
+Pacing yields to Tokio near each deadline and costs CPU. Compare paced runs
+at the same rate and concurrency.
 
 Echo uses `--value` for individual calls and stress, and a generated string of
 `--payload-size` bytes for bench. Read/write use `--buffer-size` per coroutine.
@@ -306,8 +307,11 @@ Set the device filter to match your host. The manager sets
 `rdma.peers.connections_per_remote_nic` for all its SDKs. These examples
 assume one eligible remote NIC.
 
-Run [bench_rdma.py](bench_rdma.py) from the workspace root on one Linux RDMA
-host with Python 3, `numactl` and access to the child processes' `/proc` files.
+Run [bench_rdma.py](bench_rdma.py) from the root of a Git checkout on one
+Linux RDMA host. The script needs Python 3, `numactl`, `git`, `rustc`, `lscpu`,
+`Cargo.lock` and read access to `/sys/class/infiniband/<device>/ports/1/rate`
+and the child processes' `/proc` files.
+
 Choose a fresh output directory and consecutive logical CPUs on the device's
 NUMA node starting at `--cpu-base`. The script assigns `--cores-per-process`
 CPUs (default 4) each to the server, manager and up to four client processes,
@@ -390,11 +394,12 @@ the run.
 
 ### Checking managed client recovery
 
-To check recovery over a longer run, use [soak_manager.py](benchmarks/soak_manager.py)
-with the default metrics feature and a fresh output directory. Reserve seven
-CPU groups on the selected NUMA node (28 consecutive CPUs at the defaults).
-The following example runs for a day. Choose an interval that leaves time
-for process startup and cleanup.
+Use [soak_manager.py](benchmarks/soak_manager.py) with the
+[release build above](#comparing-direct-and-managed-rdma). It needs
+`ruapcctl` and a `ruapcd` built with the default `metrics` feature.
+Choose a fresh output directory and reserve seven CPU groups on the same
+NUMA node (28 consecutive CPUs at the defaults). This example runs for a
+day. Allow time for process startup and cleanup between waves.
 
 ```bash
 python3 -B ruapc-demo/benchmarks/soak_manager.py --device mlx5_0 --numa-node 0 \

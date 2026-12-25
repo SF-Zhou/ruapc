@@ -51,7 +51,8 @@ README and the checker, then uploads it as the Pages artifact.
 ## Updating
 
 - The release version appears in the hero eyebrow, both install commands
-  (including their copy text and accessible labels), and structured data.
+  (including copy text and accessible labels), both docs.rs links and
+  structured data.
   Update them together when the crate version changes. Keep the OG artwork
   free of release version numbers.
 - The hero headline, social card, title/description and structured data carry

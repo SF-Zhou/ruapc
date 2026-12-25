@@ -6,9 +6,12 @@
 
 ## Discovery and dispatch
 
-Wire names use `Service/method`. The service name defaults to the Rust
-trait name and can be overridden with `#[ruapc::service(name = "...")]`.
-Registration panics on invalid or duplicate names.
+Wire names use `Service/method`. The [service macro](../ruapc-macro/src/lib.rs)
+checks the trait name or its `name` override at compile time. For example,
+`#[ruapc::service(name = "Control.v1")]` gives `ping` the wire name
+`Control.v1/ping`. [`Router::add_method`](../ruapc/src/core/router.rs)
+applies the same service name rules at registration and panics on invalid
+or duplicate wire names.
 
 `Router::method_names()` and `Router::method_schemas()` list every registered
 method. Server and context creation build the [OpenAPI document](../ruapc-schema/README.md)
@@ -34,8 +37,10 @@ curl -s -H 'content-type: application/json' -d 'null' \
 ```
 
 Prefix the routes with `http_base_path` when configured. A unary request
-body larger than 64 MiB returns HTTP 413. A JSON response encoding failure
-returns HTTP 500.
+body larger than 64 MiB returns HTTP 413. This limit applies only to the
+request body. A JSON response encoding failure returns HTTP 500.
+On framed transports, each [`RUA!` frame](../DESIGN.md#frame-layouts)
+must be smaller than 64 MiB including headers and metadata.
 
 Generated handlers normally return HTTP 200 with the JSON `Result<T, E>`
 declared in OpenAPI. Request decoding failures and handler panics also

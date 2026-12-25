@@ -13,8 +13,8 @@ local buffers, transform the bytes in place and write the result into the
 caller's destinations. RDMA moves the bytes directly between registered
 buffers. TCP, WebSocket and HTTP/2 use validated copies with the same API.
 
-RuaPC is under active development. **API stability is not guaranteed before the
-first stable release.**
+**Alpha releases can break compatibility.** Check the
+[migration notes](CHANGELOG.md) before upgrading.
 
 <img src="docs/logo.png" alt="RuaPC" width="256" height="256">
 
@@ -31,7 +31,8 @@ The [two-host benchmark results](docs/benchmark-results.md) compare 16 B echo
 latency, concurrent RPC throughput and verified 1 MiB reads and writes across
 TCP, WebSocket, HTTP/2 and RDMA, including `ruapcd`.
 
-See the [website](https://sf-zhou.github.io/ruapc/) and [API reference](https://docs.rs/ruapc).
+See the [website](https://sf-zhou.github.io/ruapc/) and
+[API reference](https://docs.rs/ruapc/0.2.0-alpha.11/ruapc/).
 
 ## Example
 

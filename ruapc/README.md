@@ -7,8 +7,9 @@ Typed, bidirectional RPC for Rust over TCP, WebSocket, HTTP/2 and optional RDMA,
 using Tokio. Define a service once with `#[ruapc::service]` and use the same trait
 and return types for its server implementation and generated clients.
 
-RuaPC is under active development. **API stability is not guaranteed before the
-first stable release.**
+**Alpha releases can break compatibility.** Check the
+[migration notes](https://github.com/SF-Zhou/ruapc/blob/main/CHANGELOG.md)
+before upgrading.
 
 For the design and a complete service using remote reads and writes across
 transports, see the [project README](https://github.com/SF-Zhou/ruapc#example).
@@ -77,12 +78,15 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 ```
 
 The macro implements `EchoService` for `Client` and `ClientWithBuffers`. Import
-the service trait wherever you call its generated methods. The request, success
-and error types need Serde and `schemars::JsonSchema`.
-Service methods take `&self`, `&Context` and `&Request` and return a result.
-Custom errors must also implement `std::error::Error` and `From<ruapc::Error>`.
-See the [service macro](https://docs.rs/ruapc-macro/latest/ruapc_macro/)
-for declaration rules and error handling.
+the trait to call its methods. Both peers use the wire name `EchoService/echo`.
+To rename the trait without changing the wire name, set
+`#[ruapc::service(name = "EchoService")]` on the renamed trait.
+
+The request, application response and error types need Serde and
+`schemars::JsonSchema`. Custom errors also implement `std::error::Error`
+and `From<ruapc::Error>`. See the
+[service macro](https://docs.rs/ruapc-macro/0.2.0-alpha.11/ruapc_macro/#names)
+for naming and signature rules.
 
 `Context` holds shared runtime state and the selected endpoint. Reuse it or
 call `with_endpoint` to share connection pools. `Client` holds call settings.
@@ -116,11 +120,11 @@ let config = SocketPoolConfig {
 
 Parse a string with `"http://127.0.0.1:8000".parse::<Endpoint>()?` to select HTTP.
 RuaPC's typed HTTP client uses a persistent HTTP/2 stream with reverse RPC
-support. Ordinary HTTP clients can instead send unary JSON requests to
-`POST /EchoService/echo` with a body such as `{"message":"Rua!"}`; the successful
-response is `{"Ok":"Rua!"}`. Unary HTTP does not support reverse RPC or buffer
-attachments. HTTP mode also serves `/openapi.json` and `/rapidoc`.
-`SocketPoolConfig::http_base_path` prefixes these routes.
+support. With HTTP enabled on the quick start server, send a unary JSON
+request to `POST /EchoService/echo` with `{"message":"Rua!"}` to get `{"Ok":"Rua!"}`.
+Unary HTTP cannot carry reverse RPCs or buffer attachments. HTTP mode also
+serves `/openapi.json` and `/rapidoc`. `SocketPoolConfig::http_base_path`
+prefixes these routes.
 
 Endpoint strings use numeric IP addresses and ports. A comma-separated group,
 such as `tcp://127.0.0.1:8000,127.0.0.1:8001`, provides alternative addresses for
@@ -132,7 +136,7 @@ for syntax, identity and address fallback.
 
 ## Call settings
 
-| [`Client`](https://docs.rs/ruapc/latest/ruapc/struct.Client.html) field | Default | Effect |
+| [`Client`](https://docs.rs/ruapc/0.2.0-alpha.11/ruapc/struct.Client.html) field | Default | Effect |
 |---|---|---|
 | `connect_timeout` | 5 s | Shared connection budget across attempts and addresses |
 | `timeout` | 1 s | Response budget once connected, including send-queue admission |
@@ -144,10 +148,14 @@ never automatically replays such calls. Nested calls inherit the parent's
 remaining deadline. Running handlers can check `Context::is_expired()` to
 stop cooperatively.
 
-Set [`SocketPoolConfig::max_inflight_requests`](https://docs.rs/ruapc/latest/ruapc/struct.SocketPoolConfig.html#structfield.max_inflight_requests)
+Set [`SocketPoolConfig::max_inflight_requests`](https://docs.rs/ruapc/0.2.0-alpha.11/ruapc/struct.SocketPoolConfig.html#structfield.max_inflight_requests)
 to cap concurrent handlers across generated services and built-in methods.
-Zero disables the cap. The server rejects excess requests with `Overloaded`
-before execution. Custom `Router::add_method` callbacks manage their own admission.
+Zero disables the cap. Custom `Router::add_method` callbacks manage their
+own admission.
+
+The server rejects calls over the cap with `Overloaded` before execution.
+A full reply queue can produce the same error **after** execution.
+Do not retry solely on that error.
 
 The default `metrics` feature enables [RPC metrics](https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md).
 Install a [`metrics` 0.25](https://docs.rs/metrics/0.25/metrics/) recorder
@@ -165,8 +173,9 @@ concurrent handlers can share them.
 
 Use `Result<BufferReply<T>>` on both sides to return owned destinations
 with a successful response. Check `reply.response()` for the value and
-`reply.destinations()` for availability. Lent buffers return to their
-original slots, even on error. Their recovery can outlast the RPC deadline.
+`reply.destinations()` for availability. A completed call restores lent
+buffers to their slots even on error, possibly after its deadline.
+Cancelling the call can leave the slots empty.
 
 The [remote-memory guide](https://github.com/SF-Zhou/ruapc/blob/main/docs/remote-memory.md)
 covers usage examples, buffer sizing, transfer receipts and recovery rules.
@@ -208,7 +217,7 @@ and [RDMA configuration](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-co
 
 ## Documentation
 
-- [API reference](https://docs.rs/ruapc)
+- [API reference](https://docs.rs/ruapc/0.2.0-alpha.11/ruapc/)
 - [Guides and contracts](https://github.com/SF-Zhou/ruapc/blob/main/docs/README.md)
 - [Runnable demos](https://github.com/SF-Zhou/ruapc/blob/main/ruapc-demo/README.md)
 - [Two-host benchmark results](https://github.com/SF-Zhou/ruapc/blob/main/docs/benchmark-results.md)

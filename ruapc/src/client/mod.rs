@@ -127,12 +127,12 @@ impl Client {
     /// buffer's logical length to its receivable size before attaching.
     /// The peer sees only the sum of the lengths. A zero total advertises
     /// no write space and keeps the buffers available for local recovery.
-    /// The next call consumes the set; in-flight RDMA retains destination
-    /// ownership even if that call times out or is cancelled.
+    /// The next call takes the set on first poll. A READ or daemon claim
+    /// can retain the buffers even after timeout or cancellation.
     ///
-    /// A `Result<BufferReply<T>, E>` response returns the buffers unless a
-    /// READ still owns them. After an error or a plain result, recover the
-    /// set with [`ClientWithBuffers::take_write_buffers`].
+    /// A successful `BufferReply<T>` reports whether the set is available.
+    /// After an error or a plain result, check [`ClientWithBuffers::take_write_buffers`].
+    /// Use [`ClientWithBuffers::wait_for_write_buffers`] to wait for recovery.
     ///
     /// # Examples
     ///

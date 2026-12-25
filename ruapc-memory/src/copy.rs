@@ -13,11 +13,8 @@ pub const MAX_COPY_OPS: usize = 1024;
 
 /// One copy operation between two logical spaces.
 ///
-/// For `remote_read` (server pulls client memory): `src_offset` addresses
-/// the client's read space, `dst_offset` the server's local buffers.
-/// For `remote_write` (server pushes to client memory): `src_offset`
-/// addresses the server's local buffers, `dst_offset` the client's write
-/// space.
+/// `remote_read` copies from the client's read space to the server's buffers.
+/// `remote_write` copies from the server's buffers to the client's write space.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CopyOp {
     /// Byte offset into the source space.

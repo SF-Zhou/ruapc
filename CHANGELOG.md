@@ -24,6 +24,11 @@ local protocol `RUAIPC16`.
   spread connections across local NICs while preserving remote coverage.
 
 ### Changed
+- **Breaking** [Service names](docs/builtin-services.md#discovery-and-dispatch)
+  now accept only ASCII letters, digits and `-._~`. Empty names, `.` and `..`
+  are invalid. Method naming rules are unchanged. If the trait name is
+  incompatible, set `#[ruapc::service(name = "Echo")]`. Update both peers
+  when changing the wire name.
 - **Breaking** `Context::remote_write` and `remote_write_all` now borrow
   `&[Buffer]` and return `Result<WriteReceipt>`. Pass `&buffers` and keep
   them on both success and failure. Remove calls to `WriteReceipt::source_buffers`
@@ -76,11 +81,6 @@ local protocol `RUAIPC16`.
   `retain_preferred_paths` with `retain_preferred_paths_per_remote`.
 
 ### Fixed
-- **Breaking** To keep service names intact in HTTP paths, `#[service]` and
-  `Router::add_method` now accept only ASCII letters, digits and `-._~` in
-  the service name. Empty names, `.` and `..` are invalid. Use
-  `#[ruapc::service(name = "Echo")]` to override an incompatible trait name.
-  When changing a wire name, update clients and servers together.
 - `ruapcd` now returns the temporary buffer used to warm the
   [RX pool](docs/rdma-manager.md#response-delivery) before checking it
   for idle reclamation.

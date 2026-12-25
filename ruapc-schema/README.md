@@ -11,7 +11,7 @@ transports or registered memory.
    Each method becomes a JSON POST route. The registry snapshots shared
    definitions so subsequent builds preserve their references.
 
-[`Router`](../docs/builtin-services.md#discovery-and-dispatch) in `ruapc`
+[`Router`](https://github.com/SF-Zhou/ruapc/blob/main/docs/builtin-services.md#discovery-and-dispatch) in `ruapc`
 validates names, registers handlers and dispatches calls. The generated
 HTTP 200 schema covers the declared response. Framework errors can use
 a different error type.

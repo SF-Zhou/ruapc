@@ -299,8 +299,7 @@ impl<'a> ClientWithBuffers<'a> {
             Some(CheckedOut::Owned(buffers)) => {
                 let target = WriteTargetOwner::new(WriteTarget::new(BufferSet::new(buffers)));
                 let result = self.call(ctx, req, Some(&target), method_name).await;
-                // The set is either back, or owned by a READ that only
-                // `wait_for_write_buffers` waits for.
+                // A READ or daemon claim can keep the set unavailable unless we wait.
                 let recovered = match target.seal(self.write_buffer_grace).await {
                     Some(buffers) => BufferAvailability::Available(buffers),
                     None => BufferAvailability::Unavailable,

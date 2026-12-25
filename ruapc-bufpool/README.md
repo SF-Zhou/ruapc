@@ -1,7 +1,7 @@
 # ruapc-bufpool
 
 A reusable buffer pool with buddy allocation, small-buffer slabs and optional
-device registration. Part of [RuaPC](../README.md), usable without RDMA.
+device registration. Part of [RuaPC](https://github.com/SF-Zhou/ruapc), usable without RDMA.
 
 ## Allocation
 
@@ -82,7 +82,7 @@ stream transports and other CPU-only uses. Always use the registrar's position
 in the buffer's own pool. The same index can mean another device elsewhere.
 
 Custom `MemoryRegistrar` implementations must uphold the
-[registration and byte-access contracts](../docs/safe-boundaries.md#registration-and-byte-access).
+[registration and byte-access contracts](https://github.com/SF-Zhou/ruapc/blob/main/docs/safe-boundaries.md#registration-and-byte-access).
 Partial failure drops completed registrations and restores the growth budget.
 Registrations are destroyed before backing memory, and the pool retains its
 registrars until all blocks have been released.
@@ -112,9 +112,10 @@ returns the application and staging pools in that order. Run
 `ArenaServer::serve_with_staging` with a shared staging budget. Set
 `staging_memory` to zero to disable staging. The pools share a growth
 lock and a server arena table. Each has its own roots, queues and caches.
-If the staging budget is exhausted, the client suppresses growth requests
-of the refused size or larger for 50 ms. Smaller requests, local reuse and
-application allocations remain available.
+If the shared staging budget refuses growth, both `allocate` and
+`async_allocate` return `OutOfMemory`. For up to 50 ms the client rejects
+growth requests with the same or larger minimum root size locally.
+Smaller roots, local reuse and application allocations remain available.
 
 Each peer controls THP hints for its own mappings, off by default.
 On 64-bit Linux, pass `managed::ArenaOptions { transparent_huge_pages: true }`
@@ -123,7 +124,7 @@ to `BufferPool::managed_with_options`,
 RuaPC also passes the local setting to the RX and IPC ring constructors.
 The hint covers complete 2 MiB data ranges, skipping standalone 1 MiB
 arenas and grant slots. It adds no zeroing pass. A failed hint does not
-prevent mapping. See [managed THP settings](../docs/rdma-manager.md#transparent-huge-pages).
+prevent mapping. See [managed THP settings](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-manager.md#transparent-huge-pages).
 
 ### Growth and retirement
 
@@ -190,6 +191,7 @@ its descriptor to the client for mapping and final sealing. In both
 directions the two writable mappings can have different virtual addresses.
 `Buffer::managed_region()` returns an arena ID, offset, logical length and
 a zero grant ID. Only the server translates these into addresses and keys.
+Imported buffers use the registrar order supplied to `ArenaServer`.
 
 After the session ends and growth stops, call `ArenaServer::retire` on a
 blocking thread to detach the table if other tasks still hold the server.
@@ -209,7 +211,7 @@ Dropping the last such buffer releases the claim, allowing a later claim
 until sealing. `WriteGrant::try_recover` seals and returns the original
 vector once no claim remains. On cancellation, retain the grant and retry
 recovery. Dropping it while a claim remains leaks the allocations to
-prevent premature reuse. See [safety boundaries](../docs/safe-boundaries.md)
+prevent premature reuse. See [safety boundaries](https://github.com/SF-Zhou/ruapc/blob/main/docs/safe-boundaries.md)
 for DMA completion and read-source validation.
 
 ### Manager-owned replies
@@ -245,9 +247,11 @@ The daemon reclaims released buffers on allocation misses and during
 including outstanding DMA and reader holds. It deregisters the roots
 and returns the registration budget. The size-sealed mapping survives
 retirement, and previously touched pages can remain resident until both
-peers release their mappings. Disconnection ends allocation from that
-pool. Any outstanding DMA buffer keeps its registrations alive, and an
-SDK view retains its own mapping until the last reader drops it.
+peers release their mappings.
+
+On disconnect, stop allocating and drop the daemon's `Pool` handles.
+Outstanding DMA buffers keep their registrations alive. An SDK view
+retains its mapping until the last reader drops it.
 
 ### IPC rings
 
@@ -318,5 +322,5 @@ cargo bench -p ruapc-bufpool --bench handoff
 cargo bench -p ruapc-bufpool --bench async_handoff
 ```
 
-See [allocator benchmark controls](../docs/benchmark.md#allocator-harnesses)
+See [allocator benchmark controls](https://github.com/SF-Zhou/ruapc/blob/main/docs/benchmark.md#allocator-harnesses)
 for case selection, CPU placement and measurement boundaries.

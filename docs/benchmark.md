@@ -341,12 +341,15 @@ RUAPC_BENCH_ITERS=20000 RUAPC_BENCH_SIZE=65536 \
 ## Demo measurements
 
 The [demo client](../ruapc-demo/README.md#load-testing) reports latency
-percentiles in `--bench` mode. Workers prepare payloads, buffers and
-histograms before timing. Read/write latency includes per-call server
-allocation, CRC calculation and client verification. Writes also include
-pattern generation. MiB/s counts successful logical payload bytes. The
-demo builds read attachments on every call. The `remote_memory` harness
-reuses the read wrapper, its cached layout and server write sources.
+percentiles for successful calls in `--bench` mode. Workers prepare payloads,
+buffers and histograms before timing. Connections open on demand, so with
+`--warmup-secs 0` the first calls include connection setup.
+
+Read/write latency includes per-call server allocation, CRC calculation
+and client verification. Writes also include pattern generation. MiB/s
+counts successful logical payload bytes. The demo builds read attachments
+on every call. The `remote_memory` harness reuses the read wrapper, its
+cached layout and server write sources.
 
 For stream writes, compare server CPU time per MiB alongside throughput and
 tail latency. Divide the server process's user and system CPU time by the

@@ -1,9 +1,9 @@
 # ruapc-rdma
 
 libibverbs bindings with RAII resources and buffer-owning work requests.
-Part of [RuaPC](../README.md), usable independently for low-level verbs operations.
+Part of [RuaPC](https://github.com/SF-Zhou/ruapc), usable independently for low-level verbs operations.
 RPC bootstrap, path selection, flow control and poll threads live in `ruapc`.
-For that layer, see [RDMA connection setup](../docs/rdma-connection.md).
+For that layer, see [RDMA connection setup](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-connection.md).
 
 ## Requirements and discovery
 
@@ -109,8 +109,8 @@ Raw metadata from `CompletionQueue::poll` cannot authorize buffer recovery.
 count. Applications must bound outstanding completions. SEND and RECV
 slot exhaustion rejects a new submission. A colliding READ entry spills
 into a fallback map, counted by `QueuePair::read_slot_spills`. See
-[completion identity and posting](../docs/wrid.md) and
-[RuaPC's CQ budget](../docs/rdma-capacity.md).
+[completion identity and posting](https://github.com/SF-Zhou/ruapc/blob/main/docs/wrid.md) and
+[RuaPC's CQ budget](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-capacity.md).
 
 ## READ lifetime
 
@@ -128,7 +128,7 @@ accepted even on error. Drop the cursor to account for its unposted suffix.
 These futures support `try_recv` and require no Tokio runtime.
 `ReadPosting::handle` provides a weak `ReadHandle` for observation and
 early failure notification. It cannot settle work. Applications own
-[deadline and connection-failure policy](../docs/rdma-capacity.md#read-admission-and-failure).
+[deadline and connection-failure policy](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-capacity.md#read-admission-and-failure).
 
 Timeout or connection failure can notify a receiver before DMA has stopped.
 Posted destinations remain owned until all posted READs complete or the provider
@@ -141,7 +141,7 @@ Recovered bytes after failure are readable but invalid as transfer results.
 Remote addresses and keys provide no source-side completion lease. RuaPC
 validates `remote_read` results after READ completion. Source reuse after
 failure can precede remote DMA completion. See
-[application read validation and recovery](../docs/safe-boundaries.md#application-read-source-validation-and-recovery)
+[application read validation and recovery](https://github.com/SF-Zhou/ruapc/blob/main/docs/safe-boundaries.md#application-read-source-validation-and-recovery)
 for the proof and `remote_write`'s separate reverse-RPC completion path.
 
 ## Registration and FFI
@@ -154,7 +154,7 @@ Pass shared active devices directly to `BufferPoolBuilder::new`; a QP's
 `device_index` is the position of its device in that pool's registrar vector.
 The index is local to the pool and carries no cross-pool identity check.
 Registration itself grants no independent byte access; see the
-[registration contract](../docs/safe-boundaries.md#registration-and-byte-access).
+[registration contract](https://github.com/SF-Zhou/ruapc/blob/main/docs/safe-boundaries.md#registration-and-byte-access).
 
 `build.rs` compiles the C shim against the installed `<infiniband/verbs.h>` and
 generates bindings with bindgen. Every libibverbs entry point used by the crate
@@ -196,7 +196,7 @@ Run both Rust commands to exercise the default and libibverbs GID backends.
 `--all-features` selects only the latter.
 
 Standalone ownership benchmarks live in `benches/` and use the optional
-`bench-internals` feature. See the [benchmark guide](../docs/benchmark.md#rdma-ownership-harnesses)
+`bench-internals` feature. See the [benchmark guide](https://github.com/SF-Zhou/ruapc/blob/main/docs/benchmark.md#rdma-ownership-harnesses)
 for commands, measurement boundaries and the allocator's cross-thread handoff
 benchmark. These measurements require build dependencies but no RDMA device.
 
