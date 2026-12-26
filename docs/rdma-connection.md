@@ -565,7 +565,7 @@ independent clocks at roughly 1 ms intervals.
   recheck window exhaustion in SQ posting order so a full window ends with
   a signaled WR even when threads obtained credits in a different order.
   Selective signaling still applies within a burst. An unsignaled tail
-  alone has no timer.
+  alone does not start this clock.
 - A full window of locally completed DATA starts the peer ACK clock.
   Only new peer DATA acknowledgements advance it. Smaller tails can
   legitimately wait for batching.
@@ -605,6 +605,29 @@ leaves accepted sends on their QP.
 Only [hard closure](#unposted-requests-on-a-failed-qp) transfers unposted
 requests. After the first accepted READ, the entire plan stays there. A stall
 leaves session waiters, DMA ownership and credit accounting intact.
+
+With RPC probes enabled, a sustained stall also prompts the initiator to
+ask the acceptor for [path membership](builtin-services.md#connection-bootstrap)
+over the group's bootstrap transport. This works even with a full DATA
+window. The first check waits 50–150 ms. Subsequent checks double the
+base delay up to 5 seconds with the same jitter. Each uses at most 250 ms
+or the configured probe timeout, whichever is shorter. Checks share the
+per-device recovery slots and stop on progress, drain or closure.
+
+Only explicit absence retires a path (`PathGone`) or its entire original
+generation (`SessionGone`). Presence says nothing about transport health.
+Errors, timeouts and older peers without this method leave the path and
+periodic timeout count unchanged. No result permits replay of an accepted RPC.
+
+A lone request can lose its reply without either clock firing. With both
+fast detection and RPC probes enabled, the poller samples one request ID
+per QP from direct session SENDs during its 100 ms housekeeping pass.
+If two passes see the same ID, the watcher checks that the request is still
+pending on that session. It waits just 5–15 ms before the first query since
+a full sampling interval has elapsed. A present member ends
+this check. A slow handler alone never lowers the path's preference. This
+is a sampling heuristic. Overlapping requests can replace the sampled ID,
+and queued or gathered sends do not publish one.
 
 The poller waits for progress on each stalled clock before starting
 recovery. A new READ cannot clear a stall by increasing the time allowance.
@@ -668,8 +691,8 @@ the connection. An inbound NIC address never establishes peer identity.
 Without a surviving path for notification or local detection, an idle peer
 with probes disabled may need another application call. A full DATA window
 can also block new SENDs after all posted work has completed. If no new
-join is attempted, periodic probes can be the only remaining way to detect
-the loss of the peer.
+join is attempted and the [bootstrap check](#fast-stall-detection) cannot
+confirm a loss, detection may depend on periodic probes.
 
 Timeouts accumulate across scheduled rounds, not three immediate attempts.
 With defaults, persistent probe timeouts normally close a connection after

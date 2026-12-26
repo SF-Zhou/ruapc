@@ -267,6 +267,7 @@ impl Prepared {
         };
         let mut ready = [const { None }; MAX_FRAMES];
         let mut count = 0;
+        let mut last_ready = 0;
         for (control, data) in pending.as_slice().iter().take(max) {
             let Op(Descriptor::Submit {
                 template: key,
@@ -333,12 +334,16 @@ impl Prepared {
                 ticket
             };
             consume();
+            last_ready = id;
             ready[count] = Some((ticket, permit, plan));
             count += 1;
         }
         if count == 0 {
             return Ok(false);
         }
+        // A later frame can fail after overwriting the template ID. The
+        // quiet-request hint must name a frame in the admitted prefix.
+        self.meta.msgid = last_ready;
         // One SEND or queue acceptance covers every ID. Until that point
         // dropping the tickets withdraws even racing completions.
         let sent = match packed {
@@ -775,6 +780,27 @@ mod tests {
         .unwrap();
         assert_eq!(peer.slots.available(), MAX_CALLS);
         assert!(spec.direct_frame(&peer, first, SLOT_BYTES).is_none());
+
+        // The second claim fails while the first still owns this region.
+        let mut third = request(&pool, 3);
+        let region = third.regions()[0];
+        let mut partial = vec![frame(4, region), frame(5, region)];
+        let mut pending = partial.drain(..);
+        spec.submit(&base, &peer, &mut ids, &mut pending).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(spec.meta.msgid, start + 4);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (id, body) = received.recv().await.unwrap();
+            assert_eq!(id, start + 4);
+            assert_eq!(body, vec![3; SHARE_AT]);
+            waiter.cancel_managed(&peer, Some(id));
+            while third.try_recover().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(peer.slots.available(), MAX_CALLS);
         base.state.socket_pool.stop();
         server.stop();
         tokio::join!(base.state.socket_pool.join(), server.join());

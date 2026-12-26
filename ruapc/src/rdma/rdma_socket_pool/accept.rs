@@ -125,7 +125,7 @@ impl RdmaSocketPool {
         }
     }
 
-    pub(super) fn inbound_session(&self, token: [u64; 2]) -> Option<Arc<RdmaSession>> {
+    pub(in crate::rdma) fn inbound_session(&self, token: [u64; 2]) -> Option<Arc<RdmaSession>> {
         self.inbound.get(&token)?.upgrade()
     }
 

@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   A capacity failure on one route no longer blocks other feasible replacements.
 - Retire a lost RDMA session when the acceptor explicitly rejects its token.
   Exhaustive matches on `ErrorKind` must handle the new `RdmaSessionGone` variant.
+- Check stalled outbound paths over the bootstrap transport so a confirmed
+  remote loss can trigger repair before hardware retries expire.
 
 ## [0.2.0-alpha.11] - 2026-12-25
 

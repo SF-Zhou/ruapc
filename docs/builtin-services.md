@@ -112,6 +112,7 @@ must share the acceptor's `State`, opening batches and lease records. See
 | `RdmaService/discover` | `()` | `RdmaPeerAdvertisement` | Protocol version and currently connectable devices. |
 | `RdmaService/prepare_connection` | `PrepareConnectionRequest` | `PrepareConnectionResponse` | Stage a QP with `OpenBatch(id)` or `Join(token)`. Return the server-issued session token, acceptor endpoint, lease and actual limits. |
 | `RdmaService/cancel_connection` | `ConnectionLease` | `()` | Best-effort rollback of a prepared connection before activation. |
+| `RdmaService/check_path` | `{ session_token, accepted_id }` | `Present`, `PathGone` or `SessionGone` | [Check membership](rdma-connection.md#fast-stall-detection) for a stalled path or pending request. |
 | `RdmaService/drain_path` | `{ session_token, accepted_id, grace_ms }` | `()` | Stop new session sends on the named path and schedule closure. Zero grace also rolls back a candidate after a lost activation reply. |
 
 The advertisement includes device load, directional limits, ports and GIDs.

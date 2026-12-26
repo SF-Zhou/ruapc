@@ -199,7 +199,7 @@ impl RdmaSocket {
             let _submission = self.begin_submission(binding)?;
             // Do not consume a send-window credit for an expired request.
             request.check()?;
-            let Some(buffer) = self.try_post(encoded.buffer)? else {
+            let Some(buffer) = self.try_post(meta, encoded.buffer)? else {
                 return Ok(());
             };
             encoded.buffer = buffer;
@@ -225,7 +225,7 @@ impl RdmaSocket {
     // Direct and managed traffic must consume exactly the same window
     // credits and use the same selective signaling and failure rules.
     // Hold the submission gate across the last deadline check and post.
-    fn try_post(&self, buffer: Buffer) -> SubmitResult<Option<Buffer>> {
+    fn try_post(&self, meta: &MsgMeta, buffer: Buffer) -> SubmitResult<Option<Buffer>> {
         match self.state.try_acquire() {
             SendPermit::Granted { window_tail } => {
                 // The last credit can post first. Recheck fullness in SQ
@@ -247,6 +247,9 @@ impl RdmaSocket {
                 })?;
                 if tracked {
                     self.progress.sent(self, sequence);
+                }
+                if meta.is_req() && meta.rdma_binding() == RdmaBinding::Session {
+                    self.progress.submitted_request(meta.msgid);
                 }
                 return Ok(None);
             }
@@ -284,7 +287,7 @@ impl RdmaSocket {
         if !Self::timeout_matches(meta, deadline) {
             return Ok(TrySubmit::Deferred);
         }
-        if let Some(buffer) = self.try_post(buffer)? {
+        if let Some(buffer) = self.try_post(meta, buffer)? {
             match self.pending_sender.try_reserve() {
                 Ok(slot) if Self::timeout_matches(meta, deadline) => self.enqueue(slot, buffer)?,
                 Ok(_) => return Ok(TrySubmit::Deferred),

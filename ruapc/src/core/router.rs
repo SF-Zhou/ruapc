@@ -288,6 +288,7 @@ mod tests {
             "RdmaService/read_regions",
             "RdmaService/retire_path",
             "RdmaService/drain_path",
+            "RdmaService/check_path",
             "RdmaService/activate_path",
         ]);
         expected.sort_unstable();

@@ -665,6 +665,11 @@ impl PollLoop {
         conn.return_read_credits();
         if sweep_reads {
             conn.sweep_read_timeouts(now);
+            if !conn.socket.state.is_stalled()
+                && conn.progress.sample_request(&conn.socket.progress)
+            {
+                conn.socket.state.stall_changed().notify_waiters();
+            }
         }
         conn.drain_pending();
         if retry_receives && conn.recv_deficit > 0 && conn.socket.state.is_ok() {

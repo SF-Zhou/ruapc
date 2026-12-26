@@ -153,6 +153,21 @@ pub(crate) struct ReadRegionsRequest {
     pub(crate) read_timeout_limited: bool,
 }
 
+/// Identity of an activated path as seen by the acceptor.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct CheckPathRequest {
+    pub(crate) session_token: [u64; 2],
+    pub(crate) accepted_id: u64,
+}
+
+/// Presence alone says nothing about transport progress.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub(crate) enum PathStatus {
+    Present,
+    PathGone,
+    SessionGone,
+}
+
 /// Bootstrap command addressed to one accepted QP in a negotiated generation.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct DrainPathRequest {
@@ -245,6 +260,9 @@ pub(crate) trait RdmaService {
     /// Starts a bounded drain over the group's bootstrap transport.
     async fn drain_path(&self, ctx: &Context, notice: &DrainPathRequest) -> Result<()>;
 
+    /// Checks membership without sending work on a stalled QP.
+    async fn check_path(&self, ctx: &Context, request: &CheckPathRequest) -> Result<PathStatus>;
+
     /// Exports a session request's source for this QP's local device.
     async fn read_regions(
         &self,
@@ -329,17 +347,23 @@ impl RdmaService for () {
     }
 
     async fn drain_path(&self, ctx: &Context, notice: &DrainPathRequest) -> Result<()> {
-        if !matches!(
-            &ctx.endpoint,
-            ContextEndpoint::Connected(Socket::TCP(_) | Socket::HTTP(_) | Socket::WS(_))
-        ) {
+        bootstrap_pool(ctx)?.drain_accepted(notice)
+    }
+
+    async fn check_path(&self, ctx: &Context, request: &CheckPathRequest) -> Result<PathStatus> {
+        let pool = bootstrap_pool(ctx)?;
+        if request.session_token == [0; 2] || request.accepted_id == 0 {
             return Err(ErrorKind::InvalidArgument.into());
         }
-        ctx.state
-            .socket_pool
-            .rdma_pool()
-            .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "RDMA is not enabled".into()))?
-            .drain_accepted(notice)
+        // A missing join anchor or a draining member is not proof of loss.
+        let Some(session) = pool.inbound_session(request.session_token) else {
+            return Ok(PathStatus::SessionGone);
+        };
+        Ok(if session.member(request.accepted_id).is_some() {
+            PathStatus::Present
+        } else {
+            PathStatus::PathGone
+        })
     }
 
     async fn read_regions(
@@ -381,6 +405,19 @@ impl RdmaService for () {
     async fn finish(&self, ctx: &Context, request: &FinishPayloadRequest) -> Result<bool> {
         control_socket(ctx)?.finish_large(request.transfer_id, &ctx.state)
     }
+}
+
+fn bootstrap_pool(ctx: &Context) -> Result<&rdma::RdmaSocketPool> {
+    if !matches!(
+        &ctx.endpoint,
+        ContextEndpoint::Connected(Socket::TCP(_) | Socket::HTTP(_) | Socket::WS(_))
+    ) {
+        return Err(ErrorKind::InvalidArgument.into());
+    }
+    ctx.state
+        .socket_pool
+        .rdma_pool()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "RDMA is not enabled".into()))
 }
 
 fn control_sibling(socket: &RdmaSocket, accepted_id: u64) -> Result<Option<Arc<RdmaSocket>>> {

@@ -1,4 +1,4 @@
-//! Soft routing evidence, independent of CQ ownership and hard deadlines.
+//! Progress and liveness hints, independent of CQ ownership and hard deadlines.
 //! The CQ thread samples QPs with outstanding work or ongoing recovery.
 //! Tracking a completion needs neither a clock nor a lock.
 
@@ -18,6 +18,9 @@ pub(super) const TICK: Duration = Duration::from_millis(1);
 pub(crate) struct Activity {
     expected: AtomicU64,
     read_posts: AtomicU64,
+    // A hint for the bootstrap watcher only. Never progress or a strike.
+    latest_request: AtomicU64,
+    quiet_request: AtomicU64,
     timeout: Duration,
     verify: bool,
 }
@@ -33,6 +36,19 @@ impl Activity {
 
     pub(super) fn armed(&self) -> bool {
         self.expected.load(Ordering::Acquire) != 0
+    }
+
+    /// Concurrent posters can publish out of order. Sampling any one
+    /// accepted request is enough to check for a lost generation.
+    pub(crate) fn submitted_request(&self, id: u64) {
+        if self.verify && !self.timeout.is_zero() {
+            self.latest_request.store(id, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn take_quiet_request(&self) -> Option<u64> {
+        let id = self.quiet_request.swap(0, Ordering::Relaxed);
+        (id != 0).then_some(id)
     }
 
     /// Start a burst with a known completion. Other direct SENDs can
@@ -139,6 +155,7 @@ enum StallState {
 #[derive(Default)]
 pub(super) struct Monitor {
     pub(super) listed: bool,
+    sampled_request: u64,
     // Completion can precede a post notification. Keep the high water
     // mark across idle periods, but never reuse it for a replacement QP.
     completed: u64,
@@ -173,6 +190,24 @@ pub(super) enum Stall {
 }
 
 impl Monitor {
+    /// Two housekeeping passes saw the same tail. It may have no signaled
+    /// WR left. Leave all waiter lookups and RPCs to the async watcher.
+    pub(super) fn sample_request(&mut self, activity: &Activity) -> bool {
+        let id = activity.latest_request.load(Ordering::Relaxed);
+        let previous = std::mem::replace(&mut self.sampled_request, id);
+        if id == 0
+            || previous != id
+            || activity
+                .latest_request
+                .compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return false;
+        }
+        activity.quiet_request.store(id, Ordering::Relaxed);
+        true
+    }
+
     /// All successful CQEs from this RC send queue advance the same
     /// ordered frontier. An earlier READ can precede a signaled SEND by
     /// several link serialization times. RQ traffic never advances it.
@@ -322,6 +357,33 @@ mod tests {
     use super::*;
 
     const TIMEOUT: Duration = Duration::from_millis(3);
+
+    #[test]
+    fn quiet_tail_is_sampled_once_without_arming_a_stall() {
+        let mut monitor = Monitor::default();
+        for config in [
+            RdmaProbeConfig {
+                interval_ms: 0,
+                ..Default::default()
+            },
+            RdmaProbeConfig {
+                stall_timeout_ms: 0,
+                ..Default::default()
+            },
+            RdmaProbeConfig::default(),
+        ] {
+            let activity = Activity::new(&config);
+            for id in 1..=3 {
+                activity.submitted_request(id);
+                assert!(!monitor.sample_request(&activity));
+            }
+            let enabled = config.interval_ms != 0 && config.stall_timeout_ms != 0;
+            assert_eq!(monitor.sample_request(&activity), enabled);
+            assert_eq!(activity.take_quiet_request(), enabled.then_some(3));
+            assert!(!monitor.sample_request(&activity));
+            assert!(!activity.armed());
+        }
+    }
 
     #[test]
     fn idle_time_cancels_a_timer_but_cannot_clear_a_stall() {

@@ -480,7 +480,7 @@ impl RdmaSocketPool {
                     tokio::select! {
                         biased;
                         result = &mut failed => return result,
-                        () = super::probe::watch_stalls(&weak_socket, &weak_state, timeout) => {}
+                        () = super::probe::watch_stalls(&weak_socket, &weak_state, peer.as_ref(), timeout) => {}
                     }
                 }
                 // A planned drain stops recovery checks before the QP fails.
