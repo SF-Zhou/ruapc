@@ -499,8 +499,7 @@ impl RdmaSocketPool {
                     let Some(pool) = state.socket_pool.rdma_pool() else { return };
                     let peer = peer.and_then(|peer| peer.upgrade());
                     if let Some(peer) = &peer
-                        && (peer.needs_connections()
-                            || weak_socket.upgrade().is_some_and(|s| peer.contains_active(&s)))
+                        && peer.needs_connections()
                     {
                         pool.schedule_reconcile(peer, &state);
                     }

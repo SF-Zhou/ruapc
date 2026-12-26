@@ -16,7 +16,7 @@ use ruapc_rdma_policy::{
 use super::super::{RdmaNicInfo, RdmaSocket};
 use super::connect::ConnectPlan;
 use super::placement::PathCandidate;
-use super::reconcile::RetryBackoff;
+use super::retry::RetryBackoff;
 use super::{PeerState, RdmaSocketPool, Stripe, pseudo_random};
 use crate::{
     State,
@@ -68,7 +68,7 @@ impl RdmaSocketPool {
                 peers.push(peer);
                 continue;
             }
-            let Ok(_connect) = peer.connect.try_lock() else {
+            let Ok(_connect) = peer.controller.pass.try_lock() else {
                 continue;
             };
             if Arc::strong_count(&peer) == 2 {
@@ -128,16 +128,16 @@ impl RdmaSocketPool {
     pub(super) async fn rebalance_peer(&self, peer: &Arc<PeerState>, state: &Arc<State>) {
         // Coverage replacement must not change per-NIC counts between this
         // snapshot and publication, or rebalancing could remove sole coverage.
-        let Ok(_connect) = peer.connect.try_lock() else {
+        let Ok(mut timers) = peer.controller.pass.try_lock() else {
             return;
         };
-        if peer.background_retry_at().is_some() || peer.placement().draining.is_some() {
+        if timers.background_retry_at().is_some() || peer.placement().draining.is_some() {
             return;
         }
         let Ok(plan) = self.prepare_connect_plan(peer, state).await else {
             return;
         };
-        let Some((victim, best)) = self.rebalance_target(peer, &plan) else {
+        let Some((victim, best)) = self.rebalance_target(peer, &plan, &timers) else {
             return;
         };
         let result = async {
@@ -147,11 +147,11 @@ impl RdmaSocketPool {
         .await;
         let remote = &best.path.remote.device;
         match result {
-            Ok(true) => self.clear_reconnect_failure(peer, remote),
+            Ok(true) => timers.remote_succeeded(remote),
             Ok(false) => {}
             Err(failure) => {
                 if !failure.is_local() {
-                    self.record_reconnect_failure(peer, remote);
+                    timers.remote_failed(remote);
                 }
                 tracing::debug!(peer = %peer.endpoint, remote, ?failure, "RDMA rebalance failed");
             }
@@ -162,6 +162,7 @@ impl RdmaSocketPool {
         &self,
         peer: &PeerState,
         plan: &ConnectPlan,
+        timers: &super::retry::RetryState,
     ) -> Option<(Arc<RdmaSocket>, PathCandidate)> {
         let advertised_remotes: HashSet<&str> = plan
             .remote_info
@@ -185,7 +186,7 @@ impl RdmaSocketPool {
             .iter()
             .filter(|candidate| {
                 !self.is_blacklisted(peer, candidate)
-                    && self.reconnect_ready(peer, &candidate.path.remote.device)
+                    && timers.is_remote_ready(&candidate.path.remote.device)
             })
             .collect();
         retain_preferred_paths_per_remote(
@@ -296,7 +297,7 @@ impl RdmaSocketPool {
                 _ = tokio::time::timeout_at(deadline.into(), notify_and_drain) => {}
             }
             socket.set_error();
-            peer.retry_wakeup.notify_one();
+            peer.controller.retry_wakeup.notify_one();
         });
     }
 }

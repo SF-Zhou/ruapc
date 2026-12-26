@@ -1,25 +1,25 @@
-//! State shared by one complete bootstrap address group: stripes and metadata.
+//! A peer identifies one bootstrap address group and publishes a session.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc,
         atomic::{AtomicI64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwapOption;
-use foldhash::fast::RandomState;
+
 use ruapc_rdma_policy::coverage::next_connection_action;
 
 use crate::{Context, Endpoint, ErrorKind, Socket, State, rdma::RdmaSession};
 
-use super::connect::{CachedPeerAdvertisement, PathFailure, PathResult};
+use super::connect::{PathFailure, PathResult};
 use super::controller::PeerController;
 use super::handshake::VerifiedSocket;
-use super::reconcile::RetryBackoff;
-use super::{PathKey, RdmaSocket, RdmaSocketPool, Stripe};
+
+use super::{RdmaSocket, Stripe};
 use crate::rdma::{
     RdmaPeerPoolConfig,
     session::{AdmissionError, Placement},
@@ -36,7 +36,7 @@ pub(super) enum FillState {
 }
 
 #[derive(Default)]
-struct Intent {
+pub(super) struct Intent {
     fill: FillState,
     /// Connection IDs are process-unique, so losses can coalesce across
     /// controller sleeps without a queue of detached paths.
@@ -109,33 +109,16 @@ impl LastUsed {
     }
 }
 
-#[derive(Default)]
-pub(super) struct PeerMeta {
-    pub(super) device_cache: Option<CachedPeerAdvertisement>,
-    pub(super) backoff: HashMap<String, RetryBackoff, RandomState>,
-    /// Pace background fills under local resource pressure. Foreground
-    /// acquisition may retry immediately if capacity has become available.
-    pub(super) local_retry: Option<RetryBackoff>,
-    pub(super) blacklist: HashMap<PathKey, Instant, RandomState>,
-}
-
 pub(crate) struct PeerState {
     pub(super) endpoint: Endpoint,
     /// Bootstrap endpoint over the stream transport selected by `endpoint`.
     pub(super) bootstrap_endpoint: Endpoint,
-    pub(super) connect: tokio::sync::Mutex<()>,
-    /// Serializes changes of generation with placement and repair decisions.
-    intent: Mutex<Intent>,
     /// Requests follow the published generation. Only the session indexes routes.
     session: ArcSwapOption<RdmaSession>,
     /// Equal-load rotation is independent across endpoint groups.
     next_stripe: AtomicUsize,
-    pub(super) meta: Mutex<PeerMeta>,
     pub(super) last_used: LastUsed,
-    pub(super) controller: OnceLock<PeerController>,
-    pub(super) retry_wakeup: Arc<tokio::sync::Notify>,
-    /// Wake every acquisition as soon as a member becomes selectable.
-    pub(super) published: tokio::sync::Notify,
+    pub(super) controller: PeerController,
 }
 
 impl PeerState {
@@ -146,21 +129,16 @@ impl PeerState {
         Self {
             endpoint,
             bootstrap_endpoint,
-            connect: tokio::sync::Mutex::new(()),
-            intent: Mutex::default(),
             session: ArcSwapOption::empty(),
             next_stripe: AtomicUsize::new(0),
-            meta: Mutex::new(PeerMeta::default()),
             last_used: LastUsed::new(),
-            controller: OnceLock::new(),
-            retry_wakeup: Arc::default(),
-            published: Default::default(),
+            controller: PeerController::default(),
         }
     }
 
     #[cfg(test)]
     pub(super) fn lock_intent(&self) -> impl Drop + '_ {
-        self.intent.lock().unwrap()
+        self.controller.intent.lock().unwrap()
     }
 
     pub(super) fn placement(&self) -> Placement {
@@ -172,7 +150,7 @@ impl PeerState {
 
     /// Read repair intent and membership at the same loss boundary.
     pub(super) fn snapshot(&self) -> (Placement, FillState) {
-        let intent = self.intent.lock().unwrap();
+        let intent = self.controller.intent.lock().unwrap();
         let view = self.placement();
         let fill = intent.pending(view.last_loss);
         (view, fill)
@@ -191,7 +169,7 @@ impl PeerState {
         let socket = verified.socket();
         let conn_id = socket.conn_id;
         let session = socket.session.clone();
-        let mut intent = self.intent.lock().unwrap();
+        let mut intent = self.controller.intent.lock().unwrap();
         let current = self.session.load();
         if current
             .as_ref()
@@ -212,7 +190,7 @@ impl PeerState {
             self.session.store(Some(session));
         }
         drop(intent);
-        self.published.notify_waiters();
+        self.controller.published.notify_waiters();
         tracing::debug!(peer = %self.endpoint, conn_id, "RDMA stripe verified and published");
         Ok(())
     }
@@ -224,7 +202,7 @@ impl PeerState {
     ) -> PathResult<bool> {
         let socket = verified.socket();
         let conn_id = socket.conn_id;
-        let intent = self.intent.lock().unwrap();
+        let intent = self.controller.intent.lock().unwrap();
         let Some(session) = self
             .live_session()
             .filter(|s| Arc::ptr_eq(s, &socket.session))
@@ -250,7 +228,7 @@ impl PeerState {
             Err(AdmissionError::Superseded) => return Ok(false),
         }
         drop(intent);
-        self.published.notify_waiters();
+        self.controller.published.notify_waiters();
         victim.finish_withdrawal();
         tracing::debug!(peer = %self.endpoint, conn_id, previous_conn_id = victim.conn_id, "RDMA replacement verified and published");
         Ok(true)
@@ -299,7 +277,7 @@ impl PeerState {
     /// Compare and close under the same lock as replacement. The session
     /// records a lost slot before the asynchronous failure watcher runs.
     pub(super) fn close_if_active(&self, socket: &Arc<RdmaSocket>) -> bool {
-        let _intent = self.intent.lock().unwrap();
+        let _intent = self.controller.intent.lock().unwrap();
         if !self.contains_active(socket) {
             return false;
         }
@@ -307,24 +285,20 @@ impl PeerState {
         true
     }
 
-    /// Temporarily penalizes a NIC pair towards this peer.
-    pub(super) fn blacklist(&self, path: &super::RdmaPathInfo) {
-        self.meta.lock().unwrap().blacklist.insert(
-            RdmaSocketPool::path_key(path),
-            Instant::now() + RdmaSocketPool::PATH_BLACKLIST_TTL,
-        );
-    }
-
     fn last_loss(&self) -> Option<u64> {
         self.session.load().as_ref().and_then(|s| s.last_loss())
     }
 
     pub(super) fn observe_losses(&self) {
-        self.intent.lock().unwrap().observe(self.last_loss());
+        self.controller
+            .intent
+            .lock()
+            .unwrap()
+            .observe(self.last_loss());
     }
 
     pub(super) fn lost_path(&self) -> bool {
-        let intent = self.intent.lock().unwrap();
+        let intent = self.controller.intent.lock().unwrap();
         self.last_loss()
             .is_some_and(|id| Some(id) != intent.observed)
     }
@@ -349,7 +323,11 @@ impl PeerState {
     }
 
     pub(super) fn fill_state(&self) -> FillState {
-        self.intent.lock().unwrap().pending(self.last_loss())
+        self.controller
+            .intent
+            .lock()
+            .unwrap()
+            .pending(self.last_loss())
     }
 
     pub(super) fn needs_connections(&self) -> bool {
@@ -368,7 +346,7 @@ impl PeerState {
     }
 
     pub(super) fn finish_recovery(&self, remote_names: &[String], config: &RdmaPeerPoolConfig) {
-        let mut intent = self.intent.lock().unwrap();
+        let mut intent = self.controller.intent.lock().unwrap();
         let view = self.placement();
         intent.observe(view.last_loss);
         let healthy_remotes: Vec<String> = view
@@ -394,7 +372,7 @@ impl PeerState {
     }
 
     pub(super) fn request_fill(&self) {
-        self.intent.lock().unwrap().request_fill();
+        self.controller.intent.lock().unwrap().request_fill();
     }
 
     /// Control RPCs use the same complete address group over the bootstrap
@@ -412,9 +390,9 @@ impl PeerState {
         let stripes = self.placement();
         stripes
             .active
-            .iter()
-            .chain(&stripes.draining)
-            .map(|stripe| stripe.socket.clone())
+            .into_iter()
+            .chain(stripes.draining)
+            .map(|stripe| stripe.socket)
             .collect()
     }
 }
@@ -429,6 +407,7 @@ impl std::fmt::Debug for PeerState {
 
 #[cfg(test)]
 mod tests {
+    use super::super::RdmaSocketPool;
     use super::super::{handshake::HandshakeBatch, next_attempt_id};
     use super::*;
     use crate::{
@@ -474,7 +453,7 @@ mod tests {
         let context = Context::create(&config).unwrap();
         let pool = context.state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peer(&endpoint);
-        let connect = peer.connect.lock().await;
+        let connect = peer.controller.pass.lock().await;
         let a = add_stripe(&peer, &context.state, 0).await;
         let b = add_stripe(&peer, &context.state, 1).await;
         // Activation consumes DATA credits. Both paths must be idle before
@@ -544,7 +523,7 @@ mod tests {
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
-        let connect = peer.connect.lock().await;
+        let connect = peer.controller.pass.lock().await;
 
         let idle_ttl = RdmaSocketPool::DESIRED_PEER_IDLE_TTL;
         peer.touch(Instant::now() - idle_ttl - Duration::from_secs(1));
@@ -577,7 +556,7 @@ mod tests {
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
-        let connect = peer.connect.lock().await;
+        let connect = peer.controller.pass.lock().await;
         let idle_ttl = RdmaSocketPool::DESIRED_PEER_IDLE_TTL;
         peer.touch(Instant::now() - idle_ttl - Duration::from_secs(1));
         {
@@ -586,13 +565,13 @@ mod tests {
         }
         assert!(peer.is_desired(Instant::now(), idle_ttl));
         assert!(!matches!(peer.fill_state(), FillState::Recovering));
-        let published = peer.published.notified();
+        let published = peer.controller.published.notified();
         drop(connect);
         pool.schedule_reconcile(&peer, state);
         tokio::time::timeout(Duration::from_secs(5), published)
             .await
             .expect("a draining peer needs a new selectable path");
-        let connect = peer.connect.lock().await;
+        let connect = peer.controller.pass.lock().await;
         assert_eq!(peer.healthy_count(), 1);
         assert!(Arc::ptr_eq(
             &peer.active_snapshot()[0].socket.session,

@@ -183,10 +183,12 @@ Paths are relative to the repository root.
 | Module | Responsibility |
 |---|---|
 | `ruapc/src/rdma/rdma_service.rs` | Connection bootstrap, payload-transfer and health-probe RPCs and types, protocol version, connectable-device advertisements. |
-| `ruapc/src/rdma/rdma_socket.rs` | Physical connection ownership, path ranking and RPC bindings. |
-| `ruapc/src/rdma/rdma_socket/lifecycle.rs` | Activation, session admission during drain, path withdrawal and shutdown. |
+| `ruapc/src/rdma/rdma_socket.rs` | Physical path identity, load ranking and RPC bindings. |
+| `ruapc/src/rdma/rdma_socket/lifecycle.rs` | Submission gates, drain synchronization and failure notification. |
+| `ruapc/src/rdma/rdma_socket/transport.rs` | QP ownership, READ settlement and large-transfer retention. |
 | `ruapc/src/rdma/rdma_socket/send.rs` | Bandwidth reservation, posting, queueing and resuming unposted frames. |
-| `ruapc/src/rdma/session.rs` | Logical connection identity, membership, path retirement and routing in both directions. |
+| `ruapc/src/rdma/session.rs` | Session identity, membership, waiter lifetime and active routes. |
+| `ruapc/src/rdma/session/placement.rs` | Verified slot admission, activation, replacement and withdrawal. |
 | `ruapc/src/rdma/session/pending.rs` | Recovery of unposted session requests and replies on hard closure. |
 | `ruapc/src/rdma/endpoint.rs` | Wire types, endpoint validation, directional negotiation, prepare-response validation. |
 | `ruapc-rdma-policy/src/lib.rs` | Filter and rank paths using load snapshots and caller-supplied random draws. |
@@ -204,9 +206,10 @@ Paths are relative to the repository root.
 | `ruapc/src/rdma/probe.rs` | Client health-check round trip, RPC and READ nonce verification, per-probe deadline. |
 | `ruapc/src/rdma/poller/progress.rs` | Sample posted work, detect stalls and restore path preference. |
 | `ruapc/src/rdma/rdma_socket_pool/probe.rs` | Periodic checks, recovery challenges, timeout counts and reconnect scheduling. |
-| `ruapc/src/rdma/rdma_socket_pool/reconcile.rs` | Parallel placement, coverage, target counts and retry backoff. |
-| `ruapc/src/rdma/rdma_socket_pool/controller.rs` | Per-address-group ownership of connection acquisition, replenishment and migration. |
-| `ruapc/src/rdma/rdma_socket_pool/peer.rs` | Outbound path ownership, publication checks, placement slots and recovery intent. |
+| `ruapc/src/rdma/rdma_socket_pool/reconcile.rs` | Parallel placement, coverage and target counts. |
+| `ruapc/src/rdma/rdma_socket_pool/retry.rs` | Group, remote NIC and local resource backoff. |
+| `ruapc/src/rdma/rdma_socket_pool/controller.rs` | Shared acquisitions, placement passes and maintenance scheduling. |
+| `ruapc/src/rdma/rdma_socket_pool/peer.rs` | Endpoint identity, session publication and recovery intent. |
 | `ruapc/src/rdma/rdma_socket_pool/maintenance.rs` | Local port health checks, idle-peer eviction, rebalancing and drain deadlines. |
 | `ruapc-rdma/src/verbs/qp_connection.rs`, `ruapc-rdma/src/verbs/queue_pair.rs` | Verbs parameter validation and RESET → INIT → RTR → RTS transitions. |
 | `ruapc/src/rdma/poller/conn.rs` | Receive authorization during setup, completion handling and failure detection. |
@@ -381,14 +384,18 @@ Only the physical round trip establishes reachability.
 
 ### Acquisition, repair and backoff
 
-One controller per complete endpoint group owns acquisition, replenishment
-and migration. The peer holds the outbound paths and publishes the current
-session. Requests and replies select from that session's lock-free snapshot
-of weak members, with independent rotation. Prepared and draining paths
-keep the generation alive but take no turns.
+Each peer publishes one session for its complete endpoint group. Its
+controller serializes acquisition, replenishment and migration. Each pass
+has exclusive access to retry timers. Handshakes can still update the
+discovery cache and path penalties concurrently.
 
-After a miss, callers with the same placement preference share a pending
-acquisition. Each successful publication wakes waiting callers, including
+The session owns membership and outbound slots. Requests and replies
+rotate independently over a lock-free snapshot of active paths. Prepared
+and draining members keep the generation alive but take no turns. The
+snapshot holds weak path references. Submission rechecks the chosen path.
+
+On a miss, callers with the same placement preference coalesce before
+queueing. Each successful publication wakes waiting callers, including
 those whose commands are still queued. They can immediately select a
 suitable path. If a retry would avoid every advertised remote NIC, it
 can reuse a healthy path while other handshakes are pending. Each caller

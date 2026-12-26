@@ -1041,14 +1041,21 @@ mod tests {
         let state = &fixture.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
-        let connecting = peer.connect.lock().await;
+        let connecting = peer.controller.pass.lock().await;
         let stripes = peer.active_snapshot();
         assert_eq!(stripes.len(), 2);
         // A verified path failing later is not evidence against the NIC pair.
         assert!(stripes[0].socket.is_active());
         stripes[0].socket.set_error();
         peer.observe_losses();
-        assert!(peer.meta.lock().unwrap().blacklist.is_empty());
+        assert!(
+            peer.controller
+                .discovery
+                .lock()
+                .unwrap()
+                .blacklist
+                .is_empty()
+        );
 
         // Abandoning a prepared candidate does not establish that its
         // route failed. It must never displace the surviving member.
@@ -1063,7 +1070,14 @@ mod tests {
         drop(prepared);
         assert!(!path.state.is_ok());
         peer.observe_losses();
-        assert!(peer.meta.lock().unwrap().blacklist.is_empty());
+        assert!(
+            peer.controller
+                .discovery
+                .lock()
+                .unwrap()
+                .blacklist
+                .is_empty()
+        );
         assert_eq!(peer.healthy_count(), 1);
         assert!(peer.contains_active(&stripes[1].socket));
         drop(connecting);
@@ -1077,7 +1091,7 @@ mod tests {
         let peer = pool.peers.iter().next().unwrap().value().clone();
         // The session records active losses immediately. Eviction must
         // respect them even before the controller can resume.
-        let connecting = peer.connect.lock().await;
+        let mut connecting = peer.controller.pass.lock().await;
         peer.last_used
             .set(Instant::now() - Duration::from_secs(120));
         for stripe in peer.active_snapshot() {
@@ -1091,14 +1105,10 @@ mod tests {
         peer.last_used
             .set(Instant::now() - Duration::from_secs(120));
         {
-            let mut meta = peer.meta.lock().unwrap();
-            meta.backoff.insert(
-                String::new(),
-                super::super::reconcile::RetryBackoff {
-                    failures: 1,
-                    retry_at: Instant::now() + Duration::from_secs(60),
-                },
-            );
+            connecting.group = Some(super::super::retry::RetryBackoff {
+                failures: 1,
+                retry_at: Instant::now() + Duration::from_secs(60),
+            });
         }
         drop(connecting);
         pool.schedule_reconcile(&peer, &fixture.context.state);
@@ -1117,7 +1127,7 @@ mod tests {
                 .iter()
                 .all(|path| path.peer.as_ref() != Some(&endpoint))
         );
-        retained.meta.lock().unwrap().backoff.clear();
+        retained.controller.pass.lock().await.group_succeeded();
         drop(retained);
         pool.probe_round(&fixture.context.state, &mut HashMap::new())
             .await;

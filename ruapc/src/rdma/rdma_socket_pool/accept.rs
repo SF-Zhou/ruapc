@@ -842,7 +842,7 @@ mod tests {
         let state = &connection.context.state;
         let initiator = state.socket_pool.rdma_pool().unwrap();
         let peer = initiator.peers.iter().next().unwrap().value().clone();
-        let connect = peer.connect.lock().await;
+        let connect = peer.controller.pass.lock().await;
         let plan = initiator.prepare_connect_plan(&peer, state).await.unwrap();
         let prepared = initiator
             .connect_stripe(&peer, state, &plan.candidates[0])
@@ -878,7 +878,7 @@ mod tests {
         let state = &connection.context.state;
         let initiator = state.socket_pool.rdma_pool().unwrap();
         let peer = initiator.peers.iter().next().unwrap().value().clone();
-        let connect = peer.connect.lock().await;
+        let connect = peer.controller.pass.lock().await;
         let plan = initiator.prepare_connect_plan(&peer, state).await.unwrap();
         let prepared = initiator
             .connect_stripe(&peer, state, &plan.candidates[0])
@@ -928,7 +928,7 @@ mod tests {
         let state = &connection.context.state;
         let initiator = state.socket_pool.rdma_pool().unwrap();
         let peer = initiator.peers.iter().next().unwrap().value().clone();
-        let connect = peer.connect.lock().await;
+        let connect = peer.controller.pass.lock().await;
         let plan = initiator.prepare_connect_plan(&peer, state).await.unwrap();
         let prepare = || initiator.connect_stripe(&peer, state, &plan.candidates[0]);
         let acceptor = connection.server.state().socket_pool.rdma_pool().unwrap();
@@ -972,7 +972,7 @@ mod tests {
         let state = &connection.context.state;
         let initiator = state.socket_pool.rdma_pool().unwrap();
         let peer = initiator.peers.iter().next().unwrap().value().clone();
-        let connect = peer.connect.lock().await;
+        let connect = peer.controller.pass.lock().await;
         let plan = initiator.prepare_connect_plan(&peer, state).await.unwrap();
         let staged = initiator
             .connect_stripe(&peer, state, &plan.candidates[0])

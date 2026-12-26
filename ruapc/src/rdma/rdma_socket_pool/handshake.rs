@@ -504,7 +504,7 @@ mod tests {
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
-        let guard = peer.connect.lock().await;
+        let guard = peer.controller.pass.lock().await;
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let batch = HandshakeBatch::new(&peer).unwrap();
         let verified = pool
@@ -534,7 +534,7 @@ mod tests {
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
-        let guard = peer.connect.lock().await;
+        let guard = peer.controller.pass.lock().await;
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let verify = || async {
             let batch = HandshakeBatch::new(&peer).unwrap();
@@ -585,7 +585,7 @@ mod tests {
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
-        let guard = peer.connect.lock().await;
+        let guard = peer.controller.pass.lock().await;
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let prepare = || pool.connect_stripe(&peer, state, &plan.candidates[0]);
         let old = &connection.socket;
@@ -644,7 +644,7 @@ mod tests {
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
-        let connect = peer.connect.lock().await;
+        let connect = peer.controller.pass.lock().await;
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let new_path = || pool.connect_stripe(&peer, state, &plan.candidates[0]);
         let first_replacement = new_path().await.unwrap();

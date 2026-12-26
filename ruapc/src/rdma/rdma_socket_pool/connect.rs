@@ -13,54 +13,13 @@ use super::super::{RdmaPeerAdvertisement, RdmaService as _, RdmaSocket};
 use super::super::{probe_connection, rdma_service::RDMA_BOOTSTRAP_PROTOCOL_VERSION};
 use super::handshake::{HandshakeBatch, PreparedSocket, VerifiedSocket};
 use super::placement::PathCandidate;
-use super::reconcile::PEER_BACKOFF_KEY;
+
 use super::setup::at_stage;
 use super::{PeerState, RdmaPathInfo, RdmaSocketPool};
-use crate::{Error, ErrorKind, Result, Socket, State};
+use crate::{Error, ErrorKind, Result, State};
 
 impl RdmaSocketPool {
     const ADVERTISEMENT_CACHE_TTL: Duration = Duration::from_secs(30);
-
-    pub(super) async fn connect_peer(
-        &self,
-        peer: &Arc<PeerState>,
-        state: &Arc<State>,
-        avoided_remote_nics: &HashSet<String>,
-    ) -> Result<Socket> {
-        self.ensure_maintenance_task(state);
-        self.ensure_probe_task(state);
-        peer.observe_losses();
-        if let Some(socket) = peer.pick_stripe(avoided_remote_nics) {
-            return Ok(socket);
-        }
-
-        // The controller continues driving the remaining handshakes after
-        // publication wakes the waiters. Only a miss needs the final outcome.
-        let result = match self.prepare_connect_plan(peer, state).await {
-            Ok(plan) => {
-                self.place_paths(peer, state, plan, avoided_remote_nics)
-                    .await
-            }
-            Err(err) => Err(PathFailure::Stop(err)),
-        };
-        match &result {
-            Ok(_) => self.clear_reconnect_failure(peer, PEER_BACKOFF_KEY),
-            Err(failure) if !failure.is_local() => {
-                self.record_reconnect_failure(peer, PEER_BACKOFF_KEY);
-            }
-            Err(_) => {}
-        }
-        if let Some(socket) = peer
-            .pick_stripe(avoided_remote_nics)
-            .or_else(|| peer.pick_stripe(&HashSet::new()))
-        {
-            return Ok(socket);
-        }
-        match result {
-            Err(failure) => Err(failure.into_error()),
-            Ok(_) => Err(ErrorKind::ConnectionClosed.into()),
-        }
-    }
 
     /// An activation reply is evidence of bidirectional data-plane delivery
     /// on this exact QP. Bound the wait independently of the slower RC retry
@@ -272,7 +231,7 @@ impl RdmaSocketPool {
             ));
         }
         let info = Arc::new(info);
-        peer.meta.lock().unwrap().device_cache = Some(CachedPeerAdvertisement {
+        peer.controller.discovery.lock().unwrap().device_cache = Some(CachedPeerAdvertisement {
             info: info.clone(),
             cached_at: Instant::now(),
         });
@@ -280,7 +239,7 @@ impl RdmaSocketPool {
     }
 
     fn get_cached_advertisement(peer: &PeerState) -> Option<Arc<RdmaPeerAdvertisement>> {
-        let meta = peer.meta.lock().unwrap();
+        let meta = peer.controller.discovery.lock().unwrap();
         let cached = meta.device_cache.as_ref()?;
         if cached.cached_at.elapsed() < Self::ADVERTISEMENT_CACHE_TTL {
             Some(cached.info.clone())
@@ -301,7 +260,7 @@ impl RdmaSocketPool {
     }
 
     pub(super) fn invalidate_advertisement_cache(&self, peer: &PeerState) {
-        peer.meta.lock().unwrap().device_cache = None;
+        peer.controller.discovery.lock().unwrap().device_cache = None;
     }
 }
 
