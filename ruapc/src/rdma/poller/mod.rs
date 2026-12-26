@@ -1905,6 +1905,7 @@ mod tests {
         socket.bandwidth_limiter.set_link_bps(Some(1_000_000));
         let peer = register_idle_socket(&poller, device, &pool, &state);
         connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
+        crate::rdma::RdmaSession::attach(&socket).unwrap();
         socket.mark_active();
         let mut source = pool.allocate(64).unwrap();
         source.set_len(64);
@@ -2639,6 +2640,7 @@ mod tests {
         let arenas = ArenaServer::new(registrars());
         let worker = arenas.clone();
         std::thread::spawn(move || worker.serve(daemon).unwrap());
+        crate::rdma::RdmaSession::attach(&socket).unwrap();
         socket.mark_active();
         let issue = || {
             [b"left".as_slice(), b"right"].map(|word| {

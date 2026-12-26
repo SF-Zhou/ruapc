@@ -52,8 +52,9 @@ impl RdmaSocket {
         drop(self.session_submission.write().unwrap());
     }
 
+    #[cfg(test)]
     pub(in crate::rdma) fn mark_active(&self) {
-        self.session.activate(self);
+        self.session.activate(self).unwrap();
     }
 
     pub(crate) fn mark_draining(&self) -> bool {
@@ -216,10 +217,10 @@ impl RdmaSocket {
         (id != 0).then_some(id)
     }
 
-    pub(crate) fn activate_accepted(&self) {
-        self.release_sends();
-        self.mark_active();
+    pub(in crate::rdma) fn activate_accepted(&self) -> Result<()> {
+        self.session.activate(self)?;
         self.accept_lease_id.store(0, Ordering::Release);
+        Ok(())
     }
 
     pub(in crate::rdma) fn set_stalled(&self, stalled: bool) {

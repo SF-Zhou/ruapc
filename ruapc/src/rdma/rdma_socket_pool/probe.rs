@@ -182,8 +182,7 @@ impl RdmaSocketPool {
                 self.schedule_reconcile(&peer, state);
             }
         }
-        targets.extend(self.inbound.lock().unwrap().iter().filter_map(|weak| {
-            let socket = weak.upgrade()?;
+        targets.extend(self.inbound_paths().filter_map(|socket| {
             (socket.state.is_ok() && socket.is_active()).then_some((socket, None))
         }));
         let live: HashSet<_> = targets.iter().map(|(socket, _)| socket.conn_id).collect();
@@ -280,7 +279,7 @@ mod tests {
 
     use std::{
         collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-        sync::{Arc, Mutex, Weak},
+        sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
 
@@ -712,11 +711,7 @@ mod tests {
             .socket_pool
             .rdma_pool()
             .unwrap()
-            .inbound
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(Weak::upgrade)
+            .inbound_paths()
             .collect();
         for (state, sockets, expected) in [
             (&fixture.context.state, outbound, &fixture.outbound),
@@ -764,12 +759,9 @@ mod tests {
             .socket_pool
             .rdma_pool()
             .unwrap()
-            .inbound
-            .lock()
+            .inbound_session(path.session.token)
             .unwrap()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|s| s.accepted_id == path.accepted_id)
+            .member(path.accepted_id)
             .unwrap()
             .queue_pair
             .qp_num();
@@ -1212,12 +1204,9 @@ mod tests {
         let server_state = fixture.server.state();
         let server_pool = server_state.socket_pool.rdma_pool().unwrap();
         let inbound = server_pool
-            .inbound
-            .lock()
+            .inbound_session(socket.session.token)
             .unwrap()
-            .iter()
-            .filter_map(std::sync::Weak::upgrade)
-            .find(|path| path.accepted_id == socket.accepted_id)
+            .member(socket.accepted_id)
             .unwrap();
         inbound.mark_draining();
         server_pool.probe_connection_closed(server_state, &inbound, None);

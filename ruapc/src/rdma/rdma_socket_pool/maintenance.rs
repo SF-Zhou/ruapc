@@ -3,8 +3,8 @@
 
 use std::{
     collections::HashSet,
+    sync::Arc,
     sync::atomic::Ordering,
-    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -59,7 +59,6 @@ impl RdmaSocketPool {
     /// dead stripes, and replenish peers below their connection targets.
     pub(crate) fn run_maintenance(&self, state: &Arc<State>) {
         self.fail_paths_on_dead_ports();
-        self.prune_inbound();
         let now = Instant::now();
         let snapshot: Vec<Arc<PeerState>> =
             self.peers.iter().map(|peer| peer.value().clone()).collect();
@@ -121,25 +120,9 @@ impl RdmaSocketPool {
                 fail_if_dead(&socket);
             }
         }
-        let inbound: Vec<Arc<RdmaSocket>> = self
-            .inbound
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
-        for socket in &inbound {
-            fail_if_dead(socket);
+        for socket in self.inbound_paths() {
+            fail_if_dead(&socket);
         }
-    }
-
-    /// Evict released inbound entries. Each outbound controller owns pruning
-    /// the failed members of its group and recording the repair target.
-    fn prune_inbound(&self) {
-        self.inbound
-            .lock()
-            .unwrap()
-            .retain(|conn| conn.strong_count() > 0);
     }
 
     pub(super) async fn rebalance_peer(&self, peer: &Arc<PeerState>, state: &Arc<State>) {

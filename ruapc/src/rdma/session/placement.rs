@@ -123,19 +123,31 @@ impl RdmaSession {
         Ok(())
     }
 
-    /// Inbound activation follows validation of the prepare lease.
-    pub(in crate::rdma) fn activate(&self, path: &RdmaSocket) {
+    /// Recheck the path after lease validation. A close may already have
+    /// detached it while the activation handler waited for this lock.
+    pub(in crate::rdma) fn activate(&self, path: &RdmaSocket) -> crate::Result<()> {
         let generation = self.generation.lock().unwrap();
-        let activated = path.enable_submissions();
-        drop(generation);
-        if activated {
-            self.activated();
+        let current = self.members.load();
+        if *generation != Generation::Live
+            || !current.all.iter().any(|m| m.id == path.conn_id)
+            || !path.state.is_ok()
+            || !path.enable_submissions()
+        {
+            return Err(crate::ErrorKind::ConnectionClosed.into());
         }
+        path.release_sends();
+        self.publish((**current).clone());
+        drop(generation);
+        self.activated();
+        Ok(())
     }
 
     pub(in crate::rdma) fn drain(&self, path: &RdmaSocket) -> bool {
         let generation = self.generation.lock().unwrap();
         let changed = path.withdraw_submissions();
+        if changed {
+            self.publish((**self.members.load()).clone());
+        }
         drop(generation);
         path.finish_withdrawal();
         changed

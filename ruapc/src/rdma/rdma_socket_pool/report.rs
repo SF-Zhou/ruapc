@@ -1,9 +1,6 @@
 //! Path/connection introspection: the RDMA path report.
 
-use std::{
-    sync::atomic::Ordering,
-    sync::{Arc, Weak},
-};
+use std::sync::atomic::Ordering;
 
 use super::{RdmaSocket, RdmaSocketPool};
 use crate::Endpoint;
@@ -47,14 +44,7 @@ impl RdmaSocketPool {
             }
         }
 
-        let inbound: Vec<Arc<RdmaSocket>> = self
-            .inbound
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
-        for socket in inbound {
+        for socket in self.inbound_paths() {
             paths.push(path_entry(&socket, None, None, socket.phase()));
         }
         RdmaPathReport {

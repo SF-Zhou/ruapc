@@ -33,6 +33,7 @@ mod report;
 mod setup;
 mod slots;
 
+pub(super) type InboundSessions = dashmap::DashMap<[u64; 2], Weak<super::RdmaSession>, RandomState>;
 type PathKey = (String, u8, u8, String, u8, u8);
 type PeerMap = dashmap::DashMap<Endpoint, Arc<PeerState>, RandomState>;
 
@@ -98,9 +99,8 @@ pub struct RdmaSocketPool {
     /// indexed like `devices`. Drives least-connections
     /// placement and is advertised to peers via `RdmaPeerAdvertisement`.
     conn_counts: Arc<Vec<AtomicUsize>>,
-    /// Inbound (accepted) connections, for path reporting and the
-    /// port-down watchdog; dead entries are pruned opportunistically.
-    inbound: std::sync::Mutex<Vec<Weak<RdmaSocket>>>,
+    /// First lease publishes a generation. The last detach removes it.
+    inbound: Arc<InboundSessions>,
     /// Coalesces parallel opens until the initial prepare window ends.
     open_batches: dashmap::DashMap<[u64; 2], OpenBatch, RandomState>,
     /// Accept leases expire connections awaiting explicit activation.
@@ -175,7 +175,7 @@ impl RdmaSocketPool {
             pollers: DevicePollers::new(&devices, &config.polling),
             peers: PeerMap::default(),
             conn_counts: Arc::new((0..devices.len()).map(|_| AtomicUsize::new(0)).collect()),
-            inbound: std::sync::Mutex::new(Vec::new()),
+            inbound: Arc::default(),
             open_batches: dashmap::DashMap::default(),
             accept_leases: dashmap::DashMap::default(),
             lease_sweeper_started: AtomicBool::new(false),
@@ -545,7 +545,7 @@ mod session_tests {
 
     use std::{
         sync::{
-            Arc, Weak,
+            Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::{Duration, Instant},
@@ -706,12 +706,9 @@ mod session_tests {
                 loop {
                     let client: Vec<_> = peer.all_sockets().into_iter().filter(ready).collect();
                     let inbound: Vec<_> = server
-                        .inbound
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter_map(Weak::upgrade)
-                        .filter(|socket| socket.session.token == first.session.token)
+                        .inbound_session(first.session.token)
+                        .into_iter()
+                        .flat_map(|session| session.registered_paths())
                         .filter(ready)
                         .collect();
                     if client.len() == count && inbound.len() == count {

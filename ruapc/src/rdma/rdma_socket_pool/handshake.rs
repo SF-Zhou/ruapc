@@ -590,7 +590,11 @@ mod tests {
         let prepare = || pool.connect_stripe(&peer, state, &plan.candidates[0]);
         let old = &connection.socket;
         let server = connection.server.state().socket_pool.rdma_pool().unwrap();
-        let inbound = server.inbound.lock().unwrap()[0].upgrade().unwrap();
+        let inbound = server
+            .inbound_session(old.session.token)
+            .unwrap()
+            .member(old.accepted_id)
+            .unwrap();
         assert_eq!(inbound.conn_id, old.accepted_id);
         let first = prepare().await.unwrap();
         let live = first.socket().clone();
