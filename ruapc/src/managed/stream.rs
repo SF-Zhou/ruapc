@@ -34,6 +34,7 @@ const CONTROL_CREDIT: usize = 512;
 const CONTROL_BYTES: usize = 4 * MAX_CALLS * CONTROL_CREDIT;
 const MIN_CREDIT: usize = QUEUE_BYTES.div_ceil(MAX_CALLS * 2);
 const POLL_WINDOW: Duration = Duration::from_micros(40);
+const EMPTY_SPINS: usize = 24;
 const IDLE_GAP: Duration = Duration::from_micros(250);
 
 // Park after isolated reads. Allow three windows for a complete round
@@ -536,7 +537,20 @@ impl Stream {
             if !buffered {
                 // Each worker may have several lanes. A fragmented frame
                 // gets one slot per turn and retains its incomplete prefix.
-                let (n, wake) = reader.read(&mut buf, SLOT_BYTES)?;
+                let mut read = reader.read(&mut buf, SLOT_BYTES)?;
+                if read.0 == 0 && active_poll && Instant::now() < poll_until {
+                    // Recheck a hot lane before yielding it to the scheduler.
+                    // Stop at the first publication to preserve the byte limit
+                    // and the producer's wakeup for this turn.
+                    for _ in 0..EMPTY_SPINS {
+                        std::hint::spin_loop();
+                        read = reader.read(&mut buf, SLOT_BYTES)?;
+                        if read.0 != 0 {
+                            break;
+                        }
+                    }
+                }
+                let (n, wake) = read;
                 if wake {
                     link.wake();
                 }

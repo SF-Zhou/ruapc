@@ -5,6 +5,7 @@ mod large;
 mod lifecycle;
 mod read;
 mod send;
+mod transport;
 
 use std::sync::{
     Arc, Mutex, RwLock,
@@ -15,7 +16,8 @@ use std::time::{Duration, Instant};
 use ruapc_wire::RdmaBinding;
 use tokio::sync::{Notify, mpsc::Sender, oneshot};
 
-use super::rdma_state::{RouteLoad, RouteRank};
+use self::{read::ReadCredits, transport::QpTransport};
+use super::rdma_state::RouteRank;
 use super::{RdmaBandwidthLimiter, RdmaConnDirection, RdmaPathInfo, RdmaSession, RdmaState};
 use crate::{
     Buffer, BufferPool, Context, Error, State,
@@ -44,26 +46,17 @@ pub(crate) struct RdmaSocketConfig {
     pub(crate) progress: super::poller::Activity,
 }
 
-pub(crate) use read::ReadCredits;
-
+/// A physical path in a session. Admission and health belong to the path;
+/// the transport owns the QP and the resources tied to its lifetime.
 #[derive(Debug)]
 pub struct RdmaSocket {
-    /// The QP owns posted memory through completion and successful destruction.
-    pub(crate) queue_pair: ReservedQueuePair,
-    // The provider QP must be destroyed before unconfirmed remote READ
-    // sources are released. Never move this field ahead of queue_pair.
-    large: large::LargeTransfers,
-    /// Field order ensures unpolled READ permits return only after QP destruction.
-    pub(crate) read_credits: ReadCredits,
-    pending_reads: read::PendingReads,
+    transport: QpTransport,
     pub(crate) rdmabuf_pool: Arc<BufferPool>,
     pub(crate) state: Arc<RdmaState>,
     pub(super) progress: super::poller::Activity,
     /// Window-blocked framed sends, flushed by the poll thread once
     /// credits free up.
     pub(crate) pending_sender: Sender<Buffer>,
-    /// Set while this connection is queued for poll-thread maintenance.
-    pub(crate) maintenance_queued: AtomicBool,
     /// Negotiated maximum serialized message size (= the peer's receive
     /// buffer size).
     pub(crate) max_msg_size: usize,
@@ -100,33 +93,20 @@ pub struct RdmaSocket {
 }
 
 impl RdmaSocket {
-    pub(crate) fn new(
+    pub(super) fn new(
         queue_pair: ReservedQueuePair,
         rdmabuf_pool: Arc<BufferPool>,
         pending_sender: Sender<Buffer>,
         config: RdmaSocketConfig,
     ) -> Arc<Self> {
         let conn_id = next_conn_id();
-        let large = large::LargeTransfers::new(config.max_inflight_large_bytes);
-        let read_credits = ReadCredits::new(config.read_permits.clone(), config.sq_read_cap);
-        let load = RouteLoad {
-            send_bytes: large.send_bytes.clone(),
-            send_limit: config.max_inflight_large_bytes,
-            read_device: config.read_permits,
-            read_sq: read_credits.sq.clone(),
-            read_limit: config.sq_read_cap.max(1) as usize,
-            remote_rate: config.remote_bandwidth_bps.unwrap_or(0) / 8,
-        };
+        let (transport, load) = QpTransport::new(queue_pair, &config);
         Arc::new_cyclic(|path| Self {
-            queue_pair,
-            large,
-            read_credits,
-            pending_reads: read::PendingReads::default(),
+            transport,
             rdmabuf_pool,
             state: Arc::new(RdmaState::with_load(config.send_window, load)),
             progress: config.progress,
             pending_sender,
-            maintenance_queued: AtomicBool::new(false),
             max_msg_size: config.max_msg_size,
             max_large_msg_size: config.max_large_msg_size,
             ingress: Arc::new(RdmaIngress {
@@ -161,11 +141,6 @@ impl Drop for RdmaSocket {
         if self.state.is_ok() {
             self.session.detach(self.conn_id);
         }
-        // No posting or completion can still execute through this socket.
-        // Snapshot only: refunding here would release admission before the QP
-        // is destroyed. Fields then drop in order: QP, large transfers, credits.
-        self.read_credits
-            .record_unpolled(self.queue_pair.pending_read_count());
     }
 }
 
@@ -196,7 +171,7 @@ impl RdmaSocket {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn device_read_pressure(&self) -> bool {
-        self.read_credits.device_exhausted()
+        self.read_credits().device_exhausted()
     }
 
     pub(super) fn route_rank(&self, now: &mut Option<Instant>, read_charge: u64) -> RouteRank {
@@ -291,12 +266,12 @@ mod tests {
         let connection = crate::rdma::test_utils::RdmaConnection::establish().await;
         let path = &connection.socket;
         let idle = path.managed_qp_rank(false);
-        let send = path.large.send_bytes.try_acquire_many(64 << 10).unwrap();
+        let send = path.large().send_bytes.try_acquire_many(64 << 10).unwrap();
         assert!(path.managed_qp_rank(false) > idle);
         assert_eq!(path.managed_qp_rank(true), idle);
         drop(send);
         let read = path.state.estimate_read(1024);
-        let sq = path.read_credits.sq.try_acquire().unwrap();
+        let sq = path.read_credits().sq.try_acquire().unwrap();
         assert!(path.managed_qp_rank(true) > idle);
         assert_eq!(path.managed_qp_rank(false), idle);
         drop((sq, read));

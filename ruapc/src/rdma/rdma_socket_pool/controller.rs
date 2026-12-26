@@ -3,18 +3,47 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::Instant,
 };
 
+use foldhash::fast::RandomState;
 use tokio::sync::{Notify, mpsc, watch};
 
-use super::{PeerState, RdmaSocketPool};
+use super::retry::RetryState;
+use super::{PathKey, PeerState, RdmaSocketPool, connect::CachedPeerAdvertisement, peer::Intent};
 use crate::{Error, ErrorKind, Result, Socket, State};
 
 type Flight = watch::Receiver<Option<Result<Socket>>>;
 
+/// Only the driver holds the retry tables. Handshakes may update
+/// discovery concurrently and callers can still share a pending result
+/// or observe a newly published route during a pass.
+#[derive(Default)]
 pub(super) struct PeerController {
+    mailbox: OnceLock<Mailbox>,
+    pub(super) pass: tokio::sync::Mutex<RetryState>,
+    pub(super) discovery: Mutex<Discovery>,
+    /// Serializes generation changes with placement and repair decisions.
+    pub(super) intent: Mutex<Intent>,
+    pub(super) retry_wakeup: Arc<Notify>,
+    pub(super) published: Notify,
+}
+
+#[derive(Default)]
+pub(super) struct Discovery {
+    pub(super) device_cache: Option<CachedPeerAdvertisement>,
+    pub(super) blacklist: HashMap<PathKey, Instant, RandomState>,
+}
+
+#[cfg(test)]
+impl PeerController {
+    pub(super) fn started(&self) -> bool {
+        self.mailbox.get().is_some()
+    }
+}
+
+pub(super) struct Mailbox {
     queue: mpsc::Sender<Command>,
     /// One outcome per distinct placement preference, including failure.
     flights: Mutex<HashMap<Vec<String>, Flight>>,
@@ -50,22 +79,18 @@ impl NextPass {
 }
 
 impl RdmaSocketPool {
-    pub(super) fn controller<'a>(
-        &self,
-        peer: &'a Arc<PeerState>,
-        state: &Arc<State>,
-    ) -> &'a PeerController {
-        peer.controller.get_or_init(|| {
+    pub(super) fn mailbox<'a>(&self, peer: &'a Arc<PeerState>, state: &Arc<State>) -> &'a Mailbox {
+        peer.controller.mailbox.get_or_init(|| {
             // Backpressure only distinct simultaneous slow-path commands.
-            // Ordinary requests select from the lock-free active snapshot.
+            // Ordinary requests select from the published session.
             let (queue, commands) = mpsc::channel(32);
             self.task_supervisor.handle().try_spawn(run(
                 Arc::downgrade(peer),
                 Arc::downgrade(state),
-                peer.retry_wakeup.clone(),
+                peer.controller.retry_wakeup.clone(),
                 commands,
             ));
-            PeerController {
+            Mailbox {
                 queue,
                 flights: Mutex::default(),
             }
@@ -73,8 +98,8 @@ impl RdmaSocketPool {
     }
 
     pub(super) fn schedule_reconcile(&self, peer: &Arc<PeerState>, state: &Arc<State>) {
-        self.controller(peer, state);
-        peer.retry_wakeup.notify_one();
+        self.mailbox(peer, state);
+        peer.controller.retry_wakeup.notify_one();
     }
 
     /// Ticks only enqueue work. A slow handshake or backoff at one peer
@@ -85,20 +110,20 @@ impl RdmaSocketPool {
         state: &Arc<State>,
         rebalance: bool,
     ) {
-        let Ok(_idle) = peer.connect.try_lock() else {
+        let Ok(_idle) = peer.controller.pass.try_lock() else {
             return;
         };
-        let controller = self.controller(peer, state);
-        let Ok(flights) = controller.flights.try_lock() else {
+        let mailbox = self.mailbox(peer, state);
+        let Ok(flights) = mailbox.flights.try_lock() else {
             return;
         };
-        if flights.is_empty() && controller.queue.capacity() == controller.queue.max_capacity() {
-            let _ = controller.queue.try_send(Command::Maintain { rebalance });
+        if flights.is_empty() && mailbox.queue.capacity() == mailbox.queue.max_capacity() {
+            let _ = mailbox.queue.try_send(Command::Maintain { rebalance });
         }
     }
 }
 
-impl PeerController {
+impl Mailbox {
     pub(super) async fn acquire(
         &self,
         peer: &Arc<PeerState>,
@@ -123,18 +148,16 @@ impl PeerController {
             // Each waiter can have a different attachment size. Share the
             // setup result, then rank the live snapshot for this request.
             let ready = || {
-                let stripes = peer.active_view();
-                peer.pick_stripe_for_read(&stripes, avoided, read_charge)
-                    .or_else(|| {
-                        if RdmaSocketPool::all_remotes_avoided(peer, avoided) {
-                            peer.pick_stripe_for_read(&stripes, &HashSet::new(), read_charge)
-                        } else {
-                            None
-                        }
-                    })
+                peer.pick_stripe_for_read(avoided, read_charge).or_else(|| {
+                    if RdmaSocketPool::all_remotes_avoided(peer, avoided) {
+                        peer.pick_stripe_for_read(&HashSet::new(), read_charge)
+                    } else {
+                        None
+                    }
+                })
             };
             loop {
-                let published = peer.published.notified();
+                let published = peer.controller.published.notified();
                 if let Some(socket) = ready() {
                     peer.touch(Instant::now());
                     return Ok(socket);
@@ -158,6 +181,18 @@ impl PeerController {
             wait.await
         }
     }
+
+    fn finish(
+        &self,
+        key: &[String],
+        result: watch::Sender<Option<Result<Socket>>>,
+        outcome: Result<Socket>,
+    ) {
+        let mut flights = self.flights.lock().unwrap();
+        result.send_replace(Some(outcome));
+        flights.remove(key);
+    }
+
     async fn join(&self, peer: &Arc<PeerState>, key: Vec<String>) -> Result<Flight> {
         if let Some(flight) = self.flights.lock().unwrap().get(&key) {
             return Ok(flight.clone());
@@ -207,7 +242,6 @@ async fn run(
                 cmd = commands.recv() => match cmd { Some(cmd) => Some(cmd), None => return },
             }
         };
-        let Some(peer) = owner.upgrade() else { return };
         foreground_turn = !matches!(command, Some(Command::Acquire { .. }));
         if let Some(Command::Acquire {
             peer,
@@ -220,6 +254,7 @@ async fn run(
             }
             continue;
         }
+        let Some(peer) = owner.upgrade() else { return };
         let Some(state) = state.upgrade() else { return };
         let Some(pool) = state.socket_pool.rdma_pool() else {
             return;
@@ -244,36 +279,44 @@ async fn acquire(
     avoided: Vec<String>,
     result: watch::Sender<Option<Result<Socket>>>,
 ) -> Option<NextPass> {
-    let mut connect = peer.connect.lock().await;
-    peer.prune_dead();
+    let mut timers = peer.controller.pass.lock().await;
+    peer.observe_losses();
     let preference = avoided.iter().cloned().collect();
-    let mut cached = peer.pick_stripe(&peer.active_view(), &preference);
+    let mut cached = peer.pick_stripe(&preference);
     if cached.is_none()
-        && let Some(at) = peer.group_retry_at()
+        && let Some(at) = timers.group_retry_at()
     {
-        cached = peer.pick_stripe(&peer.active_view(), &HashSet::new());
+        cached = peer.pick_stripe(&HashSet::new());
         if cached.is_none() {
             // No path in this endpoint group is usable. Keep the shared
             // outcome pending without pinning State or blocking a different group.
-            drop(connect);
+            drop(timers);
             tokio::time::sleep_until(at.into()).await;
-            connect = peer.connect.lock().await;
+            timers = peer.controller.pass.lock().await;
         }
     }
     let state = state.upgrade()?;
     let pool = state.socket_pool.rdma_pool()?;
     let outcome = match cached {
         Some(socket) => Ok(socket),
-        None => Box::pin(pool.connect_peer(peer, &state, &preference)).await,
+        None => {
+            Box::pin(
+                pool.placement_pass(peer, &state, &mut timers)
+                    .connect_peer(&preference),
+            )
+            .await
+        }
     };
-    drop(connect);
+    drop(timers);
     if outcome.is_ok() {
         peer.touch(Instant::now());
     }
     let fill = peer.needs_connections();
-    let mut flights = peer.controller.get().unwrap().flights.lock().unwrap();
-    result.send_replace(Some(outcome));
-    flights.remove(&avoided);
+    peer.controller
+        .mailbox
+        .get()
+        .unwrap()
+        .finish(&avoided, result, outcome);
     fill.then_some(NextPass::Now)
 }
 
@@ -283,7 +326,7 @@ mod tests {
 
     use tokio::time::timeout;
 
-    use super::super::reconcile::{PEER_BACKOFF_KEY, RetryBackoff};
+    use super::super::retry::RetryBackoff;
     use super::*;
     use crate::{Context, Endpoint, SocketPoolConfig, Transport};
 
@@ -297,13 +340,10 @@ mod tests {
         let endpoint = Endpoint::rdma(Transport::TCP, ["127.0.0.1:0".parse().unwrap()]).unwrap();
         let peer = pool.peer(&endpoint);
         peer.touch(Instant::now());
-        peer.meta.lock().unwrap().backoff.insert(
-            PEER_BACKOFF_KEY.into(),
-            RetryBackoff {
-                failures: 1,
-                retry_at: Instant::now() + Duration::from_secs(60),
-            },
-        );
+        peer.controller.pass.lock().await.group = Some(RetryBackoff {
+            failures: 1,
+            retry_at: Instant::now() + Duration::from_secs(60),
+        });
         let result = pool
             .acquire_with_options(
                 &endpoint,
@@ -313,13 +353,13 @@ mod tests {
             )
             .await;
         assert_eq!(result.unwrap_err().kind, ErrorKind::Timeout);
-        assert!(peer.connect.try_lock().is_ok());
+        assert!(peer.controller.pass.try_lock().is_ok());
 
         // The sole desired group is also this tick's rebalance target.
         // Neither command should wait for the shared acquisition to finish.
         pool.run_maintenance(&ctx.state);
-        let controller = peer.controller.get().unwrap();
-        assert_eq!(controller.flights.lock().unwrap().len(), 1);
+        let mailbox = peer.controller.mailbox.get().unwrap();
+        assert_eq!(mailbox.flights.lock().unwrap().len(), 1);
         ctx.state.socket_pool.stop();
         timeout(Duration::from_secs(2), ctx.state.socket_pool.join())
             .await

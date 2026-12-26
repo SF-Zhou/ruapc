@@ -244,10 +244,11 @@ impl RdmaSocketPool {
         plan: &ConnectPlan,
         projected: &[RdmaPathInfo],
         avoided: &HashSet<String>,
+        max: usize,
         limit: usize,
     ) -> Vec<PathCandidate> {
         let config = &self.config.peers;
-        if limit == 0 || projected.len() >= config.preconnect_max_per_peer as usize {
+        if limit == 0 || projected.len() >= max {
             return Vec::new();
         }
         let views = self.placement_snapshot(peer, &plan.candidates, &plan.remote_info, projected);
@@ -261,7 +262,7 @@ impl RdmaSocketPool {
             subnet_policy: self.config.path.subnet_policy,
             per_remote: config.connections_per_remote_nic as usize,
             target: config.connections_per_peer as usize,
-            max: config.preconnect_max_per_peer as usize,
+            max,
             limit,
         };
         plan_additions(
@@ -742,13 +743,13 @@ mod path_selection_tests {
         };
         let mut reserved = Vec::new();
         for expected in [2, 0, 1] {
-            let paths = pool.plan_additions(&peer, &plan, &reserved, &HashSet::new(), 1);
+            let paths = pool.plan_additions(&peer, &plan, &reserved, &HashSet::new(), 3, 1);
             assert_eq!(paths.len(), 1);
             assert_eq!(paths[0].local_device_index, expected);
             reserved.push(paths[0].path.clone());
         }
         assert!(
-            pool.plan_additions(&peer, &plan, &reserved, &HashSet::new(), 8)
+            pool.plan_additions(&peer, &plan, &reserved, &HashSet::new(), 3, 8)
                 .is_empty()
         );
     }

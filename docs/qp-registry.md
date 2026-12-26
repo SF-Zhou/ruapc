@@ -114,8 +114,11 @@ receive buffers and flushes any remainder at the end of each CQ drain.
 The pool shares `rdma.polling.dispatch_workers` workers (default 32) across
 pollers. Each has an unbounded Tokio channel.
 
-Each poller scans from its assigned home worker and chooses the first
-idle worker, then the least busy if all are occupied. Load includes the
+For a single receive buffer, all pollers first try the same worker for
+that session. This keeps serial calls on one dispatch task across QPs
+when the worker is idle. If busy, or for larger batches, the poller scans
+from its own home worker and chooses the first idle worker, then the
+least busy if all are occupied. Load includes the
 batch in progress. If every worker has at least 32 unfinished batches, a
 one-shot task handles the new batch. Concurrent pollers can observe the
 same backlog, so queues can grow beyond 32. Sending to a stopped worker
@@ -124,8 +127,10 @@ drops the batch.
 A worker flushes ready managed replies after each batch and yields to
 Tokio after eight consecutive batches. Once the queue empties, it checks
 for more work until `rdma.polling.dispatch_spin_us` (default 50 microseconds)
-has elapsed since the last batch, yielding between checks. This trades CPU
-time for fewer wakeups. Zero parks the worker immediately on an empty queue.
+has elapsed since the last batch. It yields first so newly woken callers
+and handlers can run, then makes up to 64 spin iterations between yields.
+This trades CPU time for fewer wakeups. Zero parks the worker immediately
+on an empty queue.
 
 ## Closing a connection
 

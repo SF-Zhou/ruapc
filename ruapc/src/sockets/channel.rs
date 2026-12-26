@@ -7,7 +7,10 @@ use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use super::{ConnectionLifecycle, Outbound, SendRequest, reserve_send, send_queue::wait_for_slot};
+use super::{
+    ConnectionLifecycle, Outbound, SendRequest, SubmitError, reserve_send,
+    send_queue::wait_for_slot,
+};
 use crate::{Error, ErrorKind, MsgMeta, ReplyKind, Result, Waiter, msg::frame};
 
 /// Wire-byte budget shared by producers preparing payloads, queued frames,
@@ -96,6 +99,11 @@ impl ChannelConnection {
         self.lifecycle.closed().await
     }
 
+    async fn send_closed(&self) -> SubmitError {
+        self.closed().await;
+        SubmitError::closed()
+    }
+
     /// A carrier can own the shutdown signal without retaining a sender.
     pub(super) fn child_token(&self) -> CancellationToken {
         self.lifecycle.child_token()
@@ -178,7 +186,9 @@ impl ChannelConnection {
             .waiting_replies
             .try_acquire()
             .map_err(|_| ErrorKind::Overloaded)?;
-        let permit = wait_for_slot(&self.sender, deadline, self.closed()).await?;
+        let permit = wait_for_slot(&self.sender, deadline, self.send_closed())
+            .await
+            .map_err(SubmitError::into_error)?;
         self.check_open()?;
         Ok(ResponseSlot {
             channel: self,
@@ -209,7 +219,9 @@ impl ChannelConnection {
         let channel = self.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            if let Ok(permit) = wait_for_slot(&channel.sender, deadline, channel.closed()).await {
+            if let Ok(permit) =
+                wait_for_slot(&channel.sender, deadline, channel.send_closed()).await
+            {
                 let response = ResponseSlot {
                     channel: &channel,
                     permit,
@@ -241,9 +253,9 @@ impl ChannelConnection {
                 return Err(ErrorKind::ConnectionClosed.into());
             }
             Err(mpsc::error::TrySendError::Full(())) => {
-                let permit =
-                    reserve_send(&self.sender, request.deadline(), || self.lifecycle.closed())
-                        .await?;
+                let permit = reserve_send(&self.sender, request.deadline(), || self.send_closed())
+                    .await
+                    .map_err(SubmitError::into_error)?;
                 self.check_open()?;
                 request.refresh(meta)?;
                 permit
@@ -397,9 +409,10 @@ impl DataReservation<'_> {
             ));
         }
         let permit = reserve_send(&self.channel.sender, Some(self.deadline), || {
-            self.channel.closed()
+            self.channel.send_closed()
         })
-        .await?;
+        .await
+        .map_err(SubmitError::into_error)?;
         self.channel.check_open()?;
         if self.deadline <= Instant::now() {
             return Err(ErrorKind::Timeout.into());

@@ -1,97 +1,65 @@
-//! State shared by one complete bootstrap address group: stripes and metadata.
+//! A peer identifies one bootstrap address group and publishes a session.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock,
+        Arc,
         atomic::{AtomicI64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use arc_swap::ArcSwap;
-use foldhash::fast::RandomState;
+use arc_swap::ArcSwapOption;
+
 use ruapc_rdma_policy::coverage::next_connection_action;
 
-use crate::{Context, Endpoint, Socket, State, rdma::RdmaSession};
+use crate::{Context, Endpoint, ErrorKind, Socket, State, rdma::RdmaSession};
 
-use super::connect::CachedPeerAdvertisement;
+use super::connect::{PathFailure, PathResult};
 use super::controller::PeerController;
-use super::reconcile::RetryBackoff;
-use super::{PathKey, RdmaSocket, RdmaSocketPool, Stripe};
-use crate::rdma::{RdmaPeerPoolConfig, session::best_route};
+use super::handshake::VerifiedSocket;
 
-/// Connection stripes of one peer, guarded by a *synchronous* mutex that
-/// only writers and bookkeeping take: critical sections must stay short and
-/// must never await. Requests read the lock-free [`PeerState::active_view`]
-/// snapshot, which [`StripesGuard`] republishes after every mutable access.
-/// The endpoint controller publishes membership changes. Failure detection
-/// closes the physical socket immediately and wakes the controller to prune it.
-#[derive(Default)]
-pub(super) struct PeerStripes {
-    pub(super) active: Vec<Stripe>,
-    pub(super) draining: Vec<Stripe>,
-    /// Health detection keeps this peer desired until its targets recover,
-    /// even when no user requests arrive and the idle TTL has elapsed.
-    reconnect_requested: bool,
-    /// An unfinished fill retries under backoff without pinning an idle peer
-    /// forever when a target stays unreachable.
-    fill_pending: bool,
-    /// Successful bootstrap alone cannot reset backoff for a NIC pair whose
-    /// subsequent data-plane activation keeps failing.
-    activation_backoff: Option<RetryBackoff>,
+use super::{RdmaSocket, Stripe};
+use crate::rdma::{
+    RdmaPeerPoolConfig,
+    session::{AdmissionError, Placement},
+};
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FillState {
+    #[default]
+    Idle,
+    /// An incomplete fill alone does not prevent idle eviction.
+    Filling,
+    /// Losing an active path keeps the peer desired until its targets recover.
+    Recovering,
 }
 
-impl PeerStripes {
-    /// A reconciliation pass ended below a connection target.
-    pub(super) fn fill_pending(&self) -> bool {
-        self.fill_pending
-    }
+#[derive(Default)]
+pub(super) struct Intent {
+    fill: FillState,
+    /// Connection IDs are process-unique, so losses can coalesce across
+    /// controller sleeps without a queue of detached paths.
+    observed: Option<u64>,
+}
 
-    /// Health detection requested recovery that has not completed.
-    pub(super) fn recovery_requested(&self) -> bool {
-        self.reconnect_requested
-    }
-
-    fn failed_activation(&mut self) {
-        self.fill_pending = true;
-        // A batch of failed stripes counts as one failed round.
-        if self
-            .activation_backoff
-            .is_none_or(|b| Instant::now() >= b.retry_at)
-        {
-            self.activation_backoff = Some(RetryBackoff::next(self.activation_backoff));
+impl Intent {
+    fn pending(&self, loss: Option<u64>) -> FillState {
+        if loss.is_some() && loss != self.observed {
+            FillState::Recovering
+        } else {
+            self.fill
         }
     }
-}
 
-/// Exclusive access to a peer's stripes. Mutable access republishes the
-/// request-path snapshot before the mutex is released, so a published
-/// snapshot never lags a completed mutation.
-pub(super) struct StripesGuard<'a> {
-    view: &'a ArcSwap<Vec<Stripe>>,
-    inner: MutexGuard<'a, PeerStripes>,
-    dirty: bool,
-}
-
-impl std::ops::Deref for StripesGuard<'_> {
-    type Target = PeerStripes;
-    fn deref(&self) -> &PeerStripes {
-        &self.inner
+    fn observe(&mut self, loss: Option<u64>) {
+        self.fill = self.pending(loss);
+        self.observed = loss;
     }
-}
 
-impl std::ops::DerefMut for StripesGuard<'_> {
-    fn deref_mut(&mut self) -> &mut PeerStripes {
-        self.dirty = true;
-        &mut self.inner
-    }
-}
-
-impl Drop for StripesGuard<'_> {
-    fn drop(&mut self) {
-        if self.dirty {
-            self.view.store(Arc::new(self.inner.active.clone()));
+    fn request_fill(&mut self) {
+        if self.fill == FillState::Idle {
+            self.fill = FillState::Filling;
         }
     }
 }
@@ -141,32 +109,16 @@ impl LastUsed {
     }
 }
 
-#[derive(Default)]
-pub(super) struct PeerMeta {
-    pub(super) device_cache: Option<CachedPeerAdvertisement>,
-    pub(super) backoff: HashMap<String, RetryBackoff, RandomState>,
-    /// Pace background fills under local resource pressure. Foreground
-    /// acquisition may retry immediately if capacity has become available.
-    pub(super) local_retry: Option<RetryBackoff>,
-    pub(super) blacklist: HashMap<PathKey, Instant, RandomState>,
-}
-
 pub(crate) struct PeerState {
     pub(super) endpoint: Endpoint,
     /// Bootstrap endpoint over the stream transport selected by `endpoint`.
     pub(super) bootstrap_endpoint: Endpoint,
-    pub(super) connect: tokio::sync::Mutex<()>,
-    stripes: Mutex<PeerStripes>,
-    /// Lock-free copy of `stripes.active` for the request path.
-    active_view: ArcSwap<Vec<Stripe>>,
+    /// Requests follow the published generation. Only the session indexes routes.
+    session: ArcSwapOption<RdmaSession>,
     /// Equal-load rotation is independent across endpoint groups.
     next_stripe: AtomicUsize,
-    pub(super) meta: Mutex<PeerMeta>,
     pub(super) last_used: LastUsed,
-    pub(super) controller: OnceLock<PeerController>,
-    pub(super) retry_wakeup: Arc<tokio::sync::Notify>,
-    /// Wake every acquisition as soon as a member becomes selectable.
-    pub(super) published: tokio::sync::Notify,
+    pub(super) controller: PeerController,
 }
 
 impl PeerState {
@@ -177,104 +129,139 @@ impl PeerState {
         Self {
             endpoint,
             bootstrap_endpoint,
-            connect: tokio::sync::Mutex::new(()),
-            stripes: Mutex::new(PeerStripes::default()),
-            active_view: ArcSwap::from_pointee(Vec::new()),
+            session: ArcSwapOption::empty(),
             next_stripe: AtomicUsize::new(0),
-            meta: Mutex::new(PeerMeta::default()),
             last_used: LastUsed::new(),
-            controller: OnceLock::new(),
-            retry_wakeup: Arc::default(),
-            published: Default::default(),
+            controller: PeerController::default(),
         }
     }
 
-    pub(super) fn lock_stripes(&self) -> StripesGuard<'_> {
-        let mut inner = self.stripes.lock().unwrap();
-        // Verification is published by the poller. Once placement is full,
-        // observe it on the next bookkeeping access, without a retry loop.
-        if (inner.reconnect_requested || inner.activation_backoff.is_some())
-            && !inner.fill_pending
-            && inner
-                .active
-                .iter()
-                .all(|s| s.socket.is_path_verified() && s.socket.state.is_ok())
-        {
-            inner.reconnect_requested = false;
-            inner.activation_backoff = None;
-        }
-        StripesGuard {
-            view: &self.active_view,
-            inner,
-            dirty: false,
-        }
+    #[cfg(test)]
+    pub(super) fn lock_intent(&self) -> impl Drop + '_ {
+        self.controller.intent.lock().unwrap()
     }
 
-    /// Lock-free snapshot of the selectable stripes.
-    pub(super) fn active_view(&self) -> arc_swap::Guard<Arc<Vec<Stripe>>> {
-        self.active_view.load()
+    pub(super) fn placement(&self) -> Placement {
+        self.session
+            .load()
+            .as_ref()
+            .map_or_else(Default::default, |s| s.placement())
     }
 
-    /// Draining paths still belong to this generation until they close.
+    /// Read repair intent and membership at the same loss boundary.
+    pub(super) fn snapshot(&self) -> (Placement, FillState) {
+        let intent = self.controller.intent.lock().unwrap();
+        let view = self.placement();
+        let fill = intent.pending(view.last_loss);
+        (view, fill)
+    }
+
+    pub(super) fn current_session(&self) -> Option<Arc<RdmaSession>> {
+        self.session.load_full()
+    }
+
+    /// A drain still anchors the current generation, an unpublished candidate does not.
     pub(super) fn live_session(&self) -> Option<Arc<RdmaSession>> {
-        let stripes = self.lock_stripes();
-        stripes
-            .active
-            .iter()
-            .chain(&stripes.draining)
-            .find(|stripe| stripe.socket.state.is_ok())
-            .map(|stripe| stripe.socket.session.clone())
+        self.current_session().filter(|s| s.has_live_placement())
     }
 
-    /// Read lock-free snapshots. A racing closure is checked again during send.
-    pub(super) fn pick_stripe(
+    pub(super) fn admit_established(
         &self,
-        stripes: &[Stripe],
-        avoided_remote_nics: &HashSet<String>,
-    ) -> Option<Socket> {
-        self.pick_stripe_for_read(stripes, avoided_remote_nics, 0)
+        verified: VerifiedSocket,
+        slot: usize,
+    ) -> PathResult<()> {
+        let socket = verified.socket();
+        let conn_id = socket.conn_id;
+        let session = socket.session.clone();
+        let mut intent = self.controller.intent.lock().unwrap();
+        let current = self.session.load();
+        let publishing = !current.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session));
+        if publishing
+            && (current.as_ref().map(|s| s.conn_id) != verified.expected_generation()
+                || current.as_ref().is_some_and(|s| s.has_placement()))
+        {
+            return Err(PathFailure::Stop(ErrorKind::ConnectionClosed.into()));
+        }
+        session
+            .admit(verified, slot, None)
+            .map_err(|reason| match reason {
+                AdmissionError::Closed => PathFailure::TryNext(ErrorKind::ConnectionClosed.into()),
+                AdmissionError::Superseded => PathFailure::Stop(ErrorKind::ConnectionClosed.into()),
+            })?;
+        if publishing {
+            // Carry an outstanding loss across a generation change. An old
+            // watcher can wake us later, but can never revive its generation.
+            intent.observe(current.as_ref().and_then(|s| s.last_loss()));
+            self.session.store(Some(session));
+        }
+        drop(intent);
+        self.controller.published.notify_waiters();
+        tracing::debug!(peer = %self.endpoint, conn_id, "RDMA stripe verified and published");
+        Ok(())
+    }
+
+    pub(super) fn replace(
+        &self,
+        victim: &Arc<RdmaSocket>,
+        verified: VerifiedSocket,
+    ) -> PathResult<bool> {
+        let socket = verified.socket();
+        let conn_id = socket.conn_id;
+        let intent = self.controller.intent.lock().unwrap();
+        let Some(session) = self
+            .live_session()
+            .filter(|s| Arc::ptr_eq(s, &socket.session))
+        else {
+            return Ok(false);
+        };
+        let view = session.placement();
+        let Some(old) = view.active.iter().find(|s| Arc::ptr_eq(&s.socket, victim)) else {
+            tracing::debug!(peer = %self.endpoint, conn_id, previous_conn_id = victim.conn_id,
+                "RDMA replacement discarded; previous stripe is no longer active");
+            return Ok(false);
+        };
+        let slot = if victim.path.remote.device == socket.path.remote.device {
+            old.slot
+        } else {
+            super::slots::Reservations::default().vacant(&view.active, &socket.path.remote.device)
+        };
+        match session.admit(verified, slot, Some(victim)) {
+            Ok(()) => {}
+            Err(AdmissionError::Closed) => {
+                return Err(PathFailure::Stop(ErrorKind::ConnectionClosed.into()));
+            }
+            Err(AdmissionError::Superseded) => return Ok(false),
+        }
+        drop(intent);
+        self.controller.published.notify_waiters();
+        victim.finish_withdrawal();
+        tracing::debug!(peer = %self.endpoint, conn_id, previous_conn_id = victim.conn_id, "RDMA replacement verified and published");
+        Ok(true)
+    }
+
+    pub(super) fn pick_stripe(&self, avoided_remote_nics: &HashSet<String>) -> Option<Socket> {
+        self.pick_stripe_for_read(avoided_remote_nics, 0)
     }
 
     pub(super) fn pick_stripe_for_read(
         &self,
-        stripes: &[Stripe],
         avoided_remote_nics: &HashSet<String>,
         read_charge: u64,
     ) -> Option<Socket> {
-        let allowed =
-            |socket: &RdmaSocket| !avoided_remote_nics.contains(&socket.path.remote.device);
-        let usable =
-            |socket: &RdmaSocket| socket.state.is_ok() && socket.is_active() && allowed(socket);
-        let selected = match stripes {
-            [] => return None,
-            [stripe] => usable(&stripe.socket).then_some(&stripe.socket),
-            _ => {
-                let start = self.next_stripe.fetch_add(1, Ordering::Relaxed) % stripes.len();
-                let (head, tail) = stripes.split_at(start);
-                let paths = tail
-                    .iter()
-                    .chain(head)
-                    .map(|stripe| &stripe.socket)
-                    .filter(|socket| usable(socket));
-                best_route(paths, |socket, now| socket.route_rank(now, read_charge))
-            }
-        };
-        // Activation makes a new member usable and wakes stalled senders
-        // before the writer publishes active_view. Recheck the same session
-        // if this snapshot would send them back to a stalled or retired QP.
-        if let Some(socket) = selected
-            && !socket.state.is_stalled()
-        {
-            return Some(socket.into());
-        }
-        let session = &stripes[0].socket.session;
-        let path = session.select_where(read_charge, allowed)?;
-        // A failed SEND demotes a NIC for this retry. If that leaves only
-        // a stalled QP, admission would reject it while a healthy sibling
-        // exists. Use that sibling before spending another attempt.
-        if !avoided_remote_nics.is_empty()
-            && path.state.is_stalled()
-            && let Some(healthy) = session.select_where(read_charge, |s| !s.state.is_suspect())
+        let generation = self.session.load();
+        let session = generation.as_ref()?;
+        let path = if avoided_remote_nics.is_empty() {
+            session.select_for_read(read_charge, &self.next_stripe)
+        } else {
+            session.select_where(read_charge, &self.next_stripe, |s| {
+                !avoided_remote_nics.contains(&s.path.remote.device)
+            })
+        }?;
+        // A sibling may have activated during selection. Prefer a healthy
+        // path even on a demoted NIC before admission spends another retry.
+        if path.state.is_stalled()
+            && let Some(healthy) =
+                session.select_where(read_charge, &self.next_stripe, |s| !s.state.is_suspect())
         {
             return Some(healthy.into());
         }
@@ -286,148 +273,100 @@ impl PeerState {
     }
 
     pub(super) fn contains_active(&self, socket: &Arc<RdmaSocket>) -> bool {
-        self.lock_stripes()
-            .active
-            .iter()
-            .any(|stripe| Arc::ptr_eq(&stripe.socket, socket))
+        self.session
+            .load()
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &socket.session) && s.owns_active_slot(socket.conn_id))
     }
 
-    /// Compare and close under the same lock used for replacement. Probes
-    /// cannot retire a path that has moved to draining. The controller will
-    /// remove the failed member and recompute placement when it wakes.
+    /// Compare and close under the same lock as replacement. The session
+    /// records a lost slot before the asynchronous failure watcher runs.
     pub(super) fn close_if_active(&self, socket: &Arc<RdmaSocket>) -> bool {
-        let stripes = self.lock_stripes();
-        if !stripes
-            .active
-            .iter()
-            .any(|stripe| Arc::ptr_eq(&stripe.socket, socket))
-        {
+        let _intent = self.controller.intent.lock().unwrap();
+        if !self.contains_active(socket) {
             return false;
         }
         socket.set_error();
         true
     }
 
-    /// Temporarily penalizes a NIC pair towards this peer.
-    pub(super) fn blacklist(&self, path: &super::RdmaPathInfo) {
-        self.meta.lock().unwrap().blacklist.insert(
-            RdmaSocketPool::path_key(path),
-            Instant::now() + RdmaSocketPool::PATH_BLACKLIST_TTL,
-        );
+    fn last_loss(&self) -> Option<u64> {
+        self.session.load().as_ref().and_then(|s| s.last_loss())
     }
 
-    /// A connection that failed before any successful completion most likely
-    /// ran on an unreachable pair; avoid reconnecting it there right away.
-    fn blacklist_if_unverified(&self, socket: &RdmaSocket) {
-        if !socket.is_path_verified() {
-            tracing::warn!(conn_id = socket.conn_id, path = ?socket.path,
-                "RDMA connection failed before any successful completion; avoiding its NIC pair");
-            self.blacklist(&socket.path);
-        }
+    pub(super) fn observe_losses(&self) {
+        self.controller
+            .intent
+            .lock()
+            .unwrap()
+            .observe(self.last_loss());
     }
 
-    /// Remember failed active connections before pruning them, including
-    /// when foreground acquisition wins the race with a health probe.
-    pub(super) fn prune_dead(&self) {
-        let mut stripes = self.lock_stripes();
-        let mut removed_verified = false;
-        let mut unverified = Vec::new();
-        stripes.active.retain(|stripe| {
-            let healthy = stripe.socket.state.is_ok();
-            if !healthy {
-                if stripe.socket.is_path_verified() {
-                    removed_verified = true;
-                } else {
-                    unverified.push(stripe.socket.clone());
-                }
-            }
-            healthy
-        });
-        // Use the retain decision itself: the poller can fail a socket at
-        // any time, so a separate earlier health scan could miss a removal.
-        stripes.reconnect_requested |= removed_verified;
-        stripes.fill_pending |= removed_verified;
-        if !unverified.is_empty() {
-            stripes.failed_activation();
-        }
-        stripes
-            .draining
-            .retain(|stripe| stripe.socket.state.is_ok());
-        drop(stripes);
-        for socket in unverified {
-            self.blacklist_if_unverified(&socket);
-        }
+    pub(super) fn lost_path(&self) -> bool {
+        let intent = self.controller.intent.lock().unwrap();
+        self.last_loss()
+            .is_some_and(|id| Some(id) != intent.observed)
     }
 
     pub(super) fn healthy_count(&self) -> usize {
-        self.lock_stripes()
+        self.placement()
             .active
             .iter()
-            .filter(|stripe| stripe.socket.state.is_ok())
+            .filter(|s| s.socket.state.is_ok())
             .count()
     }
 
-    /// At the active cap, coverage can only improve through a replacement.
-    /// One draining QP per peer bounds retained resources if its ACK is lost.
-    pub(super) fn drain_blocks_replacement(&self, cap: usize) -> bool {
-        let stripes = self.lock_stripes();
-        !stripes.draining.is_empty()
-            && stripes
-                .active
-                .iter()
-                .filter(|s| s.socket.state.is_ok())
-                .count()
-                >= cap
+    pub(super) fn fill_state(&self) -> FillState {
+        self.controller
+            .intent
+            .lock()
+            .unwrap()
+            .pending(self.last_loss())
     }
 
-    /// Whether another placement pass is needed. Pending verification of
-    /// an already full replacement set keeps recovery intent without retrying.
     pub(super) fn needs_connections(&self) -> bool {
-        self.lock_stripes().fill_pending
-    }
-
-    pub(super) fn activation_retry_at(&self) -> Option<Instant> {
-        self.lock_stripes().activation_backoff.map(|b| b.retry_at)
+        self.fill_state() != FillState::Idle
     }
 
     pub(super) fn is_desired(&self, now: Instant, idle_ttl: Duration) -> bool {
-        let stripes = self.lock_stripes();
-        !stripes.active.is_empty()
-            || !stripes.draining.is_empty()
-            || stripes.reconnect_requested
+        let (view, fill) = self.snapshot();
+        !view.active.is_empty()
+            || view.draining.is_some()
+            || fill == FillState::Recovering
             || self
                 .last_used
                 .get()
                 .is_some_and(|last_used| now.saturating_duration_since(last_used) < idle_ttl)
     }
 
-    /// Recompute connection intent from a current snapshot under the lock
-    /// that publishes it. Any remaining action marks a pending fill, which
-    /// the background task retries under backoff. Reaching the placement
-    /// target ends that fill. Recovery intent lasts until verification.
     pub(super) fn finish_recovery(&self, remote_names: &[String], config: &RdmaPeerPoolConfig) {
-        let mut stripes = self.lock_stripes();
-        let healthy_remotes: Vec<String> = stripes
+        let mut intent = self.controller.intent.lock().unwrap();
+        let view = self.placement();
+        intent.observe(view.last_loss);
+        let healthy_remotes: Vec<String> = view
             .active
             .iter()
             .filter(|stripe| stripe.socket.state.is_ok())
             .map(|stripe| stripe.socket.path.remote.device.clone())
             .collect();
-        let pending = next_connection_action(
+        if next_connection_action(
             remote_names,
             &healthy_remotes,
             &HashSet::new(),
             config.connections_per_remote_nic as usize,
             config.connections_per_peer as usize,
-            config.preconnect_max_per_peer as usize,
+            config.active_target(remote_names.len()),
         )
-        .is_some();
-        stripes.fill_pending = pending;
+        .is_some()
+        {
+            intent.request_fill();
+        } else {
+            intent.fill = FillState::Idle;
+        }
     }
 
-    /// A fill in progress or awaiting retry does not keep an idle peer alive.
     pub(super) fn request_fill(&self) {
-        self.lock_stripes().fill_pending = true;
+        self.controller.intent.lock().unwrap().request_fill();
     }
 
     /// Control RPCs use the same complete address group over the bootstrap
@@ -438,16 +377,16 @@ impl PeerState {
     }
 
     pub(super) fn active_snapshot(&self) -> Vec<Stripe> {
-        self.active_view().to_vec()
+        self.placement().active
     }
 
     pub(super) fn all_sockets(&self) -> Vec<Arc<super::RdmaSocket>> {
-        let stripes = self.lock_stripes();
+        let stripes = self.placement();
         stripes
             .active
-            .iter()
-            .chain(&stripes.draining)
-            .map(|stripe| stripe.socket.clone())
+            .into_iter()
+            .chain(stripes.draining)
+            .map(|stripe| stripe.socket)
             .collect()
     }
 }
@@ -462,6 +401,8 @@ impl std::fmt::Debug for PeerState {
 
 #[cfg(test)]
 mod tests {
+    use super::super::RdmaSocketPool;
+    use super::super::{handshake::HandshakeBatch, next_attempt_id};
     use super::*;
     use crate::{
         Router, Server, Transport,
@@ -481,43 +422,43 @@ mod tests {
         ))
     }
 
+    async fn add_stripe(peer: &Arc<PeerState>, state: &Arc<State>, slot: usize) -> Arc<RdmaSocket> {
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let plan = pool.prepare_connect_plan(peer, state).await.unwrap();
+        let batch = HandshakeBatch::new(peer).unwrap();
+        let verified = pool
+            .connect_addition(peer, state, &batch, &plan.candidates[0], next_attempt_id())
+            .await
+            .unwrap();
+        let socket = verified.socket().clone();
+        peer.admit_established(verified, slot).unwrap();
+        socket
+    }
+
     #[tokio::test]
-    async fn idle_stripes_rotate_and_skip_unverified_or_backlogged_paths() {
+    async fn idle_stripes_rotate_and_skip_backlogged_or_draining_paths() {
         let mut config = small_rdma_config();
-        config.rdma.as_mut().unwrap().peers.connections_per_peer = 2;
+        let rdma = config.rdma.as_mut().unwrap();
+        rdma.peers.connections_per_peer = 2;
+        rdma.connection.send_signal_interval = 1;
         let server = Server::create(Router::default(), &config).unwrap();
         let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let endpoint = Endpoint::rdma(Transport::TCP, [address]).unwrap();
         let context = Context::create(&config).unwrap();
         let pool = context.state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peer(&endpoint);
-        let plan = pool
-            .prepare_connect_plan(&peer, &context.state)
-            .await
-            .unwrap();
-        let batch = super::super::handshake::HandshakeBatch::new(&peer).unwrap();
-        let prepare = || {
-            pool.prepare_stripe(
-                &peer,
-                &context.state,
-                &plan.candidates[0],
-                &batch,
-                super::super::next_attempt_id(),
-            )
-        };
-        let prepared = [prepare().await.unwrap(), prepare().await.unwrap()];
-        let (a, b) = (&prepared[0].socket, &prepared[1].socket);
-        // Make both QPs selectable without releasing sends. Only this test
-        // advances verification, so a late ACK cannot change their ranking.
-        for (slot, socket) in [a, b].into_iter().enumerate() {
-            socket.mark_active();
-            assert!(!socket.sends_released());
-            assert!(!socket.is_path_verified());
-            peer.lock_stripes().active.push(Stripe {
-                slot,
-                socket: socket.clone(),
-            });
-        }
+        let connect = peer.controller.pass.lock().await;
+        let a = add_stripe(&peer, &context.state, 0).await;
+        let b = add_stripe(&peer, &context.state, 1).await;
+        // Activation consumes DATA credits. Both paths must be idle before
+        // checking equal-load rotation.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while a.state.window_pressure() != 0 || b.state.window_pressure() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("activation sends must settle");
         let avoided = HashSet::new();
         let pick = || {
             pool.try_acquire(&endpoint, &avoided)
@@ -533,12 +474,7 @@ mod tests {
             }
         };
 
-        // Verification takes priority over queue depth. Once both paths are
-        // verified, the idle path wins until the queue slot is released.
-        a.mark_path_verified();
         let slot = a.pending_sender.try_reserve().unwrap();
-        assert_selected(a.conn_id);
-        b.mark_path_verified();
         assert_selected(b.conn_id);
         drop(slot);
 
@@ -556,17 +492,15 @@ mod tests {
             pool.try_acquire(&endpoint, &HashSet::from([a.path.remote.device.clone()]))
                 .is_none()
         );
+        // A reader can still hold the snapshot from before the drain.
         b.mark_draining();
         assert!(b.state.is_ok());
-        for _ in 0..2 {
-            assert_eq!(pick(), a.conn_id);
-            assert_eq!(b.session.select().unwrap().conn_id, a.conn_id);
-        }
+        assert_selected(a.conn_id);
         b.set_error();
-        assert_eq!(pick(), a.conn_id);
-        assert_eq!(pick(), a.conn_id);
+        assert_selected(a.conn_id);
 
-        drop(prepared);
+        drop((a, b));
+        drop(connect);
         drop(peer);
         context.state.socket_pool.stop();
         server.stop();
@@ -577,71 +511,35 @@ mod tests {
         .expect("stop both endpoints");
     }
 
-    #[test]
-    fn idle_peer_with_pending_recovery_remains_desired() {
-        let peer = peer();
-        let now = Instant::now();
-        let idle_ttl = Duration::from_secs(60);
-        peer.touch(now - idle_ttl);
-        assert!(!peer.is_desired(now, idle_ttl));
-
-        {
-            let mut stripes = peer.lock_stripes();
-            stripes.reconnect_requested = true;
-            stripes.fill_pending = true;
-        }
-        assert!(peer.is_desired(now, idle_ttl));
-        // Pruning an already empty peer must preserve its recovery intent.
-        peer.prune_dead();
-        assert!(peer.needs_connections());
-        assert!(peer.is_desired(now, idle_ttl));
-    }
-
     #[tokio::test]
-    async fn an_idle_peer_survives_pruning_and_a_failed_replacement_activation() {
+    async fn idle_peer_stays_in_recovery_until_active_paths_meet_the_target() {
         let connection = RdmaConnection::establish().await;
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
-        assert_eq!(pool.config.probe.interval_ms, 0);
         let peer = pool.peers.iter().next().unwrap().value().clone();
-        let connect = peer.connect.lock().await;
-        let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
-        let replacement = pool
-            .connect_stripe(&peer, state, &plan.candidates[0])
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !connection.socket.is_path_verified() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("initial path must be verified");
+        let connect = peer.controller.pass.lock().await;
 
         let idle_ttl = RdmaSocketPool::DESIRED_PEER_IDLE_TTL;
         peer.touch(Instant::now() - idle_ttl - Duration::from_secs(1));
-        // The controller may observe a closed member before its asynchronous
-        // failure notification arrives.
+        peer.request_fill();
         connection.socket.set_error();
-        peer.prune_dead();
+        peer.observe_losses();
         assert!(!peer.close_if_active(&connection.socket));
+        assert!(matches!(peer.fill_state(), FillState::Recovering));
         assert!(peer.is_desired(Instant::now(), idle_ttl));
 
-        // Drive the published-but-unverified state before its first CQE.
-        let socket = &replacement.socket;
-        peer.lock_stripes().active.push(Stripe {
-            slot: 0,
-            socket: socket.clone(),
-        });
+        // Neither another fill nor an incomplete pass can downgrade recovery.
+        peer.observe_losses();
+        peer.request_fill();
         peer.finish_recovery(&[], &pool.config.peers);
-        assert!(!socket.is_path_verified());
-        assert!(!peer.needs_connections());
-        assert!(peer.lock_stripes().recovery_requested());
-        assert!(peer.close_if_active(socket));
-        peer.prune_dead();
         assert!(peer.needs_connections());
         assert!(peer.is_desired(Instant::now(), idle_ttl));
-        drop(replacement);
+
+        add_stripe(&peer, state, 0).await;
+        assert!(matches!(peer.fill_state(), FillState::Recovering));
+        peer.finish_recovery(&[], &pool.config.peers);
+        assert!(!peer.needs_connections());
+        assert!(!matches!(peer.fill_state(), FillState::Recovering));
         drop(connect);
         connection.shutdown().await;
     }
@@ -652,59 +550,33 @@ mod tests {
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
+        let connect = peer.controller.pass.lock().await;
         let idle_ttl = RdmaSocketPool::DESIRED_PEER_IDLE_TTL;
         peer.touch(Instant::now() - idle_ttl - Duration::from_secs(1));
         {
-            let mut stripes = peer.lock_stripes();
-            let incumbent = stripes.active.pop().unwrap();
-            incumbent.socket.mark_draining();
-            stripes.draining.push(incumbent);
-            stripes.failed_activation();
+            connection.socket.mark_draining();
+            peer.request_fill();
         }
         assert!(peer.is_desired(Instant::now(), idle_ttl));
-        assert!(!peer.lock_stripes().recovery_requested());
+        assert!(!matches!(peer.fill_state(), FillState::Recovering));
+        let published = peer.controller.published.notified();
+        drop(connect);
         pool.schedule_reconcile(&peer, state);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while peer.healthy_count() == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await
-            }
-        })
-        .await
-        .expect("a draining peer needs a new selectable path");
+        tokio::time::timeout(Duration::from_secs(5), published)
+            .await
+            .expect("a draining peer needs a new selectable path");
+        let connect = peer.controller.pass.lock().await;
+        assert_eq!(peer.healthy_count(), 1);
+        assert!(Arc::ptr_eq(
+            &peer.active_snapshot()[0].socket.session,
+            &connection.socket.session
+        ));
+        connection.socket.set_error();
+        peer.observe_losses();
+        assert!(peer.placement().draining.is_none());
+        assert!(!peer.needs_connections());
+        drop(connect);
         connection.shutdown().await;
-    }
-
-    #[test]
-    fn failed_activations_back_off_by_round_without_pinning_an_idle_peer() {
-        let peer = peer();
-        let now = Instant::now();
-        {
-            let mut stripes = peer.lock_stripes();
-            stripes.failed_activation();
-            let first = stripes.activation_backoff.unwrap();
-            assert!(first.retry_at >= now + Duration::from_millis(100));
-            stripes.failed_activation();
-            assert_eq!(stripes.activation_backoff.unwrap().retry_at, first.retry_at);
-            stripes.activation_backoff.as_mut().unwrap().retry_at = now;
-            stripes.failed_activation();
-            assert!(
-                stripes.activation_backoff.unwrap().retry_at >= now + Duration::from_millis(200)
-            );
-        }
-        assert!(peer.needs_connections());
-        assert!(!peer.is_desired(now, Duration::from_secs(60)));
-    }
-
-    #[test]
-    fn disabled_coverage_does_not_complete_an_unfilled_total_target() {
-        let peer = peer();
-        peer.lock_stripes().reconnect_requested = true;
-        let config = RdmaPeerPoolConfig {
-            connections_per_remote_nic: 0,
-            ..Default::default()
-        };
-        peer.finish_recovery(&[], &config);
-        assert!(peer.needs_connections());
     }
 
     #[test]
@@ -728,19 +600,5 @@ mod tests {
         peer.request_fill();
         assert!(peer.needs_connections());
         assert!(!peer.is_desired(now, idle_ttl));
-
-        // Health-detected recovery still pins it until the targets recover.
-        peer.lock_stripes().reconnect_requested = true;
-        peer.finish_recovery(&[], &config);
-        assert!(peer.is_desired(now, idle_ttl));
-
-        // A pass that reaches every target clears both intents.
-        let config = RdmaPeerPoolConfig {
-            connections_per_peer: 0,
-            connections_per_remote_nic: 0,
-            ..Default::default()
-        };
-        peer.finish_recovery(&[], &config);
-        assert!(!peer.needs_connections());
     }
 }

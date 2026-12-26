@@ -22,27 +22,21 @@ use accept::{AcceptLease, OpenBatch};
 mod connect;
 mod controller;
 mod handshake;
+use super::session::Stripe;
+pub(super) use handshake::VerifiedSocket;
 mod placement;
 use placement::PathCandidate;
 mod maintenance;
 mod probe;
 mod reconcile;
 mod report;
+mod retry;
 mod setup;
 mod slots;
 
+pub(super) type InboundSessions = dashmap::DashMap<[u64; 2], Weak<super::RdmaSession>, RandomState>;
 type PathKey = (String, u8, u8, String, u8, u8);
 type PeerMap = dashmap::DashMap<Endpoint, Arc<PeerState>, RandomState>;
-
-/// One RDMA connection towards a peer, tagged with bookkeeping metadata.
-///
-/// The ordinal identifies a slot on the remote device. Its current QP
-/// can change without losing that slot during local NIC migration.
-#[derive(Clone)]
-pub(crate) struct Stripe {
-    slot: usize,
-    pub(crate) socket: Arc<RdmaSocket>,
-}
 
 /// Counts a device connection from setup until the guard drops.
 /// [`RegisterConn`](crate::rdma::RegisterConn) passes the guard to the poller.
@@ -75,20 +69,10 @@ impl Drop for ConnCountGuard {
 ///
 /// # Drop order
 ///
-/// RDMA resources **must** be destroyed in this order:
-///   1. Stop all async tasks and join the device poll threads (so all
-///      per-connection state drops its `Arc<RdmaSocket>`)
-///   2. Destroy QPs (`peers`) — the shared CQs are destroyed via their
-///      `Arc` chain once the last QP referencing them is gone
-///   3. Deregister MRs (`buffer_pool`)
-///   4. Release the runtime device handles (`devices`)
-///
-/// Buffer-pool registrars also hold the active devices. Registrations retain
-/// their backing memory and PD, so surviving buffers keep those resources alive
-/// even after this pool releases its handles.
-///
-/// Rust drops struct fields in **declaration order**, so the fields below
-/// are intentionally ordered to satisfy the ibverbs requirement.
+/// Stop supervised tasks and join the device pollers before dropping the
+/// peer index and pool handles. Sessions hold weak paths. Each surviving
+/// socket owns its QP and DMA holds, and each registration retains its
+/// backing memory and protection domain.
 pub struct RdmaSocketPool {
     /// Client for bootstrap control RPCs over the endpoint's declared
     /// bootstrap transport (no RDMA resources).
@@ -106,9 +90,8 @@ pub struct RdmaSocketPool {
     /// indexed like `devices`. Drives least-connections
     /// placement and is advertised to peers via `RdmaPeerAdvertisement`.
     conn_counts: Arc<Vec<AtomicUsize>>,
-    /// Inbound (accepted) connections, for path reporting and the
-    /// port-down watchdog; dead entries are pruned opportunistically.
-    inbound: std::sync::Mutex<Vec<Weak<RdmaSocket>>>,
+    /// First lease publishes a generation. The last detach removes it.
+    inbound: Arc<InboundSessions>,
     /// Coalesces parallel opens until the initial prepare window ends.
     open_batches: dashmap::DashMap<[u64; 2], OpenBatch, RandomState>,
     /// Accept leases expire connections awaiting explicit activation.
@@ -183,7 +166,7 @@ impl RdmaSocketPool {
             pollers: DevicePollers::new(&devices, &config.polling),
             peers: PeerMap::default(),
             conn_counts: Arc::new((0..devices.len()).map(|_| AtomicUsize::new(0)).collect()),
-            inbound: std::sync::Mutex::new(Vec::new()),
+            inbound: Arc::default(),
             open_batches: dashmap::DashMap::default(),
             accept_leases: dashmap::DashMap::default(),
             lease_sweeper_started: AtomicBool::new(false),
@@ -226,7 +209,7 @@ impl RdmaSocketPool {
         }
 
         let peer = self.peer(endpoint);
-        self.controller(&peer, state)
+        self.mailbox(&peer, state)
             .acquire(&peer, avoided_remote_nics, deadline, read_charge)
             .await
     }
@@ -250,8 +233,7 @@ impl RdmaSocketPool {
         // A lock-free snapshot: requests neither contend with each other nor
         // wait for stripe writers or the peer's connect lock, which background
         // handshakes hold for whole round trips.
-        let socket =
-            peer.pick_stripe_for_read(&peer.active_view(), avoided_remote_nics, read_charge)?;
+        let socket = peer.pick_stripe_for_read(avoided_remote_nics, read_charge)?;
         peer.touch(Instant::now());
         Some(socket)
     }
@@ -276,7 +258,10 @@ impl RdmaSocketPool {
 
     /// Penalizes a NIC pair towards this peer after setup or physical verification failed.
     fn blacklist_path(&self, peer: &PeerState, path: &RdmaPathInfo) {
-        peer.blacklist(path);
+        peer.controller.discovery.lock().unwrap().blacklist.insert(
+            Self::path_key(path),
+            Instant::now() + Self::PATH_BLACKLIST_TTL,
+        );
     }
 
     pub(super) fn path_key(path: &RdmaPathInfo) -> PathKey {
@@ -293,7 +278,7 @@ impl RdmaSocketPool {
     /// Whether the candidate's NIC pair towards this peer is currently
     /// penalized; expired entries are pruned on the way.
     fn is_blacklisted(&self, peer: &PeerState, candidate: &PathCandidate) -> bool {
-        let mut meta = peer.meta.lock().unwrap();
+        let mut meta = peer.controller.discovery.lock().unwrap();
         let now = Instant::now();
         meta.blacklist.retain(|_, until| *until > now);
         meta.blacklist
@@ -415,7 +400,7 @@ mod group_tests {
 
         // Exercise the actual acquire path while the equivalent spelling owns
         // the connect lock. A separate peer would instead attempt TCP discovery.
-        let _guard = peer.connect.lock().await;
+        let _guard = peer.controller.pass.lock().await;
         let error = pool
             .acquire_with_options(
                 &equivalent,
@@ -440,9 +425,9 @@ mod group_tests {
         assert!(!Arc::ptr_eq(&first, &subset));
         assert_eq!(pool.peers.len(), 3);
 
-        let _guard = first.connect.lock().await;
-        assert!(overlapping.connect.try_lock().is_ok());
-        assert!(subset.connect.try_lock().is_ok());
+        let _guard = first.controller.pass.lock().await;
+        assert!(overlapping.controller.pass.try_lock().is_ok());
+        assert!(subset.controller.pass.try_lock().is_ok());
         first.touch(Instant::now());
         assert!(overlapping.last_used.get().is_none());
         assert!(subset.last_used.get().is_none());
@@ -554,7 +539,7 @@ mod session_tests {
 
     use std::{
         sync::{
-            Arc, Weak,
+            Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::{Duration, Instant},
@@ -710,19 +695,14 @@ mod session_tests {
             let count = pool.config.peers.connections_per_peer as usize;
             let peer = pool.peer(endpoint);
             let server = self.server.state().socket_pool.rdma_pool().unwrap();
-            let ready = |socket: &Arc<RdmaSocket>| {
-                socket.state.is_ok() && socket.is_active() && socket.is_path_verified()
-            };
+            let ready = |socket: &Arc<RdmaSocket>| socket.state.is_ok() && socket.is_active();
             timeout(WAIT, async {
                 loop {
                     let client: Vec<_> = peer.all_sockets().into_iter().filter(ready).collect();
                     let inbound: Vec<_> = server
-                        .inbound
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter_map(Weak::upgrade)
-                        .filter(|socket| socket.session.token == first.session.token)
+                        .inbound_session(first.session.token)
+                        .into_iter()
+                        .flat_map(|session| session.registered_paths())
                         .filter(ready)
                         .collect();
                     if client.len() == count && inbound.len() == count {
@@ -760,7 +740,7 @@ mod session_tests {
             let mut source = self.server.state().buffer_pool.allocate(LEN).unwrap();
             source.set_len(LEN);
             source.fill(0xa5);
-            let regions = [source.remote_buffer_info(peer.queue_pair.device_index)?];
+            let regions = [source.remote_buffer_info(peer.device_index())?];
             let remote = RemoteSpace::new(&regions)?;
             let mut destination = self.context.state.buffer_pool.allocate(LEN).unwrap();
             destination.set_len(LEN);
@@ -868,7 +848,7 @@ mod session_tests {
             .rdma_pool()
             .unwrap()
             .peer(&fixture.endpoint);
-        let connecting = peer.connect.lock().await;
+        let connecting = peer.controller.pass.lock().await;
         let (failed, stale) = &paths[0];
         failed.set_error();
         let (retire, ctx, payload) = timeout(WAIT, retirements.recv()).await.unwrap().unwrap();
@@ -927,7 +907,7 @@ mod session_tests {
             .rdma_pool()
             .unwrap()
             .peer(&fixture.endpoint);
-        let connecting = peer.connect.lock().await;
+        let connecting = peer.controller.pass.lock().await;
         let (client, server) = paths
             .iter()
             .find(|(_, socket)| socket.conn_id == gate.inbound)
@@ -1044,7 +1024,7 @@ mod session_tests {
             .rdma_pool()
             .unwrap()
             .peer(&fixture.endpoint);
-        let connecting = peer.connect.lock().await;
+        let connecting = peer.controller.pass.lock().await;
         let (client, server) = &paths[0];
         fill_send_window(server).await;
         paths[1].1.state.set_suspect(true);
@@ -1084,7 +1064,7 @@ mod session_tests {
             .rdma_pool()
             .unwrap()
             .peer(&fixture.endpoint);
-        let connecting = peer.connect.lock().await;
+        let connecting = peer.controller.pass.lock().await;
         fill_send_window(out).await;
         other.state.set_suspect(true);
         let client = Client {
@@ -1142,7 +1122,7 @@ mod session_tests {
             .rdma_pool()
             .unwrap()
             .peer(&fixture.endpoint);
-        let connecting = peer.connect.lock().await;
+        let connecting = peer.controller.pass.lock().await;
         fill_send_window(out).await;
         let slot = out.pending_sender.try_reserve().unwrap();
         let waiter = &state.waiter;
@@ -1251,7 +1231,7 @@ mod session_tests {
             ..Default::default()
         };
         let paths = fixture.connect(&fixture.endpoint).await;
-        let connecting = peer.connect.lock().await;
+        let connecting = peer.controller.pass.lock().await;
         let (out, incoming) = &paths[0];
         fill_send_window(out).await;
         paths[1].0.state.set_suspect(true);
@@ -1287,7 +1267,7 @@ mod session_tests {
         wait_for_capacity(1).await;
         let paths = fixture.connect(&fixture.endpoint).await;
         assert!(Arc::ptr_eq(session, &paths[0].0.session));
-        let connecting = peer.connect.lock().await;
+        let connecting = peer.controller.pass.lock().await;
         fill_send_window(&paths[0].0).await;
         paths[1].0.state.set_suspect(true);
         let mut call = Box::pin(client.gated_reply(&fixture.context, &7));
@@ -1424,7 +1404,7 @@ mod session_tests {
             .rdma_pool()
             .unwrap()
             .peer(&fixture.endpoint);
-        let connecting = peer.connect.lock().await;
+        let connecting = peer.controller.pass.lock().await;
         let make_buffer = |len| {
             let mut buffer = state.buffer_pool.allocate(len).unwrap();
             buffer.set_len(len);
@@ -1446,7 +1426,7 @@ mod session_tests {
         let pointers = destinations.each_ref().map(|b| b.as_ptr() as usize);
         let write_len = destinations.iter().map(|b| b.len() as u64).sum::<u64>();
         let expected_reads = (stage == FaultStage::Queued).then(|| {
-            let device = paths[1].0.queue_pair.device_index;
+            let device = paths[1].0.device_index();
             sources
                 .each_ref()
                 .map(|b| b.remote_buffer_info(device).unwrap())
@@ -1502,9 +1482,9 @@ mod session_tests {
                         .unwrap();
                     // Waiting on this NIC holds the ingress QP's first SQ credit,
                     // but the provider has received no WR.
-                    let blocked = origin.read_credits.hold_device_capacity();
+                    let blocked = origin.read_credits().hold_device_capacity();
                     gate.resume.send(()).unwrap();
-                    while origin.read_credits.is_idle() {
+                    while origin.read_credits().is_idle() {
                         tokio::task::yield_now().await;
                     }
                     if stage == FaultStage::StalledAdmission {
@@ -1515,12 +1495,12 @@ mod session_tests {
                             .iter()
                             .find(|(_, s)| s.conn_id != gate.inbound)
                             .unwrap();
-                        while sibling.read_credits.is_idle() {
+                        while sibling.read_credits().is_idle() {
                             tokio::task::yield_now().await;
                         }
                         assert!(origin.is_active() && origin.state.is_ok());
-                        assert!(origin.read_credits.is_idle());
-                        assert_eq!(origin.queue_pair.pending_read_count(), 0);
+                        assert!(origin.read_credits().is_idle());
+                        assert_eq!(origin.qp().pending_read_count(), 0);
                     } else {
                         close(gate.inbound);
                     }
@@ -1575,7 +1555,7 @@ mod session_tests {
                     close(socket.accepted_id);
                     // Run the controller's eviction under the held connect
                     // lock. Keep its replacement off this two-QP fixture.
-                    peer.prune_dead();
+                    peer.observe_losses();
                     drop(socket);
                     drop(paths);
                     while retired.strong_count() != 0 {
@@ -1652,18 +1632,18 @@ mod session_tests {
     async fn queued_write_after_path_loss(config: SocketPoolConfig, cross_nic: bool) {
         let mut fixture = Fixture::with_config(queued_sends(config), Router::default()).await;
         let mut paths = fixture.connect(&fixture.endpoint).await;
-        paths.sort_by_key(|(path, _)| path.queue_pair.device_index);
+        paths.sort_by_key(|(path, _)| path.device_index());
         let (out, incoming) = &paths[0];
         let (other, sibling) = &paths[1];
-        assert_eq!(out.queue_pair.device_index, 0);
-        assert_eq!(other.queue_pair.device_index, usize::from(cross_nic));
+        assert_eq!(out.device_index(), 0);
+        assert_eq!(other.device_index(), usize::from(cross_nic));
         let state = &fixture.context.state;
         let peer = state
             .socket_pool
             .rdma_pool()
             .unwrap()
             .peer(&fixture.endpoint);
-        let connecting = peer.connect.lock().await;
+        let connecting = peer.controller.pass.lock().await;
 
         // Two QPs on the same NIC share this registration. A second NIC
         // must reject the request before SEND even though the handler
@@ -1779,7 +1759,7 @@ mod session_tests {
         assert!(
             paths
                 .iter()
-                .all(|(_, s)| s.queue_pair.pending_read_count() == 0 && s.state.is_ok())
+                .all(|(_, s)| s.qp().pending_read_count() == 0 && s.state.is_ok())
         );
         fixture.shutdown().await;
     }
@@ -1831,7 +1811,7 @@ mod session_tests {
         let repaired = fixture.connect(&fixture.endpoint).await;
         assert!(Arc::ptr_eq(&failed.session, &repaired[0].0.session));
         assert!(Arc::ptr_eq(&remote.session, &repaired[0].1.session));
-        let connecting = peer.connect.lock().await;
+        let connecting = peer.controller.pass.lock().await;
         for (client, server) in &original {
             client.set_error();
             server.set_error();
@@ -1855,7 +1835,7 @@ mod session_tests {
             .rdma_pool()
             .unwrap()
             .peer(&fixture.endpoint);
-        let connecting = peer.connect.lock().await;
+        let connecting = peer.controller.pass.lock().await;
         for (client, server) in &paths {
             client.set_error();
             server.set_error();
@@ -1894,7 +1874,7 @@ mod session_tests {
             .rdma_pool()
             .unwrap()
             .peer(&fixture.endpoint);
-        let connecting = peer.connect.lock().await;
+        let connecting = peer.controller.pass.lock().await;
         paths[1].0.retire_from_peer();
         paths[1].1.retire_from_peer();
 
@@ -1922,7 +1902,7 @@ mod session_tests {
         // Let the sibling join while the send waits. Only that new member
         // can now carry the response, including its offer and finish.
         fixture.connect(&fixture.endpoint).await;
-        let connecting = peer.connect.lock().await;
+        let connecting = peer.controller.pass.lock().await;
         client.retire_from_peer();
         server.retire_from_peer();
         timeout(WAIT, send).await.unwrap().unwrap();
@@ -2056,13 +2036,13 @@ mod session_tests {
         let state = &fixture.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peer(&fixture.endpoint);
-        let connect = peer.connect.lock().await;
+        let connect = peer.controller.pass.lock().await;
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let replacement = pool
             .connect_stripe(&peer, state, &plan.candidates[0])
             .await
             .unwrap();
-        let new_path = replacement.socket.clone();
+        let new_path = replacement.socket().clone();
         let (admitted, ()) = tokio::join!(
             pool.admit_replacing(&peer, state, old, replacement),
             async {
@@ -2109,17 +2089,17 @@ mod session_tests {
     }
 
     #[tokio::test]
-    async fn failed_candidate_before_first_completion_penalizes_its_pair() {
+    async fn failed_replacement_probe_penalizes_its_pair() {
         let fixture = Fixture::new().await;
         let paths = fixture.connect(&fixture.endpoint).await;
         let state = &fixture.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peer(&fixture.endpoint);
-        let connect = peer.connect.lock().await;
+        let connect = peer.controller.pass.lock().await;
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let pair = &plan.candidates[0];
         let candidate = pool.connect_stripe(&peer, state, pair).await.unwrap();
-        candidate.socket.set_error();
+        candidate.socket().set_error();
         let err = pool
             .admit_replacing(&peer, state, &paths[0].0, candidate)
             .await
@@ -2127,7 +2107,7 @@ mod session_tests {
         assert!(matches!(err, PathFailure::TryNext(_)));
         assert!(pool.is_blacklisted(&peer, pair));
         assert!(paths[0].0.is_active() && paths[0].1.is_active());
-        assert!(peer.lock_stripes().draining.is_empty());
+        assert!(peer.placement().draining.is_none());
         drop(connect);
         fixture.shutdown().await;
     }
@@ -2146,13 +2126,13 @@ mod session_tests {
         let state = &fixture.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peer(&fixture.endpoint);
-        let connect = peer.connect.lock().await;
+        let connect = peer.controller.pass.lock().await;
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let candidate = pool
             .connect_stripe(&peer, state, &plan.candidates[0])
             .await
             .unwrap();
-        let failed = candidate.socket.clone();
+        let failed = candidate.socket().clone();
         let (origin, inbound) = &paths[0];
         let err = pool
             .admit_replacing(&peer, state, origin, candidate)
@@ -2164,7 +2144,7 @@ mod session_tests {
         assert!(!failed.state.is_ok());
         assert!(!pool.is_blacklisted(&peer, &plan.candidates[0]));
         assert!(peer.contains_active(origin));
-        assert!(peer.lock_stripes().draining.is_empty());
+        assert!(peer.placement().draining.is_none());
         drop(connect);
         fixture.shutdown().await;
     }
@@ -2184,13 +2164,13 @@ mod session_tests {
         let state = &fixture.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peer(&fixture.endpoint);
-        let connect = peer.connect.lock().await;
+        let connect = peer.controller.pass.lock().await;
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let candidate = pool
             .connect_stripe(&peer, state, &plan.candidates[0])
             .await
             .unwrap();
-        let path = candidate.socket.clone();
+        let path = candidate.socket().clone();
         let (old, inbound) = &paths[0];
         let mut admit = Box::pin(pool.admit_replacing(&peer, state, old, candidate));
 
@@ -2217,7 +2197,7 @@ mod session_tests {
         );
         assert!(old.is_active() && inbound.is_active());
         assert!(peer.contains_active(old));
-        assert!(peer.lock_stripes().draining.is_empty());
+        assert!(peer.placement().draining.is_none());
         drop(connect);
         fixture.shutdown().await;
     }
@@ -2246,7 +2226,7 @@ mod session_tests {
         let state = &fixture.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peer(&fixture.endpoint);
-        let connect = peer.connect.lock().await;
+        let connect = peer.controller.pass.lock().await;
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let candidate = pool
             .connect_stripe(&peer, state, &plan.candidates[0])
@@ -2312,7 +2292,7 @@ mod session_tests {
         let state = &fixture.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peer(&fixture.endpoint);
-        let connecting = peer.connect.lock().await;
+        let connecting = peer.controller.pass.lock().await;
         sibling.state.set_suspect(true);
         stalled.set_stalled(true);
         fill_send_window(first).await;
@@ -2353,23 +2333,20 @@ mod session_tests {
     }
 
     #[tokio::test]
-    async fn endpoint_can_use_an_activated_sibling_before_snapshot_publication() {
+    async fn endpoint_routes_through_the_session_while_placement_is_locked() {
         let fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
         fixture.connect(&fixture.endpoint).await;
         let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peer(&fixture.endpoint);
-        let connecting = peer.connect.lock().await;
-        // Recreate the interval after mark_active has woken waiters
-        // but before dropping the stripes guard updates the peer snapshot.
-        let sibling = peer.lock_stripes().active.pop().unwrap();
-        let first = peer.active_view()[0].socket.clone();
-        first.set_stalled(true);
-        let expected = sibling.socket.conn_id;
-        let excluded = [sibling.socket.path.remote.device.clone()].into();
+        let connecting = peer.controller.pass.lock().await;
         {
-            let mut publishing = peer.lock_stripes();
-            publishing.active.push(sibling);
-            assert_eq!(peer.active_view().len(), 1);
+            let placement = peer.placement();
+            let _intent = peer.lock_intent();
+            let first = &placement.active[0].socket;
+            let sibling = &placement.active[1].socket;
+            let expected = sibling.conn_id;
+            let excluded = [sibling.path.remote.device.clone()].into();
+            first.set_stalled(true);
             assert!(first.should_reroute(RdmaBinding::Session));
             let pick = || {
                 pool.try_acquire(&fixture.endpoint, &Default::default())
@@ -2442,7 +2419,7 @@ mod session_tests {
         // A QP-local interruption must never require a new discovery or
         // handshake to reuse the second connection on this same NIC.
         let connecting = if stall {
-            Some(peer.connect.lock().await)
+            Some(peer.controller.pass.lock().await)
         } else {
             None
         };
@@ -2610,20 +2587,20 @@ mod session_tests {
         let sibling = &paths[1].0;
 
         // Hold half the NIC credits through each QP, leaving both SQs idle.
-        let mut left = first.read_credits.hold_device_capacity();
+        let mut left = first.read_credits().hold_device_capacity();
         assert_eq!(left.num_permits(), 32);
         drop(left.split(16).unwrap());
-        let mut right = sibling.read_credits.hold_device_capacity();
+        let mut right = sibling.read_credits().hold_device_capacity();
         assert_eq!(right.num_permits(), 16);
         let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
         let report = pool.path_report().await;
-        let device = &report.devices[first.queue_pair.device_index];
+        let device = &report.devices[first.device_index()];
         assert_eq!(device.read_wr_limit, 32);
         assert_eq!(device.read_wrs_in_use, 32);
         let mut read = Box::pin(fixture.read_on(&paths[0]));
         assert!(futures_util::poll!(&mut read).is_pending());
-        assert!(!first.read_credits.is_idle());
-        assert_eq!(first.queue_pair.pending_read_count(), 0);
+        assert!(!first.read_credits().is_idle());
+        assert_eq!(first.qp().pending_read_count(), 0);
 
         // Releasing a single credit on the sibling admits the waiting READ.
         // Its completion must return that same credit for the sibling's READ.
@@ -2697,7 +2674,7 @@ mod session_tests {
             path.mark_draining();
         }
         let interrupted = timeout(WAIT, waiting).await.unwrap().unwrap_err();
-        assert_eq!(interrupted.kind, ErrorKind::ConnectionClosed);
+
         let overload = path
             .bandwidth_limiter
             .reserve_send_delay(1, budget)
@@ -2708,16 +2685,20 @@ mod session_tests {
             .reserve_send_bandwidth(1, Some(budget), RdmaBinding::Session, &mut other_send)
             .await
             .unwrap_err();
-        assert_eq!(error.kind, ErrorKind::ConnectionClosed);
+        // Withdraw the original path after a stall. Classification must use
+        // the original wake even if the path subsequently recovers and drains.
         if stall {
             path.set_stalled(false);
+            path.mark_draining();
         }
-        // Classify the admission decision even if recovery raced it.
-        assert_eq!(
-            path.yielded_submission(RdmaBinding::Session, &interrupted),
-            stall
-        );
-        assert_eq!(path.yielded_submission(RdmaBinding::Session, &error), stall);
+        for failure in [interrupted, error] {
+            assert!(failure.can_move());
+            assert_eq!(
+                matches!(failure, crate::sockets::SubmitError::Yielded),
+                stall
+            );
+            assert_eq!(failure.into_error().kind, ErrorKind::ConnectionClosed);
+        }
         // The interrupted reservation can still be reused on this port.
         assert!(
             ticket

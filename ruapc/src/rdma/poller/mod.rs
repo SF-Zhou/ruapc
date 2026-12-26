@@ -76,8 +76,8 @@ fn set_qp_error(socket: &RdmaSocket) {
         ..Default::default()
     };
     let mask = ruapc_rdma::ibv_qp_attr_mask::IBV_QP_STATE;
-    if let Err(err) = socket.queue_pair.modify(&mut attr, mask.0 as _) {
-        tracing::warn!(conn_id = socket.conn_id, local_qp = socket.queue_pair.qp_num(), %err,
+    if let Err(err) = socket.qp().modify(&mut attr, mask.0 as _) {
+        tracing::warn!(conn_id = socket.conn_id, local_qp = socket.qp_num(), %err,
             "failed to move RDMA queue pair to ERR");
     }
 }
@@ -165,12 +165,21 @@ pub(crate) struct ConnReservation {
 /// This wrapper preserves destruction order even on setup errors and when
 /// moved between the handshake and the socket. Do not split its fields.
 #[derive(Debug)]
-pub(crate) struct ReservedQueuePair {
+pub(super) struct ReservedQueuePair {
     qp: ruapc_rdma::QueuePair,
     reservation: ConnReservation,
 }
 
 impl ReservedQueuePair {
+    pub(super) fn verbs(&self) -> &ruapc_rdma::QueuePair {
+        &self.qp
+    }
+
+    pub(super) fn belongs_to(&self, poller: &DevicePoller) -> bool {
+        Arc::ptr_eq(&self.reservation.shared, &poller.shared)
+            && Arc::ptr_eq(self.qp.cq(), &poller.cq)
+    }
+
     pub(super) fn wake_poller(&self, queued: &AtomicBool) {
         self.reservation
             .shared
@@ -179,15 +188,8 @@ impl ReservedQueuePair {
     }
 }
 
-impl std::ops::Deref for ReservedQueuePair {
-    type Target = ruapc_rdma::QueuePair;
-    fn deref(&self) -> &Self::Target {
-        &self.qp
-    }
-}
-
 impl ConnReservation {
-    pub(crate) fn bind(self, qp: ruapc_rdma::QueuePair) -> ReservedQueuePair {
+    pub(super) fn bind(self, qp: ruapc_rdma::QueuePair) -> ReservedQueuePair {
         ReservedQueuePair {
             qp,
             reservation: self,
@@ -365,8 +367,7 @@ impl DevicePoller {
         conn: RegisterConn,
         post_receives: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let qp = &conn.socket.queue_pair;
-        if !Arc::ptr_eq(&qp.reservation.shared, &self.shared) || !Arc::ptr_eq(qp.cq(), &self.cq) {
+        if !conn.socket.belongs_to(self) {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
                 "connection and reservation must belong to this RDMA poller's CQ".into(),
@@ -586,9 +587,9 @@ impl PollLoop {
         for conn in self.conns.values() {
             tracing::debug!(
                 "conn dump: qp={} ok={} pending={} flow={:?}",
-                conn.socket.queue_pair.qp_num(),
+                conn.socket.qp_num(),
                 conn.socket.state.is_ok(),
-                conn.pending_sends.len(),
+                conn.staged_len(),
                 conn.flow,
             );
         }
@@ -612,7 +613,7 @@ impl PollLoop {
         );
         for &qp_num in &self.woken_qps {
             if let Some(conn) = self.conns.get_mut(&qp_num) {
-                conn.socket.maintenance_queued.swap(false, Ordering::AcqRel);
+                conn.socket.clear_maintenance_wake();
                 Self::mark_dirty(conn, &mut self.dirty_qps);
                 Self::watch_if_armed(conn, &mut self.watched);
             }
@@ -664,6 +665,11 @@ impl PollLoop {
         conn.return_read_credits();
         if sweep_reads {
             conn.sweep_read_timeouts(now);
+            if !conn.socket.state.is_stalled()
+                && conn.progress.sample_request(&conn.socket.progress)
+            {
+                conn.socket.state.stall_changed().notify_waiters();
+            }
         }
         conn.drain_pending();
         if retry_receives && conn.recv_deficit > 0 && conn.socket.state.is_ok() {
@@ -731,7 +737,7 @@ impl PollLoop {
         };
         let registered = !drained.is_empty();
         for incoming in drained {
-            let qp_num = incoming.socket.queue_pair.qp_num();
+            let qp_num = incoming.socket.qp_num();
             match self.conns.entry(qp_num) {
                 Entry::Vacant(entry) => {
                     let mut conn = ConnState::new(incoming);
@@ -1376,19 +1382,19 @@ mod tests {
         .unwrap();
         let socket = register_idle_socket(&poller, device, &pool, &state);
         let peer = register_idle_socket(&poller, device, &pool, &state);
-        connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
+        connect_read_pair(device, socket.qp(), peer.qp());
         assert!(poll_loop.drain_incoming(false));
-        socket.queue_pair.recv(pool.allocate(64).unwrap()).unwrap();
+        socket.qp().recv(pool.allocate(64).unwrap()).unwrap();
         poll_loop
             .conns
-            .get_mut(&socket.queue_pair.qp_num())
+            .get_mut(&socket.qp_num())
             .unwrap()
             .flow
             .receive_posted();
         let mut message = pool.allocate(64).unwrap();
         message.set_len(64);
         message.fill(0x5a);
-        peer.queue_pair
+        peer.qp()
             .send_signaled(message, ruapc_rdma::ibv_send_flags::IBV_SEND_SIGNALED)
             .unwrap();
 
@@ -1400,7 +1406,7 @@ mod tests {
                 if let Some(completion) = cq.poll_batch(&mut storage).unwrap().next() {
                     assert!(completion.info().succ());
                     if completion.info().is_recv() {
-                        assert_eq!(completion.qp_num(), socket.queue_pair.qp_num());
+                        assert_eq!(completion.qp_num(), socket.qp_num());
                         // The provider has completed a receive, but shutdown wins
                         // before the poller consumes its CQ-issued proof. An ERR
                         // transition must not be followed by a new receive post.
@@ -1417,10 +1423,7 @@ mod tests {
         .await
         .expect("the connected peer must produce a successful receive");
 
-        let conn = poll_loop
-            .conns
-            .get_mut(&socket.queue_pair.qp_num())
-            .unwrap();
+        let conn = poll_loop.conns.get_mut(&socket.qp_num()).unwrap();
         assert!(
             conn.flow.flushed(),
             "a successful CQE consumed after closure must not replenish the receive ring"
@@ -1429,10 +1432,14 @@ mod tests {
             batch.is_empty(),
             "closed connections must not dispatch messages"
         );
+        assert!(
+            !conn.ready_to_remove(),
+            "even an empty backlog must be handed off before removal"
+        );
         conn.update_flow_control().unwrap();
         assert!(conn.ready_to_remove());
         poll_loop.maintain_connections(Instant::now(), false, false);
-        assert!(!poll_loop.conns.contains_key(&socket.queue_pair.qp_num()));
+        assert!(!poll_loop.conns.contains_key(&socket.qp_num()));
         poll_loop.shutdown_cleanup();
     }
 
@@ -1455,8 +1462,9 @@ mod tests {
         .unwrap();
         let socket = register_idle_socket(&poller, device, &pool, &state);
         let peer = register_idle_socket(&poller, device, &pool, &state);
-        connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
+        connect_read_pair(device, socket.qp(), peer.qp());
         assert!(poll_loop.drain_incoming(false));
+        fill_blocked_send_stages(&mut poll_loop, &socket, &pool);
 
         // Reproduce the interleaving without a timing-dependent race: the poller
         // has checked health when another task requests closure. Its in-progress
@@ -1464,21 +1472,24 @@ mod tests {
         assert!(socket.state.is_ok());
         socket.set_error();
         assert!(
-            !poll_loop
-                .conns
-                .get_mut(&socket.queue_pair.qp_num())
-                .unwrap()
-                .ready_to_remove(),
+            !poll_loop.conns[&socket.qp_num()].ready_to_remove(),
             "software closure cannot remove the QP before requesting its provider flush"
         );
-        socket.queue_pair.recv(pool.allocate(64).unwrap()).unwrap();
-        let conn = poll_loop
-            .conns
-            .get_mut(&socket.queue_pair.qp_num())
-            .unwrap();
+        socket.qp().recv(pool.allocate(64).unwrap()).unwrap();
+        let conn = poll_loop.conns.get_mut(&socket.qp_num()).unwrap();
         conn.flow.receive_posted();
         assert!(!conn.ready_to_remove());
+        assert!(!socket.pending_sender.is_closed());
         conn.update_flow_control().unwrap();
+        assert!(socket.pending_sender.is_closed());
+        assert!(conn.staged_for_test().is_none());
+
+        // A second wake before the flush CQE can neither reclaim the
+        // transferred queues nor settle the outstanding receive.
+        socket.set_error();
+        conn.drain_pending();
+        conn.update_flow_control().unwrap();
+        assert!(conn.staged_for_test().is_none());
         assert!(
             !conn.ready_to_remove(),
             "the posted receive still needs its CQE"
@@ -1490,7 +1501,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(completion) = cq.poll_batch(&mut storage).unwrap().next() {
-                    assert_eq!(completion.qp_num(), socket.queue_pair.qp_num());
+                    assert_eq!(completion.qp_num(), socket.qp_num());
                     assert!(completion.info().is_recv());
                     assert_eq!(
                         completion.info().status,
@@ -1505,15 +1516,12 @@ mod tests {
         .await
         .expect("poller closure must flush the receive admitted before its ERR transition");
 
-        let conn = poll_loop
-            .conns
-            .get_mut(&socket.queue_pair.qp_num())
-            .unwrap();
+        let conn = poll_loop.conns.get_mut(&socket.qp_num()).unwrap();
         assert!(conn.flow.flushed());
         assert!(conn.ready_to_remove());
         assert!(batch.is_empty());
         poll_loop.maintain_connections(Instant::now(), false, false);
-        assert!(!poll_loop.conns.contains_key(&socket.queue_pair.qp_num()));
+        assert!(!poll_loop.conns.contains_key(&socket.qp_num()));
         poll_loop.shutdown_cleanup();
     }
 
@@ -1566,7 +1574,7 @@ mod tests {
                 &state,
                 permits.clone(),
             );
-            connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
+            connect_read_pair(device, socket.qp(), peer.qp());
             assert!(poll_loop.drain_incoming(false));
             let mut source = pool.allocate(64).unwrap();
             source.set_len(64);
@@ -1581,7 +1589,7 @@ mod tests {
             let mut other_read =
                 Box::pin(peer.read_into_target(&remote, &validated, other_target, None));
             assert!(futures_util::poll!(&mut other_read).is_pending());
-            assert_eq!(peer.queue_pair.pending_read_count(), 1);
+            assert_eq!(peer.qp().pending_read_count(), 1);
 
             let mut destination = pool.allocate(64).unwrap();
             destination.set_len(64);
@@ -1594,7 +1602,7 @@ mod tests {
                 parent_remaining.map(|remaining| Instant::now() + remaining),
             ));
             assert!(futures_util::poll!(&mut read).is_pending());
-            assert_eq!(socket.queue_pair.pending_read_count(), 0);
+            assert_eq!(socket.qp().pending_read_count(), 0);
             assert_eq!(permits.available_permits(), 0);
 
             // No completion or housekeeping pass runs: a batch waiting for its
@@ -1608,11 +1616,11 @@ mod tests {
                 socket.state.is_ok(),
                 "unposted expiry must not close the QP"
             );
-            assert_eq!(socket.queue_pair.pending_read_count(), 0);
+            assert_eq!(socket.qp().pending_read_count(), 0);
             let returned = target.seal(None).await.unwrap();
             assert_eq!(returned[0].as_slice(), &[0xa5; 64]);
             assert_eq!(permits.available_permits(), 0);
-            assert_eq!(peer.queue_pair.pending_read_count(), 1);
+            assert_eq!(peer.qp().pending_read_count(), 1);
 
             drop(other_read);
             poll_loop.shutdown_cleanup();
@@ -1672,7 +1680,7 @@ mod tests {
                 &state,
                 permits.clone(),
             );
-            connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
+            connect_read_pair(device, socket.qp(), peer.qp());
             assert!(poll_loop.drain_incoming(false));
             let mut source = pool.allocate(192).unwrap();
             source.set_len(192);
@@ -1703,7 +1711,7 @@ mod tests {
                 parent_remaining.map(|remaining| Instant::now() + remaining),
             ));
             assert!(futures_util::poll!(&mut read).is_pending());
-            assert_eq!(socket.queue_pair.pending_read_count(), 2);
+            assert_eq!(socket.qp().pending_read_count(), 2);
 
             let mut other_destination = pool.allocate(64).unwrap();
             other_destination.set_len(64);
@@ -1713,15 +1721,15 @@ mod tests {
             let mut other_read =
                 Box::pin(peer.read_into_target(&remote, &other_validated, other_target, None));
             assert!(futures_util::poll!(&mut other_read).is_pending());
-            assert_eq!(peer.queue_pair.pending_read_count(), 0);
+            assert_eq!(peer.qp().pending_read_count(), 0);
 
             // The first completion gives SQ capacity back to this batch, but
             // its NIC permit goes to the other QP already waiting in the FIFO.
             complete_one_read(&poller, &mut poll_loop).await;
             assert!(futures_util::poll!(&mut other_read).is_pending());
-            assert_eq!(peer.queue_pair.pending_read_count(), 1);
+            assert_eq!(peer.qp().pending_read_count(), 1);
             assert!(futures_util::poll!(&mut read).is_pending());
-            assert_eq!(socket.queue_pair.pending_read_count(), 1);
+            assert_eq!(socket.qp().pending_read_count(), 1);
             assert_eq!(permits.available_permits(), 0);
 
             let error = tokio::time::timeout(Duration::from_secs(2), read)
@@ -1730,7 +1738,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.kind, expected);
             assert!(socket.state.is_ok());
-            assert_eq!(socket.queue_pair.pending_read_count(), 1);
+            assert_eq!(socket.qp().pending_read_count(), 1);
             assert_eq!(permits.available_permits(), 0);
             assert!(target.seal(None).await.is_none());
             assert!(destination_lifetime.upgrade().is_some());
@@ -1739,7 +1747,7 @@ mod tests {
             // outstanding prefix is still subject to the poller's hard watchdog.
             poll_loop.maintain_connections(Instant::now() + Duration::from_secs(10), true, false);
             assert!(!socket.state.is_ok());
-            assert_eq!(socket.queue_pair.pending_read_count(), 1);
+            assert_eq!(socket.qp().pending_read_count(), 1);
             assert_eq!(permits.available_permits(), 0);
 
             drop(other_read);
@@ -1798,7 +1806,7 @@ mod tests {
         );
         let peer =
             register_idle_socket_with_read_permits(&poller, device, &pool, &state, permits.clone());
-        connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
+        connect_read_pair(device, socket.qp(), peer.qp());
         assert!(poll_loop.drain_incoming(false));
         let mut source = pool.allocate(64).unwrap();
         source.set_len(64);
@@ -1816,7 +1824,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Timeout);
-        assert_eq!(socket.queue_pair.pending_read_count(), 0);
+        assert_eq!(socket.qp().pending_read_count(), 0);
         assert_eq!(permits.available_permits(), 1);
         let mut read = Box::pin(socket.read_into_target(
             &remote,
@@ -1825,7 +1833,7 @@ mod tests {
             Some(Instant::now() + Duration::from_millis(50)),
         ));
         assert!(futures_util::poll!(&mut read).is_pending());
-        assert_eq!(socket.queue_pair.pending_read_count(), 1);
+        assert_eq!(socket.qp().pending_read_count(), 1);
         let now = Instant::now();
         if cancel_receiver {
             drop(read);
@@ -1838,7 +1846,7 @@ mod tests {
             assert_eq!(error.kind, ErrorKind::Timeout);
         }
         assert!(socket.state.is_ok());
-        assert_eq!(socket.queue_pair.pending_read_count(), 1);
+        assert_eq!(socket.qp().pending_read_count(), 1);
         assert_eq!(permits.available_permits(), 0);
         assert!(target.seal(None).await.is_none());
 
@@ -1846,7 +1854,7 @@ mod tests {
         // independent watchdog for READs still owned by this QP.
         poll_loop.maintain_connections(now + Duration::from_secs(2), true, false);
         assert!(!socket.state.is_ok());
-        assert_eq!(socket.queue_pair.pending_read_count(), 1);
+        assert_eq!(socket.qp().pending_read_count(), 1);
         assert_eq!(permits.available_permits(), 0);
         poll_loop.shutdown_cleanup();
         drop(socket);
@@ -1893,7 +1901,8 @@ mod tests {
         // buffers. The CQEs and permit returns use real verbs.
         socket.bandwidth_limiter.set_link_bps(Some(1_000_000));
         let peer = register_idle_socket(&poller, device, &pool, &state);
-        connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
+        connect_read_pair(device, socket.qp(), peer.qp());
+        crate::rdma::RdmaSession::attach(&socket).unwrap();
         socket.mark_active();
         let mut source = pool.allocate(64).unwrap();
         source.set_len(64);
@@ -1947,7 +1956,7 @@ mod tests {
         assert!(socket.state.is_stalled());
         assert!(socket.state.is_ok());
         assert_eq!(permits.available_permits(), 1);
-        assert_eq!(socket.queue_pair.pending_read_count(), 1);
+        assert_eq!(socket.qp().pending_read_count(), 1);
         assert_eq!(socket.state.verification_epoch(), None);
         assert!(futures_util::poll!(&mut smaller).is_pending());
 
@@ -1990,7 +1999,7 @@ mod tests {
             register_idle_socket_with_read_permits(&poller, device, &pool, &state, permits.clone());
         let peer =
             register_idle_socket_with_read_permits(&poller, device, &pool, &state, permits.clone());
-        connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
+        connect_read_pair(device, socket.qp(), peer.qp());
         assert!(poll_loop.drain_incoming(false));
         let mut source = pool.allocate(64).unwrap();
         source.set_len(64);
@@ -2009,14 +2018,14 @@ mod tests {
         let validated = CopyBatch::new(&ops).unwrap();
         let mut read = Box::pin(socket.read_into_target(&remote, &validated, target.clone(), None));
         assert!(futures_util::poll!(&mut read).is_pending());
-        assert_eq!(socket.queue_pair.pending_read_count(), 1);
+        assert_eq!(socket.qp().pending_read_count(), 1);
         socket.set_error();
         let error = tokio::time::timeout(Duration::from_secs(1), read)
             .await
             .expect("closing a QP must wake its READ even with read_timeout_ms = 0")
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::ConnectionClosed);
-        assert_eq!(socket.queue_pair.pending_read_count(), 1);
+        assert_eq!(socket.qp().pending_read_count(), 1);
         assert_eq!(permits.available_permits(), 0);
         assert!(target.seal(None).await.is_none());
         assert!(destination_lifetime.upgrade().is_some());
@@ -2033,6 +2042,20 @@ mod tests {
     async fn shutdown_returns_unpolled_read_credits_only_after_qp_destruction() {
         use crate::remote_memory::{CopyOp, WriteTarget};
         use ruapc_memory::RemoteSpace;
+        use std::task::{Context, Wake, Waker};
+
+        // Observe recovery at the instant a NIC permit is returned. Checking
+        // only after drop(socket) would miss a refund before QP destruction.
+        struct RefundProbe {
+            target: Arc<WriteTarget>,
+            recovered: AtomicBool,
+        }
+        impl Wake for RefundProbe {
+            fn wake(self: Arc<Self>) {
+                self.recovered
+                    .store(self.target.seal_now().is_some(), Ordering::Release);
+            }
+        }
 
         let devices = make_rdma_devices();
         let device = &devices[0];
@@ -2068,7 +2091,7 @@ mod tests {
                 &state,
                 permits.clone(),
             );
-            connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
+            connect_read_pair(device, socket.qp(), peer.qp());
             if !incoming {
                 assert!(poll_loop.drain_incoming(false));
             }
@@ -2085,19 +2108,19 @@ mod tests {
             let mut read =
                 Box::pin(socket.read_into_target(&remote, &validated, target.clone(), None));
             assert!(futures_util::poll!(&mut read).is_pending());
-            assert_eq!(socket.queue_pair.pending_read_count(), 1);
+            assert_eq!(socket.qp().pending_read_count(), 1);
             assert_eq!(permits.available_permits(), 0);
 
             for count in 0..completed {
                 complete_one_read(&poller, &mut poll_loop).await;
-                assert_eq!(socket.queue_pair.pending_read_count(), 0);
+                assert_eq!(socket.qp().pending_read_count(), 0);
                 if count == 0 {
                     // The second WR was waiting for the NIC credit returned by
                     // the first CQE. The semaphore has assigned that credit to
                     // its waiter already, before the future is polled again.
                     assert_eq!(permits.available_permits(), 0);
                     assert!(futures_util::poll!(&mut read).is_pending());
-                    assert_eq!(socket.queue_pair.pending_read_count(), 1);
+                    assert_eq!(socket.qp().pending_read_count(), 1);
                     assert_eq!(permits.available_permits(), 0);
                 } else {
                     assert_eq!(permits.available_permits(), 1);
@@ -2117,7 +2140,7 @@ mod tests {
                     .expect("shutdown must settle the READ waiter")
                     .unwrap_err();
                 assert_eq!(error.kind, ErrorKind::ConnectionClosed);
-                assert_eq!(socket.queue_pair.pending_read_count(), 1);
+                assert_eq!(socket.qp().pending_read_count(), 1);
                 assert_eq!(
                     permits.available_permits(),
                     0,
@@ -2125,9 +2148,29 @@ mod tests {
                 );
             }
             poll_loop.shutdown_cleanup();
-            assert!(socket.read_credits.is_closed());
-            assert!(peer.read_credits.is_closed());
-            drop(socket);
+            assert!(socket.read_credits().is_closed());
+            assert!(peer.read_credits().is_closed());
+            if completed == 2 {
+                drop(socket);
+            } else {
+                let probe = Arc::new(RefundProbe {
+                    target,
+                    recovered: AtomicBool::new(false),
+                });
+                let waker = Waker::from(probe.clone());
+                let mut refund = std::pin::pin!(permits.acquire());
+                assert!(
+                    refund
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                drop(socket);
+                assert!(
+                    probe.recovered.load(Ordering::Acquire),
+                    "READ destinations must be recoverable before reusing NIC credit"
+                );
+            }
             assert_eq!(
                 permits.available_permits(),
                 1,
@@ -2183,7 +2226,7 @@ mod tests {
                     ..Default::default()
                 },
             );
-            session.attach(&socket).unwrap();
+            crate::rdma::RdmaSession::attach(&socket).unwrap();
             socket.mark_active();
             // Block all posts, including on the survivor, so the actual
             // destination queue can be inspected without manufacturing CQEs.
@@ -2198,7 +2241,7 @@ mod tests {
         let survivor = register(&other);
         assert!(running.drain_incoming(false));
         let staged = register(&old);
-        let staged_qpn = staged.queue_pair.qp_num();
+        let staged_qpn = staged.qp_num();
         let queued = register(&old);
         assert!(stopped.drain_incoming(false));
         let inbox = register(&old);
@@ -2225,7 +2268,7 @@ mod tests {
         }
         let staged = stopped.conns.get_mut(&staged_qpn).unwrap();
         staged.drain_pending();
-        assert_eq!(staged.pending_sends.len(), 1);
+        assert_eq!(staged.staged_len(), 1);
         let waker = Waker::from(probe.clone());
         let mut context = Context::from_waker(&waker);
         let mut closed = probe
@@ -2238,12 +2281,9 @@ mod tests {
         stopped.shutdown_cleanup();
         assert_eq!(probe.safe.load(Ordering::Relaxed), probe.stopped.len());
 
-        let live = running
-            .conns
-            .get_mut(&survivor.queue_pair.qp_num())
-            .unwrap();
+        let live = running.conns.get_mut(&survivor.qp_num()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while live.pending_sends.len() < pending.len() {
+            while live.staged_len() < pending.len() {
                 tokio::task::yield_now().await;
                 live.drain_pending();
             }
@@ -2251,7 +2291,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(state.waiter.pending_count(), pending.len());
-        for frame in live.pending_sends.drain(..) {
+        for frame in live.staged_for_test().unwrap().drain(..) {
             ruapc_wire::frame::decode_frames::<Error>(&bytes::Bytes::from_owner(frame), |bytes| {
                 let message = crate::Message::parse(bytes)?;
                 assert_eq!(
@@ -2283,7 +2323,7 @@ mod tests {
             }
             fn wake_by_ref(self: &Arc<Self>) {
                 assert!(
-                    self.live.read_credits.is_closed(),
+                    self.live.read_credits().is_closed(),
                     "a stopped CQ must not admit new READs from a refund"
                 );
                 self.woke.store(true, Ordering::Release);
@@ -2311,7 +2351,7 @@ mod tests {
         assert!(poll_loop.drain_incoming(false));
         let incoming =
             register_idle_socket_with_read_permits(&poller, device, &pool, &state, permits.clone());
-        connect_read_pair(device, &incoming.queue_pair, &live.queue_pair);
+        connect_read_pair(device, incoming.qp(), live.qp());
         let mut source = pool.allocate(64).unwrap();
         source.set_len(64);
         let regions = [source.remote_buffer_info(device.index()).unwrap()];
@@ -2324,7 +2364,7 @@ mod tests {
         let mut read = Box::pin(incoming.read_into_target(&remote, &validated, target, None));
         assert!(futures_util::poll!(&mut read).is_pending());
         drop(read);
-        assert_eq!(incoming.queue_pair.pending_read_count(), 1);
+        assert_eq!(incoming.qp().pending_read_count(), 1);
         drop(incoming); // The inbox now owns the only socket reference.
 
         let probe = Arc::new(RefundProbe {
@@ -2369,14 +2409,14 @@ mod tests {
             register_idle_socket_with_read_permits(&poller, device, &pool, &state, permits.clone());
         let peer =
             register_idle_socket_with_read_permits(&poller, device, &pool, &state, permits.clone());
-        connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
+        connect_read_pair(device, socket.qp(), peer.qp());
         let mut source = pool.allocate(64).unwrap();
         source.set_len(64);
         let remote = source.remote_buffer_info(device.index()).unwrap();
         let mut destination = pool.allocate(64).unwrap();
         destination.set_len(64);
         let (mut posting, receiver) = socket
-            .queue_pair
+            .qp()
             .prepare_reads(
                 vec![destination],
                 vec![ruapc_rdma::ReadRequest {
@@ -2395,13 +2435,13 @@ mod tests {
         // Pause after the final health check, before publishing to the QP. The
         // cleanup's failure scan sees no batch and will never consume another CQE.
         poll_loop.shutdown_cleanup();
-        assert_eq!(socket.queue_pair.pending_read_count(), 0);
+        assert_eq!(socket.qp().pending_read_count(), 0);
         // Providers such as RXE accept WRs on an ERR QP. Publish through the real
         // ownership map, without repeating admission or consuming its CQEs.
-        match socket.queue_pair.post_read(&mut posting) {
+        match socket.qp().post_read(&mut posting) {
             Ok(()) => {
                 device_permit.forget();
-                assert_eq!(socket.queue_pair.pending_read_count(), 1);
+                assert_eq!(socket.qp().pending_read_count(), 1);
                 socket.register_read_batch(&posting, 64, None, None);
                 let error =
                     tokio::time::timeout(Duration::from_secs(1), socket.await_read_batch(receiver))
@@ -2410,13 +2450,13 @@ mod tests {
                         .unwrap_err();
                 assert_eq!(error.kind, ErrorKind::ConnectionClosed);
                 drop(posting);
-                assert_eq!(socket.queue_pair.pending_read_count(), 1);
+                assert_eq!(socket.qp().pending_read_count(), 1);
                 assert_eq!(permits.available_permits(), 0);
             }
             Err(_) => {
                 // A provider may instead reject the late WR. Ownership must roll
                 // back and the still-unposted permit must return through RAII.
-                assert_eq!(socket.queue_pair.pending_read_count(), 0);
+                assert_eq!(socket.qp().pending_read_count(), 0);
                 assert_eq!(posting.remaining(), 1);
                 assert_eq!(posting.cancel().unwrap()[0].len(), 64);
                 drop(device_permit);
@@ -2436,7 +2476,7 @@ mod tests {
         );
     }
 
-    /// Fill both pending stages without posting to the fixture's unconnected QP.
+    /// Fill both pending stages without posting to the QP.
     /// Byte markers make FIFO order observable without involving frame decoding.
     fn fill_blocked_send_stages(
         poll_loop: &mut PollLoop,
@@ -2458,18 +2498,13 @@ mod tests {
             if batch == 0 {
                 poll_loop
                     .conns
-                    .get_mut(&socket.queue_pair.qp_num())
+                    .get_mut(&socket.qp_num())
                     .unwrap()
                     .drain_pending();
             }
         }
         assert_eq!(socket.pending_sender.capacity(), 0);
-        assert_eq!(
-            poll_loop.conns[&socket.queue_pair.qp_num()]
-                .pending_sends
-                .len(),
-            capacity
-        );
+        assert_eq!(poll_loop.conns[&socket.qp_num()].staged_len(), capacity);
     }
 
     #[tokio::test]
@@ -2490,7 +2525,7 @@ mod tests {
         )
         .unwrap();
         let socket = register_idle_socket(&poller, device, &pool, &state);
-        let qp_num = socket.queue_pair.qp_num();
+        let qp_num = socket.qp_num();
         assert!(poll_loop.drain_incoming(false));
         fill_blocked_send_stages(&mut poll_loop, &socket, &pool);
 
@@ -2503,7 +2538,7 @@ mod tests {
         // backlog into an ever-growing FIFO while the SEND window is exhausted.
         for _ in 0..8 {
             poll_loop.maintain_connections(Instant::now(), false, false);
-            assert_eq!(poll_loop.conns[&qp_num].pending_sends.len(), 4);
+            assert_eq!(poll_loop.conns[&qp_num].staged_len(), 4);
             assert_eq!(socket.pending_sender.capacity(), 0);
             assert!(futures_util::poll!(sending.as_mut()).is_pending());
         }
@@ -2515,10 +2550,11 @@ mod tests {
         // Releasing one staging slot permits exactly one ingress dequeue. The
         // cancelled producer must not retain the newly available channel slot.
         let conn = poll_loop.conns.get_mut(&qp_num).unwrap();
-        assert_eq!(conn.pending_sends.pop_front().unwrap()[0], 0);
+        assert_eq!(conn.staged_for_test().unwrap().pop_front().unwrap()[0], 0);
         conn.drain_pending();
         assert_eq!(
-            conn.pending_sends
+            conn.staged_for_test()
+                .unwrap()
                 .iter()
                 .map(|frame| frame[0])
                 .collect::<Vec<_>>(),
@@ -2551,7 +2587,7 @@ mod tests {
             )
             .unwrap();
             let socket = register_idle_socket(&poller, device, &pool, &state);
-            let qp_num = socket.queue_pair.qp_num();
+            let qp_num = socket.qp_num();
             assert!(poll_loop.drain_incoming(false));
             fill_blocked_send_stages(&mut poll_loop, &socket, &pool);
             let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
@@ -2568,7 +2604,7 @@ mod tests {
                 // must wake admission without depending on queue destruction.
                 assert!(!socket.pending_sender.is_closed());
                 assert_eq!(socket.pending_sender.capacity(), 0);
-                assert_eq!(poll_loop.conns[&qp_num].pending_sends.len(), 4);
+                assert_eq!(poll_loop.conns[&qp_num].staged_len(), 4);
             }
             let error = tokio::time::timeout(Duration::from_secs(1), sending.as_mut())
                 .await
@@ -2620,15 +2656,16 @@ mod tests {
             },
         );
         let peer = register_idle_socket(&poller, device, &pool, &state);
-        connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
+        connect_read_pair(device, socket.qp(), peer.qp());
         assert!(poll_loop.drain_incoming(false));
-        peer.queue_pair.recv(pool.allocate(1024).unwrap()).unwrap();
+        peer.qp().recv(pool.allocate(1024).unwrap()).unwrap();
 
         let (client, daemon) = UnixStream::pair().unwrap();
         let staging = BufferPool::managed(client, 4 << 20);
         let arenas = ArenaServer::new(registrars());
         let worker = arenas.clone();
         std::thread::spawn(move || worker.serve(daemon).unwrap());
+        crate::rdma::RdmaSession::attach(&socket).unwrap();
         socket.mark_active();
         let issue = || {
             [b"left".as_slice(), b"right"].map(|word| {
@@ -2653,16 +2690,18 @@ mod tests {
         let mut meta = MsgMeta::request("Echo/echo".into(), 0, PayloadFormat::Json);
         let mut grants = issue();
         if immediate {
-            assert!(
-                !socket
-                    .try_submit_gather(&meta, claim(&grants), deadline)
-                    .unwrap()
-            );
-            meta.timeout_ms = u32::MAX;
-            assert!(
+            assert_eq!(
                 socket
                     .try_submit_gather(&meta, claim(&grants), deadline)
-                    .unwrap()
+                    .unwrap(),
+                crate::sockets::TrySubmit::Deferred
+            );
+            meta.timeout_ms = u32::MAX;
+            assert_eq!(
+                socket
+                    .try_submit_gather(&meta, claim(&grants), deadline)
+                    .unwrap(),
+                crate::sockets::TrySubmit::Accepted
             );
         } else {
             for buffer in claim(&grants).into_vec() {
@@ -2671,11 +2710,7 @@ mod tests {
             poll_loop.maintain_connections(Instant::now(), false, false);
         }
         assert_eq!(socket.state.try_acquire(), SendPermit::Full);
-        assert!(
-            poll_loop.conns[&socket.queue_pair.qp_num()]
-                .pending_sends
-                .is_empty()
-        );
+        assert_eq!(poll_loop.conns[&socket.qp_num()].staged_len(), 0);
         // A copy into a temporary aggregate would release both claims here.
         assert!(grants.iter_mut().all(|grant| grant.try_recover().is_none()));
 
@@ -2686,13 +2721,13 @@ mod tests {
             while !sent || !received {
                 if let Some(wc) = poller.cq().poll_batch(&mut storage).unwrap().next() {
                     assert!(wc.info().succ());
-                    if wc.qp_num() == socket.queue_pair.qp_num() {
+                    if wc.qp_num() == socket.qp_num() {
                         assert!(!sent && !wc.info().is_recv());
                         poll_loop.dispatch(wc, &mut Vec::new());
                         assert!(grants.iter_mut().all(|grant| grant.try_recover().is_some()));
                         sent = true;
                     } else {
-                        let done = peer.queue_pair.complete(wc, &mut cursor).unwrap();
+                        let done = peer.qp().complete(wc, &mut cursor).unwrap();
                         let data = done.buffer.unwrap().into_single().unwrap();
                         assert_eq!(&data[..done.wc.byte_len as usize], b"leftright");
                         received = true;
@@ -2711,17 +2746,19 @@ mod tests {
             let cap = tx.max_capacity();
             let reserved = tx.try_reserve_many(cap - 1).unwrap();
             grants = issue();
-            assert!(
-                !socket
+            assert_eq!(
+                socket
                     .try_submit_gather(&meta, claim(&grants), deadline)
-                    .unwrap()
+                    .unwrap(),
+                crate::sockets::TrySubmit::Deferred
             );
             assert_eq!(tx.capacity(), 1);
             drop(reserved);
-            assert!(
+            assert_eq!(
                 socket
                     .try_submit_gather(&meta, claim(&grants), deadline)
-                    .unwrap()
+                    .unwrap(),
+                crate::sockets::TrySubmit::Accepted
             );
             assert_eq!(tx.capacity(), cap - 2);
             assert!(grants.iter_mut().all(|grant| grant.try_recover().is_none()));
@@ -2765,13 +2802,13 @@ mod tests {
                 },
             );
             let peer = register_idle_socket(&poller, device, &pool, &state);
-            connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
+            connect_read_pair(device, socket.qp(), peer.qp());
             assert!(poll_loop.drain_incoming(false));
             for _ in 0..2 {
-                peer.queue_pair.recv(pool.allocate(64).unwrap()).unwrap();
+                peer.qp().recv(pool.allocate(64).unwrap()).unwrap();
             }
 
-            let qp_num = socket.queue_pair.qp_num();
+            let qp_num = socket.qp_num();
             for batch in 0..2 {
                 for index in 0..capacity {
                     let mut buffer = pool.allocate(1).unwrap();
@@ -2784,12 +2821,12 @@ mod tests {
                 }
             }
             assert_eq!(socket.pending_sender.capacity(), 0);
-            assert_eq!(poll_loop.conns[&qp_num].pending_sends.len(), capacity);
+            assert_eq!(poll_loop.conns[&qp_num].staged_len(), capacity);
 
             // No CQ polling occurs between batches. The second SEND credit must
             // drain the ingress stage after the first FIFO batch is posted.
             poll_loop.maintain_connections(Instant::now(), false, false);
-            assert!(poll_loop.conns[&qp_num].pending_sends.is_empty());
+            assert_eq!(poll_loop.conns[&qp_num].staged_len(), 0);
             assert_eq!(socket.pending_sender.capacity(), capacity);
             assert_eq!(socket.state.try_acquire(), SendPermit::Full);
             assert!(socket.state.is_ok());
@@ -2807,12 +2844,11 @@ mod tests {
                             poll_loop.dispatch(completion, &mut Vec::new());
                             sends_completed += 1;
                         } else {
-                            assert_eq!(completion.qp_num(), peer.queue_pair.qp_num());
+                            assert_eq!(completion.qp_num(), peer.qp_num());
                             assert!(completion.info().is_recv());
                             // Consume genuine CQ-issued ownership evidence while
                             // retaining the received bytes for the FIFO assertion.
-                            let completed =
-                                peer.queue_pair.complete(completion, &mut cursor).unwrap();
+                            let completed = peer.qp().complete(completion, &mut cursor).unwrap();
                             let buffer = completed.buffer.unwrap().into_single().unwrap();
                             received.push(buffer[..completed.wc.byte_len as usize].to_vec());
                         }
@@ -2854,8 +2890,8 @@ mod tests {
         .unwrap();
         let first = register_idle_socket(&poller, device, &buffer_pool, &state);
         let second = register_idle_socket(&poller, device, &buffer_pool, &state);
-        let first_qp = first.queue_pair.qp_num();
-        let second_qp = second.queue_pair.qp_num();
+        let first_qp = first.qp_num();
+        let second_qp = second.qp_num();
         assert!(poll_loop.drain_incoming(false));
         assert_eq!(poll_loop.dirty_qps.len(), 2);
         poll_loop.maintain_dirty_connections(Instant::now(), false);
@@ -2876,9 +2912,9 @@ mod tests {
         mark_dirty(&mut poll_loop, first_qp);
         assert_eq!(poll_loop.dirty_qps, [first_qp]);
         poll_loop.maintain_dirty_connections(Instant::now(), false);
-        assert!(poll_loop.conns[&second_qp].pending_sends.is_empty());
+        assert_eq!(poll_loop.conns[&second_qp].staged_len(), 0);
         poll_loop.maintain_connections(Instant::now(), false, false);
-        assert_eq!(poll_loop.conns[&second_qp].pending_sends.len(), 1);
+        assert_eq!(poll_loop.conns[&second_qp].staged_len(), 1);
         assert!(
             poll_loop.dirty_qps.is_empty(),
             "a full window must not force retry polling"
@@ -2904,7 +2940,7 @@ mod tests {
             .drain_completions(poller.cq(), &mut CompletionBatch::new(), &mut Vec::new())
             .unwrap();
         let replacement = register_idle_socket(&poller, device, &buffer_pool, &state);
-        let replacement_qp = replacement.queue_pair.qp_num();
+        let replacement_qp = replacement.qp_num();
         assert!(poll_loop.drain_incoming(false));
         assert_eq!(poll_loop.dirty_qps, [replacement_qp]);
         poll_loop.maintain_dirty_connections(Instant::now(), false);
@@ -2934,13 +2970,10 @@ mod tests {
             register_idle_socket(&poller, device, &pool, &state),
             register_idle_socket(&poller, device, &pool, &state),
         ];
-        assert_ne!(
-            sockets[0].queue_pair.qp_num(),
-            sockets[1].queue_pair.qp_num()
-        );
+        assert_ne!(sockets[0].qp_num(), sockets[1].qp_num());
         assert_eq!(
-            sockets[0].queue_pair.identity().first_sequence(),
-            sockets[1].queue_pair.identity().first_sequence()
+            sockets[0].qp().identity().first_sequence(),
+            sockets[1].qp().identity().first_sequence()
         );
 
         for socket in &sockets {
@@ -2953,8 +2986,8 @@ mod tests {
                 | ibv_qp_attr_mask::IBV_QP_PORT
                 | ibv_qp_attr_mask::IBV_QP_PKEY_INDEX
                 | ibv_qp_attr_mask::IBV_QP_ACCESS_FLAGS;
-            socket.queue_pair.modify(&mut init, mask.0 as _).unwrap();
-            socket.queue_pair.recv(pool.allocate(64).unwrap()).unwrap();
+            socket.qp().modify(&mut init, mask.0 as _).unwrap();
+            socket.qp().recv(pool.allocate(64).unwrap()).unwrap();
             socket.set_error();
         }
         // This manual poller has consumed nothing yet. Account for each real
@@ -2994,7 +3027,7 @@ mod tests {
             assert!(
                 poll_loop
                     .conns
-                    .get_mut(&socket.queue_pair.qp_num())
+                    .get_mut(&socket.qp_num())
                     .unwrap()
                     .ready_to_remove()
             );
@@ -3122,7 +3155,7 @@ mod tests {
             let socket = &socket;
             let registrar = scope.spawn(move || {
                 poller.register(registration, || {
-                    socket.queue_pair.recv(buffer)?;
+                    socket.qp().recv(buffer)?;
                     // INIT -> ERR flushes a real posted receive without needing a
                     // peer or routable network. The socket is closed for teardown.
                     socket.set_error();
@@ -3178,7 +3211,7 @@ mod tests {
 
         let conn = poll_loop
             .conns
-            .get_mut(&socket.queue_pair.qp_num())
+            .get_mut(&socket.qp_num())
             .expect("the early CQE must find the newly published connection");
         conn.start_error_flush();
         assert!(
@@ -3217,7 +3250,7 @@ mod tests {
         )
         .unwrap();
         let socket = register_idle_socket(&poller, device, &pool, &state);
-        let qp_num = socket.queue_pair.qp_num();
+        let qp_num = socket.qp_num();
         assert!(poll_loop.drain_incoming(false));
         poll_loop
             .conns

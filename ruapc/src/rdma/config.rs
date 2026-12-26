@@ -57,10 +57,10 @@ pub struct RdmaConnectionTuningConfig {
     pub msg_aggregation: bool,
     /// GRH traffic class selected by the connection initiator.
     pub traffic_class: u8,
-    /// Local QP ACK timeout exponent (0..=31; 4.096 us * 2^value per retry).
-    /// With `retry_count` it bounds how long an unreachable path takes to fail
-    /// its first SEND: the default is about 7.5 s. Lower values detect dead
-    /// paths sooner but risk spurious failures on congested fabrics.
+    /// Local QP ACK timeout exponent (0..=31). Zero requests an infinite
+    /// timeout. Otherwise the nominal ACK timeout is `4.096 µs × 2^ack_timeout`.
+    /// This setting and `retry_count` do not bound the time until the provider
+    /// reports a SEND failure.
     pub ack_timeout: u8,
     /// Local QP transport retry count (0..=7).
     pub retry_count: u8,
@@ -260,6 +260,15 @@ impl Default for RdmaPeerPoolConfig {
 }
 
 impl RdmaPeerPoolConfig {
+    pub(super) fn active_target(&self, remote_count: usize) -> usize {
+        ruapc_rdma_policy::coverage::connection_target(
+            remote_count,
+            self.connections_per_remote_nic as usize,
+            self.connections_per_peer as usize,
+            self.preconnect_max_per_peer as usize,
+        )
+    }
+
     fn validate(&self) -> Result<()> {
         if self.connections_per_peer == 0 {
             return Err(invalid_config(

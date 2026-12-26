@@ -1,14 +1,15 @@
 //! Path activation, admission during a drain, and failure notification.
 
-use std::{
-    sync::{RwLockReadGuard, atomic::Ordering},
-    time::Instant,
-};
+use std::sync::{RwLockReadGuard, atomic::Ordering};
 
 use ruapc_wire::RdmaBinding;
 
 use super::RdmaSocket;
-use crate::{Error, ErrorKind, Result, rdma::StripePhase};
+use crate::{
+    Result,
+    rdma::StripePhase,
+    sockets::{SubmitError, SubmitResult},
+};
 
 impl RdmaSocket {
     pub(crate) fn release_sends(&self) {
@@ -19,51 +20,31 @@ impl RdmaSocket {
         self.send_released.load(Ordering::Acquire)
     }
 
-    /// Schedules poll-thread maintenance of this connection. Use after any
-    /// change that produces no completion: pending sends or errors.
-    pub(crate) fn wake_poller(&self) {
-        self.queue_pair.wake_poller(&self.maintenance_queued);
-    }
-
-    pub(crate) fn mark_active(&self) {
-        if self
-            .state
-            .phase
-            .compare_exchange(
-                StripePhase::Prepared as u8,
-                StripePhase::Active as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            self.session.activated();
-        }
-    }
-
-    /// Retire from new session sends and probes. Existing work can still
-    /// complete until the drain timer closes this physical connection.
-    pub(crate) fn mark_draining(&self) -> bool {
-        let old = self
-            .state
-            .phase
-            .swap(StripePhase::Draining as u8, Ordering::AcqRel);
+    /// Wait outside the membership lock. A synchronous poster may need to
+    /// detach this path before releasing its submission guard.
+    pub(in crate::rdma) fn finish_withdrawal(&self) {
         self.session_send_closed.notify_waiters();
-        // No new logical send can enter. Wait for senders that had already
-        // entered their synchronous commit before acknowledging this drain.
         drop(self.session_submission.write().unwrap());
-        old != StripePhase::Draining as u8
+    }
+
+    #[cfg(test)]
+    pub(in crate::rdma) fn mark_active(&self) {
+        self.session.activate(self).unwrap();
+    }
+
+    pub(crate) fn mark_draining(&self) -> bool {
+        self.session.drain(self)
     }
 
     pub(super) fn begin_submission(
         &self,
         binding: RdmaBinding,
-    ) -> Result<Option<RwLockReadGuard<'_, ()>>> {
+    ) -> SubmitResult<Option<RwLockReadGuard<'_, ()>>> {
         if binding == RdmaBinding::Path {
             return Ok(None);
         }
         if !self.is_active() {
-            return Err(ErrorKind::ConnectionClosed.into());
+            return Err(SubmitError::closed());
         }
         let guard = self.session_submission.read().unwrap();
         self.check_route(binding)?;
@@ -78,58 +59,14 @@ impl RdmaSocket {
             && self.session.has_healthy_sibling(self.conn_id)
     }
 
-    /// Classify only local pre-acceptance errors. Hard closure and drain
-    /// are irreversible. A live session member with an open queue could
-    /// only have withdrawn admission for a stall, even if it has since
-    /// recovered. Never infer this from a peer response.
-    pub(crate) fn yielded_submission(&self, binding: RdmaBinding, error: &Error) -> bool {
-        binding == RdmaBinding::Session
-            && error.kind == ErrorKind::ConnectionClosed
-            && self.is_active()
-            && self.state.is_ok()
-            && !self.pending_sender.is_closed()
-    }
-
-    pub(in crate::rdma) fn can_move_submission(&self, binding: RdmaBinding, error: &Error) -> bool {
-        self.yielded_submission(binding, error)
-            || (binding == RdmaBinding::Session && self.failed_path(error))
-    }
-
-    pub(super) fn failed_path(&self, error: &Error) -> bool {
-        (!self.state.is_ok() || !self.is_active())
-            && matches!(
-                error.kind,
-                ErrorKind::ConnectionClosed | ErrorKind::RdmaSendFailed
-            )
-    }
-
-    pub(super) fn check_route(&self, binding: RdmaBinding) -> Result<()> {
-        if !self.state.is_ok()
-            || (binding == RdmaBinding::Session
-                && (!self.is_active() || self.should_reroute(binding)))
-        {
-            return Err(ErrorKind::ConnectionClosed.into());
+    pub(super) fn check_route(&self, binding: RdmaBinding) -> SubmitResult<()> {
+        if !self.state.is_ok() || (binding == RdmaBinding::Session && !self.is_active()) {
+            return Err(SubmitError::closed());
+        }
+        if self.should_reroute(binding) {
+            return Err(SubmitError::Yielded);
         }
         Ok(())
-    }
-
-    pub(super) fn admission_error(
-        &self,
-        binding: RdmaBinding,
-        deadline: Option<Instant>,
-        error: Error,
-    ) -> Error {
-        if binding == RdmaBinding::Session
-            && matches!(
-                error.kind,
-                ErrorKind::Overloaded | ErrorKind::RdmaRateLimited | ErrorKind::Timeout
-            )
-            && deadline.is_none_or(|at| at > Instant::now())
-            && let Err(unavailable) = self.check_route(RdmaBinding::Session)
-        {
-            return unavailable;
-        }
-        error
     }
 
     pub(in crate::rdma) fn wake_session_waiters(&self) {
@@ -141,49 +78,32 @@ impl RdmaSocket {
         self.wait_for_withdrawal(false).await;
     }
 
-    async fn wait_for_withdrawal(&self, movable: bool) {
+    async fn wait_for_withdrawal(&self, movable: bool) -> SubmitError {
         loop {
             // A short stall may clear or lose its only alternative
             // between the notification and this task being polled.
             let closed = self.session_send_closed.notified();
-            if !self.is_active()
-                || !self.state.is_ok()
-                || (movable && self.should_reroute(RdmaBinding::Session))
-            {
-                return;
+            if !self.is_active() || !self.state.is_ok() {
+                return SubmitError::closed();
+            }
+            if movable && self.should_reroute(RdmaBinding::Session) {
+                return SubmitError::Yielded;
             }
             closed.await;
         }
     }
 
-    pub(crate) async fn send_closed(&self, binding: RdmaBinding) {
+    pub(crate) async fn send_closed(&self, binding: RdmaBinding) -> SubmitError {
         if binding == RdmaBinding::Session {
-            self.wait_for_withdrawal(true).await;
+            self.wait_for_withdrawal(true).await
         } else {
-            self.read_credits.closed().await;
+            self.read_credits().closed().await;
+            SubmitError::closed()
         }
     }
 
     pub(crate) fn is_active(&self) -> bool {
         self.state.is_active()
-    }
-
-    /// A probe issued before a peer's drain notice can finish afterwards.
-    /// Claim the active member before closing it on a probe timeout.
-    pub(in crate::rdma) fn fail_if_active(&self) {
-        if self
-            .state
-            .phase
-            .compare_exchange(
-                StripePhase::Active as u8,
-                StripePhase::Draining as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            self.set_error();
-        }
     }
 
     pub(in crate::rdma) fn phase(&self) -> StripePhase {
@@ -196,9 +116,7 @@ impl RdmaSocket {
 
     #[cfg(test)]
     pub(in crate::rdma) fn reset_activation(&self) {
-        self.state
-            .phase
-            .store(StripePhase::Prepared as u8, Ordering::Release);
+        self.session.reset_activation(self);
     }
 
     pub(crate) fn set_accept_lease(&self, connection_id: u64) {
@@ -206,26 +124,15 @@ impl RdmaSocket {
         self.accept_lease_id.store(connection_id, Ordering::Release);
     }
 
-    pub(crate) fn mark_path_verified(&self) {
-        if !self.state.path_verified.load(Ordering::Relaxed) {
-            self.state.path_verified.store(true, Ordering::Release);
-        }
-    }
-
-    /// Whether traffic has completed successfully on this NIC pair.
-    pub(crate) fn is_path_verified(&self) -> bool {
-        self.state.path_verified.load(Ordering::Acquire)
-    }
-
     pub(crate) fn accept_lease_id(&self) -> Option<u64> {
         let id = self.accept_lease_id.load(Ordering::Acquire);
         (id != 0).then_some(id)
     }
 
-    pub(crate) fn activate_accepted(&self) {
-        self.release_sends();
-        self.mark_active();
+    pub(in crate::rdma) fn activate_accepted(&self) -> Result<()> {
+        self.session.activate(self)?;
         self.accept_lease_id.store(0, Ordering::Release);
+        Ok(())
     }
 
     pub(in crate::rdma) fn set_stalled(&self, stalled: bool) {
@@ -255,11 +162,7 @@ impl RdmaSocket {
             self.session.begin_retirement();
         }
         self.session_send_closed.notify_waiters();
-        self.read_credits.close();
-        // Notify callers even if the provider never produces flush CQEs.
-        // Failure notification preserves posted buffers and READ permits.
-        self.fail_read_batches();
-        self.large.close();
+        self.transport.close();
         self.session.detach(self.conn_id);
         if let Some(failed) = self.failure.lock().unwrap().take() {
             let _ = failed.send(notify_peer);
@@ -268,5 +171,86 @@ impl RdmaSocket {
         // reposting. A receive posted after the provider's ERR flush can
         // otherwise remain outstanding indefinitely (notably on RXE).
         self.wake_poller();
+    }
+}
+
+#[cfg(test)]
+impl RdmaSocket {
+    /// Hold a sender inside admission until the old route is withdrawn.
+    /// Its failure must be able to detach before withdrawal can return.
+    pub(in crate::rdma) fn fail_during_withdrawal(
+        &self,
+        withdraw: impl FnOnce() -> bool + Send,
+        before_failure: impl FnOnce() + Send,
+    ) {
+        use std::{
+            sync::{Arc, mpsc},
+            task::{Context, Wake, Waker},
+            time::Duration,
+        };
+
+        struct Withdrawn(mpsc::Sender<()>);
+        impl Wake for Withdrawn {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let wait = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            // Pause at the same guard held across the final check and SEND.
+            let admission = self
+                .begin_submission(RdmaBinding::Session)
+                .unwrap()
+                .unwrap();
+            let (withdrawn, notice) = mpsc::channel();
+            let waker = Waker::from(Arc::new(Withdrawn(withdrawn)));
+            let mut closed = std::pin::pin!(self.wait_for_drain());
+            assert!(
+                closed
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            let drain = scope.spawn(withdraw);
+            notice
+                .recv_timeout(wait)
+                .expect("withdraw before waiting for posters");
+
+            // A failed post can detach while still holding admission. Keep
+            // the guard here so a lock-order regression fails with a timeout
+            // and can release the worker before the scope joins it.
+            let (done, detached) = mpsc::channel();
+            scope.spawn(move || {
+                let rejected = self.begin_submission(RdmaBinding::Session).is_err();
+                assert!(self.begin_submission(RdmaBinding::Path).unwrap().is_none());
+                before_failure();
+                self.set_error();
+                let _ = done.send(rejected);
+            });
+            let result = detached.recv_timeout(wait);
+            assert!(!drain.is_finished());
+            drop(admission);
+            assert!(result.expect("detach must not wait on a draining sender"));
+            assert!(drain.join().unwrap());
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::rdma::test_utils::RdmaConnection;
+
+    #[tokio::test]
+    async fn drain_waits_for_an_admitted_sender_without_blocking_failure_detach() {
+        let connection = RdmaConnection::establish().await;
+        let path = &connection.socket;
+        path.fail_during_withdrawal(
+            || path.mark_draining(),
+            || assert!(path.session.select().is_none()),
+        );
+        assert!(path.session.is_closed());
+        assert_eq!(path.session.last_loss(), None);
+        connection.shutdown().await;
     }
 }

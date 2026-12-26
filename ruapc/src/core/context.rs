@@ -410,8 +410,8 @@ impl Context {
                     .await
             }
             #[cfg(feature = "rdma")]
-            ContextEndpoint::RdmaControl(path) => {
-                path.send_on_path(
+            ContextEndpoint::RdmaControl(path) => path
+                .send_on_path(
                     RdmaBinding::Path,
                     &mut self.msg_meta.response_to(kind),
                     rsp,
@@ -420,7 +420,7 @@ impl Context {
                     &mut Default::default(),
                 )
                 .await
-            }
+                .map_err(crate::sockets::SubmitError::into_error),
             _ => {
                 tracing::error!("invalid argument: send rsp without connected socket");
                 Err(ErrorKind::NotConnected.into())

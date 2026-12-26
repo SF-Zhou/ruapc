@@ -1,6 +1,8 @@
 //! A session owns RPC correlation, never a QP or its DMA resources.
 
 mod pending;
+mod placement;
+pub(super) use placement::{AdmissionError, Placement, Stripe};
 
 use std::{
     fmt,
@@ -15,6 +17,7 @@ use arc_swap::ArcSwap;
 use ruapc_wire::RdmaBinding;
 use tokio::sync::{Notify, mpsc::Sender};
 
+use super::rdma_socket_pool::InboundSessions;
 use super::{RdmaBandwidthLimiter, RdmaService, RdmaSocket, RdmaState, SendReservations};
 use crate::{Buffer, Client, Error, ErrorKind, MsgMeta, Result, State, Waiter, task::next_conn_id};
 
@@ -23,6 +26,10 @@ use crate::{Buffer, Client, Error, ErrorKind, MsgMeta, Result, State, Waiter, ta
 #[derive(Clone)]
 struct Member {
     id: u64,
+    /// Only committed outbound paths have a placement slot.
+    slot: Option<usize>,
+    #[cfg(target_os = "linux")]
+    group: usize,
     socket: Weak<RdmaSocket>,
     state: Arc<RdmaState>,
     pending: Sender<Buffer>,
@@ -30,6 +37,10 @@ struct Member {
 }
 
 impl Member {
+    fn selectable(&self) -> bool {
+        self.state.is_active() && self.state.is_ok()
+    }
+
     fn live(&self) -> Option<Arc<RdmaSocket>> {
         self.socket
             .upgrade()
@@ -39,20 +50,25 @@ impl Member {
 
 #[derive(Clone, Default)]
 struct Members {
+    /// The last active outbound loss and the remaining paths are published
+    /// together. A peer can observe the loss even after the last QP is gone.
+    last_loss: Option<u64>,
     all: Vec<Member>,
+    /// Registration order, projected at membership changes only.
+    active: Vec<usize>,
     #[cfg(target_os = "linux")]
     groups: Vec<PathGroup>,
 }
 
-// Publish the class partitions with the same snapshot as ordinary routes.
-// Only membership changes allocate or update the weak member lists.
+// Indices refer to Members::all in this snapshot only. Class routing
+// shares the physical membership and weak handles with ordinary RPCs.
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct PathGroup {
     path: super::RdmaPathInfo,
     remote_domain: u64,
     activity: Arc<Activity>,
-    members: Vec<(u64, Weak<RdmaSocket>)>,
+    indices: Vec<usize>,
 }
 
 #[cfg(target_os = "linux")]
@@ -72,30 +88,70 @@ impl Members {
         #[cfg(target_os = "linux")] remote_domain: u64,
     ) {
         #[cfg(target_os = "linux")]
-        if let Some(group) = self
-            .groups
-            .iter_mut()
-            .find(|g| g.matches(path, remote_domain))
-        {
-            group.members.push((member.id, member.socket.clone()));
-        } else {
-            self.groups.push(PathGroup {
-                path: path.clone(),
-                remote_domain,
-                activity: Arc::new(Activity::new()),
-                members: vec![(member.id, member.socket.clone())],
-            });
-        }
+        let member = {
+            let group = self
+                .groups
+                .iter()
+                .position(|g| g.matches(path, remote_domain))
+                .unwrap_or_else(|| {
+                    self.groups.push(PathGroup {
+                        path: path.clone(),
+                        remote_domain,
+                        activity: Arc::new(Activity::new()),
+                        indices: Vec::new(),
+                    });
+                    self.groups.len() - 1
+                });
+            Member { group, ..member }
+        };
         self.all.push(member);
     }
 
-    fn detach(&mut self, path_id: u64) {
-        self.all.retain(|m| m.id != path_id);
+    fn remove(&mut self, index: usize) {
         #[cfg(target_os = "linux")]
-        self.groups.retain_mut(|group| {
-            group.members.retain(|(id, _)| *id != path_id);
-            !group.members.is_empty()
-        });
+        let group = self.all[index].group;
+        self.all.remove(index);
+        #[cfg(target_os = "linux")]
+        if !self.all.iter().any(|m| m.group == group) {
+            self.groups.remove(group);
+            for m in &mut self.all {
+                if m.group > group {
+                    m.group -= 1;
+                }
+            }
+        }
+    }
+
+    /// Prepared and draining members keep the generation alive, but consume
+    /// neither a rotation ticket nor a position in a managed partition.
+    fn project(&mut self, withdrawing: Option<u64>) {
+        self.active.clear();
+        #[cfg(target_os = "linux")]
+        for group in &mut self.groups {
+            group.indices.clear();
+        }
+        for (i, m) in self.all.iter().enumerate() {
+            // An error can precede detach. Keep a committed outbound slot
+            // assigned until detach publishes its loss. Readers recheck
+            // health before choosing a route.
+            if Some(m.id) != withdrawing
+                && m.state.is_active()
+                && (m.slot.is_some() || m.state.is_ok())
+            {
+                self.active.push(i);
+                #[cfg(target_os = "linux")]
+                self.groups[m.group].indices.push(i);
+            }
+        }
+    }
+
+    fn rotated(&self, cursor: &AtomicUsize) -> impl Iterator<Item = &Member> + Clone {
+        let start = match self.active.len() {
+            0 | 1 => 0,
+            n => cursor.fetch_add(1, Ordering::Relaxed) % n,
+        };
+        let (head, tail) = self.active.split_at(start);
+        tail.iter().chain(head).map(|&i| &self.all[i])
     }
 }
 
@@ -103,7 +159,7 @@ impl Members {
 /// idle path has the minimum (default) rank. Leave later weak members
 /// untouched and share one lazy clock sample among all busy paths.
 #[inline]
-pub(super) fn best_route<T, R: Ord + Default>(
+fn best_route<T, R: Ord + Default>(
     mut paths: impl Iterator<Item = T>,
     rank: impl Fn(&T, &mut Option<Instant>) -> R,
 ) -> Option<T> {
@@ -182,6 +238,13 @@ impl Activity {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum Generation {
+    Opening,
+    Live,
+    Closed,
+}
+
 pub(crate) struct RdmaSession {
     /// Server-issued join token, never accepted from a data-plane frame.
     pub(crate) token: [u64; 2],
@@ -190,9 +253,11 @@ pub(crate) struct RdmaSession {
     /// Detaching a path only needs to fail its bound requests. The poller
     /// supplies the registered State if unposted requests need recovery.
     waiter: Weak<Waiter>,
+    /// Only accepted sessions have a bootstrap index. Neither side owns the other.
+    inbound: Weak<InboundSessions>,
     members: ArcSwap<Members>,
     /// Serializes membership changes. Closure is irreversible.
-    closed: Mutex<bool>,
+    generation: Mutex<Generation>,
     /// Skip balancing and READ load accounting when there is no choice.
     multiple: AtomicBool,
     /// Until the peer acknowledges retirement it may still send replies
@@ -215,12 +280,21 @@ impl fmt::Debug for RdmaSession {
 
 impl RdmaSession {
     pub(crate) fn new(token: [u64; 2], waiter: Weak<Waiter>) -> Arc<Self> {
+        Self::with_index(token, waiter, Weak::new())
+    }
+
+    pub(super) fn with_index(
+        token: [u64; 2],
+        waiter: Weak<Waiter>,
+        inbound: Weak<InboundSessions>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             token,
+            inbound,
             conn_id: next_conn_id(),
             waiter,
             members: ArcSwap::from_pointee(Members::default()),
-            closed: Mutex::new(false),
+            generation: Mutex::new(Generation::Opening),
             multiple: AtomicBool::new(false),
             unconfirmed_retirements: AtomicUsize::new(0),
             cursor: AtomicUsize::new(0),
@@ -245,18 +319,39 @@ impl RdmaSession {
 
     /// The last detach is final, even if a prepare RPC is still in flight.
     pub(super) fn is_closed(&self) -> bool {
-        *self.closed.lock().unwrap()
+        *self.generation.lock().unwrap() == Generation::Closed
     }
 
-    pub(crate) fn attach(&self, socket: &Arc<RdmaSocket>) -> Result<()> {
-        let closed = self.closed.lock().unwrap();
-        if *closed || !socket.state.is_ok() {
+    /// The acceptor has lost this generation. Fence late preparations before
+    /// retiring its members. Each close takes the generation lock on detach.
+    pub(super) fn retire_from_peer(&self) {
+        *self.generation.lock().unwrap() = Generation::Closed;
+        for path in self.registered_paths() {
+            path.retire_from_peer();
+        }
+    }
+
+    /// Registration can only join the socket's own generation.
+    pub(super) fn attach(socket: &Arc<RdmaSocket>) -> Result<()> {
+        let session = &socket.session;
+        let mut generation = session.generation.lock().unwrap();
+        if *generation == Generation::Closed || !socket.state.is_ok() {
             return Err(ErrorKind::ConnectionClosed.into());
         }
-        let mut members = (**self.members.load()).clone();
+        let current = session.members.load();
+        if current.all.iter().any(|m| m.id == socket.conn_id) {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "RDMA path already registered".into(),
+            ));
+        }
+        let mut members = (**current).clone();
         members.attach(
             Member {
                 id: socket.conn_id,
+                slot: None,
+                #[cfg(target_os = "linux")]
+                group: 0,
                 socket: Arc::downgrade(socket),
                 state: socket.state.clone(),
                 pending: socket.pending_sender.clone(),
@@ -267,28 +362,56 @@ impl RdmaSession {
             #[cfg(target_os = "linux")]
             socket.remote_domain,
         );
-        self.multiple
-            .store(members.all.len() > 1, Ordering::Relaxed);
-        self.members.store(Arc::new(members));
+        *generation = Generation::Live;
+        session.publish(members);
         Ok(())
+    }
+
+    // Called under the membership lock. The atomic is a fast-path hint only.
+    fn publish(&self, members: Members) {
+        self.publish_transition(members, None);
+    }
+
+    /// Publish the replacement before closing admission on the victim.
+    /// A reader of the previous snapshot can still submit until withdrawal,
+    /// so a graceful drain waits for existing posters after unlocking.
+    fn publish_transition(&self, mut members: Members, withdrawing: Option<&RdmaSocket>) {
+        members.project(withdrawing.map(|path| path.conn_id));
+        self.multiple
+            .store(members.active.len() > 1, Ordering::Relaxed);
+        self.members.store(Arc::new(members));
+        if let Some(path) = withdrawing {
+            path.state
+                .phase
+                .store(super::StripePhase::Draining as u8, Ordering::Release);
+        }
     }
 
     /// Physical waiters stay path-local. Business calls keep their original
     /// logical binding until the last path is lost.
-    pub(crate) fn detach(&self, path_id: u64) {
-        let mut closed = self.closed.lock().unwrap();
+    pub(super) fn detach(&self, path_id: u64) {
+        let mut generation = self.generation.lock().unwrap();
         let current = self.members.load();
-        if !current.all.iter().any(|m| m.id == path_id) {
+        let Some(index) = current.all.iter().position(|m| m.id == path_id) else {
             return;
-        }
+        };
         let mut members = (**current).clone();
-        members.detach(path_id);
+        let removed = &members.all[index];
+        if removed.slot.is_some() && removed.state.is_active() {
+            members.last_loss = Some(path_id);
+        }
+        members.remove(index);
         let last = members.all.is_empty();
-        *closed = last;
-        self.multiple
-            .store(members.all.len() > 1, Ordering::Relaxed);
-        self.members.store(Arc::new(members));
-        drop(closed);
+        if last {
+            *generation = Generation::Closed;
+        }
+        self.publish(members);
+        drop(generation);
+        if last && let Some(inbound) = self.inbound.upgrade() {
+            inbound.remove_if(&self.token, |_, registered| {
+                std::ptr::eq(registered.as_ptr(), self)
+            });
+        }
         self.changed.notify_waiters();
         if let Some(waiter) = self.waiter.upgrade() {
             let err = Error::kind(ErrorKind::ConnectionClosed);
@@ -318,20 +441,18 @@ impl RdmaSession {
             .find(|g| g.matches(&acquired.path, acquired.remote_domain))?;
         let range = pair
             .activity
-            .group(traffic, Instant::now(), pair.members.len())?;
-        let group = &pair.members[range];
+            .group(traffic, Instant::now(), pair.indices.len())?;
+        let group = &pair.indices[range];
         let start =
             pair.activity.cursor[traffic as usize].fetch_add(1, Ordering::Relaxed) % group.len();
         let (head, tail) = group.split_at(start);
         let inbound = matches!(traffic, ManagedTraffic::WriteTarget);
-        let healthy = |p: &RdmaSocket| {
-            p.is_active() && p.state.is_ok() && p.is_path_verified() && !p.state.is_suspect()
-        };
+        let healthy = |p: &RdmaSocket| p.is_active() && p.state.is_ok() && !p.state.is_suspect();
         let paths = tail
             .iter()
             .chain(head)
-            .filter_map(|(_, p)| p.upgrade())
-            .filter(|p| healthy(p))
+            .filter_map(|&i| members.all[i].live())
+            .filter(|p| !p.state.is_suspect())
             .map(|p| (p.managed_qp_rank(inbound), p));
         let (rank, preferred) = best_route(paths, |(rank, _), _| *rank)?;
         // Defer to the pool's selection when it avoids a local queue. A
@@ -366,38 +487,50 @@ impl RdmaSession {
         })
     }
 
-    fn rotated<'a>(&self, members: &'a [Member]) -> impl Iterator<Item = &'a Member> + Clone {
-        let start = match members.len() {
-            0 | 1 => 0,
-            n => self.cursor.fetch_add(1, Ordering::Relaxed) % n,
-        };
-        let (head, tail) = members.split_at(start);
-        tail.iter().chain(head)
-    }
-
     /// Rank the published load signals first. Upgrading every weak socket
     /// writes to each QP's reference count on every response.
     pub(crate) fn select(&self) -> Option<Arc<RdmaSocket>> {
-        self.select_for_read(0)
+        self.select_for_read(0, &self.cursor)
     }
 
-    fn select_for_read(&self, read_charge: u64) -> Option<Arc<RdmaSocket>> {
-        let members = &self.members.load().all;
-        if let [only] = members.as_slice() {
-            return only.live();
-        }
-        let paths = self.rotated(members);
-        let usable = paths
-            .clone()
-            .filter(|m| m.state.is_active() && m.state.is_ok());
-        let chosen = best_route(usable, |m, now| {
-            m.state.route_rank(&m.pending, &m.limiter, now, read_charge)
-        })?;
-        // A concurrent close or drain can invalidate the winner. Recheck
-        // live sockets in the same order without rotating the cursor twice.
-        chosen.live().or_else(|| {
-            best_route(paths.filter_map(Member::live), |p, now| {
-                p.route_rank(now, read_charge)
+    /// A reader can hold the old snapshot until after a handoff closed its
+    /// last route. Retry a miss once on a newer projection. A successful
+    /// selection still needs admission on the chosen path.
+    #[inline]
+    fn select_current(
+        &self,
+        select: impl Fn(&Members) -> Option<Arc<RdmaSocket>>,
+    ) -> Option<Arc<RdmaSocket>> {
+        let snapshot = self.members.load();
+        select(&snapshot).or_else(|| {
+            let current = self.members.load();
+            if Arc::ptr_eq(&snapshot, &current) {
+                return None;
+            }
+            select(&current)
+        })
+    }
+
+    pub(super) fn select_for_read(
+        &self,
+        read_charge: u64,
+        cursor: &AtomicUsize,
+    ) -> Option<Arc<RdmaSocket>> {
+        self.select_current(|members| {
+            if let &[only] = members.active.as_slice() {
+                return members.all[only].live();
+            }
+            let paths = members.rotated(cursor);
+            let usable = paths.clone().filter(|m| m.selectable());
+            let chosen = best_route(usable, |m, now| {
+                m.state.route_rank(&m.pending, &m.limiter, now, read_charge)
+            })?;
+            // A concurrent close or drain can invalidate the winner. Recheck
+            // live sockets in the same order without rotating the cursor twice.
+            chosen.live().or_else(|| {
+                best_route(paths.filter_map(Member::live), |p, now| {
+                    p.route_rank(now, read_charge)
+                })
             })
         })
     }
@@ -405,17 +538,19 @@ impl RdmaSession {
     pub(super) fn select_where(
         &self,
         read_charge: u64,
+        cursor: &AtomicUsize,
         allowed: impl Fn(&RdmaSocket) -> bool,
     ) -> Option<Arc<RdmaSocket>> {
-        let members = &self.members.load().all;
-        if let [only] = members.as_slice() {
-            return only.live().filter(|p| allowed(p));
-        }
-        let paths = self
-            .rotated(members)
-            .filter_map(Member::live)
-            .filter(|p| allowed(p));
-        best_route(paths, |p, now| p.route_rank(now, read_charge))
+        self.select_current(|members| {
+            if let &[only] = members.active.as_slice() {
+                return members.all[only].live().filter(|p| allowed(p));
+            }
+            let paths = members
+                .rotated(cursor)
+                .filter_map(Member::live)
+                .filter(|p| allowed(p));
+            best_route(paths, |p, now| p.route_rank(now, read_charge))
+        })
     }
 
     pub(crate) fn activated(&self) {
@@ -444,7 +579,7 @@ impl RdmaSession {
         deadline: Option<Instant>,
         read_charge: u64,
     ) -> Result<Arc<RdmaSocket>> {
-        if let Some(path) = self.select_for_read(read_charge) {
+        if let Some(path) = self.select_for_read(read_charge, &self.cursor) {
             return Ok(path);
         }
         Box::pin(self.wait_for_activation(deadline, read_charge)).await
@@ -460,7 +595,7 @@ impl RdmaSession {
             // Subscribe before checking again to avoid missing a concurrent
             // activation or the final detach.
             let changed = self.changed.notified();
-            if let Some(path) = self.select_for_read(read_charge) {
+            if let Some(path) = self.select_for_read(read_charge, &self.cursor) {
                 return Ok(path);
             }
             if self.members.load().all.is_empty() {
@@ -469,6 +604,46 @@ impl RdmaSession {
             tokio::time::timeout_at(deadline.into(), changed)
                 .await
                 .map_err(|_| Error::kind(ErrorKind::Timeout))?;
+        }
+    }
+
+    /// Snapshot all registered paths, including candidates still awaiting a lease.
+    pub(super) fn registered_paths(&self) -> Vec<Arc<RdmaSocket>> {
+        self.members
+            .load()
+            .all
+            .iter()
+            .filter_map(|m| m.socket.upgrade())
+            .collect()
+    }
+
+    /// Never hold the membership lock while checking a lease. A sibling
+    /// can register or receive its first lease as the old anchor retires.
+    pub(super) fn has_join_anchor(&self, mut eligible: impl FnMut(&RdmaSocket) -> bool) -> bool {
+        let mut members = self.members.load();
+        loop {
+            let mut pending = Vec::new();
+            for member in &members.all {
+                let Some(path) = member.socket.upgrade() else {
+                    continue;
+                };
+                if !path.was_issued() {
+                    pending.push(&member.socket);
+                } else if eligible(&path) {
+                    return true;
+                }
+            }
+            // Issuance does not republish membership. Recheck only the
+            // candidates which could have gained a lease during this scan.
+            let latest = self.members.load();
+            if Arc::ptr_eq(&members, &latest)
+                && !pending
+                    .into_iter()
+                    .any(|weak| weak.upgrade().is_some_and(|p| p.was_issued()))
+            {
+                return false;
+            }
+            members = latest;
         }
     }
 
@@ -548,14 +723,14 @@ impl RdmaSession {
                 )
                 .await
             {
-                Err(e) if path.can_move_submission(RdmaBinding::Session, &e) => {
+                Err(e) if e.can_move() => {
                     // A recovering path may rejoin selection. Preserve the
                     // original response budget across every route change.
                     if deadline.is_some_and(|d| d <= Instant::now()) {
                         return Err(ErrorKind::Timeout.into());
                     }
                 }
-                result => return result,
+                result => return result.map_err(crate::sockets::SubmitError::into_error),
             }
         }
     }
@@ -568,6 +743,9 @@ mod tests {
     fn dead_member(id: u64) -> Member {
         Member {
             id,
+            slot: None,
+            #[cfg(target_os = "linux")]
+            group: 0,
             socket: Weak::new(),
             state: Arc::new(RdmaState::new(4)),
             pending: tokio::sync::mpsc::channel(4).0,
@@ -579,6 +757,62 @@ mod tests {
                 Default::default(),
             )),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn test_path(device: &str) -> super::super::RdmaPathInfo {
+        use super::super::{RdmaNicInfo, RdmaPathInfo};
+        let nic = |name: &str| RdmaNicInfo {
+            device: name.to_owned(),
+            port_num: 1,
+            gid_index: 0,
+            ip: None,
+        };
+        RdmaPathInfo {
+            local: nic(device),
+            remote: nic("right"),
+            same_connectivity_domain: true,
+        }
+    }
+
+    #[test]
+    fn only_selectable_members_take_turns() {
+        use super::super::StripePhase::{Active, Draining, Prepared};
+        let mut members = Members::default();
+        for (i, phase) in [Active, Draining, Active, Prepared].into_iter().enumerate() {
+            let m = dead_member(i as u64);
+            m.state.phase.store(phase as u8, Ordering::Release);
+            members.attach(
+                m,
+                #[cfg(target_os = "linux")]
+                &test_path("left"),
+                #[cfg(target_os = "linux")]
+                7,
+            );
+        }
+        members.project(None);
+        assert_eq!(members.active, [0, 2]);
+        #[cfg(target_os = "linux")]
+        assert_eq!(members.groups[0].indices, [0, 2]);
+        let cursor = AtomicUsize::new(0);
+        let next = || {
+            members
+                .rotated(&cursor)
+                .find(|m| m.selectable())
+                .map(|m| m.id)
+        };
+        for _ in 0..3 {
+            assert_eq!(next(), Some(0));
+            assert_eq!(next(), Some(2));
+        }
+        assert_eq!(cursor.load(Ordering::Relaxed), 6);
+        // A reader holding the previous snapshot still skips a racing close.
+        members.all[0].state.set_error();
+        assert_eq!(next(), Some(2));
+        members.all[2].state.set_error();
+        assert_eq!(next(), None);
+        members.project(None);
+        assert!(members.active.is_empty());
     }
 
     #[tokio::test]
@@ -606,18 +840,75 @@ mod tests {
             .state
             .phase
             .store(super::super::StripePhase::Active as u8, Ordering::Release);
-        stale.state.path_verified.store(true, Ordering::Release);
         let mut members = (*snapshot).clone();
-        members.all.insert(0, stale);
-        session.members.store(Arc::new(members));
-        session.cursor.store(0, Ordering::Relaxed);
+        members.all.push(stale);
+        session.publish(members);
+        session.cursor.store(1, Ordering::Relaxed);
         assert!(Arc::ptr_eq(&session.select().unwrap(), &conn.socket));
-        assert_eq!(session.cursor.load(Ordering::Relaxed), 1);
+        assert_eq!(session.cursor.load(Ordering::Relaxed), 2);
         session.detach(id);
 
         // Holding the old snapshot must not keep a physical connection alive.
         conn.shutdown().await;
         assert!(member.socket.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn selection_retries_a_miss_only_after_the_projection_changes() {
+        let conn = crate::rdma::test_utils::RdmaConnection::establish().await;
+        let path = &conn.socket;
+        let session = &path.session;
+        path.reset_activation();
+        assert!(session.members.load().active.is_empty());
+        // The reader acquired an empty projection before activation.
+        let selected = session
+            .select_current(|members| {
+                if members.active.is_empty() {
+                    path.mark_active();
+                    return None;
+                }
+                members.all[members.active[0]].live()
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&selected, path));
+        drop(selected);
+        let attempts = std::cell::Cell::new(0);
+        assert!(
+            session
+                .select_where(0, &session.cursor, |_| {
+                    attempts.set(attempts.get() + 1);
+                    false
+                })
+                .is_none()
+        );
+        assert_eq!(attempts.get(), 1);
+        conn.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn registration_is_unique_and_the_last_detach_is_final() {
+        let conn = crate::rdma::test_utils::RdmaConnection::establish().await;
+        let path = &conn.socket;
+        let session = &path.session;
+        assert_eq!(
+            RdmaSession::attach(path).unwrap_err().kind,
+            ErrorKind::InvalidArgument
+        );
+        assert!(!session.has_multiple_members());
+        let snapshot = session.members.load_full();
+        assert_eq!(snapshot.all.len(), 1);
+        session.detach(path.conn_id);
+        session.detach(path.conn_id);
+        assert!(session.is_closed() && session.select().is_none());
+        // Isolate generation closure from the physical path's error bit.
+        assert!(path.state.is_ok());
+        assert_eq!(
+            RdmaSession::attach(path).unwrap_err().kind,
+            ErrorKind::ConnectionClosed
+        );
+        assert!(session.members.load().all.is_empty());
+        assert_eq!(snapshot.all[0].id, path.conn_id);
+        conn.shutdown().await;
     }
 
     #[test]
@@ -629,10 +920,16 @@ mod tests {
         let first = next_conn_id();
         let second = next_conn_id();
         let mut members = Members::default();
-        members
-            .all
-            .extend([dead_member(first), dead_member(second)]);
-        session.members.store(Arc::new(members));
+        for id in [first, second] {
+            members.attach(
+                dead_member(id),
+                #[cfg(target_os = "linux")]
+                &test_path("left"),
+                #[cfg(target_os = "linux")]
+                7,
+            );
+        }
+        session.publish(members);
 
         let bind = |conn_id| {
             let (id, rx) = waiter.alloc(Duration::from_secs(30));
@@ -655,51 +952,47 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn class_partition_is_per_nic_pair_and_registration_domain() {
-        use super::super::{RdmaNicInfo, RdmaPathInfo};
         use ManagedTraffic::*;
-        let nic = |device: &str| RdmaNicInfo {
-            device: device.to_owned(),
-            port_num: 1,
-            gid_index: 0,
-            ip: None,
-        };
-        let a = RdmaPathInfo {
-            local: nic("left"),
-            remote: nic("right"),
-            same_connectivity_domain: true,
-        };
-        let b = RdmaPathInfo {
-            local: nic("other"),
-            ..a.clone()
-        };
+        let a = test_path("left");
+        let b = test_path("other");
         let mut members = Members::default();
         for (id, path, domain) in [(1, &a, 7), (2, &a, 7), (3, &b, 7), (4, &b, 7), (5, &a, 8)] {
-            members.attach(dead_member(id), path, domain);
+            let member = dead_member(id);
+            member
+                .state
+                .phase
+                .store(super::super::StripePhase::Active as u8, Ordering::Release);
+            members.attach(member, path, domain);
         }
+        members.project(None);
         let [first, second, foreign] = members.groups.as_slice() else {
             panic!()
         };
         let now = Instant::now();
-        let group = |g: &PathGroup, traffic| {
-            let range = g.activity.group(traffic, now, g.members.len())?;
-            Some(g.members[range.start].0)
+        let group = |snapshot: &Members, g: &PathGroup, traffic| {
+            let range = g.activity.group(traffic, now, g.indices.len())?;
+            Some(snapshot.all[g.indices[range.start]].id)
         };
-        assert_eq!(group(first, Request), None);
-        assert_eq!(group(first, WriteTarget), Some(2));
-        assert_eq!(group(first, Request), Some(1));
+        assert_eq!(group(&members, first, Request), None);
+        assert_eq!(group(&members, first, WriteTarget), Some(2));
+        assert_eq!(group(&members, first, Request), Some(1));
         // No class activity leaks across NICs or registration domains.
-        assert_eq!(group(second, WriteTarget), None);
-        assert_eq!(group(second, Request), Some(3));
-        assert_eq!(group(second, WriteTarget), Some(4));
-        assert_eq!(group(foreign, WriteTarget), None);
+        assert_eq!(group(&members, second, WriteTarget), None);
+        assert_eq!(group(&members, second, Request), Some(3));
+        assert_eq!(group(&members, second, WriteTarget), Some(4));
+        assert_eq!(group(&members, foreign, WriteTarget), None);
         let mut updated = members.clone();
-        updated.detach(2);
-        updated.detach(5);
+        updated.remove(1);
+        updated.remove(3);
+        updated.project(None);
         assert_eq!(updated.all.len(), 3);
         assert_eq!(updated.groups.len(), 2);
-        assert_eq!(group(&updated.groups[0], Request), None);
-        assert_eq!(group(&updated.groups[1], Request), Some(3));
-        assert_eq!(group(first, WriteTarget), Some(2));
+        assert_eq!(updated.groups[0].indices, [0]);
+        assert_eq!(updated.groups[1].indices, [1, 2]);
+        assert_eq!(second.indices, [2, 3]);
+        assert_eq!(group(&updated, &updated.groups[0], Request), None);
+        assert_eq!(group(&updated, &updated.groups[1], Request), Some(3));
+        assert_eq!(group(&members, first, WriteTarget), Some(2));
     }
 
     #[cfg(target_os = "linux")]

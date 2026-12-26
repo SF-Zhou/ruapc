@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    atomic::{AtomicU8, AtomicU64, Ordering},
 };
 use std::time::Instant;
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc::Sender};
@@ -34,7 +34,7 @@ pub enum SendPermit {
 /// rank is an idle verified path, so a rotated scan can stop immediately.
 #[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct RouteRank {
-    health: u8,
+    suspect: bool,
     pub(super) queued: usize,
     read_exhausted: bool,
     service: (u64, u64),
@@ -84,10 +84,6 @@ pub struct RdmaState {
     /// Publication or activation makes this member selectable. A coordinated
     /// drain is permanent even when it races inbound activation.
     pub(super) phase: AtomicU8,
-    /// Set when the poller processes the first successful completion.
-    /// This is evidence of path progress. Session selection still requires
-    /// publication or activation.
-    pub(super) path_verified: AtomicBool,
 
     /// Maximum number of in-flight data work requests.
     limit: u64,
@@ -126,7 +122,6 @@ impl RdmaState {
     pub(super) fn with_load(limit: u32, load: RouteLoad) -> Self {
         Self {
             phase: AtomicU8::new(StripePhase::Prepared as u8),
-            path_verified: AtomicBool::new(false),
             limit: u64::from(limit.max(1)),
             submitted: AtomicU64::new(0),
             finished: AtomicU64::new(0),
@@ -192,16 +187,11 @@ impl RdmaState {
         now: &mut Option<Instant>,
         read_charge: u64,
     ) -> RouteRank {
-        let health = if self.is_suspect() {
-            2
-        } else {
-            u8::from(!self.path_verified.load(Ordering::Acquire))
-        };
         let queued = pending.max_capacity() - pending.capacity();
         let (reading, read_pressure) = self.read_load();
         let bytes = self.sending_bytes().max(reading);
         RouteRank {
-            health,
+            suspect: self.is_suspect(),
             queued,
             read_exhausted: read_pressure == 1 << 32
                 || self.load.read_device.available_permits() == 0,
@@ -371,8 +361,8 @@ impl RdmaState {
 mod tests {
     use super::*;
 
-    fn verified_path(remote_rate: u64) -> RdmaState {
-        let state = RdmaState::with_load(
+    fn path_with_rate(remote_rate: u64) -> RdmaState {
+        RdmaState::with_load(
             4,
             RouteLoad {
                 send_limit: 32 << 20,
@@ -382,15 +372,13 @@ mod tests {
                 read_limit: 4,
                 remote_rate,
             },
-        );
-        state.path_verified.store(true, Ordering::Release);
-        state
+        )
     }
 
     #[test]
     fn compare_200g_and_25g_paths_by_occupied_link_time() {
-        let fast = verified_path(200_000_000_000 / 8);
-        let slow = verified_path(25_000_000_000 / 8);
+        let fast = path_with_rate(200_000_000_000 / 8);
+        let slow = path_with_rate(25_000_000_000 / 8);
         let port = RdmaBandwidthLimiter::new(
             "nic".into(),
             1,
@@ -415,8 +403,8 @@ mod tests {
 
     #[test]
     fn attachment_size_can_change_the_winner_without_charging_either_path() {
-        let fast = verified_path(200_000_000_000 / 8);
-        let slow = verified_path(25_000_000_000 / 8);
+        let fast = path_with_rate(200_000_000_000 / 8);
+        let slow = path_with_rate(25_000_000_000 / 8);
         let port = RdmaBandwidthLimiter::new(
             "nic".into(),
             1,
@@ -443,7 +431,7 @@ mod tests {
 
     #[test]
     fn read_bytes_and_credits_have_independent_lifetimes() {
-        let state = verified_path(1_000_000_000);
+        let state = path_with_rate(1_000_000_000);
         let port =
             RdmaBandwidthLimiter::new("nic".into(), 1, 0, Default::default(), Default::default());
         let (tx, _rx) = tokio::sync::mpsc::channel(4);

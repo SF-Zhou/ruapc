@@ -100,6 +100,7 @@ def record_environment(args):
             },
             "polling": {
                 "poll_spin_us": args.poll_spin_us,
+                "dispatch_spin_us": args.dispatch_spin_us,
                 "poll_threads_per_device": getattr(
                     args, "poll_threads", DEFAULT_POLL_THREADS
                 ),
@@ -234,6 +235,7 @@ def trial(args, number, case, managed):
             f"--conns-per-remote-nic={args.conns_per_remote_nic}",
             f"--conns-per-peer={args.conns_per_peer}",
             f"--poll-spin-us={args.poll_spin_us}",
+            f"--dispatch-spin-us={args.dispatch_spin_us}",
             f"--poll-threads={args.poll_threads}",
             f"--dispatch-workers={args.dispatch_workers}",
             f"--recv-queue-len={args.recv_queue_len}",
@@ -369,6 +371,7 @@ def main():
         "--daemon-workers", type=int, help="override ruapcd Tokio thread count"
     )
     parser.add_argument("--poll-spin-us", type=int, default=50)
+    parser.add_argument("--dispatch-spin-us", type=int, default=50)
     parser.add_argument("--poll-threads", type=int, default=DEFAULT_POLL_THREADS)
     parser.add_argument(
         "--dispatch-workers", type=int, default=DEFAULT_DISPATCH_WORKERS
@@ -393,8 +396,8 @@ def main():
         parser.error("connections per remote NIC must fit in a u32")
     if not 1 <= args.conns_per_peer < 2**32:
         parser.error("connections per peer must be a positive u32")
-    if args.poll_spin_us < 0:
-        parser.error("poll spin duration must be nonnegative")
+    if min(args.poll_spin_us, args.dispatch_spin_us) < 0:
+        parser.error("poll and dispatch spin durations must be nonnegative")
     if min(args.cores_per_process, args.poll_threads, args.dispatch_workers) < 1:
         parser.error(
             "cores per process, poll threads and dispatch workers must be positive"

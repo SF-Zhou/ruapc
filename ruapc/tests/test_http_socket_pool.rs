@@ -82,6 +82,8 @@ async fn test_http_openapi_includes_builtin_methods() {
         #[cfg(feature = "rdma")]
         "/RdmaService/drain_path",
         #[cfg(feature = "rdma")]
+        "/RdmaService/check_path",
+        #[cfg(feature = "rdma")]
         "/RdmaService/activate_path",
         #[cfg(feature = "rdma")]
         "/RdmaService/offer",
@@ -149,6 +151,12 @@ async fn test_http_builtin_methods_dispatch_and_validate_context() {
         (
             "/RdmaService/retire_path",
             serde_json::json!(17),
+            ErrorKind::InvalidArgument,
+        ),
+        #[cfg(feature = "rdma")]
+        (
+            "/RdmaService/check_path",
+            serde_json::json!({"session_token": [0,0], "accepted_id": 0}),
             ErrorKind::InvalidArgument,
         ),
         #[cfg(feature = "rdma")]

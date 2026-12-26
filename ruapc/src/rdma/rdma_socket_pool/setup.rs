@@ -35,7 +35,7 @@ pub(super) struct LocalConnection {
 impl LocalConnection {
     pub(super) fn connect(&self, pool: &RdmaSocketPool, remote: &RdmaQpEndpoint) -> Result<()> {
         pool.bring_qp_to_rts(
-            &self.queue_pair,
+            self.queue_pair.verbs(),
             &self.endpoint,
             remote,
             pool.config.connection.pkey_index,
@@ -91,7 +91,12 @@ impl RdmaSocketPool {
             .map_err(|err| at_stage("create queue pair", err))?;
         let queue_pair = reservation.bind(queue_pair);
         let endpoint = self
-            .build_endpoint(&queue_pair, device, selection.port_num, selection.gid_index)
+            .build_endpoint(
+                queue_pair.verbs(),
+                device,
+                selection.port_num,
+                selection.gid_index,
+            )
             .map_err(|err| at_stage("build local endpoint", err))?;
         endpoint
             .validate()
@@ -415,7 +420,7 @@ impl RdmaSocketPool {
                 posted + 1,
                 config.recv_queue_len,
                 config.max_msg_size,
-                socket.queue_pair.qp_num()
+                socket.qp_num()
             )
         };
         // Allocate outside the registration barrier. Only posting and inbox
@@ -429,7 +434,7 @@ impl RdmaSocketPool {
             .collect::<Result<Vec<_>>>()?;
         // Membership must be installed before the poller can observe a
         // completion. Routing still requires publication or activation.
-        socket.session.attach(&socket)?;
+        RdmaSession::attach(&socket)?;
         poller
             .register(
                 RegisterConn {
@@ -447,7 +452,7 @@ impl RdmaSocketPool {
                 || {
                     for (posted, buf) in receive_buffers.into_iter().enumerate() {
                         socket
-                            .queue_pair
+                            .qp()
                             .recv(buf)
                             .map_err(|err| at_stage(&receive_stage(posted), err.into()))?;
                     }
@@ -475,7 +480,7 @@ impl RdmaSocketPool {
                     tokio::select! {
                         biased;
                         result = &mut failed => return result,
-                        () = super::probe::watch_stalls(&weak_socket, &weak_state, timeout) => {}
+                        () = super::probe::watch_stalls(&weak_socket, &weak_state, peer.as_ref(), timeout) => {}
                     }
                 }
                 // A planned drain stops recovery checks before the QP fails.
@@ -494,8 +499,7 @@ impl RdmaSocketPool {
                     let Some(pool) = state.socket_pool.rdma_pool() else { return };
                     let peer = peer.and_then(|peer| peer.upgrade());
                     if let Some(peer) = &peer
-                        && (peer.needs_connections()
-                            || weak_socket.upgrade().is_some_and(|s| peer.contains_active(&s)))
+                        && peer.needs_connections()
                     {
                         pool.schedule_reconcile(peer, &state);
                     }

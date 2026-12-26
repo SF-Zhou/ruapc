@@ -21,7 +21,11 @@ use crate::{
 #[cfg(feature = "metrics")]
 use crate::{CallStatus, metrics::MethodCall};
 #[cfg(feature = "rdma")]
-use crate::{Socket, rdma::RdmaSocket};
+use crate::{
+    Socket,
+    rdma::RdmaSocket,
+    sockets::{SubmitError, SubmitResult},
+};
 #[cfg(feature = "rdma")]
 use ruapc_wire::RdmaBinding;
 
@@ -137,10 +141,63 @@ impl Client {
         };
         let sent = self
             .send_with_retries(ctx, &body, write_target, method_name)
-            .await?;
+            .await
+            .map_err(|failure| failure.error)?;
         // Never retry after send: a missing response cannot tell us whether
         // the peer executed the request.
         sent.recv().await
+    }
+
+    /// Physical control for a READ that has yet to post its first WR. Preserve
+    /// a local refusal even if the control future fails on its first poll.
+    #[cfg(feature = "rdma")]
+    pub(crate) async fn read_control<Req: Serialize, Rsp: for<'de> Deserialize<'de>>(
+        &self,
+        ctx: &Context,
+        request: &Req,
+        method: MethodName,
+    ) -> SubmitResult<Rsp> {
+        use super::attempt::AttemptDisposition;
+        let path = ctx
+            .rdma_control_path()
+            .expect("key refresh uses a physical QP");
+        debug_assert_eq!(self.max_retries, 0);
+        #[cfg(feature = "metrics")]
+        let metrics = ctx
+            .state
+            .metrics
+            .client_method(&method)
+            .start_at(ctx.metric_transport(), std::time::Instant::now());
+        let body = Direct {
+            request,
+            read: ReadAttachment::new(None, None),
+        };
+        // A drain may redirect an unsent refresh. After acceptance, even
+        // on a draining path, the peer's reply owns the outcome.
+        let submission = tokio::select! {
+            biased;
+            failure = path.send_closed(RdmaBinding::Session) => return Err(failure),
+            sent = self.send_with_retries(ctx, &body, None, &method) => sent,
+        };
+        let sent = match submission {
+            Ok(sent) => sent,
+            Err(failure) => {
+                #[cfg(feature = "metrics")]
+                metrics.finish(CallStatus::from(&failure.error.kind));
+                return Err(match failure.disposition {
+                    AttemptDisposition::Retryable => SubmitError::PathLost(failure.error),
+                    AttemptDisposition::Reroute(_) => SubmitError::Yielded,
+                    AttemptDisposition::Terminal => SubmitError::Terminal(failure.error),
+                });
+            }
+        };
+        // Neither a reply nor a waiter failure authorizes replay.
+        decode_response(
+            sent.recv().await,
+            #[cfg(feature = "metrics")]
+            metrics,
+        )
+        .map_err(SubmitError::Terminal)
     }
 
     #[cfg(all(feature = "rdma", target_os = "linux"))]
@@ -158,7 +215,8 @@ impl Client {
             .then(|| WriteTargetOwner::new(WriteTarget::managed(forward.attachments.clone())));
         let mut sent = self
             .send_with_retries(ctx, forward, target.as_deref(), method)
-            .await?;
+            .await
+            .map_err(|failure| failure.error)?;
         slot.as_mut().expect("forward admission").dispatch = sent.dispatch.take();
         // Even after a suspended SEND, the same data worker serializes
         // this handoff, removal of the local cancellation token and the
@@ -181,7 +239,7 @@ impl Client {
         body: &'s B,
         write_target: Option<&Arc<WriteTarget>>,
         method_name: &MethodName,
-    ) -> Result<SentRequest<'a, 's, B::Response>, Error> {
+    ) -> Result<SentRequest<'a, 's, B::Response>, AttemptFailure> {
         let connect_deadline = capped_deadline(
             std::time::Instant::now(),
             self.connect_timeout,
@@ -191,7 +249,7 @@ impl Client {
         if let Some(failure) = body.previous_failure()
             && !cycle.note_failure(&failure)
         {
-            return Err(failure.error);
+            return Err(failure);
         }
         #[cfg(feature = "rdma")]
         let mut bandwidth = super::attempt::AttemptBandwidth::default();
@@ -217,7 +275,7 @@ impl Client {
                 Err(failure) => {
                     let attempt = cycle.attempt_index();
                     if !cycle.note_failure(&failure) {
-                        return Err(failure.error);
+                        return Err(failure);
                     }
                     tracing::warn!(
                         "attempt {attempt} for {method_name} failed, retrying: {}",
@@ -298,11 +356,9 @@ impl Client {
             return Err(AttemptFailure::deadline());
         }
         let failed = |err| {
-            AttemptFailure::on_path(
+            AttemptFailure::submission(
                 err,
-                &socket,
-                #[cfg(feature = "rdma")]
-                binding,
+                socket.rdma_remote_device(),
                 #[cfg(feature = "rdma")]
                 response_deadline,
             )

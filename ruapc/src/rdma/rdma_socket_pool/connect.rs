@@ -1,4 +1,4 @@
-//! Outbound pool orchestration: discovery, path failover, stripe publication.
+//! Outbound pool orchestration: discovery, path failover and verification.
 //! The per-path bootstrap transaction lives in `handshake`.
 
 use std::{
@@ -11,57 +11,15 @@ use ruapc_rdma_policy::PathPreference;
 
 use super::super::{RdmaPeerAdvertisement, RdmaService as _, RdmaSocket};
 use super::super::{probe_connection, rdma_service::RDMA_BOOTSTRAP_PROTOCOL_VERSION};
-use super::handshake::{EstablishedSocket, HandshakeBatch};
+use super::handshake::{HandshakeBatch, PreparedSocket, VerifiedSocket};
 use super::placement::PathCandidate;
-use super::reconcile::PEER_BACKOFF_KEY;
+
 use super::setup::at_stage;
-use super::{PeerState, RdmaPathInfo, RdmaSocketPool, Stripe};
-use crate::{Error, ErrorKind, Result, Socket, State};
+use super::{PeerState, RdmaPathInfo, RdmaSocketPool};
+use crate::{Error, ErrorKind, Result, State};
 
 impl RdmaSocketPool {
     const ADVERTISEMENT_CACHE_TTL: Duration = Duration::from_secs(30);
-
-    pub(super) async fn connect_peer(
-        &self,
-        peer: &Arc<PeerState>,
-        state: &Arc<State>,
-        avoided_remote_nics: &HashSet<String>,
-    ) -> Result<Socket> {
-        self.ensure_maintenance_task(state);
-        self.ensure_probe_task(state);
-        peer.prune_dead();
-        if let Some(socket) = peer.pick_stripe(&peer.active_view(), avoided_remote_nics) {
-            return Ok(socket);
-        }
-
-        // The controller continues driving the remaining handshakes after
-        // publication wakes the waiters. Only a miss needs the final outcome.
-        let result = match self.prepare_connect_plan(peer, state).await {
-            Ok(plan) => {
-                self.place_paths(peer, state, plan, avoided_remote_nics)
-                    .await
-            }
-            Err(err) => Err(PathFailure::Stop(err)),
-        };
-        match &result {
-            Ok(_) => self.clear_reconnect_failure(peer, PEER_BACKOFF_KEY),
-            Err(failure) if !failure.is_local() => {
-                self.record_reconnect_failure(peer, PEER_BACKOFF_KEY);
-            }
-            Err(_) => {}
-        }
-        let stripes = peer.active_view();
-        if let Some(socket) = peer
-            .pick_stripe(&stripes, avoided_remote_nics)
-            .or_else(|| peer.pick_stripe(&stripes, &HashSet::new()))
-        {
-            return Ok(socket);
-        }
-        match result {
-            Err(failure) => Err(failure.into_error()),
-            Ok(_) => Err(ErrorKind::ConnectionClosed.into()),
-        }
-    }
 
     /// An activation reply is evidence of bidirectional data-plane delivery
     /// on this exact QP. Bound the wait independently of the slower RC retry
@@ -73,24 +31,22 @@ impl RdmaSocketPool {
         batch: &HandshakeBatch,
         candidate: &PathCandidate,
         attempt_id: u64,
-    ) -> PathResult<EstablishedSocket> {
-        let established = self
+    ) -> PathResult<VerifiedSocket> {
+        let prepared = self
             .prepare_stripe(peer, state, candidate, batch, attempt_id)
             .await?;
-        let socket = &established.socket;
-        socket.release_sends();
+        prepared.socket().release_sends();
         let budget = self.bootstrap_client.timeout.min(Duration::from_secs(1));
-        let control = socket.control_context(state.clone(), Some(Instant::now() + budget));
-        Box::pin(self.bootstrap_client.activate_path(&control, &()))
+        prepared
+            .activate(&self.bootstrap_client, state, Instant::now() + budget)
             .await
-            .map_err(|err| self.verification_failure(peer, socket, err))?;
-        Ok(established)
+            .map_err(|err| self.verification_failure(peer, &candidate.path, err))
     }
 
     fn verification_failure(
         &self,
         peer: &PeerState,
-        socket: &RdmaSocket,
+        path: &RdmaPathInfo,
         err: Error,
     ) -> PathFailure {
         // Admission and allocation failures say nothing about the NIC pair.
@@ -102,7 +58,7 @@ impl RdmaSocketPool {
                 | ErrorKind::Timeout
                 | ErrorKind::RdmaReadTimeout
         ) {
-            self.blacklist_path(peer, &socket.path);
+            self.blacklist_path(peer, path);
             PathFailure::TryNext(err)
         } else {
             PathFailure::Stop(err)
@@ -204,48 +160,6 @@ impl RdmaSocketPool {
         }))
     }
 
-    /// Admits one established connection into request rotation.
-    /// Commit rollback and make the socket routable before exposing the snapshot.
-    pub(super) fn admit_established(
-        &self,
-        peer: &Arc<PeerState>,
-        established: EstablishedSocket,
-        slot: usize,
-    ) -> PathResult<()> {
-        let EstablishedSocket { socket, rollback } = established;
-        let mut stripes = peer.lock_stripes();
-        // The failure watcher checks membership under this lock. A failure
-        // it already observed must leave the rollback guard armed.
-        if !socket.state.is_ok() || !socket.is_path_verified() {
-            return Err(PathFailure::TryNext(ErrorKind::ConnectionClosed.into()));
-        }
-        // A delayed completion cannot claim an occupied slot or join a
-        // replacement generation. Session identity uses the local Arc.
-        if stripes
-            .active
-            .iter()
-            .chain(&stripes.draining)
-            .any(|member| {
-                member.socket.state.is_ok() && !Arc::ptr_eq(&member.socket.session, &socket.session)
-            })
-            || stripes.active.iter().any(|member| {
-                member.slot == slot
-                    && member.socket.path.remote.device == socket.path.remote.device
-                    && member.socket.state.is_ok()
-            })
-        {
-            return Err(PathFailure::Stop(ErrorKind::ConnectionClosed.into()));
-        }
-        let conn_id = socket.conn_id;
-        rollback.disarm();
-        socket.mark_active();
-        stripes.active.push(Stripe { socket, slot });
-        drop(stripes);
-        peer.published.notify_waiters();
-        tracing::debug!(peer = %peer.endpoint, conn_id, "RDMA stripe verified and published");
-        Ok(())
-    }
-
     /// Replaces `victim` only if it is still in rotation. The replacement is
     /// never visible unless its registration can be committed.
     pub(super) async fn admit_replacing(
@@ -253,74 +167,29 @@ impl RdmaSocketPool {
         peer: &Arc<PeerState>,
         state: &Arc<State>,
         victim: &Arc<RdmaSocket>,
-        established: EstablishedSocket,
+        prepared: PreparedSocket,
     ) -> PathResult<bool> {
-        let EstablishedSocket { socket, rollback } = established;
+        let socket = prepared.socket();
         // The last active member can fail between placement and handshake.
         // A new session cannot coordinate a drain in the previous generation.
         if !Arc::ptr_eq(&socket.session, &victim.session) {
             return Ok(false);
         }
-        // Until this two-way exchange completes, both selection snapshots
-        // continue to serve the incumbent. Only physical traffic uses B.
+        // Until this two-way exchange completes, only physical controls
+        // may use the candidate. Requests can still use the incumbent.
         socket.release_sends();
         let deadline = Instant::now() + self.bootstrap_client.timeout;
-        probe_connection(&socket, state, self.bootstrap_client.timeout)
+        probe_connection(socket, state, self.bootstrap_client.timeout)
             .await
-            .map_err(|err| self.verification_failure(peer, &socket, err))?;
-        let control = socket.control_context(state.clone(), Some(deadline));
-        Box::pin(self.bootstrap_client.activate_path(&control, &()))
+            .map_err(|err| self.verification_failure(peer, &socket.path, err))?;
+        let verified = prepared
+            .activate(&self.bootstrap_client, state, deadline)
             .await
             .map_err(PathFailure::Stop)?;
-        // The failure watcher checks membership under this same lock. Either
-        // we see an already failed candidate and keep the incumbent, or its
-        // watcher observes a published member and schedules recovery.
-        let mut stripes = peer.lock_stripes();
-        if !socket.state.is_ok() {
-            return Err(PathFailure::Stop(ErrorKind::ConnectionClosed.into()));
-        }
-        let Some(position) = stripes
-            .active
-            .iter()
-            .position(|stripe| Arc::ptr_eq(&stripe.socket, victim))
-        else {
-            drop(stripes);
-            tracing::debug!(
-                peer = %peer.endpoint,
-                conn_id = socket.conn_id,
-                previous_conn_id = victim.conn_id,
-                "RDMA replacement discarded; previous stripe is no longer active"
-            );
-            return Ok(false);
-        };
-        if !victim.state.is_ok() || !victim.is_active() {
+        if !peer.replace(victim, verified)? {
             return Ok(false);
         }
-        let slot = if victim.path.remote.device == socket.path.remote.device {
-            stripes.active[position].slot
-        } else {
-            // Swaps run only when the controller has no concurrent additions.
-            super::slots::Reservations::default()
-                .vacant(&stripes.active, &socket.path.remote.device)
-        };
-        rollback.disarm();
-        let victim = std::mem::replace(
-            &mut stripes.active[position],
-            Stripe {
-                socket: socket.clone(),
-                slot,
-            },
-        );
-        stripes.draining.push(victim.clone());
-        // Session selection reads phases independently of the peer snapshot.
-        // Enable the verified member before excluding submissions on the old
-        // one, then publish a snapshot whose new member is already routable.
-        socket.mark_active();
-        victim.socket.mark_draining();
-        drop(stripes);
-        peer.published.notify_waiters();
-        tracing::debug!(peer = %peer.endpoint, conn_id = socket.conn_id, previous_conn_id = victim.socket.conn_id, "RDMA replacement verified and published");
-        self.drain_then_close(peer, state, victim.socket);
+        self.drain_then_close(peer, state, victim.clone());
         Ok(true)
     }
 
@@ -362,7 +231,7 @@ impl RdmaSocketPool {
             ));
         }
         let info = Arc::new(info);
-        peer.meta.lock().unwrap().device_cache = Some(CachedPeerAdvertisement {
+        peer.controller.discovery.lock().unwrap().device_cache = Some(CachedPeerAdvertisement {
             info: info.clone(),
             cached_at: Instant::now(),
         });
@@ -370,7 +239,7 @@ impl RdmaSocketPool {
     }
 
     fn get_cached_advertisement(peer: &PeerState) -> Option<Arc<RdmaPeerAdvertisement>> {
-        let meta = peer.meta.lock().unwrap();
+        let meta = peer.controller.discovery.lock().unwrap();
         let cached = meta.device_cache.as_ref()?;
         if cached.cached_at.elapsed() < Self::ADVERTISEMENT_CACHE_TTL {
             Some(cached.info.clone())
@@ -391,7 +260,7 @@ impl RdmaSocketPool {
     }
 
     pub(super) fn invalidate_advertisement_cache(&self, peer: &PeerState) {
-        peer.meta.lock().unwrap().device_cache = None;
+        peer.controller.discovery.lock().unwrap().device_cache = None;
     }
 }
 
@@ -409,6 +278,8 @@ pub(super) enum PathFailure {
     PrepareOverloaded(Error),
     /// Local setup or registration failed. Do not penalize the peer.
     Local(Error),
+    /// A join confirmed the loss of this generation. No NIC is at fault.
+    SessionGone(Error),
     /// Stop this pass, including when activation may have succeeded.
     Stop(Error),
 }
@@ -424,6 +295,7 @@ impl PathFailure {
             Self::DeviceFull(err) => Self::DeviceFull(f(err)),
             Self::PrepareOverloaded(err) => Self::PrepareOverloaded(f(err)),
             Self::Local(err) => Self::Local(f(err)),
+            Self::SessionGone(err) => Self::SessionGone(f(err)),
             Self::Stop(err) => Self::Stop(f(err)),
         }
     }
@@ -434,6 +306,7 @@ impl PathFailure {
             | Self::DeviceFull(err)
             | Self::PrepareOverloaded(err)
             | Self::Local(err)
+            | Self::SessionGone(err)
             | Self::Stop(err) => err,
         }
     }
@@ -465,7 +338,9 @@ impl ConnectPlan {
             PathFailure::PrepareOverloaded(_) => self
                 .candidates
                 .retain(|other| other.path.remote.device != candidate.path.remote.device),
-            PathFailure::Local(_) | PathFailure::Stop(_) => return false,
+            PathFailure::Local(_) | PathFailure::SessionGone(_) | PathFailure::Stop(_) => {
+                return false;
+            }
         }
         true
     }

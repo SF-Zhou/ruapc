@@ -30,6 +30,9 @@ const MAX_WORKER_BACKLOG: usize = 32;
 /// Bound consecutive nonblocking receives, even on a continuously busy CQ.
 const BATCHES_PER_TURN: usize = 8;
 
+/// Bound synchronous polling between yields, independently of the spin window.
+const SPINS_PER_YIELD: usize = 64;
+
 /// One worker's mpsc queue and unfinished-batch count, shared by the pollers.
 struct DispatchWorker {
     tx: tokio::sync::mpsc::UnboundedSender<DispatchBatch>,
@@ -41,12 +44,11 @@ struct DispatchWorker {
 /// Hands received buffers to a fixed pool of Tokio tasks for parsing and
 /// dispatch, keeping that work off the CQ poll threads.
 ///
-/// Prefer an idle worker, starting with the poller's home worker. At
-/// saturation use the least loaded worker below [`MAX_WORKER_BACKLOG`]
-/// or spawn a one-shot task. Queue sends never block.
+/// Prefer an idle worker. At saturation use the least loaded worker below
+/// [`MAX_WORKER_BACKLOG`] or spawn a one-shot task. Queue sends never block.
 pub(crate) struct Dispatcher {
     workers: Arc<[DispatchWorker]>,
-    /// First worker tried for every batch; spilling does not change it.
+    /// Start of the poller's fallback scan. Spilling does not change it.
     home: usize,
     /// Assigns clone homes round-robin; homes repeat after `workers.len()`.
     next_home: Arc<std::sync::atomic::AtomicUsize>,
@@ -69,7 +71,7 @@ impl Dispatcher {
     /// has been dropped.
     ///
     /// After each batch a worker keeps checking its queue for `spin`,
-    /// yielding to the runtime between checks, before it parks. A parked
+    /// yielding to the runtime between short bursts, before it parks. A parked
     /// worker must be woken from the poll thread, which on many-core hosts
     /// costs a futex wake plus several microseconds of thread wake-up per
     /// direction. While the worker polls with `try_recv`, no receiver waker is
@@ -98,11 +100,18 @@ impl Dispatcher {
         if batch.is_empty() {
             return;
         }
+        // A serial caller can rotate through several CQs in one session.
+        // Keep its wakeups on the same idle worker without parsing frames
+        // or directing a mixed batch to any one session.
+        let session = match batch.as_slice() {
+            [(_, Socket::RDMA(path), _)] => Some(path.session.conn_id),
+            _ => None,
+        };
         // Keep the next drain from regrowing its batch from zero capacity.
         let capacity = batch.len().next_power_of_two().min(MAX_DISPATCH_BATCH);
         let batch = std::mem::replace(batch, Vec::with_capacity(capacity));
 
-        let Some(worker) = self.next_worker() else {
+        let Some(worker) = self.next_worker(session) else {
             tokio::spawn(async move { DispatchScratch::default().run(batch) });
             return;
         };
@@ -115,7 +124,13 @@ impl Dispatcher {
 
     // A batch may contain many RPCs. Avoid queuing behind it when a
     // worker is free. Keep the best fallback in the same pass.
-    fn next_worker(&self) -> Option<&DispatchWorker> {
+    fn next_worker(&self, session: Option<u64>) -> Option<&DispatchWorker> {
+        if let Some(id) = session {
+            let preferred = &self.workers[id as usize % self.workers.len()];
+            if preferred.backlog.load(Ordering::Acquire) == 0 {
+                return Some(preferred);
+            }
+        }
         let (before, from_home) = self.workers.split_at(self.home);
         let mut best = None;
         let mut lowest = MAX_WORKER_BACKLOG;
@@ -148,7 +163,18 @@ async fn run_worker(
             Err(TryRecvError::Disconnected) => return,
             Err(TryRecvError::Empty) if Instant::now() < spin_until => {
                 batches = 0;
+                // First let this batch's caller or handler run. If still
+                // spinning, sample the queue without a scheduler round trip
+                // per check. Only try_recv/recv decide delivery or closure.
                 tokio::task::yield_now().await;
+                if Instant::now() < spin_until {
+                    for _ in 0..SPINS_PER_YIELD {
+                        if !rx.is_empty() {
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
                 continue;
             }
             Err(TryRecvError::Empty) => {
@@ -220,11 +246,11 @@ mod tests {
 
         let dispatcher = Dispatcher::start(3, Duration::ZERO).clone();
         assert_eq!(dispatcher.home, 1);
-        let choose = |counts: [usize; 3]| {
+        let choose = |session, counts: [usize; 3]| {
             for (worker, count) in dispatcher.workers.iter().zip(counts) {
                 worker.backlog.store(count, Ordering::Release);
             }
-            dispatcher.next_worker().map(|chosen| {
+            dispatcher.next_worker(session).map(|chosen| {
                 dispatcher
                     .workers
                     .iter()
@@ -232,6 +258,11 @@ mod tests {
                     .unwrap()
             })
         };
+        assert_eq!(choose(Some(5), [0, 0, 0]), Some(2));
+        assert_eq!(choose(Some(5), [0, 0, 1]), Some(1));
+        assert_eq!(choose(Some(5), [1, 2, 3]), Some(0));
+        assert_eq!(choose(Some(5), [MAX_WORKER_BACKLOG; 3]), None);
+        let choose = |counts| choose(None, counts);
         assert_eq!(choose([0, 0, 0]), Some(1));
         assert_eq!(choose([0, 1, 0]), Some(2));
         assert_eq!(choose([0, 1, 1]), Some(0));
@@ -239,6 +270,26 @@ mod tests {
         assert_eq!(choose([1, 3, 2]), Some(0));
         assert_eq!(choose([MAX_WORKER_BACKLOG - 1; 3]), Some(1));
         assert_eq!(choose([MAX_WORKER_BACKLOG; 3]), None);
+    }
+
+    #[tokio::test]
+    async fn spinning_worker_yields_before_rechecking_and_observes_shutdown() {
+        use super::{Arc, Duration, Ordering, run_worker};
+        use std::sync::atomic::AtomicUsize;
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let backlog = Arc::new(AtomicUsize::new(1));
+        tx.send(Vec::new()).unwrap();
+        let worker = run_worker(rx, backlog.clone(), Duration::from_secs(5));
+        tokio::pin!(worker);
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        assert_eq!(backlog.load(Ordering::Acquire), 0);
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        backlog.fetch_add(1, Ordering::Relaxed);
+        tx.send(Vec::new()).unwrap();
+        drop(tx);
+        assert!(futures_util::poll!(&mut worker).is_ready());
+        assert_eq!(backlog.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]

@@ -33,9 +33,17 @@ a live inbound member in the accepting pool. A draining member still
 qualifies, as does a prepared member with an unexpired lease. Once the
 acceptor issues the first lease, the same rule applies to later prepares
 in the opening batch. The pool rechecks membership when issuing each lease.
-A failed join never opens a session implicitly. Closing the last member ends
-that generation. The next open assigns new identities on both ends, even
-when an old handler still owns a socket.
+The acceptor indexes sessions by token through weak references. If a
+member retires during a join, a sibling granted a lease during the
+lookup can still authorize it. A failed join never opens a session implicitly.
+The last detach closes the generation permanently, even if a handler
+still holds an old socket.
+
+If the acceptor has no record of the token, it rejects the join with
+`RdmaSessionGone`. The initiator closes only the generation that sent
+that join, including pending candidates. It can reopen without waiting
+for the last QP to report a transport error. A generic `ConnectionClosed`
+or a temporarily missing join anchor cannot revoke a session.
 
 The token identifies a session within the trusted bootstrap control plane.
 It does not establish endpoint equivalence. Each side allocates
@@ -183,10 +191,12 @@ Paths are relative to the repository root.
 | Module | Responsibility |
 |---|---|
 | `ruapc/src/rdma/rdma_service.rs` | Connection bootstrap, payload-transfer and health-probe RPCs and types, protocol version, connectable-device advertisements. |
-| `ruapc/src/rdma/rdma_socket.rs` | Physical connection ownership, path ranking and RPC bindings. |
-| `ruapc/src/rdma/rdma_socket/lifecycle.rs` | Activation, session admission during drain, path withdrawal and shutdown. |
+| `ruapc/src/rdma/rdma_socket.rs` | Physical path identity, load ranking and RPC bindings. |
+| `ruapc/src/rdma/rdma_socket/lifecycle.rs` | Submission gates, drain synchronization and failure notification. |
+| `ruapc/src/rdma/rdma_socket/transport.rs` | QP ownership, READ settlement and large-transfer retention. |
 | `ruapc/src/rdma/rdma_socket/send.rs` | Bandwidth reservation, posting, queueing and resuming unposted frames. |
-| `ruapc/src/rdma/session.rs` | Logical connection identity, membership, path retirement and response routing. |
+| `ruapc/src/rdma/session.rs` | Session identity, membership, waiter lifetime and active routes. |
+| `ruapc/src/rdma/session/placement.rs` | Verified slot admission, activation, replacement and withdrawal. |
 | `ruapc/src/rdma/session/pending.rs` | Recovery of unposted session requests and replies on hard closure. |
 | `ruapc/src/rdma/endpoint.rs` | Wire types, endpoint validation, directional negotiation, prepare-response validation. |
 | `ruapc-rdma-policy/src/lib.rs` | Filter and rank paths using load snapshots and caller-supplied random draws. |
@@ -196,17 +206,18 @@ Paths are relative to the repository root.
 | `ruapc/src/rdma/rdma_socket_pool/placement.rs` | Enumerate usable NIC pairs, match GIDs and gather live load and failure information. |
 | `ruapc/src/rdma_report.rs` | Path report and device load types for the runtime and diagnostics. |
 | `ruapc/src/rdma/rdma_socket_pool/report.rs` | Collect live device, CQ and peer information for a report. |
-| `ruapc/src/rdma/rdma_socket_pool/connect.rs` | Discovery cache, physical verification, path failover and publication. |
+| `ruapc/src/rdma/rdma_socket_pool/connect.rs` | Discovery cache, verification policy and path failover. |
 | `ruapc/src/rdma/rdma_socket_pool/slots.rs` | Per-NIC slot reservations and attempt identity. |
-| `ruapc/src/rdma/rdma_socket_pool/handshake.rs` | Shared session identity for a batch, individual outbound handshakes and rollback until publication. |
+| `ruapc/src/rdma/rdma_socket_pool/handshake.rs` | Batch identity, outbound preparation, activation and rollback until publication. |
 | `ruapc/src/rdma/rdma_socket_pool/setup.rs` | Shared negotiation, poller/QP creation, endpoint generation, connection and registration. |
 | `ruapc/src/rdma/rdma_socket_pool/accept.rs` | Coalesce opening batches, prepare and activate inbound QPs, cancel and expire leases. |
 | `ruapc/src/rdma/probe.rs` | Client health-check round trip, RPC and READ nonce verification, per-probe deadline. |
 | `ruapc/src/rdma/poller/progress.rs` | Sample posted work, detect stalls and restore path preference. |
 | `ruapc/src/rdma/rdma_socket_pool/probe.rs` | Periodic checks, recovery challenges, timeout counts and reconnect scheduling. |
-| `ruapc/src/rdma/rdma_socket_pool/reconcile.rs` | Parallel placement, coverage, target counts and retry backoff. |
-| `ruapc/src/rdma/rdma_socket_pool/controller.rs` | Per-address-group ownership of connection acquisition, replenishment and migration. |
-| `ruapc/src/rdma/rdma_socket_pool/peer.rs` | Group state, connection identity checks and recovery intent synchronized with publication. |
+| `ruapc/src/rdma/rdma_socket_pool/reconcile.rs` | Parallel placement, coverage and target counts. |
+| `ruapc/src/rdma/rdma_socket_pool/retry.rs` | Group, remote NIC and local resource backoff. |
+| `ruapc/src/rdma/rdma_socket_pool/controller.rs` | Shared acquisitions, placement passes and maintenance scheduling. |
+| `ruapc/src/rdma/rdma_socket_pool/peer.rs` | Endpoint identity, session publication and recovery intent. |
 | `ruapc/src/rdma/rdma_socket_pool/maintenance.rs` | Local port health checks, idle-peer eviction, rebalancing and drain deadlines. |
 | `ruapc-rdma/src/verbs/qp_connection.rs`, `ruapc-rdma/src/verbs/queue_pair.rs` | Verbs parameter validation and RESET → INIT → RTR → RTS transitions. |
 | `ruapc/src/rdma/poller/conn.rs` | Receive authorization during setup, completion handling and failure detection. |
@@ -265,8 +276,10 @@ inline physical controls while the path is prepared. It rejects session
 traffic and large-payload offers during that period. The
 [`activate_path` RPC](builtin-services.md#session-maintenance) uses the
 candidate's own DATA SEND window in each direction. The acceptor activates
-the path when handling the request. The initiator publishes the path only
-after a successful reply on that QP and a final local health check.
+the path when handling the request. On the initiator, only a successful
+activation reply on that QP converts a `PreparedSocket` into a
+`VerifiedSocket`. It stays out of rotation until the controller rechecks
+the path and [publishes it](#deadlines-rollback-and-publication).
 
 For an addition, including repair after a hard failure, the activation
 round trip has a one-second limit. A planned replacement also exercises
@@ -379,10 +392,18 @@ Only the physical round trip establishes reachability.
 
 ### Acquisition, repair and backoff
 
-One controller per complete endpoint group owns acquisition, replenishment
-and migration. Requests select an existing QP from a lock-free snapshot.
-After a miss, callers with the same placement preference share a pending
-acquisition. Each successful publication wakes waiting callers, including
+Each peer publishes one session for its complete endpoint group. Its
+controller serializes acquisition, replenishment and migration. Each pass
+has exclusive access to retry timers. Handshakes can still update the
+discovery cache and path penalties concurrently.
+
+The session owns membership and outbound slots. Requests and replies
+rotate independently over a lock-free snapshot of active paths. Prepared
+and draining members keep the generation alive but take no turns. The
+snapshot holds weak path references. Submission rechecks the chosen path.
+
+On a miss, callers with the same placement preference coalesce before
+queueing. Each successful publication wakes waiting callers, including
 those whose commands are still queued. They can immediately select a
 suitable path. If a retry would avoid every advertised remote NIC, it
 can reuse a healthy path while other handshakes are pending. Each caller
@@ -396,15 +417,20 @@ and slot before publication. A migration on the same remote device keeps
 the slot and checks the identity of the incumbent.
 
 The controller runs up to eight additions in parallel or stages one
-replacement. Handshakes continue even if all callers leave. A partial
-fill stays pending while the peer is desired.
+replacement. Handshakes continue even if all callers leave.
+
+| Fill state | Transition |
+|---|---|
+| `Idle` | No fill is pending. Reaching all placement targets returns the group here. |
+| `Filling` | An initial or incomplete fill retries while the group remains desired. |
+| `Recovering` | Losing an active path keeps the group desired until it meets all targets. Further fills preserve recovery. |
 
 A hard failure closes the QP to new work and interrupts any pending
 replacement so repairs can start immediately. If the last member closes
 while prepares are pending, the controller cancels those attempts and
 opens a new generation without waiting for their deadlines.
-Losing a verified path keeps an idle group eligible for repair until the
-targets recover. An unfinished drain also keeps the group eligible.
+An unfinished drain also keeps the group eligible for repair. Completing
+a planned drain does not start recovery.
 
 The acceptor can revoke the last lease while another prepare is in flight.
 If a prepare returns `ConnectionClosed` before a session is available,
@@ -432,8 +458,9 @@ NIC once in the same pass. It reconsiders every compatible local route
 that still has capacity. A late failure from the previous round cannot
 penalize the new one. The pass ends when no handshakes remain.
 A successful connection clears backoff unless that round exhausted the
-NIC's routes and left the fill incomplete. If the session or incumbent
-changes, discarding the replacement preserves the target's retry history.
+NIC's routes and left the fill incomplete. `RdmaSessionGone` does not
+count against the selected NIC. If the session or incumbent changes,
+discarding the replacement preserves the target's retry history.
 
 If the last verified path fails while every compatible NIC is in backoff
 from earlier fills, recovery can try the NIC with the earliest retry time
@@ -455,10 +482,15 @@ maintenance disabled.
 
 ### Replacement and drain
 
-At the active cap, the controller can restore missing remote coverage by
-replacing a path to an ineligible NIC or a NIC with at least two more
-connections than the target. It scores candidates against the paths that
-would remain. A cap below the full target can leave some NICs uncovered.
+Once the [desired count](#connection-targets) is reached, the controller
+restores coverage by replacing one path at a time, even if the cap allows
+more connections. It prefers a path to an ineligible NIC, then one to a
+NIC with at least two more connections than the target. It scores candidates
+against the paths that would remain. A low cap can leave some NICs uncovered.
+
+If a local CQ is full or the acceptor refuses a prepare for lack of capacity,
+the controller tries other feasible coverage targets in the same pass.
+Only a successful replacement starts a drain.
 
 Each maintenance pass considers one group for rebalancing. Optional
 migration skips penalized pairs and preserves remote coverage. A remote
@@ -515,7 +547,7 @@ includes prepared inbound QPs and draining paths.
 | `healthy`, `suspect` | A healthy QP has no transport error. It must also be active for session routing. A timeout or progress stall can lower its preference. |
 | `stalled`, `stall_count` | A stall includes recovery verification. The count covers distinct episodes over the QP's lifetime, including the current one. |
 | `pending_fill_peers` | Groups filling targets or waiting for a retry, including during the first batch. |
-| `recovering_peers` | Groups that lost a verified path, until verified replacements restore the targets. |
+| `recovering_peers` | The subset of `pending_fill_peers` recovering from active path loss. |
 
 See [capacity introspection](rdma-capacity.md#introspection-and-implementation)
 for device and CQ fields.
@@ -533,7 +565,7 @@ independent clocks at roughly 1 ms intervals.
   recheck window exhaustion in SQ posting order so a full window ends with
   a signaled WR even when threads obtained credits in a different order.
   Selective signaling still applies within a burst. An unsignaled tail
-  alone has no timer.
+  alone does not start this clock.
 - A full window of locally completed DATA starts the peer ACK clock.
   Only new peer DATA acknowledgements advance it. Smaller tails can
   legitimately wait for batching.
@@ -558,18 +590,44 @@ with `Client::max_retries = 0`. An interrupted request needs one remaining
 retry to change QPs and keeps its original response deadline. This also
 applies to a group that the manager tried to submit in one SEND.
 
-If the pool snapshot points to a stalled or retired member, selection
-checks the same session for newly activated siblings. After a SEND failure,
+Before using a stalled path, the pool checks for a healthy sibling that
+may have activated during selection. After a SEND failure,
 retries prefer a different remote NIC. If that preference would select a
 stalled QP while a healthy sibling exists on the original NIC, the retry
 uses that sibling without spending another attempt.
 
 Replies and READs waiting for their first post can move within their deadlines.
-If all paths are suspect the session can still use them. Physical control
-traffic stays pinned. A stall alone leaves accepted sends on their QP.
+If a change of port or registration domain requires fresh keys, the
+`read_regions` control RPC stays on the chosen QP once accepted. A drain
+cannot turn a peer error or a lost reply into permission to replay it.
+If all paths are suspect the session can still use them. A stall alone
+leaves accepted sends on their QP.
 Only [hard closure](#unposted-requests-on-a-failed-qp) transfers unposted
 requests. After the first accepted READ, the entire plan stays there. A stall
 leaves session waiters, DMA ownership and credit accounting intact.
+
+With RPC probes enabled, a sustained stall also prompts the initiator to
+ask the acceptor for [path membership](builtin-services.md#connection-bootstrap)
+over the group's bootstrap transport. This works even with a full DATA
+window. The first check waits 50–150 ms. Subsequent checks double the
+base delay up to 5 seconds with the same jitter. Each uses at most 250 ms
+or the configured probe timeout, whichever is shorter. Checks share the
+per-device recovery slots and stop on progress, drain or closure.
+
+Only explicit absence retires a path (`PathGone`) or its entire original
+generation (`SessionGone`). Presence says nothing about transport health.
+Errors, timeouts and older peers without this method leave the path and
+periodic timeout count unchanged. No result permits replay of an accepted RPC.
+
+A lone request can lose its reply without either clock firing. With both
+fast detection and RPC probes enabled, the poller samples one request ID
+per QP from direct session SENDs during its 100 ms housekeeping pass.
+If two passes see the same ID, the watcher checks that the request is still
+pending on that session. It waits just 5–15 ms before the first query since
+a full sampling interval has elapsed. A present member ends
+this check. A slow handler alone never lowers the path's preference. This
+is a sampling heuristic. Overlapping requests can replace the sampled ID,
+and queued or gathered sends do not publish one.
 
 The poller waits for progress on each stalled clock before starting
 recovery. A new READ cannot clear a stall by increasing the time allowance.
@@ -631,7 +689,10 @@ closes an inbound connection, the original initiator detects that closure
 through a retirement notice, its probes or transport errors and rebuilds
 the connection. An inbound NIC address never establishes peer identity.
 Without a surviving path for notification or local detection, an idle peer
-with probes disabled may need another application call.
+with probes disabled may need another application call. A full DATA window
+can also block new SENDs after all posted work has completed. If no new
+join is attempted and the [bootstrap check](#fast-stall-detection) cannot
+confirm a loss, detection may depend on periodic probes.
 
 Timeouts accumulate across scheduled rounds, not three immediate attempts.
 With defaults, persistent probe timeouts normally close a connection after
@@ -683,9 +744,10 @@ these negotiated values, the initiator rolls back setup.
 zero when absent. Each peer sets its own
 [`max_inflight_large_bytes` budget](rdma-capacity.md#large-payload-admission-and-cleanup),
 SGE limits, inline SEND capacity, P_Key index, selective signaling,
-transport ACK timeout, retry count and CQ settings. The default
-`ack_timeout` of 18 with `retry_count` 6 makes a SEND on an unreachable
-path fail after about 7.5 s.
+transport ACK timeout, retry count and CQ settings. The defaults
+(`ack_timeout = 18`, `retry_count = 6`) request a nominal ACK timeout of
+about 1.07 s and allow six transport retries. These settings do not bound
+the elapsed time until the provider reports a SEND failure.
 
 Lease IDs identify lifecycle operations. Bootstrap assumes a trusted control plane.
 
@@ -732,10 +794,18 @@ accepted connection ID. This also covers a lost activation reply after the
 acceptor has already retired the lease. A lost prepare reply leaves the
 acceptor's finite lease responsible for reclamation.
 
-The controller disarms rollback and makes each verified member routable
-before publishing the active snapshot. It then wakes waiters without waiting
-for any other handshakes. A concurrent failure either prevents publication
-or wakes the controller to repair the newly published member.
+A batch can publish a new session only over the generation it observed
+at launch. A late reply cannot reclaim the peer even if the replacement
+has since lost all its paths. Under the membership lock the session
+rechecks the verified candidate, slot and any incumbent before
+disarming rollback. It publishes the new routes before closing admission
+on the old path. After releasing both locks the controller wakes callers
+and waits for senders already inside the old path's submission gate.
+A failed sender can therefore detach without waiting for the drain.
+
+Detaching an active outbound path publishes its ID with the remaining
+members. The controller observes the loss even if its notification arrives
+late. A planned drain leaves no new loss to repair.
 
 <a id="日志定位"></a>
 

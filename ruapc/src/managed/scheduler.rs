@@ -14,7 +14,11 @@ use ruapc_wire::RdmaBinding;
 use tokio::sync::Notify;
 
 use super::protocol::SLOT_BYTES;
-use crate::{ErrorKind, Result, rdma::RdmaSocket};
+use crate::{
+    ErrorKind,
+    rdma::RdmaSocket,
+    sockets::{SubmitError, SubmitResult},
+};
 
 const QUANTUM: usize = 16;
 const FLOOR: usize = 64;
@@ -37,7 +41,7 @@ impl Device {
         send: u64,
         receive: u64,
         by: Instant,
-    ) -> Result<Box<Reservation>> {
+    ) -> SubmitResult<Box<Reservation>> {
         // A duplex call takes exactly one window. Holding one direction
         // while waiting for the other could block independent clients.
         let inbound = receive > send;
@@ -302,21 +306,26 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
-    async fn wait(&self, by: Instant, closed: impl Future<Output = ()>) -> Result<()> {
+    async fn wait(
+        &self,
+        by: Instant,
+        closed: impl Future<Output = SubmitError>,
+    ) -> SubmitResult<()> {
         if let Some(ticket) = &self.queued
             && !ticket.ready.load(Ordering::Acquire)
         {
             // A queued attempt owns no waiter and cannot rely on waiter
             // failure to wake it. Let draining QPs release it for retry.
             // notify_one retains a grant that races this await.
-            let granted = tokio::select! {
+            tokio::select! {
                 biased;
-                () = closed => false,
-                () = ticket.signal.notified() => true,
+                failure = closed => {
+                    if Instant::now() < by {
+                        return Err(failure);
+                    }
+                }
+                () = ticket.signal.notified() => {}
                 () = tokio::time::sleep_until(by.into()) => return Err(ErrorKind::Timeout.into()),
-            };
-            if !granted && Instant::now() < by {
-                return Err(ErrorKind::ConnectionClosed.into());
             }
         }
         if Instant::now() >= by {
@@ -539,7 +548,10 @@ mod tests {
             let result = tokio::time::timeout(Duration::from_secs(1), queued)
                 .await
                 .unwrap();
-            assert_eq!(result.err().unwrap().kind, ErrorKind::ConnectionClosed);
+            assert_eq!(
+                result.err().unwrap().into_error().kind,
+                ErrorKind::ConnectionClosed
+            );
         }
         assert!(window.0.lock().unwrap().flows.is_empty());
         drop(held);
@@ -556,6 +568,7 @@ mod tests {
             late.wait(Instant::now(), std::future::pending())
                 .await
                 .unwrap_err()
+                .into_error()
                 .kind,
             ErrorKind::Timeout
         );

@@ -53,6 +53,26 @@ impl Drop for RegisteredConnection {
     }
 }
 
+/// Both stages of the unposted SEND backlog move to the session together.
+/// The receiver also owns deliveries from already reserved ingress slots.
+struct PendingSends {
+    staged: VecDeque<Buffer>,
+    ingress: tokio::sync::mpsc::Receiver<Buffer>,
+}
+
+impl PendingSends {
+    /// Bound the FIFO by the ingress capacity. Only the poller refills it,
+    /// after any batch removed for synchronous posting has been submitted.
+    fn refill(&mut self) {
+        for _ in self.staged.len()..self.ingress.max_capacity() {
+            let Ok(buf) = self.ingress.try_recv() else {
+                break;
+            };
+            self.staged.push_back(buf);
+        }
+    }
+}
+
 /// Per-connection state owned by the poll thread.
 ///
 /// Field order matters for teardown: handlers holding buffers come before
@@ -62,20 +82,13 @@ pub(super) struct ConnState {
     /// with posting tasks and never used to authorize completion ownership.
     pub(super) dirty: bool,
     pub(super) progress: super::progress::Monitor,
-    /// Only the poll thread requests provider ERR, after any receive repost
-    /// already in progress. Software closure alone does not start that flush.
-    /// Records the transition attempt, never evidence of DMA completion.
-    qp_error_requested: bool,
     /// CQ-assigned QP identity and sequence floor; stale completions are discarded
     /// before they can affect a replacement connection's flow control.
     pub(super) identity: CompletionIdentity,
     pub(super) flow: FlowControl,
-    /// Window-blocked framed sends in FIFO order. Staging is bounded by the
-    /// ingress channel's capacity, so draining cannot bypass backpressure.
-    pub(super) pending_sends: VecDeque<Buffer>,
-    // Taken exactly once with the FIFO on hard failure. The receiver also
-    // owns deliveries from producers that already reserved an ingress slot.
-    pending_receiver: Option<tokio::sync::mpsc::Receiver<Buffer>>,
+    /// Taken once by the poll thread when it requests provider ERR.
+    /// The handoff alone gives no evidence of DMA completion.
+    pending: Option<PendingSends>,
     /// Progress of the QP-owned selective SEND reclamation.
     completion_cursor: CompletionCursor,
     /// Negotiated receive buffer size (`max_msg_size`).
@@ -111,17 +124,16 @@ impl ConnState {
         let registration = RegisteredConnection::new(reg.state, reg.socket.conn_id);
         // Registration marks the connection dirty, covering any wake that was
         // queued before the poll thread could route it.
-        reg.socket
-            .maintenance_queued
-            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        reg.socket.clear_maintenance_wake();
         Self {
             dirty: false,
             progress: Default::default(),
-            qp_error_requested: false,
-            identity: reg.socket.queue_pair.identity(),
+            identity: reg.socket.qp().identity(),
             flow: FlowControl::new(reg.send_window, reg.recv_submitted, Instant::now()),
-            pending_sends: VecDeque::new(),
-            pending_receiver: Some(reg.pending_receiver),
+            pending: Some(PendingSends {
+                staged: VecDeque::new(),
+                ingress: reg.pending_receiver,
+            }),
             completion_cursor: CompletionCursor::default(),
             recv_buf_size: reg.recv_buf_size,
             msg_aggregation: reg.msg_aggregation,
@@ -141,7 +153,7 @@ impl ConnState {
     pub(super) fn handle_wc(&mut self, completion: Completion<'_>, batch: &mut DispatchBatch) {
         let completed = match self
             .socket
-            .queue_pair
+            .qp()
             .complete(completion, &mut self.completion_cursor)
         {
             Ok(completed) => completed,
@@ -160,9 +172,6 @@ impl ConnState {
         } else {
             self.handle_send_completion(wc, buffer)
         };
-        if result.is_ok() && wc.succ() {
-            self.socket.mark_path_verified();
-        }
         if let Err(err) = result {
             // QP setup only programs the NIC; an unreachable path often first
             // fails on the activation SEND. Preserve that completion error,
@@ -170,7 +179,7 @@ impl ConnState {
             if self.socket.state.is_ok() {
                 tracing::warn!(
                     conn_id = self.socket.conn_id,
-                    local_qp = self.socket.queue_pair.qp_num(),
+                    local_qp = self.socket.qp_num(),
                     path = ?self.socket.path,
                     wr_id = ?wc.wr_id,
                     status = ?wc.status,
@@ -288,7 +297,7 @@ impl ConnState {
             self.pending_reposts.clear();
             return;
         }
-        let (posted, result) = self.socket.queue_pair.recv_many(&mut self.pending_reposts);
+        let (posted, result) = self.socket.qp().recv_many(&mut self.pending_reposts);
         self.flow.receive_posted_n(posted);
         if let Err(error) = result {
             tracing::error!("recv repost failed: {error}");
@@ -319,7 +328,7 @@ impl ConnState {
                     Err(_) => return,
                 },
             };
-            match self.socket.queue_pair.recv(buf) {
+            match self.socket.qp().recv(buf) {
                 Ok(()) => {
                     self.flow.receive_posted();
                     self.recv_deficit -= 1;
@@ -382,23 +391,23 @@ impl ConnState {
     /// Returns READ permits settled by completions since the last call.
     pub(super) fn return_read_credits(&mut self) {
         self.socket
-            .read_credits
-            .complete(std::mem::take(&mut self.read_credits_due));
+            .complete_reads(std::mem::take(&mut self.read_credits_due));
     }
 
-    /// Moves at most the FIFO's remaining capacity out of the ingress channel.
-    /// Each stage has the same fixed capacity; reserved ingress slots count
-    /// toward the channel's bound. A batch removed for synchronous posting
-    /// still fits the staging bound because only this poller can refill it.
+    pub(super) fn staged_len(&self) -> usize {
+        self.pending
+            .as_ref()
+            .map_or(0, |pending| pending.staged.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn staged_for_test(&mut self) -> Option<&mut VecDeque<Buffer>> {
+        self.pending.as_mut().map(|pending| &mut pending.staged)
+    }
+
     pub(super) fn drain_pending(&mut self) {
-        let Some(receiver) = &mut self.pending_receiver else {
-            return;
-        };
-        for _ in self.pending_sends.len()..receiver.max_capacity() {
-            let Ok(buf) = receiver.try_recv() else {
-                break;
-            };
-            self.pending_sends.push_back(buf);
+        if let Some(pending) = &mut self.pending {
+            pending.refill();
         }
     }
 
@@ -419,11 +428,11 @@ impl ConnState {
         // Liveness diagnostics: a pending send that stays window-blocked
         // for seconds indicates a flow control stall (peer ACKs missing or
         // completion accounting gone wrong).
-        if !self.pending_sends.is_empty() && self.flow.stalled(now) {
+        let staged = self.staged_len();
+        if staged != 0 && self.flow.stalled(now) {
             tracing::warn!(
-                "flow stall: qp={} pending={} finished={finished} ok={} flow={:?}",
-                self.socket.queue_pair.qp_num(),
-                self.pending_sends.len(),
+                "flow stall: qp={} pending={staged} finished={finished} ok={} flow={:?}",
+                self.socket.qp_num(),
                 self.socket.state.is_ok(),
                 self.flow,
             );
@@ -451,7 +460,7 @@ impl ConnState {
             } else if self.flow.should_warn_blocked_ack(now) {
                 tracing::warn!(
                     "ack starvation: qp={} ok={} flow={:?}",
-                    self.socket.queue_pair.qp_num(),
+                    self.socket.qp_num(),
                     self.socket.state.is_ok(),
                     self.flow,
                 );
@@ -480,14 +489,15 @@ impl ConnState {
     /// back to a gather list under memory pressure.
     fn flush_pending(&mut self, finished: u64, ack: &mut Option<u32>) -> Result<()> {
         let agg_cap = self.recv_buf_size.min(MAX_AGG_BYTES);
-        loop {
-            if self.pending_sends.is_empty() {
+        while let Some(pending) = &mut self.pending {
+            if pending.staged.is_empty() {
                 // A capped drain can leave messages in the ingress channel.
                 // Refill after a batch so remaining SEND credits are usable in
                 // this pass, before publishing them to direct senders.
-                self.drain_pending();
+                pending.refill();
             }
-            if self.pending_sends.is_empty() {
+            let staged = &mut pending.staged;
+            if staged.is_empty() {
                 break;
             }
             match self.socket.state.try_acquire_at(finished) {
@@ -503,10 +513,10 @@ impl ConnState {
             // message always counts, even when it alone exceeds `agg_cap`
             // (oversized messages are posted unaggregated below).
             let mut count = 1;
-            let mut total = self.pending_sends[0].len();
+            let mut total = staged[0].len();
             if self.msg_aggregation {
-                while count < self.pending_sends.len() {
-                    let framed = self.pending_sends[count].len();
+                while count < staged.len() {
+                    let framed = staged[count].len();
                     if total + framed > agg_cap {
                         break;
                     }
@@ -518,32 +528,26 @@ impl ConnState {
             if count < 2 {
                 // No aggregation (disabled, oversized, or a single pending
                 // message): post directly, no allocation needed.
-                let buf = self.pending_sends.pop_front().unwrap();
+                let buf = staged.pop_front().unwrap();
                 self.post_data(buf, ack)?;
                 continue;
             }
 
             // Gather an already-bound run directly from client arenas. One
             // signaled WR retains all claims. Never wait to fill a batch.
-            let gather = count.min(self.socket.queue_pair.gather_limit());
-            if gather >= 2
-                && self
-                    .pending_sends
-                    .iter()
-                    .take(gather)
-                    .any(Buffer::is_imported)
-            {
-                let frames = self.pending_sends.drain(..gather).collect();
+            let gather = count.min(self.socket.gather_limit());
+            if gather >= 2 && staged.iter().take(gather).any(Buffer::is_imported) {
+                let frames = staged.drain(..gather).collect();
                 self.post_gather(frames, ack)?;
                 continue;
             }
 
             // Prefer one contiguous SGE. Frames usually sit in buffers with
             // spare capacity, so append the run to the head frame in place.
-            if total <= self.pending_sends[0].capacity() {
-                let mut agg = self.pending_sends.pop_front().unwrap();
+            if total <= staged[0].capacity() {
+                let mut agg = staged.pop_front().unwrap();
                 for _ in 1..count {
-                    let frame = self.pending_sends.pop_front().unwrap();
+                    let frame = staged.pop_front().unwrap();
                     agg.extend_from_slice(&frame)?;
                 }
                 tracing::trace!("aggregating {count} pending messages into one {total}B send");
@@ -556,7 +560,7 @@ impl ConnState {
                 Ok(mut agg) => {
                     agg.set_len(0);
                     for _ in 0..count {
-                        let frame = self.pending_sends.pop_front().unwrap();
+                        let frame = staged.pop_front().unwrap();
                         agg.extend_from_slice(&frame)?;
                     }
                     tracing::trace!("aggregating {count} pending messages into one {total}B send");
@@ -566,14 +570,14 @@ impl ConnState {
                     // The gather list is capped by the QP's SGE limit; any
                     // remainder of the run is handled on the next loop
                     // iteration.
-                    let take = count.min(self.socket.queue_pair.gather_limit());
+                    let take = count.min(self.socket.gather_limit());
                     if take < 2 {
-                        let buf = self.pending_sends.pop_front().unwrap();
+                        let buf = staged.pop_front().unwrap();
                         self.post_data(buf, ack)?;
                         continue;
                     }
                     tracing::debug!("aggregate allocation failed ({e}); posting a gather list");
-                    let frames: Box<[Buffer]> = self.pending_sends.drain(..take).collect();
+                    let frames: Box<[Buffer]> = staged.drain(..take).collect();
                     self.post_gather(frames, ack)?;
                 }
             }
@@ -595,10 +599,10 @@ impl ConnState {
     fn post_data(&mut self, buf: Buffer, ack: &mut Option<u32>) -> Result<()> {
         let result = match ack.take() {
             Some(imm) => {
-                let posted =
-                    self.socket
-                        .queue_pair
-                        .send_imm(buf, imm, ibv_send_flags::IBV_SEND_SIGNALED);
+                let posted = self
+                    .socket
+                    .qp()
+                    .send_imm(buf, imm, ibv_send_flags::IBV_SEND_SIGNALED);
                 if posted.is_ok() {
                     self.flow.mark_acked(imm, Instant::now());
                 }
@@ -606,7 +610,7 @@ impl ConnState {
             }
             None => self
                 .socket
-                .queue_pair
+                .qp()
                 .send_signaled(buf, ibv_send_flags::IBV_SEND_SIGNALED),
         };
         result
@@ -628,7 +632,7 @@ impl ConnState {
     /// [`post_data`]: Self::post_data
     fn post_gather(&mut self, frames: Box<[Buffer]>, ack: &mut Option<u32>) -> Result<()> {
         let imm = ack.take();
-        match self.socket.queue_pair.send_gather(frames, imm) {
+        match self.socket.qp().send_gather(frames, imm) {
             Ok(sequence) => {
                 self.socket.progress.sent(&self.socket, sequence);
                 if let Some(imm) = imm {
@@ -650,7 +654,7 @@ impl ConnState {
     fn submit_ack(&mut self, imm_data: u32) -> Result<()> {
         let ret = self
             .socket
-            .queue_pair
+            .qp()
             .send_imm_only(imm_data, ibv_send_flags::IBV_SEND_SIGNALED);
         self.flow.ack_posted(ret.is_ok());
         match ret {
@@ -670,18 +674,10 @@ impl ConnState {
     /// permits stay held until completion processing or successful QP destruction.
     pub(super) fn sweep_read_timeouts(&self, now: Instant) {
         self.socket.sweep_large_transfers(now);
-        // Skip the scan while every READ permit is available: no accepted WR
-        // can carry a deadline. A READ starting after this check is covered by
-        // the next sweep; an accepted WR retains its SQ permit until completion
-        // processing. Idle QPs likewise skip pending-list pruning, which a
-        // bounded registration cadence handles instead of a sweep.
-        if self.socket.read_credits.is_idle() {
-            return;
-        }
         if self.socket.expire_read_batches(now) {
             tracing::error!(
                 "RDMA READ timeout on qp={}, moving connection to error state",
-                self.socket.queue_pair.qp_num()
+                self.socket.qp_num()
             );
             self.socket.set_error();
         }
@@ -689,36 +685,32 @@ impl ConnState {
 
     /// Starts the provider flush on the thread that owns receive reposting.
     pub(super) fn start_error_flush(&mut self) {
-        if !self.qp_error_requested {
-            self.qp_error_requested = true;
-            if let Some(receiver) = self.pending_receiver.take() {
-                self.socket.session.recover_pending(
-                    &self.registration.state,
-                    &self.socket,
-                    std::mem::take(&mut self.pending_sends),
-                    receiver,
-                );
-            }
-            super::set_qp_error(&self.socket);
-        }
+        debug_assert!(!self.socket.state.is_ok());
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        self.socket.session.recover_pending(
+            &self.registration.state,
+            &self.socket,
+            pending.staged,
+            pending.ingress,
+        );
+        super::set_qp_error(&self.socket);
     }
 
     /// Whether this connection can be torn down.
     ///
-    /// Requires a provider ERR request, settled ACK/receive counters, no
-    /// pending sends, and closed, idle READ admission with no pending batches.
+    /// Requires the queue handoff and provider ERR request, settled ACK/receive
+    /// counters, and closed, idle READ admission with no pending batches.
     /// Waiting for every SQ permit covers posters paused before registering their batch;
     /// earlier removal would lose their completions and NIC permits.
     /// Successfully completed unsignaled SENDs may still own buffers until
     /// the QP is destroyed.
-    pub(super) fn ready_to_remove(&mut self) -> bool {
+    pub(super) fn ready_to_remove(&self) -> bool {
         !self.socket.state.is_ok()
-            && self.qp_error_requested
+            && self.pending.is_none()
             && self.flow.flushed()
-            && self.pending_sends.is_empty()
-            && self.socket.read_credits.is_closed()
-            && self.socket.read_credits.is_idle()
-            && !self.socket.queue_pair.has_pending_reads()
+            && self.socket.reads_settled()
     }
 }
 

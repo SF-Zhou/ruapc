@@ -44,8 +44,10 @@ assert_eq!(selected, Some(1));
 ## Planning concurrent connections
 
 Use `assignment::plan_additions` to choose several paths in launch order.
-Exclude remote NICs in backoff from the candidates, but include every
-active or reserved connection in the session counts and
+Compute `coverage::connection_target` from all compatible remote NICs
+and use it as `max` for additions and replacements. Exclude NICs in backoff
+from the candidates, but include every active or reserved connection in
+the session counts and
 `AdditionPlan::existing_remotes`. Supply one remote name per connection,
 including repeats. The `route_uses` callback counts those connections for
 each exact port and GID pair.
@@ -73,7 +75,7 @@ failures and as more slots become available.
 
 ## Moving active connections
 
-At the active cap, `coverage::next_connection_action` can return
+At the target count, `coverage::next_connection_action` can return
 `ReplaceCoverage` with the names of the target and donor NICs. The caller
 chooses which connection to move. For optional migration, remove
 unreachable and penalized pairs before calling `retain_preferred_paths_per_remote`.

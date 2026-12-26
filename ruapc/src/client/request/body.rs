@@ -11,9 +11,10 @@ use super::ReadAttachment;
 #[cfg(feature = "rdma")]
 use crate::rdma::SendReservations;
 use crate::{
-    Message, MsgMeta, Receiver, Result, Socket, State, Waiter,
+    Message, MsgMeta, Receiver, Socket, State, Waiter,
     client::attempt::AttemptFailure,
     remote_memory::{ReadSourceSender, ReadSourceService, WriteTarget, serve_read_source},
+    sockets::SubmitResult,
     task::MemoryRoutes,
 };
 #[cfg(all(feature = "rdma", target_os = "linux"))]
@@ -34,7 +35,7 @@ pub(super) struct SendPath<'a> {
 
 #[cfg(all(feature = "rdma", target_os = "linux"))]
 impl<'a> SendPath<'a> {
-    fn rdma(&self) -> Result<&'a Arc<RdmaSocket>> {
+    fn rdma(&self) -> crate::Result<&'a Arc<RdmaSocket>> {
         match self.socket {
             Socket::RDMA(path) => Ok(path),
             _ => Err(crate::ErrorKind::NotConnected.into()),
@@ -80,7 +81,7 @@ pub(super) trait RequestBody {
         routes: MemoryRoutes,
     ) -> (u64, Receiver<'a, Self::Response>);
 
-    async fn send(&self, path: SendPath<'_>, meta: &mut MsgMeta) -> Result<()>;
+    async fn send(&self, path: SendPath<'_>, meta: &mut MsgMeta) -> SubmitResult<()>;
 }
 
 pub(super) struct Direct<'a, Req> {
@@ -104,7 +105,7 @@ impl<Req: Serialize> RequestBody for Direct<'_, Req> {
         let read_regions = path.socket.export_regions(self.read.buffers())?;
         #[cfg(feature = "rdma")]
         if let (Socket::RDMA(rdma), Some(target)) = (path.socket, _target) {
-            target.check_registration(rdma.queue_pair.device_index)?;
+            target.check_registration(rdma.device_index())?;
         }
         Ok(Prepared {
             read_regions,
@@ -126,7 +127,7 @@ impl<Req: Serialize> RequestBody for Direct<'_, Req> {
         waiter.alloc_until(deadline, routes)
     }
 
-    async fn send(&self, path: SendPath<'_>, meta: &mut MsgMeta) -> Result<()> {
+    async fn send(&self, path: SendPath<'_>, meta: &mut MsgMeta) -> SubmitResult<()> {
         path.socket
             .send_with_reservations(
                 meta,
@@ -151,8 +152,7 @@ impl RequestBody for managed::Forward {
 
     // A failed synchronous SEND already consumed a pre-acceptance attempt.
     fn previous_failure(&self) -> Option<AttemptFailure> {
-        let (error, nic) = self.failed.as_ref()?;
-        Some(AttemptFailure::send(error.clone(), nic.clone()))
+        self.failed.clone()
     }
 
     fn preferred_path(&self, path: &RdmaSocket) -> Option<Arc<RdmaSocket>> {
@@ -169,11 +169,11 @@ impl RequestBody for managed::Forward {
         let dispatch = self
             .schedule(rdma, path.binding, deadline)
             .await
-            .map_err(|err| AttemptFailure::on_path(err, path.socket, path.binding, deadline))?;
+            .map_err(|err| {
+                AttemptFailure::submission(err, path.socket.rdma_remote_device(), deadline)
+            })?;
         Ok(Prepared {
-            read_regions: self
-                .attachments
-                .initial_regions(rdma.queue_pair.device_index)?,
+            read_regions: self.attachments.initial_regions(rdma.device_index())?,
             dispatch,
         })
     }
@@ -193,7 +193,7 @@ impl RequestBody for managed::Forward {
         waiter.alloc_managed(deadline, routes, self.attachments.clone())
     }
 
-    async fn send(&self, path: SendPath<'_>, meta: &mut MsgMeta) -> Result<()> {
+    async fn send(&self, path: SendPath<'_>, meta: &mut MsgMeta) -> SubmitResult<()> {
         path.rdma()?
             .send_forwarded(path.binding, meta, self, path.state, path.payload)
             .await

@@ -1,3 +1,4 @@
+use super::{SubmitError, SubmitResult};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -75,7 +76,7 @@ impl Socket {
         request_deadline: Option<Instant>,
         #[cfg(feature = "rdma")] binding: RdmaBinding,
         #[cfg(feature = "rdma")] reservations: &mut SendReservations,
-    ) -> Result<()> {
+    ) -> SubmitResult<()> {
         match self {
             #[cfg(feature = "rdma")]
             Self::RDMA(socket) => {
@@ -103,7 +104,7 @@ impl Socket {
                 .collect()),
             #[cfg(feature = "rdma")]
             Socket::RDMA(socket) => {
-                let device = socket.queue_pair.device_index;
+                let device = socket.device_index();
                 // Collecting through Result loses the exact size hint, so even
                 // a single region would grow the ThinVec to four slots.
                 let mut regions = ThinVec::with_capacity(buffers.len());
@@ -141,6 +142,7 @@ impl Socket {
             &mut SendReservations::default(),
         )
         .await
+        .map_err(SubmitError::into_error)
     }
 
     pub(crate) async fn send_with_reservations<P: Serialize>(
@@ -150,13 +152,14 @@ impl Socket {
         state: &Arc<State>,
         #[cfg(feature = "rdma")] binding: RdmaBinding,
         #[cfg(feature = "rdma")] reservations: &mut SendReservations,
-    ) -> Result<()> {
+    ) -> SubmitResult<()> {
         let channel = match self {
             Socket::TCP(socket) => socket.channel(),
             Socket::WS(socket) => socket.channel(),
             Socket::HTTP(HttpSocket::Stream(socket)) => socket.channel(),
             Socket::HTTP(HttpSocket::ForResponse(msgid)) => {
-                return HttpSocket::respond(*msgid, meta, payload, state);
+                return HttpSocket::respond(*msgid, meta, payload, state)
+                    .map_err(SubmitError::Unaccepted);
             }
             #[cfg(feature = "rdma")]
             Socket::RDMA(rdma_socket) => {
@@ -173,6 +176,7 @@ impl Socket {
                 channel.encode_message(meta, payload)
             })
             .await
+            .map_err(SubmitError::Unaccepted)
     }
 
     /// Send queue shared by framed messages and data frames. `None` for a
@@ -254,7 +258,7 @@ mod tests {
         let connection = RdmaConnection::establish().await;
         let socket = Socket::from(&connection.socket);
         let pool = &connection.context.state.buffer_pool;
-        let device = connection.socket.queue_pair.device_index;
+        let device = connection.socket.device_index();
         let buffers = [pool.allocate(8).unwrap(), pool.allocate(16).unwrap()];
         let expected = buffers
             .each_ref()

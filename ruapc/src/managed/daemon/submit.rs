@@ -3,8 +3,8 @@ use std::{sync::Arc, time::Instant, vec::Drain};
 
 use super::{Completions, Peer};
 use crate::{
-    Buffer, Context, CopyOp, Error, ErrorKind, MsgMeta, PayloadFormat, Result, Socket,
-    client::wire_timeout_ms,
+    Buffer, Context, CopyOp, ErrorKind, MsgMeta, PayloadFormat, Result, Socket,
+    client::{AttemptFailure, wire_timeout_ms},
     managed::{
         Permit,
         ids::Issued,
@@ -14,7 +14,7 @@ use crate::{
         },
     },
     rdma::{ManagedTraffic, RdmaSocket},
-    sockets::AcquireOptions,
+    sockets::{AcquireOptions, SubmitError, SubmitResult, TrySubmit},
 };
 use bytes::Bytes;
 use ruapc_bufpool::managed::Region;
@@ -48,7 +48,7 @@ impl Gather {
         self.frames.push(buffer);
     }
 
-    fn submit(self, path: &RdmaSocket, meta: &MsgMeta, end: Instant) -> Result<bool> {
+    fn submit(self, path: &RdmaSocket, meta: &MsgMeta, end: Instant) -> SubmitResult<TrySubmit> {
         match self.first {
             Some(buffer) => path.try_submit_frames(meta, buffer, end),
             None => path.try_submit_gather(meta, self.frames.into_boxed_slice(), end),
@@ -132,9 +132,8 @@ pub(super) enum Resume {
     Fresh,
     // The queue did not accept this attempt. Its timeout is already running.
     Deferred(Instant),
-    // An interrupted submission consumes one retry but excludes no NIC.
-    Rerouted(Instant),
-    Failed(Error, String),
+    // Preserve retry accounting and NIC placement when handing off to a worker.
+    Failed(AttemptFailure),
 }
 
 pub(super) struct PendingRequest {
@@ -262,12 +261,13 @@ impl Prepared {
         let max = if first.progress || !aggregate {
             1
         } else if direct {
-            MAX_FRAMES.min(path.queue_pair.gather_limit())
+            MAX_FRAMES.min(path.gather_limit())
         } else {
             MAX_FRAMES
         };
         let mut ready = [const { None }; MAX_FRAMES];
         let mut count = 0;
+        let mut last_ready = 0;
         for (control, data) in pending.as_slice().iter().take(max) {
             let Op(Descriptor::Submit {
                 template: key,
@@ -334,24 +334,25 @@ impl Prepared {
                 ticket
             };
             consume();
+            last_ready = id;
             ready[count] = Some((ticket, permit, plan));
             count += 1;
         }
         if count == 0 {
             return Ok(false);
         }
+        // A later frame can fail after overwriting the template ID. The
+        // quiet-request hint must name a frame in the admitted prefix.
+        self.meta.msgid = last_ready;
         // One SEND or queue acceptance covers every ID. Until that point
         // dropping the tickets withdraws even racing completions.
         let sent = match packed {
             Some(buffer) => path.try_submit_frames(&self.meta, buffer, end),
             None => gather.submit(path, &self.meta, end),
         };
-        let rerouted = sent
-            .as_ref()
-            .is_err_and(|e| path.yielded_submission(RdmaBinding::Session, e));
         for (ticket, permit, plan) in ready.into_iter().take(count).flatten() {
             let frame = pending.next().unwrap();
-            if matches!(sent, Ok(true)) {
+            if matches!(sent, Ok(TrySubmit::Accepted)) {
                 ticket.commit(permit);
                 continue;
             }
@@ -365,15 +366,26 @@ impl Prepared {
                 continue;
             }
             let resume = match &sent {
-                Ok(false) => Resume::Deferred(end),
-                Err(_) if rerouted => Resume::Rerouted(end),
-                Err(err) => Resume::Failed(err.clone(), path.path.remote.device.clone()),
-                Ok(true) => unreachable!(),
+                Ok(TrySubmit::Deferred) => Resume::Deferred(end),
+                Err(SubmitError::Terminal(error)) => {
+                    let Op(Descriptor::Submit { request, .. }) = frame.0 else {
+                        unreachable!()
+                    };
+                    drop(permit);
+                    peer.respond(request.id, Err(error.clone()));
+                    continue;
+                }
+                Err(failure) => Resume::Failed(AttemptFailure::submission(
+                    failure.clone(),
+                    Some(&path.path.remote.device),
+                    end,
+                )),
+                Ok(TrySubmit::Accepted) => unreachable!(),
             };
             self.forward(base, peer, frame, permit, plan, resume)?;
         }
         #[cfg(feature = "metrics")]
-        if matches!(sent, Ok(true)) {
+        if matches!(sent, Ok(TrySubmit::Accepted)) {
             peer.metrics.submitted(count);
             if let Some(traffic) = peer.traffic.get() {
                 traffic.accepted.increment(count as u64);
@@ -768,6 +780,27 @@ mod tests {
         .unwrap();
         assert_eq!(peer.slots.available(), MAX_CALLS);
         assert!(spec.direct_frame(&peer, first, SLOT_BYTES).is_none());
+
+        // The second claim fails while the first still owns this region.
+        let mut third = request(&pool, 3);
+        let region = third.regions()[0];
+        let mut partial = vec![frame(4, region), frame(5, region)];
+        let mut pending = partial.drain(..);
+        spec.submit(&base, &peer, &mut ids, &mut pending).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(spec.meta.msgid, start + 4);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (id, body) = received.recv().await.unwrap();
+            assert_eq!(id, start + 4);
+            assert_eq!(body, vec![3; SHARE_AT]);
+            waiter.cancel_managed(&peer, Some(id));
+            while third.try_recover().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(peer.slots.available(), MAX_CALLS);
         base.state.socket_pool.stop();
         server.stop();
         tokio::join!(base.state.socket_pool.join(), server.join());

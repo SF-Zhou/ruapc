@@ -265,6 +265,15 @@ map the same pages. Private slot tables and buffers consume additional memory.
 The [two-host benchmarks](benchmark-results.md) use this CPU split to compare
 one client process with and without `ruapcd` for both echo and remote memory.
 
+For latency-sensitive traffic with spare cores, try
+`--poll-spin-us 500 --dispatch-spin-us 500` on the demo server and direct
+client. For managed clients, set `rdma.polling.poll_spin_us` and
+`rdma.polling.dispatch_spin_us` to 500 in the daemon configuration.
+Both windows default to 50 µs. Longer [CQ polling](qp-registry.md#bounded-drains-and-maintenance)
+and [dispatch](qp-registry.md#receive-dispatch) windows can reduce wakeups
+at the cost of more CPU time between bursts. Compare tail latency,
+throughput and CPU use under your workload.
+
 Before endpoint discovery the daemon sizes its lanes and workers for one
 eligible remote NIC. It uses the larger of the [per-NIC target and the total
 minimum](rdma-connection.md#path-policy-and-maintenance), subject to the
@@ -492,7 +501,9 @@ at most 128 frames. A large frame can span several turns.
 Both sides yield between batches and arm socket notifications when idle.
 After more than 250 µs without a read, the next isolated read returns
 straight to waiting. A second read within 250 µs opens a 40 µs polling
-window. Gaps up to 120 µs keep reopening it. For sustained gaps above
+window. During that window an empty read can spin up to 24 times before
+yielding. The first nonempty read ends the burst. Gaps up to 120 µs
+keep reopening the window. For sustained gaps above
 120 µs and up to 250 µs the reader polls after two of every eight reads
 to check whether the traffic has picked up again.
 

@@ -3,8 +3,8 @@
 
 use std::{
     collections::HashSet,
+    sync::Arc,
     sync::atomic::Ordering,
-    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -14,9 +14,9 @@ use ruapc_rdma_policy::{
 };
 
 use super::super::{RdmaNicInfo, RdmaSocket};
-use super::connect::ConnectPlan;
+use super::connect::{ConnectPlan, PathFailure};
 use super::placement::PathCandidate;
-use super::reconcile::RetryBackoff;
+use super::retry::RetryBackoff;
 use super::{PeerState, RdmaSocketPool, Stripe, pseudo_random};
 use crate::{
     State,
@@ -59,7 +59,6 @@ impl RdmaSocketPool {
     /// dead stripes, and replenish peers below their connection targets.
     pub(crate) fn run_maintenance(&self, state: &Arc<State>) {
         self.fail_paths_on_dead_ports();
-        self.prune_inbound();
         let now = Instant::now();
         let snapshot: Vec<Arc<PeerState>> =
             self.peers.iter().map(|peer| peer.value().clone()).collect();
@@ -69,7 +68,7 @@ impl RdmaSocketPool {
                 peers.push(peer);
                 continue;
             }
-            let Ok(_connect) = peer.connect.try_lock() else {
+            let Ok(_connect) = peer.controller.pass.try_lock() else {
                 continue;
             };
             if Arc::strong_count(&peer) == 2 {
@@ -110,7 +109,7 @@ impl RdmaSocketPool {
             if socket.state.is_ok() && self.local_nic_dead(&socket.path.local) {
                 tracing::warn!(
                     device = %socket.path.local.device,
-                    qp = socket.queue_pair.qp_num(),
+                    qp = socket.qp_num(),
                     "local RDMA port down; failing connection"
                 );
                 socket.set_error();
@@ -121,55 +120,38 @@ impl RdmaSocketPool {
                 fail_if_dead(&socket);
             }
         }
-        let inbound: Vec<Arc<RdmaSocket>> = self
-            .inbound
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
-        for socket in &inbound {
-            fail_if_dead(socket);
+        for socket in self.inbound_paths() {
+            fail_if_dead(&socket);
         }
-    }
-
-    /// Evict released inbound entries. Each outbound controller owns pruning
-    /// the failed members of its group and recording the repair target.
-    fn prune_inbound(&self) {
-        self.inbound
-            .lock()
-            .unwrap()
-            .retain(|conn| conn.strong_count() > 0);
     }
 
     pub(super) async fn rebalance_peer(&self, peer: &Arc<PeerState>, state: &Arc<State>) {
         // Coverage replacement must not change per-NIC counts between this
         // snapshot and publication, or rebalancing could remove sole coverage.
-        let Ok(_connect) = peer.connect.try_lock() else {
+        let Ok(mut timers) = peer.controller.pass.try_lock() else {
             return;
         };
-        if peer.background_retry_at().is_some() || !peer.lock_stripes().draining.is_empty() {
+        if timers.background_retry_at().is_some() || peer.placement().draining.is_some() {
             return;
         }
         let Ok(plan) = self.prepare_connect_plan(peer, state).await else {
             return;
         };
-        let Some((victim, best)) = self.rebalance_target(peer, &plan) else {
+        let Some((victim, best)) = self.rebalance_target(peer, &plan, &timers) else {
             return;
         };
         let result = async {
-            let established = self.connect_stripe(peer, state, &best).await?;
-            self.admit_replacing(peer, state, &victim, established)
-                .await
+            let prepared = self.connect_stripe(peer, state, &best).await?;
+            self.admit_replacing(peer, state, &victim, prepared).await
         }
         .await;
         let remote = &best.path.remote.device;
         match result {
-            Ok(true) => self.clear_reconnect_failure(peer, remote),
-            Ok(false) => {}
+            Ok(true) => timers.remote_succeeded(remote),
+            Ok(false) | Err(PathFailure::SessionGone(_)) => {}
             Err(failure) => {
                 if !failure.is_local() {
-                    self.record_reconnect_failure(peer, remote);
+                    timers.remote_failed(remote);
                 }
                 tracing::debug!(peer = %peer.endpoint, remote, ?failure, "RDMA rebalance failed");
             }
@@ -180,6 +162,7 @@ impl RdmaSocketPool {
         &self,
         peer: &PeerState,
         plan: &ConnectPlan,
+        timers: &super::retry::RetryState,
     ) -> Option<(Arc<RdmaSocket>, PathCandidate)> {
         let advertised_remotes: HashSet<&str> = plan
             .remote_info
@@ -203,7 +186,7 @@ impl RdmaSocketPool {
             .iter()
             .filter(|candidate| {
                 !self.is_blacklisted(peer, candidate)
-                    && self.reconnect_ready(peer, &candidate.path.remote.device)
+                    && timers.is_remote_ready(&candidate.path.remote.device)
             })
             .collect();
         retain_preferred_paths_per_remote(
@@ -310,11 +293,11 @@ impl RdmaSocketPool {
             // ACK cannot keep a QP or its receive ring alive indefinitely.
             tokio::select! {
                 () = guard.stopped() => {}
-                () = socket.read_credits.closed() => {}
+                _ = socket.send_closed(ruapc_wire::RdmaBinding::Path) => {}
                 _ = tokio::time::timeout_at(deadline.into(), notify_and_drain) => {}
             }
             socket.set_error();
-            peer.retry_wakeup.notify_one();
+            peer.controller.retry_wakeup.notify_one();
         });
     }
 }

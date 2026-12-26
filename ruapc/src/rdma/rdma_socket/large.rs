@@ -10,7 +10,7 @@ use std::{
 use bytes::Bytes;
 use ruapc_memory::SpaceLayout;
 use ruapc_wire::frame::{HEADER_LEN, MAX_MSG_SIZE};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use super::{RdmaSocket, encode::Encoded};
 #[cfg(feature = "metrics")]
@@ -19,7 +19,7 @@ use crate::{
     Buffer, BufferPool, Error, ErrorKind, Message, MsgMeta, PayloadFormat, Result, Socket, State,
     client::decode_response,
     rdma::rdma_service::{FinishPayloadRequest, LargePayloadOffer},
-    sockets::{SendRequest, reserve_send},
+    sockets::{SendRequest, SubmitError, SubmitResult, reserve_send},
 };
 
 // Cleanup is independent of the business deadline. A peer that disappears
@@ -168,18 +168,23 @@ impl RdmaSocket {
         state: &Arc<State>,
         business_deadline: Option<Instant>,
         reservations: &mut crate::rdma::SendReservations,
-    ) -> Result<()> {
+    ) -> SubmitResult<()> {
         let payload_len = encoded.len() - encoded.payload_offset;
         let binding = encoded.binding;
         self.reserve_send_bandwidth(payload_len as u64, business_deadline, binding, reservations)
             .await?;
-        let permit = self.large.offers.clone().try_acquire_owned().map_err(|_| {
-            if self.state.is_ok() {
-                Error::kind(ErrorKind::Overloaded)
-            } else {
-                Error::kind(ErrorKind::ConnectionClosed)
-            }
-        })?;
+        self.check_route(binding)?;
+        let permit =
+            self.large()
+                .offers
+                .clone()
+                .try_acquire_owned()
+                .map_err(|error| match error {
+                    TryAcquireError::Closed => SubmitError::closed(),
+                    TryAcquireError::NoPermits => {
+                        SubmitError::Terminal(ErrorKind::Overloaded.into())
+                    }
+                })?;
         // Reserve a queue slot before publishing the source. After this await,
         // ownership installation and transport acceptance are one synchronous
         // transaction; cancelling send cannot leave a half-published offer.
@@ -191,37 +196,36 @@ impl RdmaSocket {
         })
         .await?;
         if !self.state.is_ok() {
-            return Err(ErrorKind::ConnectionClosed.into());
+            return Err(SubmitError::closed());
         }
         request.refresh(meta)?;
         // One region per chunk: the first starts after the metadata, which
         // the offer carries separately.
         let mut regions = Vec::with_capacity(1 + encoded.chunks.len());
-        let mut first = encoded
-            .buffer
-            .remote_buffer_info(self.queue_pair.device_index)?;
+        let mut first = encoded.buffer.remote_buffer_info(self.device_index())?;
         first.addr = first
             .addr
             .checked_add(encoded.payload_offset as u64)
-            .ok_or_else(|| protocol_error("payload address overflow"))?;
+            .ok_or_else(|| SubmitError::Unaccepted(protocol_error("payload address overflow")))?;
         first.len = (encoded.buffer.len() - encoded.payload_offset) as u64;
         if first.len != 0 {
             regions.push(first);
         }
         for chunk in &encoded.chunks {
-            regions.push(chunk.remote_buffer_info(self.queue_pair.device_index)?);
+            regions.push(chunk.remote_buffer_info(self.device_index())?);
         }
         let (msgid, response) = state.waiter.alloc_owned_until(cleanup_deadline);
         state.waiter.bind_connection(msgid, self.conn_id);
         {
-            let mut sources = self.large.sources.lock().unwrap();
+            let mut sources = self.large().sources.lock().unwrap();
+            self.check_route(binding)?;
             if sources.active.len() >= MAX_TRANSFERS {
                 return Err(ErrorKind::Overloaded.into());
             }
             let id = sources
                 .next
                 .checked_add(1)
-                .ok_or_else(|| protocol_error("transfer IDs exhausted"))?;
+                .ok_or_else(|| SubmitError::Unaccepted(protocol_error("transfer IDs exhausted")))?;
             let offer = LargePayloadOffer {
                 transfer_id: id,
                 payload_len: payload_len as u64,
@@ -241,12 +245,13 @@ impl RdmaSocket {
                 return Err(Error::new(
                     ErrorKind::SerializeFailed,
                     "RDMA large-payload descriptor exceeds receive buffer".into(),
-                ));
+                )
+                .into());
             }
             request.check()?;
             let _submission = self.begin_submission(binding)?;
             if !self.state.is_ok() {
-                return Err(ErrorKind::ConnectionClosed.into());
+                return Err(SubmitError::closed());
             }
             sources.next = id;
             sources.active.insert(
@@ -324,7 +329,7 @@ impl RdmaSocket {
     ) -> Result<()> {
         self.check_large_connection()?;
         self.validate_offer(&offer)?;
-        let mut receivers = self.large.receivers.lock().unwrap();
+        let mut receivers = self.large().receivers.lock().unwrap();
         if receivers.active.len() >= MAX_TRANSFERS {
             return Err(ErrorKind::Overloaded.into());
         }
@@ -360,7 +365,7 @@ impl RdmaSocket {
 
     pub(crate) fn finish_large(&self, id: u64, state: &State) -> Result<bool> {
         self.check_large_connection()?;
-        Ok(self.large.finish(id, state, self.state.is_ok()))
+        Ok(self.large().finish(id, state, self.state.is_ok()))
     }
 
     fn check_large_connection(&self) -> Result<()> {
@@ -427,7 +432,7 @@ impl RdmaSocket {
         let len = usize::try_from(offer.payload_len)?;
         let capacity = BufferPool::allocation_capacity(len)?;
         let permit = self
-            .large
+            .large()
             .recv_bytes
             .clone()
             .try_acquire_many_owned(u32::try_from(capacity)?)
@@ -536,22 +541,25 @@ impl RdmaSocket {
         )
         .with_timeout_ms(TRANSFER_TIMEOUT.as_millis() as u32);
         let request = SendRequest::bind(&mut meta, &state.waiter, self.conn_id)?;
-        let encoded = self.serialize_msg(
-            ruapc_wire::RdmaBinding::Path,
-            &mut meta,
-            &FinishPayloadRequest { transfer_id: id },
-        )?;
+        let encoded = self
+            .serialize_msg(
+                ruapc_wire::RdmaBinding::Path,
+                &mut meta,
+                &FinishPayloadRequest { transfer_id: id },
+            )
+            .map_err(SubmitError::into_error)?;
         if encoded.len() > self.max_msg_size {
             return Err(protocol_error("payload finish RPC exceeds receive buffer"));
         }
         self.send_buffer(&mut meta, encoded, &request, request.deadline())
-            .await?;
+            .await
+            .map_err(SubmitError::into_error)?;
         receiver.recv().await
     }
 
     pub(crate) fn sweep_large_transfers(&self, now: Instant) {
         if self
-            .large
+            .large()
             .sources
             .lock()
             .unwrap()
@@ -605,7 +613,7 @@ impl Drop for DestinationBudget {
         if let Some(permit) = self.permit.take() {
             self.socket.set_error();
             self.socket
-                .large
+                .large()
                 .failed_receives
                 .lock()
                 .unwrap()
@@ -627,7 +635,7 @@ struct ReceiveGuard {
 impl Drop for ReceiveGuard {
     fn drop(&mut self) {
         self.socket
-            .large
+            .large()
             .receivers
             .lock()
             .unwrap()
@@ -1140,7 +1148,7 @@ mod lifecycle_tests {
                     progress: Default::default(),
                 },
             );
-            socket.session.attach(&socket).unwrap();
+            crate::rdma::RdmaSession::attach(&socket).unwrap();
             socket.mark_active();
             let (state, stop) = State::create(
                 Router::default(),
@@ -1183,7 +1191,7 @@ mod lifecycle_tests {
                     .waiter
                     .pending_on_connection(msgid, self.socket.session.conn_id)
             );
-            let capacity = self.socket.large.sources.lock().unwrap().active[&offer.transfer_id]
+            let capacity = self.socket.large().sources.lock().unwrap().active[&offer.transfer_id]
                 ._buffers
                 .iter()
                 .map(Buffer::capacity)
@@ -1201,7 +1209,7 @@ mod lifecycle_tests {
 
         async fn wait_for_offer_acks(&self) {
             tokio::time::timeout(Duration::from_secs(2), async {
-                while self.socket.large.offers.available_permits() != MAX_TRANSFERS {
+                while self.socket.large().offers.available_permits() != MAX_TRANSFERS {
                     tokio::task::yield_now().await;
                 }
             })
@@ -1288,7 +1296,7 @@ mod lifecycle_tests {
         let state = fixture.state.clone();
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
         let (offer, capacity) = fixture.publish_request(msgid).await;
-        let budget = fixture.socket.large.send_bytes.clone();
+        let budget = fixture.socket.large().send_bytes.clone();
         let socket = Socket::RDMA(fixture.socket.clone());
         let context = Context::server_ctx(
             &state,
@@ -1321,12 +1329,15 @@ mod lifecycle_tests {
             assert_eq!(error.kind, ErrorKind::InvalidArgument);
             assert!(fixture.pending.is_empty());
             assert_eq!(state.waiter.pending_count(), 1);
-            assert_eq!(fixture.socket.large.sources.lock().unwrap().active.len(), 1);
+            assert_eq!(
+                fixture.socket.large().sources.lock().unwrap().active.len(),
+                1
+            );
             assert_eq!(budget.available_permits(), BYTE_BUDGET - capacity);
             assert!(
                 fixture
                     .socket
-                    .large
+                    .large()
                     .receivers
                     .lock()
                     .unwrap()
@@ -1357,7 +1368,7 @@ mod lifecycle_tests {
         let other_state = other.state.clone();
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
         let (offer, capacity) = fixture.publish_request(msgid).await;
-        let budget = fixture.socket.large.send_bytes.clone();
+        let budget = fixture.socket.large().send_bytes.clone();
 
         assert!(
             !other
@@ -1365,7 +1376,10 @@ mod lifecycle_tests {
                 .finish_large(offer.transfer_id, &state)
                 .unwrap()
         );
-        assert_eq!(fixture.socket.large.sources.lock().unwrap().active.len(), 1);
+        assert_eq!(
+            fixture.socket.large().sources.lock().unwrap().active.len(),
+            1
+        );
         assert_eq!(budget.available_permits(), BYTE_BUDGET - capacity);
         assert!(
             fixture
@@ -1386,7 +1400,7 @@ mod lifecycle_tests {
     async fn rejected_offer_ack_is_not_a_retryable_send_failure() {
         let mut fixture = Fixture::new();
         let state = fixture.state.clone();
-        let budget = fixture.socket.large.send_bytes.clone();
+        let budget = fixture.socket.large().send_bytes.clone();
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
         let mut meta = MsgMeta::request("Lifecycle/large".into(), msgid, PayloadFormat::Json)
             .with_timeout_ms(30_000);
@@ -1423,7 +1437,7 @@ mod lifecycle_tests {
         assert!(
             fixture
                 .socket
-                .large
+                .large()
                 .sources
                 .lock()
                 .unwrap()
@@ -1443,7 +1457,7 @@ mod lifecycle_tests {
     async fn cancelling_ack_supervision_retains_source_until_qp_destruction() {
         let mut fixture = Fixture::new();
         let state = fixture.state.clone();
-        let budget = fixture.socket.large.send_bytes.clone();
+        let budget = fixture.socket.large().send_bytes.clone();
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
         let mut meta =
             MsgMeta::request("Lifecycle/large".into(), msgid, PayloadFormat::MessagePack)
@@ -1464,13 +1478,13 @@ mod lifecycle_tests {
         assert!(!state.waiter.contains_message_id(offer_meta.msgid));
         assert!(!fixture.socket.state.is_ok());
         assert_eq!(
-            fixture.socket.large.offers.available_permits(),
+            fixture.socket.large().offers.available_permits(),
             MAX_TRANSFERS
         );
         assert!(
             fixture
                 .socket
-                .large
+                .large()
                 .sources
                 .lock()
                 .unwrap()
@@ -1487,7 +1501,7 @@ mod lifecycle_tests {
     async fn missing_offer_ack_does_not_extend_the_business_deadline() {
         let mut fixture = Fixture::new();
         let state = fixture.state.clone();
-        let budget = fixture.socket.large.send_bytes.clone();
+        let budget = fixture.socket.large().send_bytes.clone();
         let mut meta = MsgMeta::request("Lifecycle/large".into(), 0, PayloadFormat::MessagePack)
             .with_timeout_ms(100);
         let payload = "x".repeat(64 * 1024);
@@ -1526,7 +1540,7 @@ mod lifecycle_tests {
         assert!(
             fixture
                 .socket
-                .large
+                .large()
                 .sources
                 .lock()
                 .unwrap()
@@ -1563,7 +1577,7 @@ mod lifecycle_tests {
         assert!(
             fixture
                 .socket
-                .large
+                .large()
                 .sources
                 .lock()
                 .unwrap()
@@ -1571,10 +1585,10 @@ mod lifecycle_tests {
                 .is_empty()
         );
         assert_eq!(
-            fixture.socket.large.send_bytes.available_permits(),
+            fixture.socket.large().send_bytes.available_permits(),
             BYTE_BUDGET
         );
-        assert_eq!(fixture.socket.large.offers.available_permits(), 0);
+        assert_eq!(fixture.socket.large().offers.available_permits(), 0);
         let error = fixture
             .socket
             .send(&mut meta, &payload, &state)
@@ -1612,14 +1626,14 @@ mod lifecycle_tests {
         assert!(
             fixture
                 .socket
-                .large
+                .large()
                 .sources
                 .lock()
                 .unwrap()
                 .active
                 .contains_key(&offer.transfer_id)
         );
-        let budget = fixture.socket.large.send_bytes.clone();
+        let budget = fixture.socket.large().send_bytes.clone();
         assert!(budget.available_permits() < BYTE_BUDGET);
         drop(fixture);
         assert_eq!(budget.available_permits(), BYTE_BUDGET);
@@ -1629,7 +1643,7 @@ mod lifecycle_tests {
     async fn accepted_sources_survive_waiter_cancellation_expiry_and_socket_error() {
         let mut fixture = Fixture::new();
         let state = fixture.state.clone();
-        let budget = fixture.socket.large.send_bytes.clone();
+        let budget = fixture.socket.large().send_bytes.clone();
         let cq = fixture.cq.clone();
         let socket = Arc::downgrade(&fixture.socket);
         let (cancelled_id, cancelled) = state.waiter.alloc(Duration::from_secs(30));
@@ -1646,13 +1660,19 @@ mod lifecycle_tests {
             .expire(Instant::now() + Duration::from_secs(60));
         assert!(!state.waiter.contains_message_id(expired_id));
         assert_eq!(budget.available_permits(), retained);
-        assert_eq!(fixture.socket.large.sources.lock().unwrap().active.len(), 2);
+        assert_eq!(
+            fixture.socket.large().sources.lock().unwrap().active.len(),
+            2
+        );
 
         fixture.socket.set_error();
         assert!(!fixture.socket.state.is_ok());
         assert!(budget.is_closed());
         assert_eq!(budget.available_permits(), retained);
-        assert_eq!(fixture.socket.large.sources.lock().unwrap().active.len(), 2);
+        assert_eq!(
+            fixture.socket.large().sources.lock().unwrap().active.len(),
+            2
+        );
         assert_eq!(cq.qp_registry_stats().active, 1);
 
         drop(expired);
@@ -1669,12 +1689,12 @@ mod lifecycle_tests {
         let state = fixture.state.clone();
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
         let (_, capacity) = fixture.publish_request(msgid).await;
-        let budget = fixture.socket.large.send_bytes.clone();
+        let budget = fixture.socket.large().send_bytes.clone();
         let cq = fixture.cq.clone();
         let transfer_id = 71;
         fixture
             .socket
-            .large
+            .large()
             .receivers
             .lock()
             .unwrap()
@@ -1690,14 +1710,17 @@ mod lifecycle_tests {
         assert!(
             fixture
                 .socket
-                .large
+                .large()
                 .receivers
                 .lock()
                 .unwrap()
                 .active
                 .is_empty()
         );
-        assert_eq!(fixture.socket.large.sources.lock().unwrap().active.len(), 1);
+        assert_eq!(
+            fixture.socket.large().sources.lock().unwrap().active.len(),
+            1
+        );
         assert_eq!(budget.available_permits(), BYTE_BUDGET - capacity);
         assert_eq!(cq.qp_registry_stats().active, 1);
 
@@ -1714,7 +1737,7 @@ mod lifecycle_tests {
         let state = fixture.state.clone();
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
         let (mut offer, capacity) = fixture.publish_request(msgid).await;
-        let budget = fixture.socket.large.send_bytes.clone();
+        let budget = fixture.socket.large().send_bytes.clone();
         // The spawned receiver will skip READ because no waiter wants this
         // response. This allows receive admission on an unconnected QP.
         offer.meta = offer.meta.response_to(ReplyKind::Application);
@@ -1734,17 +1757,20 @@ mod lifecycle_tests {
         assert!(
             fixture
                 .socket
-                .large
+                .large()
                 .receivers
                 .lock()
                 .unwrap()
                 .active
                 .is_empty()
         );
-        assert_eq!(fixture.socket.large.sources.lock().unwrap().active.len(), 1);
+        assert_eq!(
+            fixture.socket.large().sources.lock().unwrap().active.len(),
+            1
+        );
         assert_eq!(budget.available_permits(), BYTE_BUDGET - capacity);
         assert_eq!(
-            fixture.socket.large.recv_bytes.available_permits(),
+            fixture.socket.large().recv_bytes.available_permits(),
             BYTE_BUDGET
         );
 
@@ -1753,7 +1779,10 @@ mod lifecycle_tests {
         state.socket_pool.join().await;
         assert_eq!(Arc::strong_count(&fixture.socket), 1);
         assert!(!fixture.socket.state.is_ok());
-        assert_eq!(fixture.socket.large.sources.lock().unwrap().active.len(), 1);
+        assert_eq!(
+            fixture.socket.large().sources.lock().unwrap().active.len(),
+            1
+        );
         assert_eq!(budget.available_permits(), BYTE_BUDGET - capacity);
         let cq = fixture.cq.clone();
         drop(response);
@@ -1768,9 +1797,9 @@ mod lifecycle_tests {
         let state = fixture.state.clone();
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
         let (mut offer, capacity) = fixture.publish_request(msgid).await;
-        let budget = fixture.socket.large.send_bytes.clone();
+        let budget = fixture.socket.large().send_bytes.clone();
         {
-            let mut receivers = fixture.socket.large.receivers.lock().unwrap();
+            let mut receivers = fixture.socket.large().receivers.lock().unwrap();
             for id in (1..).step_by(2).take(MAX_TRANSFERS) {
                 receivers.seen.insert(id).unwrap();
             }
@@ -1785,7 +1814,7 @@ mod lifecycle_tests {
         assert!(
             fixture
                 .socket
-                .large
+                .large()
                 .receivers
                 .lock()
                 .unwrap()
@@ -1794,7 +1823,7 @@ mod lifecycle_tests {
         );
         let ranges = fixture
             .socket
-            .large
+            .large()
             .receivers
             .lock()
             .unwrap()
@@ -1814,7 +1843,7 @@ mod lifecycle_tests {
             assert_eq!(
                 fixture
                     .socket
-                    .large
+                    .large()
                     .receivers
                     .lock()
                     .unwrap()
@@ -1824,7 +1853,10 @@ mod lifecycle_tests {
                 ranges
             );
         }
-        assert_eq!(fixture.socket.large.sources.lock().unwrap().active.len(), 1);
+        assert_eq!(
+            fixture.socket.large().sources.lock().unwrap().active.len(),
+            1
+        );
         assert_eq!(budget.available_permits(), BYTE_BUDGET - capacity);
         let cq = fixture.cq.clone();
         assert_eq!(cq.qp_registry_stats().active, 1);
@@ -1840,7 +1872,7 @@ mod lifecycle_tests {
     async fn abandoned_destination_budget_is_held_until_provider_qp_destruction() {
         let fixture = Fixture::new();
         let state = fixture.state.clone();
-        let budget = fixture.socket.large.recv_bytes.clone();
+        let budget = fixture.socket.large().recv_bytes.clone();
         let cq = fixture.cq.clone();
         let permit = budget
             .clone()
@@ -1854,7 +1886,7 @@ mod lifecycle_tests {
         assert!(!fixture.socket.state.is_ok());
         assert!(budget.is_closed());
         assert_eq!(
-            fixture.socket.large.failed_receives.lock().unwrap().len(),
+            fixture.socket.large().failed_receives.lock().unwrap().len(),
             1
         );
         assert_eq!(budget.available_permits(), BYTE_BUDGET - LARGE_BYTES);
@@ -1873,9 +1905,9 @@ mod lifecycle_tests {
     async fn exhausted_transfer_ids_reject_before_acceptance_without_wrapping() {
         let fixture = Fixture::new();
         let state = fixture.state.clone();
-        let budget = fixture.socket.large.send_bytes.clone();
+        let budget = fixture.socket.large().send_bytes.clone();
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
-        fixture.socket.large.sources.lock().unwrap().next = u64::MAX;
+        fixture.socket.large().sources.lock().unwrap().next = u64::MAX;
         let mut meta =
             MsgMeta::request("Lifecycle/large".into(), msgid, PayloadFormat::MessagePack)
                 .with_timeout_ms(30_000);
@@ -1886,11 +1918,14 @@ mod lifecycle_tests {
             .await
             .unwrap_err();
         assert!(error.msg.contains("transfer IDs exhausted"), "{error}");
-        assert_eq!(fixture.socket.large.sources.lock().unwrap().next, u64::MAX);
+        assert_eq!(
+            fixture.socket.large().sources.lock().unwrap().next,
+            u64::MAX
+        );
         assert!(
             fixture
                 .socket
-                .large
+                .large()
                 .sources
                 .lock()
                 .unwrap()
@@ -1910,7 +1945,7 @@ mod lifecycle_tests {
     async fn cancelling_a_queue_blocked_send_releases_unpublished_source_and_budget() {
         let fixture = Fixture::new();
         let state = fixture.state.clone();
-        let budget = fixture.socket.large.send_bytes.clone();
+        let budget = fixture.socket.large().send_bytes.clone();
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
         for _ in 0..4 {
             let mut queued = fixture.socket.rdmabuf_pool.allocate(1).unwrap();
@@ -1927,14 +1962,14 @@ mod lifecycle_tests {
         assert!(
             fixture
                 .socket
-                .large
+                .large()
                 .sources
                 .lock()
                 .unwrap()
                 .active
                 .is_empty()
         );
-        assert_eq!(fixture.socket.large.sources.lock().unwrap().next, 0);
+        assert_eq!(fixture.socket.large().sources.lock().unwrap().next, 0);
         assert_eq!(fixture.pending.len(), 4);
 
         drop(sending);
@@ -1942,7 +1977,7 @@ mod lifecycle_tests {
         assert!(
             fixture
                 .socket
-                .large
+                .large()
                 .sources
                 .lock()
                 .unwrap()
@@ -1961,7 +1996,7 @@ mod lifecycle_tests {
     async fn queue_blocked_send_obeys_business_deadline_without_publishing_source() {
         let fixture = Fixture::new();
         let state = fixture.state.clone();
-        let budget = fixture.socket.large.send_bytes.clone();
+        let budget = fixture.socket.large().send_bytes.clone();
         for _ in 0..4 {
             let mut queued = fixture.socket.rdmabuf_pool.allocate(1).unwrap();
             queued.set_len(0);
@@ -1980,14 +2015,14 @@ mod lifecycle_tests {
         assert!(
             fixture
                 .socket
-                .large
+                .large()
                 .sources
                 .lock()
                 .unwrap()
                 .active
                 .is_empty()
         );
-        assert_eq!(fixture.socket.large.sources.lock().unwrap().next, 0);
+        assert_eq!(fixture.socket.large().sources.lock().unwrap().next, 0);
         assert_eq!(fixture.pending.len(), 4);
 
         let error = tokio::time::timeout(Duration::from_secs(2), sending.as_mut())
@@ -1999,14 +2034,14 @@ mod lifecycle_tests {
         assert!(
             fixture
                 .socket
-                .large
+                .large()
                 .sources
                 .lock()
                 .unwrap()
                 .active
                 .is_empty()
         );
-        assert_eq!(fixture.socket.large.sources.lock().unwrap().next, 0);
+        assert_eq!(fixture.socket.large().sources.lock().unwrap().next, 0);
         assert_eq!(budget.available_permits(), BYTE_BUDGET);
         assert_eq!(fixture.pending.len(), 4);
         assert!(fixture.socket.state.is_ok());
@@ -2035,7 +2070,7 @@ mod lifecycle_tests {
         assert_eq!(fixture.pending.len(), 4);
         assert!(fixture.socket.state.is_ok());
         assert_eq!(
-            fixture.socket.large.send_bytes.available_permits(),
+            fixture.socket.large().send_bytes.available_permits(),
             BYTE_BUDGET
         );
 

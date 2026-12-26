@@ -1,9 +1,6 @@
 //! Path/connection introspection: the RDMA path report.
 
-use std::{
-    sync::atomic::Ordering,
-    sync::{Arc, Weak},
-};
+use std::sync::atomic::Ordering;
 
 use super::{RdmaSocket, RdmaSocketPool};
 use crate::Endpoint;
@@ -25,17 +22,16 @@ impl RdmaSocketPool {
         let mut recovering_peers = Vec::new();
         for peer in self.peers.iter() {
             let peer = peer.value();
-            // One lock: intents and stripes come from the same moment.
-            let stripes = peer.lock_stripes();
-            if stripes.fill_pending() {
+            let (stripes, fill) = peer.snapshot();
+            if fill != super::peer::FillState::Idle {
                 pending_fill_peers.push(peer.endpoint.clone());
             }
-            if stripes.recovery_requested() {
+            if fill == super::peer::FillState::Recovering {
                 recovering_peers.push(peer.endpoint.clone());
             }
             for (phase, entries) in [
-                (StripePhase::Active, &stripes.active),
-                (StripePhase::Draining, &stripes.draining),
+                (StripePhase::Active, stripes.active.as_slice()),
+                (StripePhase::Draining, stripes.draining.as_slice()),
             ] {
                 for stripe in entries {
                     paths.push(path_entry(
@@ -48,14 +44,7 @@ impl RdmaSocketPool {
             }
         }
 
-        let inbound: Vec<Arc<RdmaSocket>> = self
-            .inbound
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
-        for socket in inbound {
+        for socket in self.inbound_paths() {
             paths.push(path_entry(&socket, None, None, socket.phase()));
         }
         RdmaPathReport {
@@ -81,7 +70,7 @@ fn path_entry(
         slot,
         direction: socket.direction,
         path: socket.path.clone(),
-        qp_num: socket.queue_pair.qp_num(),
+        qp_num: socket.qp_num(),
         healthy: socket.state.is_ok(),
         suspect,
         stalled,

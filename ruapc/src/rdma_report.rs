@@ -153,9 +153,9 @@ pub struct RdmaPathReport {
     /// not keep an idle peer alive.
     #[serde(default)]
     pub pending_fill_peers: Vec<Endpoint>,
-    /// Peers recovering from health-detected connection failures. Such a peer
-    /// stays desired until its targets are met again, even when none of its
-    /// connections remain and `paths` therefore lists none of them.
+    /// The subset of `pending_fill_peers` recovering from active path loss.
+    /// They stay eligible for repair until they meet their targets, even
+    /// when no connections remain.
     #[serde(default)]
     pub recovering_peers: Vec<Endpoint>,
 }

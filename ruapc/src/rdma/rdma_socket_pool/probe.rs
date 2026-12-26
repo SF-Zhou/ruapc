@@ -11,7 +11,10 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use super::{PeerState, RdmaSocket, RdmaSocketPool, pseudo_random};
 use crate::{
     Error, ErrorKind, Result, State,
-    rdma::{probe_connection, rdma_service::PROBE_BYTES},
+    rdma::{
+        RdmaService as _, probe_connection,
+        rdma_service::{CheckPathRequest, PROBE_BYTES, PathStatus},
+    },
 };
 
 /// Sample a 0.5x..1.5x delay without truncating a 1ms interval to zero or
@@ -20,32 +23,127 @@ fn probe_delay(interval: Duration, sample: u64) -> Duration {
     interval / 2 + interval / 1_000 * (sample % 1_000) as u32
 }
 
-/// Runs inside the failure watcher. A healthy QP needs no timer or strong
+/// Runs inside the failure watcher. An idle QP needs no timer or strong
 /// reference. A drain, failure, shutdown or change of epoch cancels the
 /// current attempt, including any wait for device capacity.
 pub(super) async fn watch_stalls(
     socket: &Weak<RdmaSocket>,
     state: &Weak<State>,
+    peer: Option<&Weak<PeerState>>,
     timeout: Duration,
 ) {
+    let mut quiet = None;
     while let Some(path) = socket.upgrade() {
         let signal = path.state.stall_changed().clone();
         // Subscribe before sampling so even a complete recovery and a second
         // stall during one wakeup cannot leave us waiting on the old epoch.
         let changed = signal.notified();
         tokio::pin!(changed);
-        if let Some(epoch) = path.state.verification_epoch()
-            && path.is_active()
-        {
+        // The notification for this very sample can win the select below.
+        // Keep the ID across that wakeup until superseded or checked.
+        quiet = path.progress.take_quiet_request().or(quiet);
+        let stalled = path.state.is_stalled();
+        if stalled {
+            quiet = None;
+        }
+        if (stalled || quiet.is_some()) && path.is_active() {
+            let check = async {
+                if let Some(epoch) = path.state.verification_epoch() {
+                    check_recovery(&path, state, timeout, epoch).await;
+                } else if let Some(peer) = peer {
+                    check_membership(&path, state, peer, timeout, quiet).await;
+                }
+            };
             tokio::select! {
                 biased;
                 () = &mut changed => continue,
                 () = path.wait_for_drain() => return,
-                () = Box::pin(check_recovery(&path, state, timeout, epoch)) => {}
+                () = Box::pin(check) => {}
             }
         }
+        quiet = None;
         drop(path);
         changed.await;
+    }
+}
+
+/// A full DATA window can outlive the last hardware completion. Ask the
+/// acceptor over the bootstrap stream, without consuming another QP credit.
+/// Absence is final for the original token and accepted ID. A timeout,
+/// overload or older acceptor without this method supplies no evidence.
+async fn check_membership(
+    path: &Arc<RdmaSocket>,
+    state: &Weak<State>,
+    peer: &Weak<PeerState>,
+    timeout: Duration,
+    pending: Option<u64>,
+) {
+    let epoch = path.state.stall_epoch();
+    let waiting = |state: &State| {
+        pending.is_none_or(|id| state.waiter.pending_on_connection(id, path.session.conn_id))
+    };
+    let request = CheckPathRequest {
+        session_token: path.session.token,
+        accepted_id: path.accepted_id,
+    };
+    let Some(slots) = state
+        .upgrade()
+        .filter(|s| waiting(s))
+        .map(|s| s.rdma_devices[path.device_index()].recovery_probes.clone())
+    else {
+        return;
+    };
+    let budget = timeout.min(Duration::from_millis(250));
+    // A quiet request already waited a full housekeeping interval.
+    let initial = Duration::from_millis(100);
+    let mut delay = if pending.is_some() {
+        Duration::from_millis(10)
+    } else {
+        initial
+    };
+    loop {
+        tokio::time::sleep(probe_delay(delay, pseudo_random(path.conn_id as usize))).await;
+        delay = (delay * 2).clamp(initial, Duration::from_secs(5));
+        let _permit = slots.acquire().await.expect("never closed");
+        let (Some(state), Some(peer)) = (state.upgrade(), peer.upgrade()) else {
+            return;
+        };
+        let Some(pool) = state.socket_pool.rdma_pool() else {
+            return;
+        };
+        let current = || {
+            path.state.stall_epoch() == epoch
+                && path.state.verification_epoch().is_none()
+                && peer.contains_active(path)
+                && waiting(&state)
+        };
+        if !current() {
+            return;
+        }
+        let mut client = pool.bootstrap_client.clone();
+        client.max_retries = 0;
+        let mut context = peer.bootstrap_context(&state);
+        context.deadline = Some(std::time::Instant::now() + budget);
+        let Ok(Ok(status)) =
+            tokio::time::timeout(budget, client.check_path(&context, &request)).await
+        else {
+            continue;
+        };
+        if !current() {
+            return;
+        }
+        match status {
+            PathStatus::Present if pending.is_some() => return,
+            PathStatus::Present => continue,
+            PathStatus::PathGone => path.retire_from_peer(),
+            PathStatus::SessionGone => path.session.retire_from_peer(),
+        }
+        tracing::debug!(
+            conn_id = path.conn_id,
+            ?status,
+            "RDMA acceptor confirmed loss"
+        );
+        return;
     }
 }
 
@@ -85,11 +183,10 @@ async fn check_recovery(
 ) {
     const INITIAL: Duration = Duration::from_millis(10);
     let timeout = timeout.min(Duration::from_millis(50));
-    let Some(slots) = state.upgrade().map(|s| {
-        s.rdma_devices[path.queue_pair.device_index]
-            .recovery_probes
-            .clone()
-    }) else {
+    let Some(slots) = state
+        .upgrade()
+        .map(|s| s.rdma_devices[path.device_index()].recovery_probes.clone())
+    else {
         return;
     };
     let mut delay = INITIAL;
@@ -182,8 +279,7 @@ impl RdmaSocketPool {
                 self.schedule_reconcile(&peer, state);
             }
         }
-        targets.extend(self.inbound.lock().unwrap().iter().filter_map(|weak| {
-            let socket = weak.upgrade()?;
+        targets.extend(self.inbound_paths().filter_map(|socket| {
             (socket.state.is_ok() && socket.is_active()).then_some((socket, None))
         }));
         let live: HashSet<_> = targets.iter().map(|(socket, _)| socket.conn_id).collect();
@@ -268,19 +364,19 @@ impl RdmaSocketPool {
             }
             self.schedule_reconcile(peer, state);
         } else {
-            socket.fail_if_active();
+            socket.session.fail_if_active(socket);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    //! Real-QP checks with faults confined to built-in RPC handlers. No provider,
-    //! port or application RPC is disabled, and reports never drive acquisition.
+    //! Real-QP checks with faults confined to test connections and built-in
+    //! handlers. No port or application RPC is disabled.
 
     use std::{
         collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-        sync::{Arc, Mutex, Weak},
+        sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
 
@@ -289,6 +385,7 @@ mod tests {
         State, Transport,
         rdma::{
             RdmaConnDirection, RdmaService, RdmaSocket, SendPermit, StripePhase, probe_connection,
+            rdma_service::{CheckPathRequest, PathStatus},
             test_utils::small_rdma_config,
         },
         remote_memory::ReadSourceSender,
@@ -417,6 +514,8 @@ mod tests {
 
     #[derive(Default)]
     struct Observations {
+        checks: Option<tokio::sync::mpsc::UnboundedSender<(Context, CheckPathRequest)>>,
+        pings: Option<tokio::sync::mpsc::UnboundedSender<Context>>,
         probes: BTreeMap<u32, usize>,
         reads: BTreeMap<u32, usize>,
         target: u32,
@@ -439,9 +538,34 @@ mod tests {
             let mut router = Router::default();
             ProbeTestRpc::ruapc_export(Arc::new(()), &mut router);
             let observer = self.clone();
+            router.wrap_method("ProbeTestRpc/ping", move |original| {
+                Box::new(move |ctx, payload| {
+                    let gate = observer.0.lock().unwrap().pings.clone();
+                    if let Some(gate) = gate {
+                        gate.send(ctx)
+                            .map_err(|_| Error::kind(ErrorKind::ConnectionClosed))
+                    } else {
+                        original(ctx, payload)
+                    }
+                })
+            });
+            let observer = self.clone();
+            router.wrap_method("RdmaService/check_path", move |original| {
+                Box::new(move |ctx, payload| {
+                    let gate = observer.0.lock().unwrap().checks.clone();
+                    if let Some(gate) = gate {
+                        let request = payload.deserialize(ctx.msg_meta())?;
+                        gate.send((ctx, request))
+                            .map_err(|_| Error::kind(ErrorKind::ConnectionClosed))
+                    } else {
+                        original(ctx, payload)
+                    }
+                })
+            });
+            let observer = self.clone();
             router.wrap_method("RdmaService/probe", move |original| {
                 Box::new(move |ctx, payload| {
-                    let qp = socket(&ctx).queue_pair.qp_num();
+                    let qp = socket(&ctx).qp_num();
                     assert_eq!(
                         ctx.msg_meta()
                             .read_regions
@@ -479,7 +603,7 @@ mod tests {
             let observer = self.clone();
             router.wrap_method("MemoryService/validate_read_source", move |original| {
                 Box::new(move |ctx, payload| {
-                    let qp = socket(&ctx).queue_pair.qp_num();
+                    let qp = socket(&ctx).qp_num();
                     let drop_response = {
                         let mut observations = observer.0.lock().unwrap();
                         *observations.reads.entry(qp).or_default() += 1;
@@ -636,7 +760,7 @@ mod tests {
                 .peers
                 .iter()
                 .flat_map(|peer| peer.all_sockets())
-                .find(|socket| socket.queue_pair.qp_num() == qp)
+                .find(|socket| socket.qp_num() == qp)
                 .expect("initial client QP exists");
             socket.control_context(self.context.state.clone(), None)
         }
@@ -712,11 +836,7 @@ mod tests {
             .socket_pool
             .rdma_pool()
             .unwrap()
-            .inbound
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(Weak::upgrade)
+            .inbound_paths()
             .collect();
         for (state, sockets, expected) in [
             (&fixture.context.state, outbound, &fixture.outbound),
@@ -725,7 +845,7 @@ mod tests {
             assert_eq!(
                 sockets
                     .iter()
-                    .map(|socket| socket.queue_pair.qp_num())
+                    .map(|socket| socket.qp_num())
                     .collect::<BTreeSet<_>>(),
                 *expected
             );
@@ -752,6 +872,174 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quiet_request_checks_membership_without_penalizing_a_slow_handler() {
+        let fixture = Fixture::new(60_000, 0, 500).await;
+        let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let session = peer.live_session().unwrap();
+        let (send, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let (gate, mut checks) = tokio::sync::mpsc::unbounded_channel();
+        fixture.server_observer.0.lock().unwrap().pings = Some(send);
+        fixture.server_observer.0.lock().unwrap().checks = Some(gate);
+        for lost in [false, true] {
+            let ctx = fixture.context.clone();
+            let call = tokio::spawn(async move {
+                Client {
+                    max_retries: 0,
+                    timeout: Duration::from_secs(10),
+                    ..Default::default()
+                }
+                .ping(&ctx, &42)
+                .await
+            });
+            let mut handler = tokio::time::timeout(Duration::from_secs(5), calls.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (mut query, request) = tokio::time::timeout(Duration::from_secs(5), checks.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.session_token, session.token);
+            assert!(peer.all_sockets().iter().all(|p| !p.state.is_suspect()));
+            if lost {
+                // A wakeup can arrive after the watcher consumed the hint.
+                // It must still check the same ID without another SEND.
+                let path = session.member(request.accepted_id).unwrap();
+                path.state.stall_changed().notify_waiters();
+                let (again, repeated) = tokio::time::timeout(Duration::from_secs(5), checks.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(repeated.session_token, request.session_token);
+                assert_eq!(repeated.accepted_id, request.accepted_id);
+                query = again;
+                fixture
+                    .server
+                    .state()
+                    .socket_pool
+                    .rdma_pool()
+                    .unwrap()
+                    .inbound_session(session.token)
+                    .unwrap()
+                    .retire_from_peer();
+            }
+            let result = ().check_path(&query, &request).await;
+            query.send_rsp(result).await;
+            if lost {
+                assert_eq!(
+                    call.await.unwrap().unwrap_err().kind,
+                    ErrorKind::ConnectionClosed
+                );
+                assert!(session.is_closed());
+                wait_until(|| peer.healthy_count() == 2).await;
+            } else {
+                handler.send_rsp(Ok::<_, Error>(42_u32)).await;
+                assert_eq!(call.await.unwrap().unwrap(), 42);
+                fixture.assert_unchanged().await;
+            }
+        }
+        assert!(calls.try_recv().is_err());
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_full_window_can_discover_a_silently_lost_generation() {
+        let fixture = Fixture::new(60_000, 0, 500).await;
+        let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let old = peer.all_sockets();
+        let blocked = &old[0];
+        wait_until(|| blocked.state.window_pressure() == 0).await;
+        // Hold every credit without posting a WR that could fail in hardware.
+        while let SendPermit::Granted { .. } = blocked.state.try_acquire() {}
+        assert!(blocked.state.window_full());
+        let acceptor = fixture.server.state().socket_pool.rdma_pool().unwrap();
+        acceptor
+            .inbound_session(blocked.session.token)
+            .unwrap()
+            .retire_from_peer();
+        // Only one member signals a stall. The lost token covers both.
+        blocked.set_stalled(true);
+        wait_until(|| old.iter().all(|path| !path.state.is_ok()) && peer.healthy_count() == 2)
+            .await;
+        assert!(blocked.session.is_closed());
+        assert_ne!(peer.live_session().unwrap().token, blocked.session.token);
+        assert!(fixture.server_observer.0.lock().unwrap().probes.is_empty());
+        drop(old);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_member_replaces_only_the_stalled_path() {
+        let fixture = Fixture::new(60_000, 0, 500).await;
+        let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let old = peer.all_sockets();
+        let lost = &old[0];
+        let acceptor = fixture.server.state().socket_pool.rdma_pool().unwrap();
+        let session = acceptor.inbound_session(lost.session.token).unwrap();
+        session.member(lost.accepted_id).unwrap().retire_from_peer();
+        lost.set_stalled(true);
+        wait_until(|| !lost.state.is_ok() && peer.healthy_count() == 2).await;
+        assert!(peer.contains_active(&old[1]));
+        assert!(Arc::ptr_eq(&lost.session, &peer.live_session().unwrap()));
+        assert!(!lost.session.has_unconfirmed_retirement());
+        drop(old);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn inconclusive_membership_checks_preserve_the_stall_until_progress() {
+        // Drive the watcher ourselves to check cancellation before another
+        // timer fires. A pending stream RPC owns a waiter and one device slot.
+        let fixture = Fixture::new(0, 0, 500).await;
+        let state = &fixture.context.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let path = peer.all_sockets().pop().unwrap();
+        let slots = &state.rdma_devices[path.device_index()].recovery_probes;
+        let (gate, mut checks) = tokio::sync::mpsc::unbounded_channel();
+        fixture.server_observer.0.lock().unwrap().checks = Some(gate);
+        let weak = Arc::downgrade(&path);
+        let owner = Arc::downgrade(state);
+        let peer = Arc::downgrade(&peer);
+        let mut watcher = std::pin::pin!(super::watch_stalls(
+            &weak,
+            &owner,
+            Some(&peer),
+            Duration::from_millis(500)
+        ));
+        path.set_stalled(true);
+        let replies = async {
+            let (mut ctx, request) = checks.recv().await.unwrap();
+            let status = ().check_path(&ctx, &request).await.unwrap();
+            assert!(matches!(status, PathStatus::Present));
+            ctx.send_rsp(Ok::<_, Error>(status)).await;
+            // Simulate an older server, then a timeout.
+            let (mut ctx, _) = checks.recv().await.unwrap();
+            ctx.send_err_rsp(ErrorKind::InvalidArgument.into()).await;
+            drop(checks.recv().await.unwrap());
+            checks.recv().await.unwrap()
+        };
+        let (mut late, _) = tokio::select! {
+            () = &mut watcher => panic!("watcher exited before recovery"),
+            result = tokio::time::timeout(Duration::from_secs(10), replies) => result.unwrap(),
+        };
+        assert!(path.state.is_stalled() && path.state.is_ok());
+        assert_eq!(slots.available_permits(), 3);
+        assert_eq!(state.waiter.pending_count(), 1);
+        path.set_stalled(false);
+        assert!(futures_util::poll!(&mut watcher).is_pending());
+        assert_eq!(slots.available_permits(), 4);
+        assert_eq!(state.waiter.pending_count(), 0);
+        late.send_rsp(Ok::<_, Error>(PathStatus::SessionGone)).await;
+        fixture.assert_unchanged().await;
+        drop((late, path));
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn recovery_verifies_only_the_stalled_qp_without_driving_periodic_strikes() {
         // No periodic round can run during this test. Keep one existing
         // periodic strike visible throughout the independent recovery checks.
@@ -764,14 +1052,10 @@ mod tests {
             .socket_pool
             .rdma_pool()
             .unwrap()
-            .inbound
-            .lock()
+            .inbound_session(path.session.token)
             .unwrap()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|s| s.accepted_id == path.accepted_id)
+            .member(path.accepted_id)
             .unwrap()
-            .queue_pair
             .qp_num();
         fixture.server_observer.arm(target, Fault::DropProbe);
         path.state.set_suspect(true);
@@ -835,7 +1119,7 @@ mod tests {
         drop(held);
         wait_until(|| other.state.recovery_confirmed()).await;
         assert!(!blocked.state.recovery_confirmed());
-        assert!(fixture.client_observer.0.lock().unwrap().reads[&other.queue_pair.qp_num()] >= 2);
+        assert!(fixture.client_observer.0.lock().unwrap().reads[&other.qp_num()] >= 2);
         drop((blocked, other));
         fixture.shutdown().await;
     }
@@ -845,7 +1129,7 @@ mod tests {
         let fixture = Fixture::new(60_000, 0, 500).await;
         let qp = *fixture.outbound.first().unwrap();
         let path = socket(&fixture.connected_client(qp)).clone();
-        let device = &fixture.context.state.rdma_devices[path.queue_pair.device_index];
+        let device = &fixture.context.state.rdma_devices[path.device_index()];
         for drain in [false, true] {
             let held = device.recovery_probes.try_acquire_many(4).unwrap();
             path.set_stalled(true);
@@ -872,7 +1156,6 @@ mod tests {
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
         let stripes = peer.active_snapshot();
-        wait_until(|| stripes.iter().all(|s| s.socket.is_path_verified())).await;
         let target = *fixture.inbound.first().unwrap();
         fixture.server_observer.arm(target, Fault::DropProbe);
         let mut failures = HashMap::new();
@@ -890,7 +1173,10 @@ mod tests {
         // A soft timeout must not close the candidate or make a peer with
         // only that connection inaccessible.
         assert!(
-            peer.pick_stripe(std::slice::from_ref(stripe), &avoided)
+            stripe
+                .socket
+                .session
+                .select_where(0, &Default::default(), |s| s.conn_id == missed)
                 .is_some()
         );
         fixture.server_observer.arm(target, Fault::None);
@@ -1044,41 +1330,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_connections_failing_before_any_completion_blacklist_their_path() {
+    async fn neither_path_loss_nor_cancelled_preparation_penalizes_a_nic_pair() {
         let fixture = Fixture::new(0, 0, 500).await;
         let state = &fixture.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
-        let connecting = peer.connect.lock().await;
+        let connecting = peer.controller.pass.lock().await;
         let stripes = peer.active_snapshot();
         assert_eq!(stripes.len(), 2);
         // A verified path failing later is not evidence against the NIC pair.
-        assert!(stripes[0].socket.is_path_verified());
+        assert!(stripes[0].socket.is_active());
         stripes[0].socket.set_error();
-        peer.prune_dead();
-        assert!(peer.meta.lock().unwrap().blacklist.is_empty());
+        peer.observe_losses();
+        assert!(
+            peer.controller
+                .discovery
+                .lock()
+                .unwrap()
+                .blacklist
+                .is_empty()
+        );
 
-        // Fill the vacant slot without activation traffic, then let rollback
-        // close the new QP before it can receive a successful completion.
+        // Abandoning a prepared candidate does not establish that its
+        // route failed. It must never displace the surviving member.
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let prepared = pool
             .connect_stripe(&peer, state, &plan.candidates[0])
             .await
             .unwrap();
-        assert!(!prepared.socket.sends_released());
-        assert!(!prepared.socket.is_path_verified());
-        let key = super::super::RdmaSocketPool::path_key(&prepared.socket.path);
-        peer.lock_stripes().active.push(super::super::Stripe {
-            slot: stripes[0].slot,
-            socket: prepared.socket.clone(),
-        });
+        let path = prepared.socket().clone();
+        assert!(!path.sends_released());
+        assert!(!peer.contains_active(&path));
         drop(prepared);
-        peer.prune_dead();
-        {
-            let blacklist = &peer.meta.lock().unwrap().blacklist;
-            assert_eq!(blacklist.len(), 1);
-            assert!(blacklist.contains_key(&key));
-        }
+        assert!(!path.state.is_ok());
+        peer.observe_losses();
+        assert!(
+            peer.controller
+                .discovery
+                .lock()
+                .unwrap()
+                .blacklist
+                .is_empty()
+        );
+        assert_eq!(peer.healthy_count(), 1);
+        assert!(peer.contains_active(&stripes[1].socket));
         drop(connecting);
         fixture.shutdown().await;
     }
@@ -1088,9 +1383,9 @@ mod tests {
         let fixture = Fixture::new(60_000, 0, 500).await;
         let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
-        // A closed QP is immediately unselectable. The controller retains
-        // the published member until it can prune it and record repair intent.
-        let connecting = peer.connect.lock().await;
+        // The session records active losses immediately. Eviction must
+        // respect them even before the controller can resume.
+        let mut connecting = peer.controller.pass.lock().await;
         peer.last_used
             .set(Instant::now() - Duration::from_secs(120));
         for stripe in peer.active_snapshot() {
@@ -1104,14 +1399,10 @@ mod tests {
         peer.last_used
             .set(Instant::now() - Duration::from_secs(120));
         {
-            let mut meta = peer.meta.lock().unwrap();
-            meta.backoff.insert(
-                String::new(),
-                super::super::reconcile::RetryBackoff {
-                    failures: 1,
-                    retry_at: Instant::now() + Duration::from_secs(60),
-                },
-            );
+            connecting.group = Some(super::super::retry::RetryBackoff {
+                failures: 1,
+                retry_at: Instant::now() + Duration::from_secs(60),
+            });
         }
         drop(connecting);
         pool.schedule_reconcile(&peer, &fixture.context.state);
@@ -1130,7 +1421,7 @@ mod tests {
                 .iter()
                 .all(|path| path.peer.as_ref() != Some(&endpoint))
         );
-        retained.meta.lock().unwrap().backoff.clear();
+        retained.controller.pass.lock().await.group_succeeded();
         drop(retained);
         pool.probe_round(&fixture.context.state, &mut HashMap::new())
             .await;
@@ -1163,7 +1454,7 @@ mod tests {
         assert!(!peer.needs_connections());
 
         assert!(peer.close_if_active(&failed));
-        peer.prune_dead();
+        peer.observe_losses();
         assert!(!failed.state.is_ok());
         assert!(!peer.contains_active(&failed));
         assert!(peer.contains_active(&survivor));
@@ -1195,10 +1486,8 @@ mod tests {
         let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
         let socket = {
-            let mut stripes = peer.lock_stripes();
-            let stripe = stripes.active.pop().unwrap();
-            let socket = stripe.socket.clone();
-            stripes.draining.push(stripe);
+            let socket = peer.active_snapshot().pop().unwrap().socket;
+            socket.mark_draining();
             socket
         };
         let (msgid, receiver) = fixture.context.state.waiter.alloc(Duration::from_secs(30));
@@ -1211,23 +1500,31 @@ mod tests {
         assert!(socket.state.is_ok());
         assert!(!peer.needs_connections());
         assert!(fixture.context.state.waiter.contains_message_id(msgid));
-        assert_eq!(peer.lock_stripes().draining.len(), 1);
+        assert!(peer.placement().draining.is_some());
         // A peer's drain RPC removes the matching inbound member from
         // selection too. A probe already in flight must honor that change.
         let server_state = fixture.server.state();
         let server_pool = server_state.socket_pool.rdma_pool().unwrap();
         let inbound = server_pool
-            .inbound
-            .lock()
+            .inbound_session(socket.session.token)
             .unwrap()
-            .iter()
-            .filter_map(std::sync::Weak::upgrade)
-            .find(|path| path.accepted_id == socket.accepted_id)
+            .member(socket.accepted_id)
             .unwrap();
+        inbound.reset_activation();
+        server_pool.probe_connection_closed(server_state, &inbound, None);
+        assert_eq!(inbound.phase(), StripePhase::Prepared);
+        assert!(inbound.state.is_ok());
+        inbound.mark_active();
         inbound.mark_draining();
         server_pool.probe_connection_closed(server_state, &inbound, None);
         assert!(inbound.state.is_ok());
-        drop(inbound);
+        // The active sibling must still close and detach on a probe failure.
+        let active = inbound.session.select().unwrap();
+        server_pool.probe_connection_closed(server_state, &active, None);
+        assert!(!active.state.is_ok());
+        assert!(inbound.session.member(active.accepted_id).is_none());
+        assert!(inbound.session.select().is_none());
+        drop((active, inbound));
         drop(receiver);
         drop((peer, socket));
         fixture.shutdown().await;
