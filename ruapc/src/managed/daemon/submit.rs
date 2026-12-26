@@ -497,8 +497,17 @@ mod tests {
         );
         request.parent_deadline = Some(request.connect_by);
         assert!(plan(&request, 0).demand(4096, None, 6000).is_none());
-        request.memory.as_mut().unwrap().read = vec![region; crate::MAX_REGIONS + 1];
-        assert!(RequestPlan::new(&request, 0, false).is_err());
+        let limit = crate::MAX_REGIONS;
+        for (reads, writes, valid) in [
+            (limit, limit, true),
+            (limit + 1, limit, false),
+            (limit, limit + 1, false),
+        ] {
+            let spaces = request.memory.as_mut().unwrap();
+            spaces.read.resize(reads, region);
+            spaces.write.resize(writes, region);
+            assert_eq!(RequestPlan::new(&request, 0, false).is_ok(), valid);
+        }
     }
 
     fn peer_with_arenas(tx: Sender, arenas: Arc<ArenaServer>) -> Arc<Peer> {

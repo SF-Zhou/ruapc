@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Raise the per-call [attachment limits](docs/remote-memory.md#spaces-and-copy-operations)
+  from 64 to 1024 buffers for each of the read and write spaces. Upgrade the Linux SDK and `ruapcd`
+  together for local protocol `RUAIPC17`.
 - Prefer the same idle dispatch worker across a session's QPs for single
   receive buffers. Check the queue in short bursts while spinning.
 - Recheck an empty shared-memory ring in short bursts during active polling

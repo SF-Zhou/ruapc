@@ -37,7 +37,7 @@ Build the server and daemon with `--features rdma` and the
 [RDMA prerequisites](../ruapc-rdma/README.md#requirements-and-discovery). The Linux SDK
 needs only the ordinary `ruapc` dependency, with no device or libibverbs.
 Upgrade the SDK and daemon together. The daemon checks the local protocol
-(`RUAIPC16`) before passing file descriptors or allocating shared buffers.
+(`RUAIPC17`) before passing file descriptors or allocating shared buffers.
 [Application callbacks](#reverse-calls) require a server that sends
 `MsgMeta.parent_msgid` so the daemon can route them to the originating SDK.
 
@@ -466,10 +466,11 @@ response timeout, retry count and payload codec. The first submission follows
 the definition on the same FIFO. Each lane has 256 template positions. A
 collision, more than 16 addresses, a method longer than 256 bytes or a reverse
 call uses a full named MessagePack control. Both forms carry the request
-size information, deadlines and optional memory descriptors. Each space
-can contain up to 64 regions. The fixed descriptor decoder checks both
-counts before allocation. For a full control the daemon checks them after
-decoding, before admission.
+size information, deadlines and optional memory descriptors. The fixed
+descriptor decoder checks the read and write counts independently against
+the [per-space limit](remote-memory.md#spaces-and-copy-operations) before
+allocation. For a full control the daemon checks them after decoding,
+before admission.
 
 The [fixed descriptors](../ruapc-wire/src/ipc/descriptor.rs) use the
 following header sizes, excluding inline payload. A reply's `ReplyHeader`

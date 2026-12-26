@@ -45,10 +45,17 @@ writes to the same destination.
   return `MissingBufferInfo`. Use `ctx.sent_nothing()` to reply without a
   transfer. The client still recovers the attached set as usual.
 
-Each space supports up to 64 buffers (`MAX_REGIONS`) and each batch up to
-1024 operations (`MAX_COPY_OPS`). Transfers require a connected handler and
-the corresponding remote space. They check for overflow, out-of-bounds
-ranges and overlapping destinations before I/O. Source ranges may overlap.
+The read and write spaces each support up to 1024 buffers (`MAX_REGIONS`)
+in the same call. RDMA carries the read descriptors in request metadata,
+including when a large payload travels by READ. The inline frame carrying
+those descriptors must fit the [negotiated `max_msg_size`](rdma-connection.md#parameter-negotiation-and-validation).
+For example, a 16 KiB inline limit can rule out a full list of read
+descriptors.
+
+Each batch supports up to 1024 operations (`MAX_COPY_OPS`).
+Transfers require a connected handler and the corresponding remote space.
+They check for overflow, out-of-bounds ranges and overlapping destinations
+before I/O. Source ranges may overlap.
 Zero-length operations count toward the limit but ignore both offsets.
 An empty or all-zero batch still validates the connection and spaces,
 then returns without checking out destinations or doing I/O.

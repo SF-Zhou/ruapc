@@ -290,7 +290,7 @@ impl ArenaServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::buddy::{SIZE_1MIB, SIZE_4MIB};
+    use crate::buddy::SIZE_4MIB;
     use std::{os::unix::net::UnixStream, thread};
 
     #[test]
@@ -299,11 +299,12 @@ mod tests {
         let server = ArenaServer::new(Vec::new());
         let owner = server.clone();
         let worker = thread::spawn(move || owner.serve(manager));
-        let pool = BufferPool::managed(sdk, 3 * SIZE_4MIB);
-        let mut buffers: Vec<_> = (0..9).map(|_| pool.allocate(SIZE_1MIB).unwrap()).collect();
+        let pool = BufferPool::managed(sdk, 4 * SIZE_4MIB);
+        let mut buffers: Vec<_> = (0..1024).map(|_| pool.allocate(STRIDE).unwrap()).collect();
         // Alternate between the head and two separate non-head arenas.
-        buffers.swap(1, 4);
-        buffers.swap(3, 8);
+        let buffers_per_arena = SIZE_4MIB / STRIDE;
+        buffers.swap(1, buffers_per_arena);
+        buffers.swap(3, 2 * buffers_per_arena);
         let mut grant = WriteGrant::new(buffers).unwrap();
         let regions = grant.regions();
         assert_eq!(regions[0].arena, regions[2].arena);
@@ -311,10 +312,10 @@ mod tests {
         assert_ne!(regions[1].arena, regions[3].arena);
         let imported = server.claim(regions).unwrap();
         for (index, mut buffer) in imported.into_iter().enumerate() {
-            buffer[0] = (index + 1) as u8;
+            buffer[..2].copy_from_slice(&(index as u16).to_le_bytes());
         }
         for (index, buffer) in grant.try_recover().unwrap().into_iter().enumerate() {
-            assert_eq!(buffer[0], (index + 1) as u8);
+            assert_eq!(buffer[..2], (index as u16).to_le_bytes());
         }
         drop(pool);
         worker.join().unwrap().unwrap();

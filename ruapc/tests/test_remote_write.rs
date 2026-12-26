@@ -825,25 +825,35 @@ async fn run_roundtrip_test(scheme: &str) {
         .with_endpoint(format!("{scheme}://{addr}").parse().unwrap());
     let client = Client::default();
 
-    let payload = b"palindrome-me";
-    let mut src = ctx.state.buffer_pool.allocate(64 * 1024).unwrap();
-    src[..payload.len()].copy_from_slice(payload);
-    src.set_len(payload.len());
-    let mut dst = ctx.state.buffer_pool.allocate(64 * 1024).unwrap();
-    dst.set_len(payload.len());
+    // Exercise both attachment limits in one call. A distinct value in each
+    // source makes missing or reordered regions visible in the echoed bytes.
+    let mut sources = Vec::with_capacity(MAX_REGIONS);
+    let mut destinations = Vec::with_capacity(MAX_REGIONS);
+    for index in 0..MAX_REGIONS {
+        let bytes = u16::try_from(index).unwrap().to_be_bytes();
+        let mut source = ctx.state.buffer_pool.allocate(bytes.len()).unwrap();
+        source.set_len(bytes.len());
+        source.copy_from_slice(&bytes);
+        sources.push(source);
+
+        let mut destination = ctx.state.buffer_pool.allocate(bytes.len()).unwrap();
+        destination.set_len(bytes.len());
+        destinations.push(destination);
+    }
+    let mut expected = flatten(&sources);
+    expected.reverse();
 
     let (written, buffers) = client
-        .with_read_buffer(&src)
-        .with_write_buffers(vec![dst])
+        .with_read_buffers(&sources)
+        .with_write_buffers(destinations)
         .echo_reversed(&ctx, &EchoReq {})
         .await
         .unwrap()
         .into_parts();
     let buffers = buffers.into_available().expect("destinations available");
-    assert_eq!(written, payload.len() as u64);
-    let mut expected = payload.to_vec();
-    expected.reverse();
-    assert_eq!(&flatten(&buffers)[..], &expected[..]);
+    assert_eq!(written, expected.len() as u64);
+    assert_eq!(buffers.len(), MAX_REGIONS);
+    assert_eq!(flatten(&buffers), expected);
 
     server.stop();
     server.join().await;

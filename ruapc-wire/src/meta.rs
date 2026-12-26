@@ -6,6 +6,54 @@ use serde::{Deserialize, Serialize};
 use std::{io::Write, num::NonZeroU64, ops::Deref};
 use thin_vec::ThinVec;
 
+// Both the borrowed inline metadata and the owned remote-body offer decode this field.
+mod read_regions {
+    use super::{RemoteBufferInfo, ThinVec};
+    use ruapc_memory::MAX_REGIONS;
+    use serde::{Deserializer, Serializer, de};
+    use std::fmt;
+
+    pub(super) fn serialize<S: Serializer>(
+        regions: &[RemoteBufferInfo],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if regions.len() > MAX_REGIONS {
+            return Err(serde::ser::Error::custom("too many read regions"));
+        }
+        serializer.collect_seq(regions)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ThinVec<RemoteBufferInfo>, D::Error> {
+        struct Regions;
+
+        impl<'de> de::Visitor<'de> for Regions {
+            type Value = ThinVec<RemoteBufferInfo>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "at most {MAX_REGIONS} read regions")
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let count = seq.size_hint().unwrap_or(0);
+                if count > MAX_REGIONS {
+                    return Err(de::Error::invalid_length(count, &self));
+                }
+                let mut regions = ThinVec::with_capacity(count);
+                while let Some(region) = seq.next_element()? {
+                    if regions.len() == MAX_REGIONS {
+                        return Err(de::Error::invalid_length(MAX_REGIONS + 1, &self));
+                    }
+                    regions.push(region);
+                }
+                Ok(regions)
+            }
+        }
+        deserializer.deserialize_seq(Regions)
+    }
+}
+
 // The named metadata field and IPC reply descriptors share this byte.
 // Preserve unknown bits when forwarding or deriving a response.
 const REQUEST: u8 = 1 << 0;
@@ -162,7 +210,7 @@ pub struct Metadata<M: Deref<Target = str>> {
     /// the lengths for reverse copies. RDMA also uses registration details.
     /// Both `Client::with_read_buffers` and the reverse
     /// `MemoryService/read_into_target` request advertise sources here.
-    #[serde(skip_serializing_if = "ThinVec::is_empty")]
+    #[serde(with = "read_regions", skip_serializing_if = "ThinVec::is_empty")]
     pub read_regions: ThinVec<RemoteBufferInfo>,
     /// Total logical length in bytes of the sender's write destinations.
     /// The sender keeps the destination layout and registration keys locally.
@@ -344,6 +392,29 @@ impl<M: Deref<Target = str>> Metadata<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_read_regions_obey_the_memory_space_limit_in_both_directions() {
+        #[derive(Serialize)]
+        struct PeerMetadata {
+            read_regions: Vec<RemoteBufferInfo>,
+        }
+
+        let mut peer = PeerMetadata {
+            read_regions: vec![RemoteBufferInfo::default(); ruapc_memory::MAX_REGIONS],
+        };
+        let full = rmp_serde::to_vec_named(&peer).unwrap();
+        let mut owned = MsgMeta::decode(&full).unwrap();
+        assert_eq!(owned.read_regions.len(), ruapc_memory::MAX_REGIONS);
+        let encoded = rmp_serde::to_vec_named(&owned).unwrap();
+        assert_eq!(MsgMeta::decode(&encoded).unwrap(), owned);
+        peer.read_regions.push(RemoteBufferInfo::default());
+        let excess = rmp_serde::to_vec_named(&peer).unwrap();
+        assert!(MsgMeta::decode(&excess).is_err());
+        assert!(Metadata::<&str>::decode(&excess).is_err());
+        owned.read_regions.push(RemoteBufferInfo::default());
+        assert!(rmp_serde::to_vec_named(&owned).is_err());
+    }
 
     #[test]
     fn static_method_serializes_as_an_ordinary_utf8_string() {

@@ -28,7 +28,7 @@ const REGION_BYTES: usize = 32;
 pub const INLINE_DESCRIPTOR: usize = 32 + 2 * REGION_BYTES;
 
 /// Maximum number of regions in each space of a memory submission.
-pub const IPC_REGIONS: usize = 64;
+pub const IPC_REGIONS: usize = ruapc_memory::MAX_REGIONS;
 
 /// The charge can differ from the total length for partial reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -522,6 +522,36 @@ mod tests {
             32,
             b"",
         );
+    }
+
+    #[test]
+    fn a_submission_can_carry_two_full_attachment_spaces_and_inline_data() {
+        let regions: Vec<_> = (0..IPC_REGIONS as u64)
+            .map(|i| Region {
+                arena: 1,
+                offset: i << 14,
+                len: i + 1,
+                grant: 0,
+            })
+            .collect();
+        let mut item = submit(None);
+        let Descriptor::Submit { request, .. } = &mut item else {
+            unreachable!()
+        };
+        request.memory = Some(Box::new(Memory {
+            write: regions.iter().rev().copied().collect(),
+            read: regions,
+            charge: 1 << 32,
+        }));
+        let mut scratch = vec![0; item.header_len().unwrap()];
+        let head = item.encode(3, &mut scratch).unwrap();
+        let mut input = BytesMut::from(head);
+        assert!(decode_frame::<Control>(&mut input).unwrap().is_none());
+        input.extend_from_slice(b"rpc");
+        let (decoded, payload) = decode_frame::<Control>(&mut input).unwrap().unwrap();
+        assert_eq!(decoded, Control::Fixed(item));
+        assert_eq!(payload, &b"rpc"[..]);
+        assert!(input.is_empty());
     }
 
     #[test]

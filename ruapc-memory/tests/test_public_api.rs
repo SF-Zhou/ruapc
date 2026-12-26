@@ -139,7 +139,18 @@ fn planner_checks_actual_bounds_and_nonzero_scatter_limit() {
 }
 
 #[test]
-fn remote_space_rejects_invalid_addresses_lengths_and_region_counts() {
+fn remote_space_checks_addresses_lengths_and_region_counts() {
+    let regions = vec![
+        RemoteBufferInfo {
+            len: 4 * 1024 * 1024,
+            ..Default::default()
+        };
+        1025
+    ];
+    assert_eq!(
+        RemoteSpace::new(&regions[..1024]).unwrap().total_len(),
+        1u64 << 32
+    );
     let invalid = [
         vec![RemoteBufferInfo {
             addr: u64::MAX,
@@ -156,7 +167,7 @@ fn remote_space_rejects_invalid_addresses_lengths_and_region_counts() {
                 ..Default::default()
             },
         ],
-        vec![RemoteBufferInfo::default(); MAX_REGIONS + 1],
+        regions,
     ];
     for regions in invalid {
         assert_eq!(

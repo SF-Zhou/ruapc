@@ -29,8 +29,8 @@ use crate::{
 
 /// Smallest and largest chunk appended for small writes to a large message.
 /// Chunk sizes follow the encoded length, so a message at the 64 MiB limit
-/// needs at most about 20 offer regions (well under the 64-region space
-/// limit); one larger write gets a single chunk of its own size.
+/// needs at most about 20 offer regions. One larger write gets a single
+/// chunk of its own size.
 const MIN_CHUNK: usize = 64 * 1024;
 const MAX_CHUNK: usize = 4 * 1024 * 1024;
 
