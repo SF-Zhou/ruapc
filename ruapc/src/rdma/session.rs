@@ -324,9 +324,7 @@ impl RdmaSession {
             pair.activity.cursor[traffic as usize].fetch_add(1, Ordering::Relaxed) % group.len();
         let (head, tail) = group.split_at(start);
         let inbound = matches!(traffic, ManagedTraffic::WriteTarget);
-        let healthy = |p: &RdmaSocket| {
-            p.is_active() && p.state.is_ok() && p.is_path_verified() && !p.state.is_suspect()
-        };
+        let healthy = |p: &RdmaSocket| p.is_active() && p.state.is_ok() && !p.state.is_suspect();
         let paths = tail
             .iter()
             .chain(head)
@@ -606,7 +604,6 @@ mod tests {
             .state
             .phase
             .store(super::super::StripePhase::Active as u8, Ordering::Release);
-        stale.state.path_verified.store(true, Ordering::Release);
         let mut members = (*snapshot).clone();
         members.all.insert(0, stale);
         session.members.store(Arc::new(members));

@@ -22,6 +22,7 @@ use accept::{AcceptLease, OpenBatch};
 mod connect;
 mod controller;
 mod handshake;
+use handshake::Stripe;
 mod placement;
 use placement::PathCandidate;
 mod maintenance;
@@ -33,16 +34,6 @@ mod slots;
 
 type PathKey = (String, u8, u8, String, u8, u8);
 type PeerMap = dashmap::DashMap<Endpoint, Arc<PeerState>, RandomState>;
-
-/// One RDMA connection towards a peer, tagged with bookkeeping metadata.
-///
-/// The ordinal identifies a slot on the remote device. Its current QP
-/// can change without losing that slot during local NIC migration.
-#[derive(Clone)]
-pub(crate) struct Stripe {
-    slot: usize,
-    pub(crate) socket: Arc<RdmaSocket>,
-}
 
 /// Counts a device connection from setup until the guard drops.
 /// [`RegisterConn`](crate::rdma::RegisterConn) passes the guard to the poller.
@@ -710,9 +701,7 @@ mod session_tests {
             let count = pool.config.peers.connections_per_peer as usize;
             let peer = pool.peer(endpoint);
             let server = self.server.state().socket_pool.rdma_pool().unwrap();
-            let ready = |socket: &Arc<RdmaSocket>| {
-                socket.state.is_ok() && socket.is_active() && socket.is_path_verified()
-            };
+            let ready = |socket: &Arc<RdmaSocket>| socket.state.is_ok() && socket.is_active();
             timeout(WAIT, async {
                 loop {
                     let client: Vec<_> = peer.all_sockets().into_iter().filter(ready).collect();
@@ -2062,7 +2051,7 @@ mod session_tests {
             .connect_stripe(&peer, state, &plan.candidates[0])
             .await
             .unwrap();
-        let new_path = replacement.socket.clone();
+        let new_path = replacement.socket().clone();
         let (admitted, ()) = tokio::join!(
             pool.admit_replacing(&peer, state, old, replacement),
             async {
@@ -2109,7 +2098,7 @@ mod session_tests {
     }
 
     #[tokio::test]
-    async fn failed_candidate_before_first_completion_penalizes_its_pair() {
+    async fn failed_replacement_probe_penalizes_its_pair() {
         let fixture = Fixture::new().await;
         let paths = fixture.connect(&fixture.endpoint).await;
         let state = &fixture.context.state;
@@ -2119,7 +2108,7 @@ mod session_tests {
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let pair = &plan.candidates[0];
         let candidate = pool.connect_stripe(&peer, state, pair).await.unwrap();
-        candidate.socket.set_error();
+        candidate.socket().set_error();
         let err = pool
             .admit_replacing(&peer, state, &paths[0].0, candidate)
             .await
@@ -2127,7 +2116,7 @@ mod session_tests {
         assert!(matches!(err, PathFailure::TryNext(_)));
         assert!(pool.is_blacklisted(&peer, pair));
         assert!(paths[0].0.is_active() && paths[0].1.is_active());
-        assert!(peer.lock_stripes().draining.is_empty());
+        assert!(peer.lock_stripes().draining.is_none());
         drop(connect);
         fixture.shutdown().await;
     }
@@ -2152,7 +2141,7 @@ mod session_tests {
             .connect_stripe(&peer, state, &plan.candidates[0])
             .await
             .unwrap();
-        let failed = candidate.socket.clone();
+        let failed = candidate.socket().clone();
         let (origin, inbound) = &paths[0];
         let err = pool
             .admit_replacing(&peer, state, origin, candidate)
@@ -2164,7 +2153,7 @@ mod session_tests {
         assert!(!failed.state.is_ok());
         assert!(!pool.is_blacklisted(&peer, &plan.candidates[0]));
         assert!(peer.contains_active(origin));
-        assert!(peer.lock_stripes().draining.is_empty());
+        assert!(peer.lock_stripes().draining.is_none());
         drop(connect);
         fixture.shutdown().await;
     }
@@ -2190,7 +2179,7 @@ mod session_tests {
             .connect_stripe(&peer, state, &plan.candidates[0])
             .await
             .unwrap();
-        let path = candidate.socket.clone();
+        let path = candidate.socket().clone();
         let (old, inbound) = &paths[0];
         let mut admit = Box::pin(pool.admit_replacing(&peer, state, old, candidate));
 
@@ -2217,7 +2206,7 @@ mod session_tests {
         );
         assert!(old.is_active() && inbound.is_active());
         assert!(peer.contains_active(old));
-        assert!(peer.lock_stripes().draining.is_empty());
+        assert!(peer.lock_stripes().draining.is_none());
         drop(connect);
         fixture.shutdown().await;
     }

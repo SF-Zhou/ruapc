@@ -667,7 +667,7 @@ mod tests {
         let Socket::RDMA(outbound) = acquire.await.unwrap() else {
             panic!("expected an RDMA socket");
         };
-        assert!(outbound.is_active() && outbound.is_path_verified());
+        assert!(outbound.is_active());
         assert_eq!(outbound.session.token, path.session.token);
         drop((activate, path, outbound));
         client.state.socket_pool.stop();
@@ -726,7 +726,7 @@ mod tests {
         let acceptor = server.socket_pool.rdma_pool().unwrap();
         let first = inbound_for(acceptor, &connection.socket);
         first.retire_from_peer();
-        let join = SessionRequest::Join(prepared.socket.session.token);
+        let join = SessionRequest::Join(prepared.socket().session.token);
         let batch = opening_for(acceptor, &first.session);
         assert!(acceptor.accept_session(join, server).is_ok());
         assert!(acceptor.accept_session(batch, server).is_ok());
@@ -734,7 +734,7 @@ mod tests {
             let mut lease = acceptor
                 .accept_leases
                 .iter_mut()
-                .find(|lease| lease.accepted_connection_id == prepared.socket.accepted_id)
+                .find(|lease| lease.accepted_connection_id == prepared.socket().accepted_id)
                 .unwrap();
             lease.expires_at = Instant::now();
         }
@@ -777,9 +777,9 @@ mod tests {
 
         // The notice arrives before the first receive on a prepared path.
         let prepared = prepare().await.unwrap();
-        let path = inbound_for(acceptor, &prepared.socket);
+        let path = inbound_for(acceptor, prepared.socket());
         let id = path.accept_lease_id().unwrap();
-        let notice = DrainPathRequest::for_path(&prepared.socket, 10_000);
+        let notice = DrainPathRequest::for_path(prepared.socket(), 10_000);
         let err = acceptor.drain_accepted(&notice).unwrap_err();
         assert_eq!(err.kind, ErrorKind::NotConnected);
         assert_eq!(path.phase(), StripePhase::Prepared);
@@ -795,10 +795,10 @@ mod tests {
         // A staged path can already send physical controls when rollback
         // arrives. A queued receive must still fail lease authorization.
         let staged = prepare().await.unwrap();
-        let candidate = inbound_for(acceptor, &staged.socket);
+        let candidate = inbound_for(acceptor, staged.socket());
         let id = candidate.accept_lease_id().unwrap();
         assert!(acceptor.rdma_receive_observed(id, &candidate));
-        let rollback = DrainPathRequest::for_path(&staged.socket, 0);
+        let rollback = DrainPathRequest::for_path(staged.socket(), 0);
         acceptor.drain_accepted(&rollback).unwrap();
         assert!(!candidate.state.is_ok());
         assert!(!acceptor.accept_leases.contains_key(&id));
@@ -821,7 +821,7 @@ mod tests {
             .await
             .unwrap();
         let acceptor = connection.server.state().socket_pool.rdma_pool().unwrap();
-        let socket = inbound_for(acceptor, &staged.socket);
+        let socket = inbound_for(acceptor, staged.socket());
         let id = socket.accept_lease_id().unwrap();
         assert!(!acceptor.rdma_receive_observed(id.wrapping_add(1), &socket));
         assert!(acceptor.rdma_receive_observed(id, &socket));

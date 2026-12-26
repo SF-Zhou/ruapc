@@ -148,7 +148,7 @@ impl RdmaSocketPool {
         let Ok(_connect) = peer.connect.try_lock() else {
             return;
         };
-        if peer.background_retry_at().is_some() || !peer.lock_stripes().draining.is_empty() {
+        if peer.background_retry_at().is_some() || peer.lock_stripes().draining.is_some() {
             return;
         }
         let Ok(plan) = self.prepare_connect_plan(peer, state).await else {
@@ -158,9 +158,8 @@ impl RdmaSocketPool {
             return;
         };
         let result = async {
-            let established = self.connect_stripe(peer, state, &best).await?;
-            self.admit_replacing(peer, state, &victim, established)
-                .await
+            let prepared = self.connect_stripe(peer, state, &best).await?;
+            self.admit_replacing(peer, state, &victim, prepared).await
         }
         .await;
         let remote = &best.path.remote.device;

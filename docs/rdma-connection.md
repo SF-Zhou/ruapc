@@ -196,9 +196,9 @@ Paths are relative to the repository root.
 | `ruapc/src/rdma/rdma_socket_pool/placement.rs` | Enumerate usable NIC pairs, match GIDs and gather live load and failure information. |
 | `ruapc/src/rdma_report.rs` | Path report and device load types for the runtime and diagnostics. |
 | `ruapc/src/rdma/rdma_socket_pool/report.rs` | Collect live device, CQ and peer information for a report. |
-| `ruapc/src/rdma/rdma_socket_pool/connect.rs` | Discovery cache, physical verification, path failover and publication. |
+| `ruapc/src/rdma/rdma_socket_pool/connect.rs` | Discovery cache, verification policy, path failover and publication checks. |
 | `ruapc/src/rdma/rdma_socket_pool/slots.rs` | Per-NIC slot reservations and attempt identity. |
-| `ruapc/src/rdma/rdma_socket_pool/handshake.rs` | Shared session identity for a batch, individual outbound handshakes and rollback until publication. |
+| `ruapc/src/rdma/rdma_socket_pool/handshake.rs` | Batch identity, outbound preparation, activation and rollback until publication. |
 | `ruapc/src/rdma/rdma_socket_pool/setup.rs` | Shared negotiation, poller/QP creation, endpoint generation, connection and registration. |
 | `ruapc/src/rdma/rdma_socket_pool/accept.rs` | Coalesce opening batches, prepare and activate inbound QPs, cancel and expire leases. |
 | `ruapc/src/rdma/probe.rs` | Client health-check round trip, RPC and READ nonce verification, per-probe deadline. |
@@ -265,8 +265,10 @@ inline physical controls while the path is prepared. It rejects session
 traffic and large-payload offers during that period. The
 [`activate_path` RPC](builtin-services.md#session-maintenance) uses the
 candidate's own DATA SEND window in each direction. The acceptor activates
-the path when handling the request. The initiator publishes the path only
-after a successful reply on that QP and a final local health check.
+the path when handling the request. On the initiator, only a successful
+activation reply on that QP converts a `PreparedSocket` into a
+`VerifiedSocket`. It stays out of rotation until the controller rechecks
+the path and [publishes it](#deadlines-rollback-and-publication).
 
 For an addition, including repair after a hard failure, the activation
 round trip has a one-second limit. A planned replacement also exercises
@@ -396,15 +398,20 @@ and slot before publication. A migration on the same remote device keeps
 the slot and checks the identity of the incumbent.
 
 The controller runs up to eight additions in parallel or stages one
-replacement. Handshakes continue even if all callers leave. A partial
-fill stays pending while the peer is desired.
+replacement. Handshakes continue even if all callers leave.
+
+| Fill state | Transition |
+|---|---|
+| `Idle` | No fill is pending. Reaching all placement targets returns the group here. |
+| `Filling` | An initial or incomplete fill retries while the group remains desired. |
+| `Recovering` | Losing an active path keeps the group desired until it meets all targets. Further fills preserve recovery. |
 
 A hard failure closes the QP to new work and interrupts any pending
 replacement so repairs can start immediately. If the last member closes
 while prepares are pending, the controller cancels those attempts and
 opens a new generation without waiting for their deadlines.
-Losing a verified path keeps an idle group eligible for repair until the
-targets recover. An unfinished drain also keeps the group eligible.
+An unfinished drain also keeps the group eligible for repair. Completing
+a planned drain does not start recovery.
 
 The acceptor can revoke the last lease while another prepare is in flight.
 If a prepare returns `ConnectionClosed` before a session is available,
@@ -515,7 +522,7 @@ includes prepared inbound QPs and draining paths.
 | `healthy`, `suspect` | A healthy QP has no transport error. It must also be active for session routing. A timeout or progress stall can lower its preference. |
 | `stalled`, `stall_count` | A stall includes recovery verification. The count covers distinct episodes over the QP's lifetime, including the current one. |
 | `pending_fill_peers` | Groups filling targets or waiting for a retry, including during the first batch. |
-| `recovering_peers` | Groups that lost a verified path, until verified replacements restore the targets. |
+| `recovering_peers` | The subset of `pending_fill_peers` recovering from active path loss. |
 
 See [capacity introspection](rdma-capacity.md#introspection-and-implementation)
 for device and CQ fields.

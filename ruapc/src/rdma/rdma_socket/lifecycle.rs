@@ -25,7 +25,7 @@ impl RdmaSocket {
         self.queue_pair.wake_poller(&self.maintenance_queued);
     }
 
-    pub(crate) fn mark_active(&self) {
+    pub(in crate::rdma) fn mark_active(&self) {
         if self
             .state
             .phase
@@ -204,17 +204,6 @@ impl RdmaSocket {
     pub(crate) fn set_accept_lease(&self, connection_id: u64) {
         debug_assert_ne!(connection_id, 0);
         self.accept_lease_id.store(connection_id, Ordering::Release);
-    }
-
-    pub(crate) fn mark_path_verified(&self) {
-        if !self.state.path_verified.load(Ordering::Relaxed) {
-            self.state.path_verified.store(true, Ordering::Release);
-        }
-    }
-
-    /// Whether traffic has completed successfully on this NIC pair.
-    pub(crate) fn is_path_verified(&self) -> bool {
-        self.state.path_verified.load(Ordering::Acquire)
     }
 
     pub(crate) fn accept_lease_id(&self) -> Option<u64> {

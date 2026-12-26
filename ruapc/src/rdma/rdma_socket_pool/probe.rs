@@ -872,7 +872,6 @@ mod tests {
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
         let stripes = peer.active_snapshot();
-        wait_until(|| stripes.iter().all(|s| s.socket.is_path_verified())).await;
         let target = *fixture.inbound.first().unwrap();
         fixture.server_observer.arm(target, Fault::DropProbe);
         let mut failures = HashMap::new();
@@ -1044,7 +1043,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_connections_failing_before_any_completion_blacklist_their_path() {
+    async fn neither_path_loss_nor_cancelled_preparation_penalizes_a_nic_pair() {
         let fixture = Fixture::new(0, 0, 500).await;
         let state = &fixture.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
@@ -1053,32 +1052,27 @@ mod tests {
         let stripes = peer.active_snapshot();
         assert_eq!(stripes.len(), 2);
         // A verified path failing later is not evidence against the NIC pair.
-        assert!(stripes[0].socket.is_path_verified());
+        assert!(stripes[0].socket.is_active());
         stripes[0].socket.set_error();
         peer.prune_dead();
         assert!(peer.meta.lock().unwrap().blacklist.is_empty());
 
-        // Fill the vacant slot without activation traffic, then let rollback
-        // close the new QP before it can receive a successful completion.
+        // Abandoning a prepared candidate does not establish that its
+        // route failed. It must never displace the surviving member.
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let prepared = pool
             .connect_stripe(&peer, state, &plan.candidates[0])
             .await
             .unwrap();
-        assert!(!prepared.socket.sends_released());
-        assert!(!prepared.socket.is_path_verified());
-        let key = super::super::RdmaSocketPool::path_key(&prepared.socket.path);
-        peer.lock_stripes().active.push(super::super::Stripe {
-            slot: stripes[0].slot,
-            socket: prepared.socket.clone(),
-        });
+        let path = prepared.socket().clone();
+        assert!(!path.sends_released());
+        assert!(!peer.contains_active(&path));
         drop(prepared);
+        assert!(!path.state.is_ok());
         peer.prune_dead();
-        {
-            let blacklist = &peer.meta.lock().unwrap().blacklist;
-            assert_eq!(blacklist.len(), 1);
-            assert!(blacklist.contains_key(&key));
-        }
+        assert!(peer.meta.lock().unwrap().blacklist.is_empty());
+        assert_eq!(peer.healthy_count(), 1);
+        assert!(peer.contains_active(&stripes[1].socket));
         drop(connecting);
         fixture.shutdown().await;
     }
@@ -1198,7 +1192,8 @@ mod tests {
             let mut stripes = peer.lock_stripes();
             let stripe = stripes.active.pop().unwrap();
             let socket = stripe.socket.clone();
-            stripes.draining.push(stripe);
+            socket.mark_draining();
+            stripes.draining = Some(stripe);
             socket
         };
         let (msgid, receiver) = fixture.context.state.waiter.alloc(Duration::from_secs(30));
@@ -1211,7 +1206,7 @@ mod tests {
         assert!(socket.state.is_ok());
         assert!(!peer.needs_connections());
         assert!(fixture.context.state.waiter.contains_message_id(msgid));
-        assert_eq!(peer.lock_stripes().draining.len(), 1);
+        assert!(peer.lock_stripes().draining.is_some());
         // A peer's drain RPC removes the matching inbound member from
         // selection too. A probe already in flight must honor that change.
         let server_state = fixture.server.state();

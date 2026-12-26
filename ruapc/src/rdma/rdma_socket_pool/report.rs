@@ -34,14 +34,14 @@ impl RdmaSocketPool {
                 recovering_peers.push(peer.endpoint.clone());
             }
             for (phase, entries) in [
-                (StripePhase::Active, &stripes.active),
-                (StripePhase::Draining, &stripes.draining),
+                (StripePhase::Active, stripes.active.as_slice()),
+                (StripePhase::Draining, stripes.draining.as_slice()),
             ] {
                 for stripe in entries {
                     paths.push(path_entry(
                         &stripe.socket,
                         Some(peer.endpoint.clone()),
-                        Some(stripe.slot),
+                        Some(stripe.slot()),
                         phase,
                     ));
                 }

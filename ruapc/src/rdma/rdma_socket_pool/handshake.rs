@@ -23,7 +23,7 @@ use crate::{Client, Context, Error, ErrorKind, State, TaskSupervisorHandle};
 /// Owns rollback from the moment the peer returns a valid lease until the
 /// socket is published. Dropping the handshake future or an unpublished stripe
 /// closes the local QP and schedules peer cleanup with a fresh deadline.
-pub(super) struct BootstrapRollback {
+struct BootstrapRollback {
     socket: Option<Arc<RdmaSocket>>,
     lease: Option<ConnectionLease>,
     supervisor: TaskSupervisorHandle,
@@ -47,7 +47,7 @@ impl BootstrapRollback {
         }
     }
 
-    pub(super) fn disarm(mut self) {
+    fn disarm(mut self) {
         self.lease = None;
     }
 }
@@ -95,9 +95,58 @@ impl Drop for BootstrapRollback {
     }
 }
 
-pub(super) struct EstablishedSocket {
+/// Registered locally. Only physical traffic is allowed during verification.
+pub(super) struct PreparedSocket {
+    socket: Arc<RdmaSocket>,
+    rollback: BootstrapRollback,
+}
+
+/// The peer acknowledged activation on this QP. Rollback stays armed until
+/// the controller rechecks the candidate under the peer's publication lock.
+pub(super) struct VerifiedSocket(PreparedSocket);
+
+/// A published outbound path. Only a verified candidate can claim a slot.
+/// The ordinal stays with the remote device during local NIC migration.
+#[derive(Clone)]
+pub(super) struct Stripe {
+    slot: usize,
     pub(super) socket: Arc<RdmaSocket>,
-    pub(super) rollback: BootstrapRollback,
+}
+
+impl Stripe {
+    pub(super) fn slot(&self) -> usize {
+        self.slot
+    }
+}
+
+impl PreparedSocket {
+    pub(super) fn socket(&self) -> &Arc<RdmaSocket> {
+        &self.socket
+    }
+
+    pub(super) async fn activate(
+        self,
+        client: &Client,
+        state: &Arc<State>,
+        deadline: Instant,
+    ) -> crate::Result<VerifiedSocket> {
+        let control = self.socket.control_context(state.clone(), Some(deadline));
+        Box::pin(client.activate_path(&control, &())).await?;
+        Ok(VerifiedSocket(self))
+    }
+}
+
+impl VerifiedSocket {
+    pub(super) fn socket(&self) -> &Arc<RdmaSocket> {
+        self.0.socket()
+    }
+
+    pub(super) fn publish(self, slot: usize) -> Stripe {
+        let PreparedSocket { socket, rollback } = self.0;
+        rollback.disarm();
+        socket.mark_active();
+        Stripe { socket, slot }
+    }
 }
 
 /// Every prepare in a cold batch carries the same open ID. The first valid
@@ -207,7 +256,7 @@ impl RdmaSocketPool {
         peer: &Arc<PeerState>,
         state: &Arc<State>,
         candidate: &PathCandidate,
-    ) -> PathResult<EstablishedSocket> {
+    ) -> PathResult<PreparedSocket> {
         let session = peer
             .live_session()
             .ok_or_else(|| PathFailure::Local(ErrorKind::ConnectionClosed.into()))?;
@@ -225,7 +274,7 @@ impl RdmaSocketPool {
         candidate: &PathCandidate,
         batch: &HandshakeBatch,
         attempt_id: u64,
-    ) -> PathResult<EstablishedSocket> {
+    ) -> PathResult<PreparedSocket> {
         let started = Instant::now();
         let span = tracing::info_span!(
             "rdma_connect",
@@ -270,7 +319,7 @@ impl RdmaSocketPool {
         candidate: &PathCandidate,
         attempt_id: u64,
         batch: &HandshakeBatch,
-    ) -> PathResult<EstablishedSocket> {
+    ) -> PathResult<PreparedSocket> {
         let local = self
             .prepare_local_connection(
                 candidate.local_device_index,
@@ -318,14 +367,14 @@ impl RdmaSocketPool {
             })?;
         // Only cancel a lease belonging to this attempt. A lost/malformed lease
         // response is reclaimed by the acceptor's finite preparation lease.
-        let mut rollback = (response.lease.attempt_id == attempt_id
+        let rollback = (response.lease.attempt_id == attempt_id
             && response.lease.accepted_connection_id != 0)
             .then(|| BootstrapRollback::new(self, peer, state, response.lease));
         response.validate_for(&request).map_err(|err| {
             self.invalidate_advertisement_cache(peer);
             PathFailure::Stop(at_stage("validate prepare response", err))
         })?;
-        let mut rollback = rollback.take().expect("validated connection lease");
+        let mut rollback = rollback.expect("validated connection lease");
         tracing::Span::current().record("remote_qp", response.endpoint.qp_num);
         tracing::debug!(
             accepted_conn_id = response.lease.accepted_connection_id,
@@ -385,7 +434,7 @@ impl RdmaSocketPool {
                 "RDMA local connection closed before publication".into(),
             )));
         }
-        Ok(EstablishedSocket { socket, rollback })
+        Ok(PreparedSocket { socket, rollback })
     }
 }
 
@@ -465,29 +514,129 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failure_between_registration_and_publication_rolls_back() {
+    async fn failure_between_activation_and_publication_rolls_back() {
         let connection = RdmaConnection::establish().await;
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
         let guard = peer.connect.lock().await;
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
-        let established = pool
-            .connect_stripe(&peer, state, &plan.candidates[0])
+        let batch = HandshakeBatch::new(&peer).unwrap();
+        let verified = pool
+            .connect_addition(&peer, state, &batch, &plan.candidates[0], next_attempt_id())
             .await
             .unwrap();
-        let failed = established.socket.clone();
+        let failed = verified.socket().clone();
+        assert!(failed.sends_released() && !failed.is_active());
+        assert!(!peer.contains_active(&failed));
         failed.set_error();
         tokio::task::yield_now().await;
         assert!(matches!(
-            pool.admit_established(&peer, established, 1),
+            pool.admit_established(&peer, verified, 1),
             Err(PathFailure::TryNext(_))
         ));
-        assert!(!failed.sends_released());
+        assert!(!failed.is_active());
         let snapshot = peer.active_snapshot();
         assert_eq!(snapshot.len(), 1);
         assert!(Arc::ptr_eq(&snapshot[0].socket, &connection.socket));
         drop(guard);
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn delayed_additions_cannot_cross_generations_or_take_an_occupied_slot() {
+        let connection = RdmaConnection::establish().await;
+        let state = &connection.context.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let guard = peer.connect.lock().await;
+        let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
+        let verify = || async {
+            let batch = HandshakeBatch::new(&peer).unwrap();
+            pool.connect_addition(&peer, state, &batch, &plan.candidates[0], next_attempt_id())
+                .await
+                .unwrap()
+        };
+
+        // Hold a successful activation across the loss of the only published QP.
+        let late = verify().await;
+        connection.socket.set_error();
+        peer.prune_dead();
+        let current = verify().await;
+        let live = current.socket().clone();
+        assert!(!Arc::ptr_eq(&live.session, &late.socket().session));
+        pool.admit_established(&peer, current, 0).unwrap();
+
+        // A vacant slot in the wrong generation and an occupied slot in
+        // the right one both require rollback, even for a healthy candidate.
+        for (candidate, slot) in [(late, 1), (verify().await, 0)] {
+            let path = candidate.socket().clone();
+            assert_eq!(Arc::ptr_eq(&path.session, &live.session), slot == 0);
+            assert!(path.state.is_ok());
+            assert!(matches!(
+                pool.admit_established(&peer, candidate, slot),
+                Err(PathFailure::Stop(_))
+            ));
+            assert!(!path.state.is_ok() && !path.is_active());
+            assert_eq!(peer.active_view().len(), 1);
+            assert!(peer.contains_active(&live) && live.state.is_ok());
+        }
+        drop(guard);
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_second_replacement_cannot_overwrite_the_pending_drain() {
+        let connection = RdmaConnection::establish().await;
+        let state = &connection.context.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let guard = peer.connect.lock().await;
+        let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
+        let prepare = || pool.connect_stripe(&peer, state, &plan.candidates[0]);
+        let old = &connection.socket;
+        let server = connection.server.state().socket_pool.rdma_pool().unwrap();
+        let inbound = server.inbound.lock().unwrap()[0].upgrade().unwrap();
+        assert_eq!(inbound.conn_id, old.accepted_id);
+        let first = prepare().await.unwrap();
+        let live = first.socket().clone();
+        assert!(
+            pool.admit_replacing(&peer, state, old, first)
+                .await
+                .unwrap()
+        );
+        let second = prepare().await.unwrap();
+        let rejected = second.socket().clone();
+        assert!(Arc::ptr_eq(&rejected.session, &live.session));
+        assert!(
+            !pool
+                .admit_replacing(&peer, state, &live, second)
+                .await
+                .unwrap()
+        );
+        assert!(!rejected.state.is_ok());
+        assert!(live.is_active() && peer.contains_active(&live));
+        {
+            let stripes = peer.lock_stripes();
+            let draining = stripes.draining.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&draining.socket, old));
+            assert_eq!(draining.slot, stripes.active[0].slot);
+        }
+
+        // A late retirement still names the old physical path, even though
+        // its slot has been reused in the same logical session.
+        let control = live.control_context(state.clone(), None);
+        let retire = || {
+            pool.bootstrap_client
+                .retire_path(&control, &old.accepted_id)
+        };
+        retire().await.unwrap();
+        assert!(inbound.session.member(old.accepted_id).is_none());
+        retire().await.unwrap();
+        let remote = inbound.session.member(live.accepted_id).unwrap();
+        assert!(remote.state.is_ok() && remote.is_active());
+        assert!(live.state.is_ok() && live.is_active());
+        drop((control, guard));
         connection.shutdown().await;
     }
 
@@ -501,7 +650,7 @@ mod tests {
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let new_path = || pool.connect_stripe(&peer, state, &plan.candidates[0]);
         let first_replacement = new_path().await.unwrap();
-        let failed = first_replacement.socket.clone();
+        let failed = first_replacement.socket().clone();
         assert!(
             pool.admit_replacing(&peer, state, &connection.socket, first_replacement)
                 .await
@@ -512,7 +661,7 @@ mod tests {
         assert!(!connection.socket.is_active());
         let repaired = new_path().await.unwrap();
         assert!(Arc::ptr_eq(
-            &repaired.socket.session,
+            &repaired.socket().session,
             &connection.socket.session
         ));
         drop(repaired);

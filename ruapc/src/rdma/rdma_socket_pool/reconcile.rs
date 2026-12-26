@@ -151,15 +151,13 @@ impl PeerState {
     /// Failed discovery or exhaustion of all routes delays new QPs for this
     /// group. Existing members remain available to callers.
     pub(super) fn group_retry_at(&self) -> Option<Instant> {
-        let activation = self.activation_retry_at();
-        let discovery = self
-            .meta
+        self.meta
             .lock()
             .unwrap()
             .backoff
             .get(PEER_BACKOFF_KEY)
-            .map(|b| b.retry_at);
-        discovery.max(activation).filter(|at| *at > Instant::now())
+            .map(|b| b.retry_at)
+            .filter(|at| *at > Instant::now())
     }
 
     pub(super) fn background_retry_at(&self) -> Option<Instant> {
@@ -348,7 +346,7 @@ impl RdmaSocketPool {
         }
         let blocked = peer.blocked_remotes(&remotes);
         let cap = config.preconnect_max_per_peer as usize;
-        if peer.healthy_count() >= cap && peer.lock_stripes().draining.is_empty() {
+        if peer.healthy_count() >= cap && peer.lock_stripes().draining.is_none() {
             let existing: Vec<_> = peer
                 .active_snapshot()
                 .into_iter()
@@ -533,7 +531,7 @@ impl RdmaSocketPool {
         let existing = existing.as_slice();
         let result = self
             .with_path_failover(peer, plan, preference, &projected, |candidate| async move {
-                let established = self.connect_stripe(peer, state, &candidate).await?;
+                let prepared = self.connect_stripe(peer, state, &candidate).await?;
                 // A fallback may use another local NIC on this donor.
                 let victim = existing
                     .iter()
@@ -542,7 +540,7 @@ impl RdmaSocketPool {
                             && s.socket.path.local.device == candidate.path.local.device
                     })
                     .map_or(victim, |s| &s.socket);
-                self.admit_replacing(peer, state, victim, established).await
+                self.admit_replacing(peer, state, victim, prepared).await
             })
             .await;
         match result {
@@ -704,7 +702,7 @@ mod tests {
         assert!(peer.needs_connections());
         assert_eq!(peer.meta.lock().unwrap().backoff["new-target"].failures, 3);
         assert!(peer.active_snapshot().is_empty());
-        assert!(peer.lock_stripes().draining.is_empty());
+        assert!(peer.lock_stripes().draining.is_none());
         drop(guard);
         state.socket_pool.stop();
         server.stop();
@@ -920,74 +918,82 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unverified_path_failure_delays_replacement_without_periodic_tasks() {
+    async fn failed_activation_backs_off_and_repairs_an_idle_peer_without_periodic_tasks() {
         let mut config = small_rdma_config();
         config.rdma.as_mut().unwrap().peers.connections_per_peer = 1;
-        let (router, mut prepares) = gated_router();
+        let (mut router, mut prepares) = gated_router();
+        let activations = AtomicUsize::new(0);
+        router.wrap_method("RdmaService/activate_path", move |original| {
+            Box::new(move |mut ctx, payload| {
+                // The first repair reaches the peer but cannot activate.
+                // Overload ends this pass even on a NIC with multiple GIDs.
+                if activations.fetch_add(1, Ordering::SeqCst) == 1 {
+                    tokio::spawn(
+                        async move { ctx.send_err_rsp(ErrorKind::Overloaded.into()).await },
+                    );
+                    return Ok(());
+                }
+                original(ctx, payload)
+            })
+        });
         let server = Server::create(router, &config).unwrap();
         let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let endpoint = Endpoint::rdma(Transport::TCP, [address]).unwrap();
         let context = Context::create(&config).unwrap();
-        let pool = context.state.socket_pool.rdma_pool().unwrap();
+        let state = &context.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peer(&endpoint);
-        let plan = pool
-            .prepare_connect_plan(&peer, &context.state)
-            .await
-            .unwrap();
-        let batch = super::HandshakeBatch::new(&peer).unwrap();
-        let prepare = pool.prepare_stripe(
-            &peer,
-            &context.state,
-            &plan.candidates[0],
-            &batch,
-            super::super::next_attempt_id(),
+        let avoided = HashSet::new();
+        let (first, ()) = tokio::join!(
+            pool.acquire_with_options(&endpoint, &avoided, None, state),
+            async { next_prepare(&mut prepares).await.release() }
         );
-        let (prepared, ()) = tokio::join!(prepare, async {
-            next_prepare(&mut prepares).await.release()
-        });
-        let prepared = prepared.unwrap();
-        // Publish a prepared QP without sending activation traffic. A late
-        // successful CQE cannot turn this failure into a verified one.
-        let conn_id = prepared.socket.conn_id;
-        assert!(!prepared.socket.is_path_verified());
-        peer.lock_stripes().active.push(super::Stripe {
-            slot: 0,
-            socket: prepared.socket.clone(),
-        });
-        // Keep the peer desired and let rollback wake the failure watcher.
+        let Socket::RDMA(first) = first.unwrap() else {
+            unreachable!()
+        };
+        {
+            let _guard = peer.connect.lock().await;
+            peer.touch(Instant::now() - super::RdmaSocketPool::DESIRED_PEER_IDLE_TTL);
+            first.set_error();
+        }
+        let repair = next_prepare(&mut prepares).await;
         let start = Instant::now();
-        peer.touch(start);
-        drop(prepared);
+        repair.release();
 
-        // Hold the replacement handshake until we check the retry deadline.
-        let replacement = next_prepare(&mut prepares).await;
-        let retry = peer
-            .activation_retry_at()
-            .expect("missing activation backoff");
-        assert!(retry >= start + backoff_delay(1));
-        assert!(replacement.received_at >= retry);
-        replacement.release();
+        // Stop the next attempt before success clears the group's backoff.
+        let retry = next_prepare(&mut prepares).await;
+        {
+            let meta = peer.meta.lock().unwrap();
+            let group = meta.backoff[PEER_BACKOFF_KEY];
+            assert_eq!(group.failures, 1);
+            assert!(group.retry_at >= start + backoff_delay(1));
+            assert!(retry.received_at >= group.retry_at);
+            assert!(meta.blacklist.is_empty());
+        }
+        assert!(peer.active_view().is_empty());
+        assert!(pool.try_acquire(&endpoint, &avoided).is_none());
+        let report = state.rdma_path_report().await.unwrap();
+        assert_eq!(report.pending_fill_peers, std::slice::from_ref(&endpoint));
+        assert_eq!(report.recovering_peers, std::slice::from_ref(&endpoint));
+        retry.release();
         timeout(Duration::from_secs(10), async {
-            loop {
-                if peer
-                    .active_snapshot()
-                    .iter()
-                    .any(|s| s.socket.conn_id != conn_id && s.socket.is_path_verified())
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
+            while peer.needs_connections() {
+                tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("failed activation left the peer disconnected");
-        context.state.socket_pool.stop();
+        .expect("the next activation should restore the target");
+        let replacement = pool.try_acquire(&endpoint, &avoided).unwrap();
+        assert_ne!(replacement.conn_id(), Some(first.conn_id));
+        assert!(!peer.lock_stripes().recovery_requested());
+        drop((first, replacement));
+        state.socket_pool.stop();
         server.stop();
         timeout(Duration::from_secs(5), async {
-            tokio::join!(context.state.socket_pool.join(), server.join());
+            tokio::join!(state.socket_pool.join(), server.join());
         })
         .await
-        .unwrap();
+        .expect("stop both endpoints");
     }
 
     type Handler = Arc<dyn Fn(Context, Payload) -> Result<()> + Send + Sync>;
@@ -1127,9 +1133,9 @@ mod tests {
         first.release();
         wait_for_stripes(&ctx, &server, 3).await;
         assert!(
-            peer.active_view().iter().all(|s| {
-                Arc::ptr_eq(&session, &s.socket.session) && s.socket.is_path_verified()
-            })
+            peer.active_view()
+                .iter()
+                .all(|s| Arc::ptr_eq(&session, &s.socket.session) && s.socket.is_active())
         );
         let report = server.state().rdma_path_report().await.unwrap();
         assert!(report.paths.iter().all(|path| {
@@ -1364,7 +1370,7 @@ mod tests {
             .iter()
             .find(|s| s.socket.conn_id == first.conn_id)
             .unwrap()
-            .slot;
+            .slot();
         first.set_error();
         timeout(Duration::from_secs(2), next_prepare(&mut prepares))
             .await
@@ -1393,7 +1399,7 @@ mod tests {
             peer.active_view()
                 .iter()
                 .all(|s| Arc::ptr_eq(&s.socket.session, &first.session)
-                    && (s.slot != ordinal || s.socket.conn_id != first.conn_id))
+                    && (s.slot() != ordinal || s.socket.conn_id != first.conn_id))
         );
         assert!(prepares.try_recv().is_err());
         ctx.state.socket_pool.stop();
@@ -1439,7 +1445,7 @@ mod tests {
                 .unwrap()
         );
         assert!(peer.meta.lock().unwrap().backoff.is_empty());
-        assert!(peer.lock_stripes().draining.is_empty());
+        assert!(peer.lock_stripes().draining.is_none());
         drop(guard);
         next_prepare(&mut prepares).await.release();
         wait_for_stripes(&ctx, &server, 1).await;
@@ -1668,6 +1674,8 @@ mod tests {
             .unwrap();
         failed.socket.set_error();
         peer.prune_dead();
+        assert!(peer.meta.lock().unwrap().blacklist.is_empty());
+        let start = Instant::now();
         assert!(
             !pool
                 .apply_placement(&peer, state, plan().await)
@@ -1675,8 +1683,16 @@ mod tests {
                 .unwrap()
         );
         assert!(peer.needs_connections());
-        assert!(peer.group_retry_at().is_none());
-        assert!(!pool.reconnect_ready(&peer, "second"));
+        // A timeout during activation penalizes the attempted pair, even
+        // though the QP delivered a response carrying that error.
+        {
+            let meta = peer.meta.lock().unwrap();
+            assert!(!meta.backoff.contains_key(PEER_BACKOFF_KEY));
+            assert_eq!(meta.backoff["second"].failures, 1);
+            assert!(meta.backoff["second"].retry_at >= start + backoff_delay(1));
+            let key = super::RdmaSocketPool::path_key(&failed.socket.path);
+            assert!(meta.blacklist.contains_key(&key));
+        }
         assert_eq!(peer.healthy_count(), 1);
         pool.clear_reconnect_failure(&peer, "second");
         assert!(
@@ -1727,13 +1743,7 @@ mod tests {
         let Socket::RDMA(path) = pool.try_acquire(&endpoint, &avoided).unwrap() else {
             unreachable!()
         };
-        timeout(Duration::from_secs(5), async {
-            while !path.is_path_verified() {
-                tokio::task::yield_now().await
-            }
-        })
-        .await
-        .unwrap();
+        assert!(path.is_active());
 
         // Cancel a foreground acquisition racing the loss of the last QP.
         path.set_error();

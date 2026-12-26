@@ -11,11 +11,11 @@ use ruapc_rdma_policy::PathPreference;
 
 use super::super::{RdmaPeerAdvertisement, RdmaService as _, RdmaSocket};
 use super::super::{probe_connection, rdma_service::RDMA_BOOTSTRAP_PROTOCOL_VERSION};
-use super::handshake::{EstablishedSocket, HandshakeBatch};
+use super::handshake::{HandshakeBatch, PreparedSocket, VerifiedSocket};
 use super::placement::PathCandidate;
 use super::reconcile::PEER_BACKOFF_KEY;
 use super::setup::at_stage;
-use super::{PeerState, RdmaPathInfo, RdmaSocketPool, Stripe};
+use super::{PeerState, RdmaPathInfo, RdmaSocketPool};
 use crate::{Error, ErrorKind, Result, Socket, State};
 
 impl RdmaSocketPool {
@@ -73,24 +73,22 @@ impl RdmaSocketPool {
         batch: &HandshakeBatch,
         candidate: &PathCandidate,
         attempt_id: u64,
-    ) -> PathResult<EstablishedSocket> {
-        let established = self
+    ) -> PathResult<VerifiedSocket> {
+        let prepared = self
             .prepare_stripe(peer, state, candidate, batch, attempt_id)
             .await?;
-        let socket = &established.socket;
-        socket.release_sends();
+        prepared.socket().release_sends();
         let budget = self.bootstrap_client.timeout.min(Duration::from_secs(1));
-        let control = socket.control_context(state.clone(), Some(Instant::now() + budget));
-        Box::pin(self.bootstrap_client.activate_path(&control, &()))
+        prepared
+            .activate(&self.bootstrap_client, state, Instant::now() + budget)
             .await
-            .map_err(|err| self.verification_failure(peer, socket, err))?;
-        Ok(established)
+            .map_err(|err| self.verification_failure(peer, &candidate.path, err))
     }
 
     fn verification_failure(
         &self,
         peer: &PeerState,
-        socket: &RdmaSocket,
+        path: &RdmaPathInfo,
         err: Error,
     ) -> PathFailure {
         // Admission and allocation failures say nothing about the NIC pair.
@@ -102,7 +100,7 @@ impl RdmaSocketPool {
                 | ErrorKind::Timeout
                 | ErrorKind::RdmaReadTimeout
         ) {
-            self.blacklist_path(peer, &socket.path);
+            self.blacklist_path(peer, path);
             PathFailure::TryNext(err)
         } else {
             PathFailure::Stop(err)
@@ -209,14 +207,14 @@ impl RdmaSocketPool {
     pub(super) fn admit_established(
         &self,
         peer: &Arc<PeerState>,
-        established: EstablishedSocket,
+        verified: VerifiedSocket,
         slot: usize,
     ) -> PathResult<()> {
-        let EstablishedSocket { socket, rollback } = established;
+        let socket = verified.socket();
         let mut stripes = peer.lock_stripes();
         // The failure watcher checks membership under this lock. A failure
         // it already observed must leave the rollback guard armed.
-        if !socket.state.is_ok() || !socket.is_path_verified() {
+        if !socket.state.is_ok() {
             return Err(PathFailure::TryNext(ErrorKind::ConnectionClosed.into()));
         }
         // A delayed completion cannot claim an occupied slot or join a
@@ -229,7 +227,7 @@ impl RdmaSocketPool {
                 member.socket.state.is_ok() && !Arc::ptr_eq(&member.socket.session, &socket.session)
             })
             || stripes.active.iter().any(|member| {
-                member.slot == slot
+                member.slot() == slot
                     && member.socket.path.remote.device == socket.path.remote.device
                     && member.socket.state.is_ok()
             })
@@ -237,9 +235,7 @@ impl RdmaSocketPool {
             return Err(PathFailure::Stop(ErrorKind::ConnectionClosed.into()));
         }
         let conn_id = socket.conn_id;
-        rollback.disarm();
-        socket.mark_active();
-        stripes.active.push(Stripe { socket, slot });
+        stripes.active.push(verified.publish(slot));
         drop(stripes);
         peer.published.notify_waiters();
         tracing::debug!(peer = %peer.endpoint, conn_id, "RDMA stripe verified and published");
@@ -253,9 +249,9 @@ impl RdmaSocketPool {
         peer: &Arc<PeerState>,
         state: &Arc<State>,
         victim: &Arc<RdmaSocket>,
-        established: EstablishedSocket,
+        prepared: PreparedSocket,
     ) -> PathResult<bool> {
-        let EstablishedSocket { socket, rollback } = established;
+        let socket = prepared.socket();
         // The last active member can fail between placement and handshake.
         // A new session cannot coordinate a drain in the previous generation.
         if !Arc::ptr_eq(&socket.session, &victim.session) {
@@ -265,13 +261,14 @@ impl RdmaSocketPool {
         // continue to serve the incumbent. Only physical traffic uses B.
         socket.release_sends();
         let deadline = Instant::now() + self.bootstrap_client.timeout;
-        probe_connection(&socket, state, self.bootstrap_client.timeout)
+        probe_connection(socket, state, self.bootstrap_client.timeout)
             .await
-            .map_err(|err| self.verification_failure(peer, &socket, err))?;
-        let control = socket.control_context(state.clone(), Some(deadline));
-        Box::pin(self.bootstrap_client.activate_path(&control, &()))
+            .map_err(|err| self.verification_failure(peer, &socket.path, err))?;
+        let verified = prepared
+            .activate(&self.bootstrap_client, state, deadline)
             .await
             .map_err(PathFailure::Stop)?;
+        let socket = verified.socket();
         // The failure watcher checks membership under this same lock. Either
         // we see an already failed candidate and keep the incumbent, or its
         // watcher observes a published member and schedules recovery.
@@ -293,33 +290,26 @@ impl RdmaSocketPool {
             );
             return Ok(false);
         };
-        if !victim.state.is_ok() || !victim.is_active() {
+        if stripes.draining.is_some() || !victim.state.is_ok() || !victim.is_active() {
             return Ok(false);
         }
         let slot = if victim.path.remote.device == socket.path.remote.device {
-            stripes.active[position].slot
+            stripes.active[position].slot()
         } else {
             // Swaps run only when the controller has no concurrent additions.
             super::slots::Reservations::default()
                 .vacant(&stripes.active, &socket.path.remote.device)
         };
-        rollback.disarm();
-        let victim = std::mem::replace(
-            &mut stripes.active[position],
-            Stripe {
-                socket: socket.clone(),
-                slot,
-            },
-        );
-        stripes.draining.push(victim.clone());
         // Session selection reads phases independently of the peer snapshot.
         // Enable the verified member before excluding submissions on the old
         // one, then publish a snapshot whose new member is already routable.
-        socket.mark_active();
+        let conn_id = socket.conn_id;
+        let victim = std::mem::replace(&mut stripes.active[position], verified.publish(slot));
+        stripes.draining = Some(victim.clone());
         victim.socket.mark_draining();
         drop(stripes);
         peer.published.notify_waiters();
-        tracing::debug!(peer = %peer.endpoint, conn_id = socket.conn_id, previous_conn_id = victim.socket.conn_id, "RDMA replacement verified and published");
+        tracing::debug!(peer = %peer.endpoint, conn_id, previous_conn_id = victim.socket.conn_id, "RDMA replacement verified and published");
         self.drain_then_close(peer, state, victim.socket);
         Ok(true)
     }
