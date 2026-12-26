@@ -1,19 +1,13 @@
 //! A session owns every path transition. A placement is a temporary view
 //! for the outbound controller, never a second inventory of live QPs.
 
-use super::{Arc, Generation, RdmaSession, RdmaSocket};
-use crate::rdma::{StripePhase, rdma_socket_pool::VerifiedSocket};
+use super::{Arc, Generation, Ordering, RdmaSession, RdmaSocket};
+use crate::rdma::{RdmaConnDirection, StripePhase, rdma_socket_pool::VerifiedSocket};
 
 #[derive(Clone)]
 pub(in crate::rdma) struct Stripe {
     pub(in crate::rdma) socket: Arc<RdmaSocket>,
     pub(in crate::rdma) slot: usize,
-}
-
-impl Stripe {
-    pub(in crate::rdma) fn slot(&self) -> usize {
-        self.slot
-    }
 }
 
 #[derive(Default)]
@@ -39,12 +33,22 @@ impl RdmaSession {
         self.members.load().all.iter().any(|m| m.slot.is_some())
     }
 
-    pub(in crate::rdma) fn owns_active_slot(&self, id: u64) -> bool {
+    /// A failed slot stays assigned until detach records its loss, but it
+    /// cannot introduce a new handshake during that interval.
+    pub(in crate::rdma) fn has_live_placement(&self) -> bool {
         self.members
             .load()
             .all
             .iter()
-            .any(|m| m.id == id && m.slot.is_some() && m.selectable())
+            .any(|m| m.slot.is_some() && m.state.is_ok())
+    }
+
+    pub(in crate::rdma) fn owns_active_slot(&self, id: u64) -> bool {
+        let members = self.members.load();
+        members.active.iter().any(|&index| {
+            let m = &members.all[index];
+            m.id == id && m.slot.is_some() && m.selectable()
+        })
     }
 
     pub(in crate::rdma) fn placement(&self) -> Placement {
@@ -53,12 +57,17 @@ impl RdmaSession {
             last_loss: members.last_loss,
             ..Default::default()
         };
-        for m in &members.all {
-            if let Some(slot) = m.slot
-                && let Some(socket) = m.socket.upgrade()
-            {
+        // Classify by the published projection. During a handoff the
+        // victim can still accept an old reader while its slot is reassigned.
+        for (index, m) in members.all.iter().enumerate() {
+            let Some(slot) = m.slot else { continue };
+            let active = members.active.binary_search(&index).is_ok();
+            if !active && view.draining.is_some() {
+                continue;
+            }
+            if let Some(socket) = m.socket.upgrade() {
                 let stripe = Stripe { socket, slot };
-                if m.state.is_active() {
+                if active {
                     view.active.push(stripe);
                 } else {
                     view.draining = Some(stripe);
@@ -79,6 +88,7 @@ impl RdmaSession {
         // Keep upgraded sockets until after the writer guard is released.
         // A final path drop can itself need to detach.
         let view;
+        let new;
         let generation = self.generation.lock().unwrap();
         let socket = verified.socket();
         let current = self.members.load();
@@ -111,13 +121,11 @@ impl RdmaSession {
         }
         let mut next = (**current).clone();
         next.all[index].slot = Some(slot);
-        let new = verified.commit();
-        let activated = new.enable_submissions();
-        debug_assert!(activated);
-        if let Some(old) = victim {
-            old.withdraw_submissions();
-        }
-        self.publish(next);
+        new = verified.commit();
+        new.state
+            .phase
+            .store(StripePhase::Active as u8, Ordering::Release);
+        self.publish_transition(next, victim.map(Arc::as_ref));
         drop(generation);
         self.activated();
         Ok(())
@@ -131,10 +139,13 @@ impl RdmaSession {
         if *generation != Generation::Live
             || !current.all.iter().any(|m| m.id == path.conn_id)
             || !path.state.is_ok()
-            || !path.enable_submissions()
+            || path.phase() != StripePhase::Prepared
         {
             return Err(crate::ErrorKind::ConnectionClosed.into());
         }
+        path.state
+            .phase
+            .store(StripePhase::Active as u8, Ordering::Release);
         path.release_sends();
         self.publish((**current).clone());
         drop(generation);
@@ -142,14 +153,47 @@ impl RdmaSession {
         Ok(())
     }
 
-    pub(in crate::rdma) fn drain(&self, path: &RdmaSocket) -> bool {
-        let generation = self.generation.lock().unwrap();
-        let changed = path.withdraw_submissions();
-        if changed {
-            self.publish((**self.members.load()).clone());
+    /// Serialize withdrawal with activation, replacement and detach. A
+    /// failed active slot must still be recorded as a loss by detach.
+    fn withdraw(&self, path: &RdmaSocket, inbound_probe: bool) -> bool {
+        let _generation = self.generation.lock().unwrap();
+        let current = self.members.load();
+        let phase = path.phase();
+        if !path.state.is_ok()
+            || phase == StripePhase::Draining
+            || (inbound_probe
+                && (path.direction != RdmaConnDirection::Inbound || phase != StripePhase::Active))
+            || !current.all.iter().any(|m| m.id == path.conn_id)
+        {
+            return false;
         }
-        drop(generation);
+        self.publish_transition((**current).clone(), Some(path));
+        true
+    }
+
+    pub(in crate::rdma) fn drain(&self, path: &RdmaSocket) -> bool {
+        let changed = self.withdraw(path, false);
         path.finish_withdrawal();
         changed
+    }
+
+    /// An inbound probe may finish after a peer's drain notice. Only a
+    /// probe that claimed the active path may close it. Failure detaches it
+    /// synchronously, so release the membership lock first.
+    pub(in crate::rdma) fn fail_if_active(&self, path: &RdmaSocket) {
+        if self.withdraw(path, true) {
+            path.set_error();
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::rdma) fn reset_activation(&self, path: &RdmaSocket) {
+        let _generation = self.generation.lock().unwrap();
+        let current = self.members.load();
+        assert!(current.all.iter().any(|m| m.id == path.conn_id));
+        path.state
+            .phase
+            .store(StripePhase::Prepared as u8, Ordering::Release);
+        self.publish((**current).clone());
     }
 }

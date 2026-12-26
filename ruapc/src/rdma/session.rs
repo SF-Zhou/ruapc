@@ -124,14 +124,20 @@ impl Members {
 
     /// Prepared and draining members keep the generation alive, but consume
     /// neither a rotation ticket nor a position in a managed partition.
-    fn project(&mut self) {
+    fn project(&mut self, withdrawing: Option<u64>) {
         self.active.clear();
         #[cfg(target_os = "linux")]
         for group in &mut self.groups {
             group.indices.clear();
         }
         for (i, m) in self.all.iter().enumerate() {
-            if m.selectable() {
+            // An error can precede detach. Keep a committed outbound slot
+            // assigned until detach publishes its loss. Readers recheck
+            // health before choosing a route.
+            if Some(m.id) != withdrawing
+                && m.state.is_active()
+                && (m.slot.is_some() || m.state.is_ok())
+            {
                 self.active.push(i);
                 #[cfg(target_os = "linux")]
                 self.groups[m.group].indices.push(i);
@@ -353,11 +359,23 @@ impl RdmaSession {
     }
 
     // Called under the membership lock. The atomic is a fast-path hint only.
-    fn publish(&self, mut members: Members) {
-        members.project();
+    fn publish(&self, members: Members) {
+        self.publish_transition(members, None);
+    }
+
+    /// Publish the replacement before closing admission on the victim.
+    /// A reader of the previous snapshot can still submit until withdrawal,
+    /// so a graceful drain waits for existing posters after unlocking.
+    fn publish_transition(&self, mut members: Members, withdrawing: Option<&RdmaSocket>) {
+        members.project(withdrawing.map(|path| path.conn_id));
         self.multiple
             .store(members.active.len() > 1, Ordering::Relaxed);
         self.members.store(Arc::new(members));
+        if let Some(path) = withdrawing {
+            path.state
+                .phase
+                .store(super::StripePhase::Draining as u8, Ordering::Release);
+        }
     }
 
     /// Physical waiters stay path-local. Business calls keep their original
@@ -466,25 +484,44 @@ impl RdmaSession {
         self.select_for_read(0, &self.cursor)
     }
 
+    /// A reader can hold the old snapshot until after a handoff closed its
+    /// last route. Retry a miss once on a newer projection. A successful
+    /// selection still needs admission on the chosen path.
+    #[inline]
+    fn select_current(
+        &self,
+        select: impl Fn(&Members) -> Option<Arc<RdmaSocket>>,
+    ) -> Option<Arc<RdmaSocket>> {
+        let snapshot = self.members.load();
+        select(&snapshot).or_else(|| {
+            let current = self.members.load();
+            if Arc::ptr_eq(&snapshot, &current) {
+                return None;
+            }
+            select(&current)
+        })
+    }
+
     pub(super) fn select_for_read(
         &self,
         read_charge: u64,
         cursor: &AtomicUsize,
     ) -> Option<Arc<RdmaSocket>> {
-        let members = self.members.load();
-        if let &[only] = members.active.as_slice() {
-            return members.all[only].live();
-        }
-        let paths = members.rotated(cursor);
-        let usable = paths.clone().filter(|m| m.selectable());
-        let chosen = best_route(usable, |m, now| {
-            m.state.route_rank(&m.pending, &m.limiter, now, read_charge)
-        })?;
-        // A concurrent close or drain can invalidate the winner. Recheck
-        // live sockets in the same order without rotating the cursor twice.
-        chosen.live().or_else(|| {
-            best_route(paths.filter_map(Member::live), |p, now| {
-                p.route_rank(now, read_charge)
+        self.select_current(|members| {
+            if let &[only] = members.active.as_slice() {
+                return members.all[only].live();
+            }
+            let paths = members.rotated(cursor);
+            let usable = paths.clone().filter(|m| m.selectable());
+            let chosen = best_route(usable, |m, now| {
+                m.state.route_rank(&m.pending, &m.limiter, now, read_charge)
+            })?;
+            // A concurrent close or drain can invalidate the winner. Recheck
+            // live sockets in the same order without rotating the cursor twice.
+            chosen.live().or_else(|| {
+                best_route(paths.filter_map(Member::live), |p, now| {
+                    p.route_rank(now, read_charge)
+                })
             })
         })
     }
@@ -495,15 +532,16 @@ impl RdmaSession {
         cursor: &AtomicUsize,
         allowed: impl Fn(&RdmaSocket) -> bool,
     ) -> Option<Arc<RdmaSocket>> {
-        let members = self.members.load();
-        if let &[only] = members.active.as_slice() {
-            return members.all[only].live().filter(|p| allowed(p));
-        }
-        let paths = members
-            .rotated(cursor)
-            .filter_map(Member::live)
-            .filter(|p| allowed(p));
-        best_route(paths, |p, now| p.route_rank(now, read_charge))
+        self.select_current(|members| {
+            if let &[only] = members.active.as_slice() {
+                return members.all[only].live().filter(|p| allowed(p));
+            }
+            let paths = members
+                .rotated(cursor)
+                .filter_map(Member::live)
+                .filter(|p| allowed(p));
+            best_route(paths, |p, now| p.route_rank(now, read_charge))
+        })
     }
 
     pub(crate) fn activated(&self) {
@@ -568,6 +606,36 @@ impl RdmaSession {
             .iter()
             .filter_map(|m| m.socket.upgrade())
             .collect()
+    }
+
+    /// Never hold the membership lock while checking a lease. A sibling
+    /// can register or receive its first lease as the old anchor retires.
+    pub(super) fn has_join_anchor(&self, mut eligible: impl FnMut(&RdmaSocket) -> bool) -> bool {
+        let mut members = self.members.load();
+        loop {
+            let mut pending = Vec::new();
+            for member in &members.all {
+                let Some(path) = member.socket.upgrade() else {
+                    continue;
+                };
+                if !path.was_issued() {
+                    pending.push(&member.socket);
+                } else if eligible(&path) {
+                    return true;
+                }
+            }
+            // Issuance does not republish membership. Recheck only the
+            // candidates which could have gained a lease during this scan.
+            let latest = self.members.load();
+            if Arc::ptr_eq(&members, &latest)
+                && !pending
+                    .into_iter()
+                    .any(|weak| weak.upgrade().is_some_and(|p| p.was_issued()))
+            {
+                return false;
+            }
+            members = latest;
+        }
     }
 
     /// Identifies exactly one physical member, even after provider QPN reuse.
@@ -713,7 +781,7 @@ mod tests {
                 7,
             );
         }
-        members.project();
+        members.project(None);
         assert_eq!(members.active, [0, 2]);
         #[cfg(target_os = "linux")]
         assert_eq!(members.groups[0].indices, [0, 2]);
@@ -734,7 +802,7 @@ mod tests {
         assert_eq!(next(), Some(2));
         members.all[2].state.set_error();
         assert_eq!(next(), None);
-        members.project();
+        members.project(None);
         assert!(members.active.is_empty());
     }
 
@@ -774,6 +842,38 @@ mod tests {
         // Holding the old snapshot must not keep a physical connection alive.
         conn.shutdown().await;
         assert!(member.socket.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn selection_retries_a_miss_only_after_the_projection_changes() {
+        let conn = crate::rdma::test_utils::RdmaConnection::establish().await;
+        let path = &conn.socket;
+        let session = &path.session;
+        path.reset_activation();
+        assert!(session.members.load().active.is_empty());
+        // The reader acquired an empty projection before activation.
+        let selected = session
+            .select_current(|members| {
+                if members.active.is_empty() {
+                    path.mark_active();
+                    return None;
+                }
+                members.all[members.active[0]].live()
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&selected, path));
+        drop(selected);
+        let attempts = std::cell::Cell::new(0);
+        assert!(
+            session
+                .select_where(0, &session.cursor, |_| {
+                    attempts.set(attempts.get() + 1);
+                    false
+                })
+                .is_none()
+        );
+        assert_eq!(attempts.get(), 1);
+        conn.shutdown().await;
     }
 
     #[tokio::test]
@@ -855,7 +955,7 @@ mod tests {
                 .store(super::super::StripePhase::Active as u8, Ordering::Release);
             members.attach(member, path, domain);
         }
-        members.project();
+        members.project(None);
         let [first, second, foreign] = members.groups.as_slice() else {
             panic!()
         };
@@ -875,7 +975,7 @@ mod tests {
         let mut updated = members.clone();
         updated.remove(1);
         updated.remove(3);
-        updated.project();
+        updated.project(None);
         assert_eq!(updated.all.len(), 3);
         assert_eq!(updated.groups.len(), 2);
         assert_eq!(updated.groups[0].indices, [0]);

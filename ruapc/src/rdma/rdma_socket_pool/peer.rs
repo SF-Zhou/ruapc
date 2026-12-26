@@ -156,9 +156,13 @@ impl PeerState {
         (view, fill)
     }
 
+    pub(super) fn current_session(&self) -> Option<Arc<RdmaSession>> {
+        self.session.load_full()
+    }
+
     /// A drain still anchors the current generation, an unpublished candidate does not.
     pub(super) fn live_session(&self) -> Option<Arc<RdmaSession>> {
-        self.session.load_full().filter(|s| s.has_placement())
+        self.current_session().filter(|s| s.has_live_placement())
     }
 
     pub(super) fn admit_established(
@@ -171,9 +175,10 @@ impl PeerState {
         let session = socket.session.clone();
         let mut intent = self.controller.intent.lock().unwrap();
         let current = self.session.load();
-        if current
-            .as_ref()
-            .is_some_and(|s| !Arc::ptr_eq(s, &session) && s.has_placement())
+        let publishing = !current.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session));
+        if publishing
+            && (current.as_ref().map(|s| s.conn_id) != verified.expected_generation()
+                || current.as_ref().is_some_and(|s| s.has_placement()))
         {
             return Err(PathFailure::Stop(ErrorKind::ConnectionClosed.into()));
         }
@@ -183,7 +188,7 @@ impl PeerState {
                 AdmissionError::Closed => PathFailure::TryNext(ErrorKind::ConnectionClosed.into()),
                 AdmissionError::Superseded => PathFailure::Stop(ErrorKind::ConnectionClosed.into()),
             })?;
-        if !current.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session)) {
+        if publishing {
             // Carry an outstanding loss across a generation change. An old
             // watcher can wake us later, but can never revive its generation.
             intent.observe(current.as_ref().and_then(|s| s.last_loss()));

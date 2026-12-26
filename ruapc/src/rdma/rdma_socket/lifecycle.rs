@@ -20,26 +20,6 @@ impl RdmaSocket {
         self.send_released.load(Ordering::Acquire)
     }
 
-    /// These phase transitions run under the session's membership lock.
-    pub(in crate::rdma) fn enable_submissions(&self) -> bool {
-        self.state
-            .phase
-            .compare_exchange(
-                StripePhase::Prepared as u8,
-                StripePhase::Active as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    pub(in crate::rdma) fn withdraw_submissions(&self) -> bool {
-        self.state
-            .phase
-            .swap(StripePhase::Draining as u8, Ordering::AcqRel)
-            != StripePhase::Draining as u8
-    }
-
     /// Wait outside the membership lock. A synchronous poster may need to
     /// detach this path before releasing its submission guard.
     pub(in crate::rdma) fn finish_withdrawal(&self) {
@@ -126,24 +106,6 @@ impl RdmaSocket {
         self.state.is_active()
     }
 
-    /// A probe issued before a peer's drain notice can finish afterwards.
-    /// Claim the active member before closing it on a probe timeout.
-    pub(in crate::rdma) fn fail_if_active(&self) {
-        if self
-            .state
-            .phase
-            .compare_exchange(
-                StripePhase::Active as u8,
-                StripePhase::Draining as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            self.set_error();
-        }
-    }
-
     pub(in crate::rdma) fn phase(&self) -> StripePhase {
         match self.state.phase.load(Ordering::Acquire) {
             n if n == StripePhase::Active as u8 => StripePhase::Active,
@@ -154,9 +116,7 @@ impl RdmaSocket {
 
     #[cfg(test)]
     pub(in crate::rdma) fn reset_activation(&self) {
-        self.state
-            .phase
-            .store(StripePhase::Prepared as u8, Ordering::Release);
+        self.session.reset_activation(self);
     }
 
     pub(crate) fn set_accept_lease(&self, connection_id: u64) {
@@ -211,5 +171,86 @@ impl RdmaSocket {
         // reposting. A receive posted after the provider's ERR flush can
         // otherwise remain outstanding indefinitely (notably on RXE).
         self.wake_poller();
+    }
+}
+
+#[cfg(test)]
+impl RdmaSocket {
+    /// Hold a sender inside admission until the old route is withdrawn.
+    /// Its failure must be able to detach before withdrawal can return.
+    pub(in crate::rdma) fn fail_during_withdrawal(
+        &self,
+        withdraw: impl FnOnce() -> bool + Send,
+        before_failure: impl FnOnce() + Send,
+    ) {
+        use std::{
+            sync::{Arc, mpsc},
+            task::{Context, Wake, Waker},
+            time::Duration,
+        };
+
+        struct Withdrawn(mpsc::Sender<()>);
+        impl Wake for Withdrawn {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let wait = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            // Pause at the same guard held across the final check and SEND.
+            let admission = self
+                .begin_submission(RdmaBinding::Session)
+                .unwrap()
+                .unwrap();
+            let (withdrawn, notice) = mpsc::channel();
+            let waker = Waker::from(Arc::new(Withdrawn(withdrawn)));
+            let mut closed = std::pin::pin!(self.wait_for_drain());
+            assert!(
+                closed
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            let drain = scope.spawn(withdraw);
+            notice
+                .recv_timeout(wait)
+                .expect("withdraw before waiting for posters");
+
+            // A failed post can detach while still holding admission. Keep
+            // the guard here so a lock-order regression fails with a timeout
+            // and can release the worker before the scope joins it.
+            let (done, detached) = mpsc::channel();
+            scope.spawn(move || {
+                let rejected = self.begin_submission(RdmaBinding::Session).is_err();
+                assert!(self.begin_submission(RdmaBinding::Path).unwrap().is_none());
+                before_failure();
+                self.set_error();
+                let _ = done.send(rejected);
+            });
+            let result = detached.recv_timeout(wait);
+            assert!(!drain.is_finished());
+            drop(admission);
+            assert!(result.expect("detach must not wait on a draining sender"));
+            assert!(drain.join().unwrap());
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::rdma::test_utils::RdmaConnection;
+
+    #[tokio::test]
+    async fn drain_waits_for_an_admitted_sender_without_blocking_failure_detach() {
+        let connection = RdmaConnection::establish().await;
+        let path = &connection.socket;
+        path.fail_during_withdrawal(
+            || path.mark_draining(),
+            || assert!(path.session.select().is_none()),
+        );
+        assert!(path.session.is_closed());
+        assert_eq!(path.session.last_loss(), None);
+        connection.shutdown().await;
     }
 }

@@ -55,6 +55,14 @@ impl AcceptLease {
     }
 }
 
+impl RdmaSocket {
+    // Registration precedes issuance. An inbound path has either its issued
+    // lease ID or, after activation, a permanently released send gate.
+    pub(in crate::rdma) fn was_issued(&self) -> bool {
+        self.accept_lease_id().is_some() || self.sends_released()
+    }
+}
+
 impl RdmaSocketPool {
     fn new_session(&self, state: &Arc<State>, batch_id: [u64; 2]) -> Result<Arc<RdmaSession>> {
         let random = || {
@@ -121,12 +129,6 @@ impl RdmaSocketPool {
         self.inbound.get(&token)?.upgrade()
     }
 
-    // Registration precedes issuance. An inbound path has either its issued
-    // lease ID or, after activation, a permanently released send gate.
-    fn issued(socket: &RdmaSocket) -> bool {
-        socket.accept_lease_id().is_some() || socket.sends_released()
-    }
-
     pub(super) fn inbound_paths(&self) -> impl Iterator<Item = Arc<RdmaSocket>> {
         // Drop all index guards before inspecting sockets. Closing the last
         // socket can synchronously remove its session from the same shard.
@@ -134,7 +136,7 @@ impl RdmaSocketPool {
         sessions
             .into_iter()
             .flat_map(|session| session.registered_paths())
-            .filter(|socket| Self::issued(socket))
+            .filter(|socket| socket.was_issued())
     }
 
     fn can_introduce(&self, socket: &RdmaSocket) -> bool {
@@ -155,12 +157,7 @@ impl RdmaSocketPool {
 
     fn join_session(&self, token: [u64; 2]) -> Result<Arc<RdmaSession>> {
         self.inbound_session(token)
-            .filter(|session| {
-                session
-                    .registered_paths()
-                    .iter()
-                    .any(|s| self.can_introduce(s))
-            })
+            .filter(|session| session.has_join_anchor(|path| self.can_introduce(path)))
             .ok_or_else(|| {
                 Error::new(
                     ErrorKind::ConnectionClosed,
@@ -449,7 +446,7 @@ impl RdmaSocketPool {
         let socket = self
             .inbound_session(notice.session_token)
             .and_then(|session| session.member(notice.accepted_id))
-            .filter(|socket| Self::issued(socket));
+            .filter(|socket| socket.was_issued());
         let Some(socket) = socket else { return Ok(()) };
         if !socket.state.is_ok() {
             return Ok(());
@@ -746,16 +743,11 @@ mod tests {
         connection.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn registered_paths_without_leases_cannot_introduce_one_another() {
-        let connection = RdmaConnection::establish().await;
-        let state = connection.server.state();
-        let pool = state.socket_pool.rdma_pool().unwrap();
-        let anchor = inbound_for(pool, &connection.socket);
-        let session = &anchor.session;
-        let batch = opening_for(pool, session);
-        let join = SessionRequest::Join(session.token);
-
+    fn register_candidates(
+        pool: &RdmaSocketPool,
+        state: &Arc<State>,
+        session: &Arc<RdmaSession>,
+    ) -> (Arc<RdmaSocket>, Arc<RdmaSocket>) {
         // Pause two real inbound registrations at the boundary before
         // issue_lease. Both are on the poller but neither has a lease.
         let local = pool.rdma_peer_advertisement().unwrap();
@@ -781,7 +773,86 @@ mod tests {
         let b = b
             .register(pool, state, pair.path, &left, session.clone(), None)
             .unwrap();
+        (a, b)
+    }
 
+    #[tokio::test]
+    async fn join_rechecks_a_replacement_registered_during_the_search() {
+        let connection = RdmaConnection::establish().await;
+        let state = connection.server.state();
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let first = inbound_for(pool, &connection.socket);
+        let session = &first.session;
+        let join = SessionRequest::Join(session.token);
+        let mut replacement = None;
+        let mut visited = Vec::new();
+        assert!(session.has_join_anchor(|path| {
+            visited.push(path.conn_id);
+            if path.conn_id == first.conn_id {
+                // The lookup saw only the original anchor. Transfer its role
+                // to a leased sibling before checking the original's health.
+                let (next, other) = register_candidates(pool, state, session);
+                pool.issue_lease(join, super::super::next_attempt_id(), &next)
+                    .unwrap();
+                first.retire_from_peer();
+                replacement = Some((next, other));
+            }
+            pool.can_introduce(path)
+        }));
+        let (next, other) = replacement.unwrap();
+        assert_eq!(visited, [first.conn_id, next.conn_id]);
+        assert!(Arc::ptr_eq(
+            &pool.accept_session(join, state).unwrap(),
+            session
+        ));
+        next.set_error();
+        other.set_error();
+        drop((first, next, other));
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn join_rechecks_issuance_without_a_membership_change() {
+        let connection = RdmaConnection::establish().await;
+        let state = connection.server.state();
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let first = inbound_for(pool, &connection.socket);
+        let session = &first.session;
+        let join = SessionRequest::Join(session.token);
+        let (next, anchor) = register_candidates(pool, state, session);
+        let id = super::super::next_attempt_id();
+        pool.issue_lease(join, id, &anchor).unwrap();
+        first.retire_from_peer();
+        let mut visited = Vec::new();
+        assert!(session.has_join_anchor(|path| {
+            visited.push(path.conn_id);
+            if path.conn_id == anchor.conn_id {
+                // The first candidate in the snapshot had no lease. Issue
+                // it before the old lease expires, without detaching either.
+                pool.issue_lease(join, super::super::next_attempt_id(), &next)
+                    .unwrap();
+                pool.accept_leases.get_mut(&id).unwrap().expires_at = Instant::now();
+            }
+            pool.can_introduce(path)
+        }));
+        assert_eq!(visited, [anchor.conn_id, next.conn_id]);
+        next.set_error();
+        anchor.set_error();
+        drop((first, next, anchor));
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn registered_paths_without_leases_cannot_introduce_one_another() {
+        let connection = RdmaConnection::establish().await;
+        let state = connection.server.state();
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let anchor = inbound_for(pool, &connection.socket);
+        let session = &anchor.session;
+        let batch = opening_for(pool, session);
+        let join = SessionRequest::Join(session.token);
+
+        let (a, b) = register_candidates(pool, state, session);
         assert_eq!(session.registered_paths().len(), 3);
         assert_eq!(pool.path_report().await.paths.len(), 1);
         pool.drain_accepted(&DrainPathRequest::for_path(&a, 0))

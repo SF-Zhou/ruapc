@@ -97,6 +97,7 @@ impl Drop for BootstrapRollback {
 
 /// Registered locally. Only physical traffic is allowed during verification.
 pub(super) struct PreparedSocket {
+    expected_generation: Option<u64>,
     socket: Arc<RdmaSocket>,
     rollback: BootstrapRollback,
 }
@@ -127,8 +128,14 @@ impl VerifiedSocket {
         self.0.socket()
     }
 
+    pub(super) fn expected_generation(&self) -> Option<u64> {
+        self.0.expected_generation
+    }
+
     pub(in crate::rdma) fn commit(self) -> Arc<RdmaSocket> {
-        let PreparedSocket { socket, rollback } = self.0;
+        let PreparedSocket {
+            socket, rollback, ..
+        } = self.0;
         rollback.disarm();
         socket
     }
@@ -138,15 +145,22 @@ impl VerifiedSocket {
 /// response binds the entire batch to one server token and one local session.
 /// A late response cannot silently start a different generation.
 pub(super) struct HandshakeBatch {
+    /// Only the generation observed at launch may be replaced by this batch.
+    /// Capture its identity before even the first prepare response arrives.
+    expected_generation: Option<u64>,
     request: SessionRequest,
     session: OnceLock<Arc<RdmaSession>>,
 }
 
 impl HandshakeBatch {
     pub(super) fn new(peer: &PeerState) -> PathResult<Self> {
-        if let Some(session) = peer.live_session() {
-            return Ok(Self::join(session));
+        let current = peer.current_session();
+        if let Some(session) = &current
+            && session.has_live_placement()
+        {
+            return Ok(Self::join(session.clone()));
         }
+        let expected_generation = current.map(|s| s.conn_id);
         let random = || {
             getrandom::u64().map_err(|err| {
                 PathFailure::Local(Error::new(
@@ -162,6 +176,7 @@ impl HandshakeBatch {
             }
         };
         Ok(Self {
+            expected_generation,
             request: SessionRequest::OpenBatch(id),
             session: OnceLock::new(),
         })
@@ -169,6 +184,7 @@ impl HandshakeBatch {
 
     fn join(session: Arc<RdmaSession>) -> Self {
         Self {
+            expected_generation: Some(session.conn_id),
             request: SessionRequest::Join(session.token),
             session: OnceLock::from(session),
         }
@@ -419,7 +435,11 @@ impl RdmaSocketPool {
                 "RDMA local connection closed before publication".into(),
             )));
         }
-        Ok(PreparedSocket { socket, rollback })
+        Ok(PreparedSocket {
+            expected_generation: batch.expected_generation,
+            socket,
+            rollback,
+        })
     }
 }
 
@@ -498,6 +518,15 @@ mod tests {
         pool.join().await;
     }
 
+    async fn verify_addition(peer: &Arc<PeerState>, state: &Arc<State>) -> VerifiedSocket {
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let plan = pool.prepare_connect_plan(peer, state).await.unwrap();
+        let batch = HandshakeBatch::new(peer).unwrap();
+        pool.connect_addition(peer, state, &batch, &plan.candidates[0], next_attempt_id())
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn failure_between_activation_and_publication_rolls_back() {
         let connection = RdmaConnection::establish().await;
@@ -505,12 +534,7 @@ mod tests {
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
         let guard = peer.controller.pass.lock().await;
-        let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
-        let batch = HandshakeBatch::new(&peer).unwrap();
-        let verified = pool
-            .connect_addition(&peer, state, &batch, &plan.candidates[0], next_attempt_id())
-            .await
-            .unwrap();
+        let verified = verify_addition(&peer, state).await;
         let failed = verified.socket().clone();
         assert!(failed.sends_released() && !failed.is_active());
         assert!(!peer.contains_active(&failed));
@@ -529,22 +553,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_retires_a_verified_path_before_publication() {
+        let connection = RdmaConnection::establish().await;
+        let state = &connection.context.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let guard = peer.controller.pass.lock().await;
+        let verified = verify_addition(&peer, state).await;
+        let path = verified.socket().clone();
+        let acceptor = connection.server.state().socket_pool.rdma_pool().unwrap();
+        let remote = acceptor.inbound_session(path.session.token).unwrap();
+        assert!(remote.member(path.accepted_id).unwrap().is_active());
+        assert!(!path.is_active() && path.state.is_ok());
+
+        // Keep the verified candidate and its rollback guard alive across
+        // shutdown. Neither may keep a session open or publish after join.
+        connection.shutdown().await;
+        assert!(remote.is_closed() && path.session.is_closed());
+        assert!(matches!(
+            peer.admit_established(verified, 1),
+            Err(PathFailure::TryNext(_))
+        ));
+        assert!(peer.active_snapshot().is_empty());
+        drop(guard);
+    }
+
+    #[tokio::test]
     async fn delayed_additions_cannot_cross_generations_or_take_an_occupied_slot() {
         let connection = RdmaConnection::establish().await;
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
         let guard = peer.controller.pass.lock().await;
-        let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
-        let verify = || async {
-            let batch = HandshakeBatch::new(&peer).unwrap();
-            pool.connect_addition(&peer, state, &batch, &plan.candidates[0], next_attempt_id())
-                .await
-                .unwrap()
-        };
+        let verify = || verify_addition(&peer, state);
 
         // Hold a successful activation across the loss of the only published QP.
         let late = verify().await;
+        let stale = verify().await;
         connection.socket.set_error();
         // Do not let the controller observe this loss until a replacement
         // generation is visible. The delayed observation cannot clear it.
@@ -575,7 +620,55 @@ mod tests {
             assert_eq!(peer.active_snapshot().len(), 1);
             assert!(peer.contains_active(&live) && live.state.is_ok());
         }
+        // Even if the replacement subsequently loses its last path, a
+        // late verification from the first generation cannot reclaim it.
+        live.set_error();
+        assert!(peer.live_session().is_none());
+        let old = stale.socket().clone();
+        assert!(matches!(
+            peer.admit_established(stale, 0),
+            Err(PathFailure::Stop(_))
+        ));
+        assert!(!old.state.is_ok());
+        assert!(peer.live_session().is_none());
+        let next = verify().await;
+        let fresh = next.socket().clone();
+        peer.admit_established(next, 0).unwrap();
+        assert!(peer.contains_active(&fresh));
+        assert!(!Arc::ptr_eq(&fresh.session, &old.session));
+        assert!(!Arc::ptr_eq(&fresh.session, &live.session));
         drop(guard);
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn replacement_can_fail_while_the_previous_sender_still_holds_admission() {
+        let connection = RdmaConnection::establish().await;
+        let state = &connection.context.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let pass = peer.controller.pass.lock().await;
+        let verified = verify_addition(&peer, state).await;
+        let new = verified.socket().clone();
+        let old = &connection.socket;
+        let stale = old.session.select().unwrap();
+        old.fail_during_withdrawal(
+            || peer.replace(old, verified).unwrap(),
+            || {
+                // Waiting for the old sender must hold neither the peer
+                // intent nor the membership lock. Only a probe of the new
+                // occupant can close the reused slot.
+                assert!(Arc::ptr_eq(&old.session.select().unwrap(), &new));
+                assert!(!peer.close_if_active(&stale));
+                assert!(peer.close_if_active(&new));
+                assert!(!old.session.is_closed());
+            },
+        );
+        // The old sender failed last. Only the active slot was lost.
+        assert!(old.session.is_closed());
+        assert_eq!(old.session.last_loss(), Some(new.conn_id));
+        assert!(peer.lost_path());
+        drop(pass);
         connection.shutdown().await;
     }
 

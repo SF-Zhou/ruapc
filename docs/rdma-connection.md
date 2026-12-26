@@ -33,9 +33,11 @@ a live inbound member in the accepting pool. A draining member still
 qualifies, as does a prepared member with an unexpired lease. Once the
 acceptor issues the first lease, the same rule applies to later prepares
 in the opening batch. The pool rechecks membership when issuing each lease.
-A failed join never opens a session implicitly. Closing the last member ends
-that generation. The next open assigns new identities on both ends, even
-when an old handler still owns a socket.
+The acceptor indexes sessions by token through weak references. If a
+member retires during a join, a sibling granted a lease during the
+lookup can still authorize it. A failed join never opens a session implicitly.
+The last detach closes the generation permanently, even if a handler
+still holds an old socket.
 
 The token identifies a session within the trusted bootstrap control plane.
 It does not establish endpoint equivalence. Each side allocates
@@ -754,12 +756,18 @@ accepted connection ID. This also covers a lost activation reply after the
 acceptor has already retired the lease. A lost prepare reply leaves the
 acceptor's finite lease responsible for reclamation.
 
-The controller rechecks the generation, slot and path health under the
-peer's placement lock. It disarms rollback, activates the verified member
-and publishes its session. A replacement becomes eligible before the old
-member starts draining. After unlocking, the controller wakes waiting
-callers immediately. A concurrent failure either prevents publication or
-wakes the controller to repair the newly published member.
+A batch can publish a new session only over the generation it observed
+at launch. A late reply cannot reclaim the peer even if the replacement
+has since lost all its paths. Under the membership lock the session
+rechecks the verified candidate, slot and any incumbent before
+disarming rollback. It publishes the new routes before closing admission
+on the old path. After releasing both locks the controller wakes callers
+and waits for senders already inside the old path's submission gate.
+A failed sender can therefore detach without waiting for the drain.
+
+Detaching an active outbound path publishes its ID with the remaining
+members. The controller observes the loss even if its notification arrives
+late. A planned drain leaves no new loss to repair.
 
 <a id="日志定位"></a>
 

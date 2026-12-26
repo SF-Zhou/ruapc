@@ -359,7 +359,12 @@ impl PlacementPass<'_> {
             if matches!(phase, FillPhase::WaitingForSiblings)
                 && (pending.is_empty() || peer.live_session().is_some())
             {
-                batch = None;
+                // A published sibling already bound this batch to a token.
+                // Keep it while any sibling is pending, even if the last
+                // published path disappears before the next addition.
+                if pending.is_empty() {
+                    batch = None;
+                }
                 phase = FillPhase::Retrying;
             }
             let mut retry = NextPass::Idle;
@@ -911,22 +916,30 @@ mod tests {
             first.set_error();
         }
         let repair = next_prepare(&mut prepares).await;
+        // Queue behind the current pass before releasing the prepare.
+        // FIFO admission lets us inspect the timer before success clears it.
+        let inspect = peer.controller.pass.lock();
+        tokio::pin!(inspect);
+        assert!(futures_util::poll!(&mut inspect).is_pending());
         let start = Instant::now();
         repair.release();
-
-        // Stop the next attempt before success clears the group's backoff.
+        let group = timeout(Duration::from_secs(5), inspect)
+            .await
+            .unwrap()
+            .group
+            .unwrap();
+        assert_eq!(group.failures, 1);
+        assert!(group.retry_at >= start + backoff_delay(1));
         let retry = next_prepare(&mut prepares).await;
-        {
-            assert!(retry.received_at >= start + backoff_delay(1));
-            assert!(
-                peer.controller
-                    .discovery
-                    .lock()
-                    .unwrap()
-                    .blacklist
-                    .is_empty()
-            );
-        }
+        assert!(retry.received_at >= group.retry_at);
+        assert!(
+            peer.controller
+                .discovery
+                .lock()
+                .unwrap()
+                .blacklist
+                .is_empty()
+        );
         assert!(peer.active_snapshot().is_empty());
         assert!(pool.try_acquire(&endpoint, &avoided).is_none());
         let report = state.rdma_path_report().await.unwrap();
@@ -1047,6 +1060,82 @@ mod tests {
             .await
             .expect("background reconciliation did not attempt the next connection")
             .expect("prepare handler was dropped before reconciliation completed")
+    }
+
+    #[tokio::test]
+    async fn a_late_prepare_reply_cannot_replace_a_generation_already_published_and_lost() {
+        use crate::rdma::RdmaService as _;
+
+        let config = small_rdma_config();
+        let (router, mut prepares) = gated_router();
+        let server = Server::create(router, &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let acceptor = server.state().socket_pool.rdma_pool().unwrap();
+        let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        let ctx = Context::create(&config).unwrap();
+        let state = &ctx.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peer(&endpoint);
+        let guard = peer.controller.pass.lock().await;
+        let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
+        let open = || async {
+            let batch = super::HandshakeBatch::new(&peer).unwrap();
+            let id = super::super::next_attempt_id();
+            pool.connect_addition(&peer, state, &batch, &plan.candidates[0], id)
+                .await
+                .unwrap()
+        };
+
+        // Start with no published session, then with a closed generation.
+        for first_open in [true, false] {
+            assert_eq!(peer.current_session().is_none(), first_open);
+            let mut late = Box::pin(open());
+            let mut held = tokio::select! {
+                prepare = next_prepare(&mut prepares) => prepare,
+                _ = &mut late => panic!("prepare completed before its reply"),
+            };
+            // Issue the real lease now. Delay only the response that binds
+            // the initiating batch to the acceptor's session.
+            let request = held.payload.deserialize(held.context.msg_meta()).unwrap();
+            let reply = ().prepare_connection(&held.context, &request).await.unwrap();
+            let token = reply.session_token;
+            assert!(acceptor.accept_leases.contains_key(&request.attempt_id));
+
+            let (winner, ()) = tokio::join!(open(), async {
+                next_prepare(&mut prepares).await.release();
+            });
+            let live = winner.socket().clone();
+            assert_ne!(live.session.token, token);
+            peer.admit_established(winner, 0).unwrap();
+            live.set_error();
+            assert!(live.session.is_closed());
+
+            held.context.send_rsp(Ok::<_, Error>(reply)).await;
+            let stale = late.await;
+            let path = stale.socket().clone();
+            assert_eq!(path.session.token, token);
+            assert!(matches!(
+                peer.admit_established(stale, 0),
+                Err(PathFailure::Stop(_))
+            ));
+            assert!(!path.state.is_ok() && path.session.is_closed());
+            assert!(Arc::ptr_eq(&peer.current_session().unwrap(), &live.session));
+            assert!(peer.lost_path());
+            timeout(Duration::from_secs(5), async {
+                while acceptor.inbound_session(token).is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("rollback must retire the stale QP on the acceptor");
+            assert!(acceptor.accept_leases.is_empty());
+        }
+        drop(guard);
+        next_prepare(&mut prepares).await.release();
+        wait_for_stripes(&ctx, &server, 1).await;
+        state.socket_pool.stop();
+        server.stop();
+        tokio::join!(state.socket_pool.join(), server.join());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1330,7 +1419,7 @@ mod tests {
             .iter()
             .find(|s| s.socket.conn_id == first.conn_id)
             .unwrap()
-            .slot();
+            .slot;
         first.set_error();
         timeout(Duration::from_secs(2), next_prepare(&mut prepares))
             .await
@@ -1358,7 +1447,7 @@ mod tests {
         assert!(peer.active_snapshot().iter().all(|s| Arc::ptr_eq(
             &s.socket.session,
             &first.session
-        ) && (s.slot() != ordinal
+        ) && (s.slot != ordinal
             || s.socket.conn_id != first.conn_id)));
         assert!(prepares.try_recv().is_err());
         ctx.state.socket_pool.stop();

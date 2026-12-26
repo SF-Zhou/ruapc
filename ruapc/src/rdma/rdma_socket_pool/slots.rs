@@ -45,7 +45,7 @@ impl Reservations {
         let active = active
             .iter()
             .filter(|s| s.socket.path.remote.device == remote)
-            .map(|s| s.slot());
+            .map(|s| s.slot);
         let pending = self
             .0
             .iter()

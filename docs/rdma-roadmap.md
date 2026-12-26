@@ -6,7 +6,7 @@ per-NIC targets. The proposals below must preserve that behavior.
 
 | Priority | Goal | Evidence for moving forward |
 |---|---|---|
-| P0 | Clarify [path ownership](#path-ownership) | Stale events cannot change a replacement or reopen a closed session. |
+| P0 | Stress [path ownership](#path-ownership) | Stale events cannot change a replacement or reopen a closed session. |
 | P0 | Validate [recovery under load](#recovery-under-load) | Fault and soak tests separate service recovery from resource reclamation. |
 | P1 | Use [measured path performance](#measured-path-performance) | Routing adapts to congestion without oscillation or excessive CPU cost. |
 | P1 | Improve [fairness across sessions](#fairness-across-sessions) | Small RPCs and bulk transfers both make progress on shared devices. |
@@ -24,20 +24,29 @@ boundaries when changing activation, replacement or shutdown.
 
 | Scope | Responsibility to preserve |
 |---|---|
-| Peer and `PeerController` | Track the [complete endpoint group](endpoints.md#identity-and-caller-obligations), desired placement, pending attempts and backoff across session generations. |
-| `RdmaSession` | Admit and retire members within one generation, bind calls and route requests and replies over surviving members. |
-| Physical path (`RdmaSocket`) | Own the NIC pair, QP, physical controls and transfer state through settlement. |
+| Peer | Publish one session for the [complete endpoint group](endpoints.md#identity-and-caller-obligations). |
+| `PeerController` | Coordinate discovery, placement, shared attempts and retries across generations. |
+| `RdmaSession` | Own membership, slots and routes for one generation and bind calls to it. |
+| `RdmaSocket` | Gate submissions and handle controls on one physical path. |
+| `QpTransport` | Retain the QP, transfer state and credits through settlement. |
 
 The [controller tests](../ruapc/src/rdma/rdma_socket_pool/reconcile.rs)
-already cover first-path readiness, hard failure during a planned move and
+cover first-path readiness, hard failure during a planned move and
 reopening after the last member closes with a prepare still pending.
+A delayed prepare reply cannot replace a newer generation even after
+that generation loses its last path.
 [Migration tests](../ruapc/src/rdma/rdma_socket_pool/mod.rs) cover keeping
 the incumbent usable when its replacement fails.
 
+[Join tests](../ruapc/src/rdma/rdma_socket_pool/accept.rs) hand off
+authority between inbound members during a scan. A [drain test](../ruapc/src/rdma/rdma_socket/lifecycle.rs)
+holds an admitted sender while failure detaches its path.
+
 [Publication tests](../ruapc/src/rdma/rdma_socket_pool/handshake.rs)
-hold a verified candidate across a generation change and deliver a
-retirement notice after slot reuse. Extend these checks to delayed prepare
-replies and shutdown during publication. Keep placement decisions in
+hold a verified candidate across shutdown or a generation change. They
+also fail a replacement while an admitted sender still holds the old
+path and deliver a late retirement notice after slot reuse.
+Keep placement decisions in
 [`ruapc-rdma-policy`](../ruapc-rdma-policy/README.md).
 
 ## Recovery under load

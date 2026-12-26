@@ -266,7 +266,7 @@ impl RdmaSocketPool {
             }
             self.schedule_reconcile(peer, state);
         } else {
-            socket.fail_if_active();
+            socket.session.fail_if_active(socket);
         }
     }
 }
@@ -1216,10 +1216,21 @@ mod tests {
             .unwrap()
             .member(socket.accepted_id)
             .unwrap();
+        inbound.reset_activation();
+        server_pool.probe_connection_closed(server_state, &inbound, None);
+        assert_eq!(inbound.phase(), StripePhase::Prepared);
+        assert!(inbound.state.is_ok());
+        inbound.mark_active();
         inbound.mark_draining();
         server_pool.probe_connection_closed(server_state, &inbound, None);
         assert!(inbound.state.is_ok());
-        drop(inbound);
+        // The active sibling must still close and detach on a probe failure.
+        let active = inbound.session.select().unwrap();
+        server_pool.probe_connection_closed(server_state, &active, None);
+        assert!(!active.state.is_ok());
+        assert!(inbound.session.member(active.accepted_id).is_none());
+        assert!(inbound.session.select().is_none());
+        drop((active, inbound));
         drop(receiver);
         drop((peer, socket));
         fixture.shutdown().await;
