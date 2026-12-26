@@ -889,7 +889,10 @@ mod tests {
         // A soft timeout must not close the candidate or make a peer with
         // only that connection inaccessible.
         assert!(
-            peer.pick_stripe(std::slice::from_ref(stripe), &avoided)
+            stripe
+                .socket
+                .session
+                .select_where(0, &Default::default(), |s| s.conn_id == missed)
                 .is_some()
         );
         fixture.server_observer.arm(target, Fault::None);
@@ -1054,7 +1057,7 @@ mod tests {
         // A verified path failing later is not evidence against the NIC pair.
         assert!(stripes[0].socket.is_active());
         stripes[0].socket.set_error();
-        peer.prune_dead();
+        peer.observe_losses();
         assert!(peer.meta.lock().unwrap().blacklist.is_empty());
 
         // Abandoning a prepared candidate does not establish that its
@@ -1069,7 +1072,7 @@ mod tests {
         assert!(!peer.contains_active(&path));
         drop(prepared);
         assert!(!path.state.is_ok());
-        peer.prune_dead();
+        peer.observe_losses();
         assert!(peer.meta.lock().unwrap().blacklist.is_empty());
         assert_eq!(peer.healthy_count(), 1);
         assert!(peer.contains_active(&stripes[1].socket));
@@ -1082,8 +1085,8 @@ mod tests {
         let fixture = Fixture::new(60_000, 0, 500).await;
         let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
-        // A closed QP is immediately unselectable. The controller retains
-        // the published member until it can prune it and record repair intent.
+        // The session records active losses immediately. Eviction must
+        // respect them even before the controller can resume.
         let connecting = peer.connect.lock().await;
         peer.last_used
             .set(Instant::now() - Duration::from_secs(120));
@@ -1157,7 +1160,7 @@ mod tests {
         assert!(!peer.needs_connections());
 
         assert!(peer.close_if_active(&failed));
-        peer.prune_dead();
+        peer.observe_losses();
         assert!(!failed.state.is_ok());
         assert!(!peer.contains_active(&failed));
         assert!(peer.contains_active(&survivor));
@@ -1189,11 +1192,8 @@ mod tests {
         let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peers.iter().next().unwrap().value().clone();
         let socket = {
-            let mut stripes = peer.lock_stripes();
-            let stripe = stripes.active.pop().unwrap();
-            let socket = stripe.socket.clone();
+            let socket = peer.active_snapshot().pop().unwrap().socket;
             socket.mark_draining();
-            stripes.draining = Some(stripe);
             socket
         };
         let (msgid, receiver) = fixture.context.state.waiter.alloc(Duration::from_secs(30));
@@ -1206,7 +1206,7 @@ mod tests {
         assert!(socket.state.is_ok());
         assert!(!peer.needs_connections());
         assert!(fixture.context.state.waiter.contains_message_id(msgid));
-        assert!(peer.lock_stripes().draining.is_some());
+        assert!(peer.placement().draining.is_some());
         // A peer's drain RPC removes the matching inbound member from
         // selection too. A probe already in flight must honor that change.
         let server_state = fixture.server.state();

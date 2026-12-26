@@ -1,4 +1,4 @@
-//! Outbound pool orchestration: discovery, path failover, stripe publication.
+//! Outbound pool orchestration: discovery, path failover and verification.
 //! The per-path bootstrap transaction lives in `handshake`.
 
 use std::{
@@ -29,8 +29,8 @@ impl RdmaSocketPool {
     ) -> Result<Socket> {
         self.ensure_maintenance_task(state);
         self.ensure_probe_task(state);
-        peer.prune_dead();
-        if let Some(socket) = peer.pick_stripe(&peer.active_view(), avoided_remote_nics) {
+        peer.observe_losses();
+        if let Some(socket) = peer.pick_stripe(avoided_remote_nics) {
             return Ok(socket);
         }
 
@@ -50,10 +50,9 @@ impl RdmaSocketPool {
             }
             Err(_) => {}
         }
-        let stripes = peer.active_view();
         if let Some(socket) = peer
-            .pick_stripe(&stripes, avoided_remote_nics)
-            .or_else(|| peer.pick_stripe(&stripes, &HashSet::new()))
+            .pick_stripe(avoided_remote_nics)
+            .or_else(|| peer.pick_stripe(&HashSet::new()))
         {
             return Ok(socket);
         }
@@ -202,46 +201,6 @@ impl RdmaSocketPool {
         }))
     }
 
-    /// Admits one established connection into request rotation.
-    /// Commit rollback and make the socket routable before exposing the snapshot.
-    pub(super) fn admit_established(
-        &self,
-        peer: &Arc<PeerState>,
-        verified: VerifiedSocket,
-        slot: usize,
-    ) -> PathResult<()> {
-        let socket = verified.socket();
-        let mut stripes = peer.lock_stripes();
-        // The failure watcher checks membership under this lock. A failure
-        // it already observed must leave the rollback guard armed.
-        if !socket.state.is_ok() {
-            return Err(PathFailure::TryNext(ErrorKind::ConnectionClosed.into()));
-        }
-        // A delayed completion cannot claim an occupied slot or join a
-        // replacement generation. Session identity uses the local Arc.
-        if stripes
-            .active
-            .iter()
-            .chain(&stripes.draining)
-            .any(|member| {
-                member.socket.state.is_ok() && !Arc::ptr_eq(&member.socket.session, &socket.session)
-            })
-            || stripes.active.iter().any(|member| {
-                member.slot() == slot
-                    && member.socket.path.remote.device == socket.path.remote.device
-                    && member.socket.state.is_ok()
-            })
-        {
-            return Err(PathFailure::Stop(ErrorKind::ConnectionClosed.into()));
-        }
-        let conn_id = socket.conn_id;
-        stripes.active.push(verified.publish(slot));
-        drop(stripes);
-        peer.published.notify_waiters();
-        tracing::debug!(peer = %peer.endpoint, conn_id, "RDMA stripe verified and published");
-        Ok(())
-    }
-
     /// Replaces `victim` only if it is still in rotation. The replacement is
     /// never visible unless its registration can be committed.
     pub(super) async fn admit_replacing(
@@ -257,8 +216,8 @@ impl RdmaSocketPool {
         if !Arc::ptr_eq(&socket.session, &victim.session) {
             return Ok(false);
         }
-        // Until this two-way exchange completes, both selection snapshots
-        // continue to serve the incumbent. Only physical traffic uses B.
+        // Until this two-way exchange completes, only physical controls
+        // may use the candidate. Requests can still use the incumbent.
         socket.release_sends();
         let deadline = Instant::now() + self.bootstrap_client.timeout;
         probe_connection(socket, state, self.bootstrap_client.timeout)
@@ -268,49 +227,10 @@ impl RdmaSocketPool {
             .activate(&self.bootstrap_client, state, deadline)
             .await
             .map_err(PathFailure::Stop)?;
-        let socket = verified.socket();
-        // The failure watcher checks membership under this same lock. Either
-        // we see an already failed candidate and keep the incumbent, or its
-        // watcher observes a published member and schedules recovery.
-        let mut stripes = peer.lock_stripes();
-        if !socket.state.is_ok() {
-            return Err(PathFailure::Stop(ErrorKind::ConnectionClosed.into()));
-        }
-        let Some(position) = stripes
-            .active
-            .iter()
-            .position(|stripe| Arc::ptr_eq(&stripe.socket, victim))
-        else {
-            drop(stripes);
-            tracing::debug!(
-                peer = %peer.endpoint,
-                conn_id = socket.conn_id,
-                previous_conn_id = victim.conn_id,
-                "RDMA replacement discarded; previous stripe is no longer active"
-            );
-            return Ok(false);
-        };
-        if stripes.draining.is_some() || !victim.state.is_ok() || !victim.is_active() {
+        if !peer.replace(victim, verified)? {
             return Ok(false);
         }
-        let slot = if victim.path.remote.device == socket.path.remote.device {
-            stripes.active[position].slot()
-        } else {
-            // Swaps run only when the controller has no concurrent additions.
-            super::slots::Reservations::default()
-                .vacant(&stripes.active, &socket.path.remote.device)
-        };
-        // Session selection reads phases independently of the peer snapshot.
-        // Enable the verified member before excluding submissions on the old
-        // one, then publish a snapshot whose new member is already routable.
-        let conn_id = socket.conn_id;
-        let victim = std::mem::replace(&mut stripes.active[position], verified.publish(slot));
-        stripes.draining = Some(victim.clone());
-        victim.socket.mark_draining();
-        drop(stripes);
-        peer.published.notify_waiters();
-        tracing::debug!(peer = %peer.endpoint, conn_id, previous_conn_id = victim.socket.conn_id, "RDMA replacement verified and published");
-        self.drain_then_close(peer, state, victim.socket);
+        self.drain_then_close(peer, state, victim.clone());
         Ok(true)
     }
 

@@ -192,7 +192,7 @@ impl PeerState {
         tokio::pin!(work);
         loop {
             let wake = self.retry_wakeup.notified();
-            if self.active_view().iter().any(|s| !s.socket.state.is_ok()) {
+            if self.lost_path() {
                 self.retry_wakeup.notify_one();
                 return None;
             }
@@ -209,10 +209,10 @@ impl PeerState {
     /// already enforces group backoff when no connection can be established.
     fn blocked_remotes(&self, remotes: &[String]) -> HashSet<String> {
         let (empty, recovering) = {
-            let stripes = self.lock_stripes();
+            let (stripes, fill) = self.snapshot();
             (
                 !stripes.active.iter().any(|s| s.socket.state.is_ok()),
-                stripes.recovery_requested(),
+                fill == super::peer::FillState::Recovering,
             )
         };
         let meta = self.meta.lock().unwrap();
@@ -250,7 +250,7 @@ impl RdmaSocketPool {
         state: &Arc<State>,
     ) -> NextPass {
         let _connect = peer.connect.lock().await;
-        peer.prune_dead();
+        peer.observe_losses();
         if peer.needs_connections() && !peer.is_desired(Instant::now(), Self::DESIRED_PEER_IDLE_TTL)
         {
             return NextPass::Idle;
@@ -346,7 +346,7 @@ impl RdmaSocketPool {
         }
         let blocked = peer.blocked_remotes(&remotes);
         let cap = config.preconnect_max_per_peer as usize;
-        if peer.healthy_count() >= cap && peer.lock_stripes().draining.is_none() {
+        if peer.healthy_count() >= cap && peer.placement().draining.is_none() {
             let existing: Vec<_> = peer
                 .active_snapshot()
                 .into_iter()
@@ -414,7 +414,7 @@ impl RdmaSocketPool {
                 && pending.len() < PARALLELISM
             {
                 retry = retries.resume_ready(peer, &mut plan);
-                let existing = peer.active_view();
+                let existing = peer.active_snapshot();
                 let projected: Vec<_> = existing
                     .iter()
                     .filter(|s| s.socket.state.is_ok())
@@ -448,7 +448,7 @@ impl RdmaSocketPool {
             let completed = tokio::select! {
                 biased;
                 () = peer.retry_wakeup.notified() => {
-                    peer.prune_dead();
+                    peer.observe_losses();
                     continue;
                 }
                 // An empty stream ends the pass immediately. Timers only
@@ -461,8 +461,7 @@ impl RdmaSocketPool {
             };
             let slot = reserved.release(id);
             let remote = &candidate.path.remote.device;
-            let Err(failure) = result.and_then(|path| self.admit_established(peer, path, slot))
-            else {
+            let Err(failure) = result.and_then(|path| peer.admit_established(path, slot)) else {
                 published.insert(remote.clone());
                 continue;
             };
@@ -694,15 +693,22 @@ mod tests {
         );
         let (result, ()) = tokio::join!(pool.apply_placement(&peer, state, plan), async {
             let prepare = next_prepare(&mut pending).await;
-            let victim = peer.lock_stripes().active.remove(0);
+            // The victim left rotation, but its live drain keeps the
+            // generation open until the replacement reaches publication.
+            let victim = peer.active_snapshot().pop().unwrap();
             assert_eq!(Some(victim.socket.conn_id), first.conn_id());
+            victim.socket.mark_draining();
             prepare.release();
         });
         assert!(!result.unwrap());
         assert!(peer.needs_connections());
         assert_eq!(peer.meta.lock().unwrap().backoff["new-target"].failures, 3);
         assert!(peer.active_snapshot().is_empty());
-        assert!(peer.lock_stripes().draining.is_none());
+        assert!(peer.pick_stripe(&avoided).is_none());
+        assert_eq!(
+            Some(peer.placement().draining.as_ref().unwrap().socket.conn_id),
+            first.conn_id()
+        );
         drop(guard);
         state.socket_pool.stop();
         server.stop();
@@ -757,7 +763,7 @@ mod tests {
                 .connect_addition(&peer, state, &batch, pair, super::super::next_attempt_id())
                 .await
                 .unwrap();
-            pool.admit_established(&peer, path, slot).unwrap();
+            peer.admit_established(path, slot).unwrap();
         }
         let mut x_b = x_a.clone();
         x_b.path.remote.device = "remote-b".into();
@@ -970,7 +976,7 @@ mod tests {
             assert!(retry.received_at >= group.retry_at);
             assert!(meta.blacklist.is_empty());
         }
-        assert!(peer.active_view().is_empty());
+        assert!(peer.active_snapshot().is_empty());
         assert!(pool.try_acquire(&endpoint, &avoided).is_none());
         let report = state.rdma_path_report().await.unwrap();
         assert_eq!(report.pending_fill_peers, std::slice::from_ref(&endpoint));
@@ -985,7 +991,10 @@ mod tests {
         .expect("the next activation should restore the target");
         let replacement = pool.try_acquire(&endpoint, &avoided).unwrap();
         assert_ne!(replacement.conn_id(), Some(first.conn_id));
-        assert!(!peer.lock_stripes().recovery_requested());
+        assert!(!matches!(
+            peer.fill_state(),
+            crate::rdma::rdma_socket_pool::peer::FillState::Recovering
+        ));
         drop((first, replacement));
         state.socket_pool.stop();
         server.stop();
@@ -1120,7 +1129,7 @@ mod tests {
         let first = next_prepare(&mut prepares).await;
         let second = next_prepare(&mut prepares).await;
         let third = next_prepare(&mut prepares).await;
-        assert!(peer.active_view().is_empty());
+        assert!(peer.active_snapshot().is_empty());
         second.release();
         timeout(Duration::from_secs(2), rpc)
             .await
@@ -1133,7 +1142,7 @@ mod tests {
         first.release();
         wait_for_stripes(&ctx, &server, 3).await;
         assert!(
-            peer.active_view()
+            peer.active_snapshot()
                 .iter()
                 .all(|s| Arc::ptr_eq(&session, &s.socket.session) && s.socket.is_active())
         );
@@ -1251,7 +1260,7 @@ mod tests {
             timeout(Duration::from_secs(2), wait_for_stripes(&ctx, &server, 1))
                 .await
                 .unwrap();
-            assert_eq!(peer.active_view()[0].socket.path.remote.device, failed);
+            assert_eq!(peer.active_snapshot()[0].socket.path.remote.device, failed);
             held.release();
         });
         assert!(result.unwrap());
@@ -1366,7 +1375,7 @@ mod tests {
         }
         wait_for_stripes(&ctx, &server, 3).await;
         let ordinal = peer
-            .active_view()
+            .active_snapshot()
             .iter()
             .find(|s| s.socket.conn_id == first.conn_id)
             .unwrap()
@@ -1395,12 +1404,11 @@ mod tests {
                 .collect::<HashSet<_>>(),
             (0..10).collect()
         );
-        assert!(
-            peer.active_view()
-                .iter()
-                .all(|s| Arc::ptr_eq(&s.socket.session, &first.session)
-                    && (s.slot() != ordinal || s.socket.conn_id != first.conn_id))
-        );
+        assert!(peer.active_snapshot().iter().all(|s| Arc::ptr_eq(
+            &s.socket.session,
+            &first.session
+        ) && (s.slot() != ordinal
+            || s.socket.conn_id != first.conn_id)));
         assert!(prepares.try_recv().is_err());
         ctx.state.socket_pool.stop();
         server.stop();
@@ -1445,7 +1453,7 @@ mod tests {
                 .unwrap()
         );
         assert!(peer.meta.lock().unwrap().backoff.is_empty());
-        assert!(peer.lock_stripes().draining.is_none());
+        assert!(peer.placement().draining.is_none());
         drop(guard);
         next_prepare(&mut prepares).await.release();
         wait_for_stripes(&ctx, &server, 1).await;
@@ -1500,7 +1508,7 @@ mod tests {
         let session = peer.live_session().unwrap();
         assert_ne!(session.token, path.session.token);
         assert!(
-            peer.active_view()
+            peer.active_snapshot()
                 .iter()
                 .all(|s| Arc::ptr_eq(&s.socket.session, &session))
         );
@@ -1604,7 +1612,7 @@ mod tests {
         let names = std::slice::from_ref(remote);
         assert!(peer.blocked_remotes(names).contains(remote));
         connection.socket.set_error();
-        peer.prune_dead();
+        peer.observe_losses();
         assert!(peer.blocked_remotes(names).is_empty());
         let replacement = timeout(
             Duration::from_secs(3),
@@ -1673,7 +1681,7 @@ mod tests {
             .find(|s| s.socket.path.remote.device == "second")
             .unwrap();
         failed.socket.set_error();
-        peer.prune_dead();
+        peer.observe_losses();
         assert!(peer.meta.lock().unwrap().blacklist.is_empty());
         let start = Instant::now();
         assert!(
@@ -1702,7 +1710,7 @@ mod tests {
         );
         assert_eq!(peer.healthy_count(), 2);
         assert!(!peer.needs_connections());
-        assert!(peer.active_view().iter().all(|s| {
+        assert!(peer.active_snapshot().iter().all(|s| {
             Arc::ptr_eq(&s.socket.session, &failed.socket.session)
                 && s.socket.conn_id != failed.socket.conn_id
         }));

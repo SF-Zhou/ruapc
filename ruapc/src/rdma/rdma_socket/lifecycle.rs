@@ -25,9 +25,9 @@ impl RdmaSocket {
         self.queue_pair.wake_poller(&self.maintenance_queued);
     }
 
-    pub(in crate::rdma) fn mark_active(&self) {
-        if self
-            .state
+    /// These phase transitions run under the session's membership lock.
+    pub(in crate::rdma) fn enable_submissions(&self) -> bool {
+        self.state
             .phase
             .compare_exchange(
                 StripePhase::Prepared as u8,
@@ -36,23 +36,28 @@ impl RdmaSocket {
                 Ordering::Acquire,
             )
             .is_ok()
-        {
-            self.session.activated();
-        }
     }
 
-    /// Retire from new session sends and probes. Existing work can still
-    /// complete until the drain timer closes this physical connection.
-    pub(crate) fn mark_draining(&self) -> bool {
-        let old = self
-            .state
+    pub(in crate::rdma) fn withdraw_submissions(&self) -> bool {
+        self.state
             .phase
-            .swap(StripePhase::Draining as u8, Ordering::AcqRel);
+            .swap(StripePhase::Draining as u8, Ordering::AcqRel)
+            != StripePhase::Draining as u8
+    }
+
+    /// Wait outside the membership lock. A synchronous poster may need to
+    /// detach this path before releasing its submission guard.
+    pub(in crate::rdma) fn finish_withdrawal(&self) {
         self.session_send_closed.notify_waiters();
-        // No new logical send can enter. Wait for senders that had already
-        // entered their synchronous commit before acknowledging this drain.
         drop(self.session_submission.write().unwrap());
-        old != StripePhase::Draining as u8
+    }
+
+    pub(in crate::rdma) fn mark_active(&self) {
+        self.session.activate(self);
+    }
+
+    pub(crate) fn mark_draining(&self) -> bool {
+        self.session.drain(self)
     }
 
     pub(super) fn begin_submission(

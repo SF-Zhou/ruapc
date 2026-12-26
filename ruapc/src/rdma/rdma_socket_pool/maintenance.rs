@@ -148,7 +148,7 @@ impl RdmaSocketPool {
         let Ok(_connect) = peer.connect.try_lock() else {
             return;
         };
-        if peer.background_retry_at().is_some() || peer.lock_stripes().draining.is_some() {
+        if peer.background_retry_at().is_some() || peer.placement().draining.is_some() {
             return;
         }
         let Ok(plan) = self.prepare_connect_plan(peer, state).await else {

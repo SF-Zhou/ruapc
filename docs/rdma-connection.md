@@ -186,7 +186,7 @@ Paths are relative to the repository root.
 | `ruapc/src/rdma/rdma_socket.rs` | Physical connection ownership, path ranking and RPC bindings. |
 | `ruapc/src/rdma/rdma_socket/lifecycle.rs` | Activation, session admission during drain, path withdrawal and shutdown. |
 | `ruapc/src/rdma/rdma_socket/send.rs` | Bandwidth reservation, posting, queueing and resuming unposted frames. |
-| `ruapc/src/rdma/session.rs` | Logical connection identity, membership, path retirement and response routing. |
+| `ruapc/src/rdma/session.rs` | Logical connection identity, membership, path retirement and routing in both directions. |
 | `ruapc/src/rdma/session/pending.rs` | Recovery of unposted session requests and replies on hard closure. |
 | `ruapc/src/rdma/endpoint.rs` | Wire types, endpoint validation, directional negotiation, prepare-response validation. |
 | `ruapc-rdma-policy/src/lib.rs` | Filter and rank paths using load snapshots and caller-supplied random draws. |
@@ -196,7 +196,7 @@ Paths are relative to the repository root.
 | `ruapc/src/rdma/rdma_socket_pool/placement.rs` | Enumerate usable NIC pairs, match GIDs and gather live load and failure information. |
 | `ruapc/src/rdma_report.rs` | Path report and device load types for the runtime and diagnostics. |
 | `ruapc/src/rdma/rdma_socket_pool/report.rs` | Collect live device, CQ and peer information for a report. |
-| `ruapc/src/rdma/rdma_socket_pool/connect.rs` | Discovery cache, verification policy, path failover and publication checks. |
+| `ruapc/src/rdma/rdma_socket_pool/connect.rs` | Discovery cache, verification policy and path failover. |
 | `ruapc/src/rdma/rdma_socket_pool/slots.rs` | Per-NIC slot reservations and attempt identity. |
 | `ruapc/src/rdma/rdma_socket_pool/handshake.rs` | Batch identity, outbound preparation, activation and rollback until publication. |
 | `ruapc/src/rdma/rdma_socket_pool/setup.rs` | Shared negotiation, poller/QP creation, endpoint generation, connection and registration. |
@@ -206,7 +206,7 @@ Paths are relative to the repository root.
 | `ruapc/src/rdma/rdma_socket_pool/probe.rs` | Periodic checks, recovery challenges, timeout counts and reconnect scheduling. |
 | `ruapc/src/rdma/rdma_socket_pool/reconcile.rs` | Parallel placement, coverage, target counts and retry backoff. |
 | `ruapc/src/rdma/rdma_socket_pool/controller.rs` | Per-address-group ownership of connection acquisition, replenishment and migration. |
-| `ruapc/src/rdma/rdma_socket_pool/peer.rs` | Group state, connection identity checks and recovery intent synchronized with publication. |
+| `ruapc/src/rdma/rdma_socket_pool/peer.rs` | Outbound path ownership, publication checks, placement slots and recovery intent. |
 | `ruapc/src/rdma/rdma_socket_pool/maintenance.rs` | Local port health checks, idle-peer eviction, rebalancing and drain deadlines. |
 | `ruapc-rdma/src/verbs/qp_connection.rs`, `ruapc-rdma/src/verbs/queue_pair.rs` | Verbs parameter validation and RESET → INIT → RTR → RTS transitions. |
 | `ruapc/src/rdma/poller/conn.rs` | Receive authorization during setup, completion handling and failure detection. |
@@ -382,7 +382,11 @@ Only the physical round trip establishes reachability.
 ### Acquisition, repair and backoff
 
 One controller per complete endpoint group owns acquisition, replenishment
-and migration. Requests select an existing QP from a lock-free snapshot.
+and migration. The peer holds the outbound paths and publishes the current
+session. Requests and replies select from that session's lock-free snapshot
+of weak members, with independent rotation. Prepared and draining paths
+keep the generation alive but take no turns.
+
 After a miss, callers with the same placement preference share a pending
 acquisition. Each successful publication wakes waiting callers, including
 those whose commands are still queued. They can immediately select a
@@ -565,8 +569,8 @@ with `Client::max_retries = 0`. An interrupted request needs one remaining
 retry to change QPs and keeps its original response deadline. This also
 applies to a group that the manager tried to submit in one SEND.
 
-If the pool snapshot points to a stalled or retired member, selection
-checks the same session for newly activated siblings. After a SEND failure,
+Before using a stalled path, the pool checks for a healthy sibling that
+may have activated during selection. After a SEND failure,
 retries prefer a different remote NIC. If that preference would select a
 stalled QP while a healthy sibling exists on the original NIC, the retry
 uses that sibling without spending another attempt.
@@ -740,10 +744,12 @@ accepted connection ID. This also covers a lost activation reply after the
 acceptor has already retired the lease. A lost prepare reply leaves the
 acceptor's finite lease responsible for reclamation.
 
-The controller disarms rollback and makes each verified member routable
-before publishing the active snapshot. It then wakes waiters without waiting
-for any other handshakes. A concurrent failure either prevents publication
-or wakes the controller to repair the newly published member.
+The controller rechecks the generation, slot and path health under the
+peer's placement lock. It disarms rollback, activates the verified member
+and publishes its session. A replacement becomes eligible before the old
+member starts draining. After unlocking, the controller wakes waiting
+callers immediately. A concurrent failure either prevents publication or
+wakes the controller to repair the newly published member.
 
 <a id="日志定位"></a>
 

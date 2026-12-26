@@ -22,7 +22,8 @@ use accept::{AcceptLease, OpenBatch};
 mod connect;
 mod controller;
 mod handshake;
-use handshake::Stripe;
+use super::session::Stripe;
+pub(super) use handshake::VerifiedSocket;
 mod placement;
 use placement::PathCandidate;
 mod maintenance;
@@ -241,8 +242,7 @@ impl RdmaSocketPool {
         // A lock-free snapshot: requests neither contend with each other nor
         // wait for stripe writers or the peer's connect lock, which background
         // handshakes hold for whole round trips.
-        let socket =
-            peer.pick_stripe_for_read(&peer.active_view(), avoided_remote_nics, read_charge)?;
+        let socket = peer.pick_stripe_for_read(avoided_remote_nics, read_charge)?;
         peer.touch(Instant::now());
         Some(socket)
     }
@@ -1564,7 +1564,7 @@ mod session_tests {
                     close(socket.accepted_id);
                     // Run the controller's eviction under the held connect
                     // lock. Keep its replacement off this two-QP fixture.
-                    peer.prune_dead();
+                    peer.observe_losses();
                     drop(socket);
                     drop(paths);
                     while retired.strong_count() != 0 {
@@ -2116,7 +2116,7 @@ mod session_tests {
         assert!(matches!(err, PathFailure::TryNext(_)));
         assert!(pool.is_blacklisted(&peer, pair));
         assert!(paths[0].0.is_active() && paths[0].1.is_active());
-        assert!(peer.lock_stripes().draining.is_none());
+        assert!(peer.placement().draining.is_none());
         drop(connect);
         fixture.shutdown().await;
     }
@@ -2153,7 +2153,7 @@ mod session_tests {
         assert!(!failed.state.is_ok());
         assert!(!pool.is_blacklisted(&peer, &plan.candidates[0]));
         assert!(peer.contains_active(origin));
-        assert!(peer.lock_stripes().draining.is_none());
+        assert!(peer.placement().draining.is_none());
         drop(connect);
         fixture.shutdown().await;
     }
@@ -2206,7 +2206,7 @@ mod session_tests {
         );
         assert!(old.is_active() && inbound.is_active());
         assert!(peer.contains_active(old));
-        assert!(peer.lock_stripes().draining.is_none());
+        assert!(peer.placement().draining.is_none());
         drop(connect);
         fixture.shutdown().await;
     }
@@ -2342,23 +2342,20 @@ mod session_tests {
     }
 
     #[tokio::test]
-    async fn endpoint_can_use_an_activated_sibling_before_snapshot_publication() {
+    async fn endpoint_routes_through_the_session_while_placement_is_locked() {
         let fixture = Fixture::with_config(manual_stalls(), Router::default()).await;
         fixture.connect(&fixture.endpoint).await;
         let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
         let peer = pool.peer(&fixture.endpoint);
         let connecting = peer.connect.lock().await;
-        // Recreate the interval after mark_active has woken waiters
-        // but before dropping the stripes guard updates the peer snapshot.
-        let sibling = peer.lock_stripes().active.pop().unwrap();
-        let first = peer.active_view()[0].socket.clone();
-        first.set_stalled(true);
-        let expected = sibling.socket.conn_id;
-        let excluded = [sibling.socket.path.remote.device.clone()].into();
         {
-            let mut publishing = peer.lock_stripes();
-            publishing.active.push(sibling);
-            assert_eq!(peer.active_view().len(), 1);
+            let placement = peer.placement();
+            let _intent = peer.lock_intent();
+            let first = &placement.active[0].socket;
+            let sibling = &placement.active[1].socket;
+            let expected = sibling.conn_id;
+            let excluded = [sibling.path.remote.device.clone()].into();
+            first.set_stalled(true);
             assert!(first.should_reroute(RdmaBinding::Session));
             let pick = || {
                 pool.try_acquire(&fixture.endpoint, &Default::default())

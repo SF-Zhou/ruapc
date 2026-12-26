@@ -25,12 +25,11 @@ impl RdmaSocketPool {
         let mut recovering_peers = Vec::new();
         for peer in self.peers.iter() {
             let peer = peer.value();
-            // One lock: intents and stripes come from the same moment.
-            let stripes = peer.lock_stripes();
-            if stripes.fill_pending() {
+            let (stripes, fill) = peer.snapshot();
+            if fill != super::peer::FillState::Idle {
                 pending_fill_peers.push(peer.endpoint.clone());
             }
-            if stripes.recovery_requested() {
+            if fill == super::peer::FillState::Recovering {
                 recovering_peers.push(peer.endpoint.clone());
             }
             for (phase, entries) in [

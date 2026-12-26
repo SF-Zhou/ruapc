@@ -2194,7 +2194,7 @@ mod tests {
                     ..Default::default()
                 },
             );
-            session.attach(&socket).unwrap();
+            crate::rdma::RdmaSession::attach(&socket).unwrap();
             socket.mark_active();
             // Block all posts, including on the survivor, so the actual
             // destination queue can be inspected without manufacturing CQEs.

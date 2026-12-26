@@ -429,7 +429,7 @@ impl RdmaSocketPool {
             .collect::<Result<Vec<_>>>()?;
         // Membership must be installed before the poller can observe a
         // completion. Routing still requires publication or activation.
-        socket.session.attach(&socket)?;
+        RdmaSession::attach(&socket)?;
         poller
             .register(
                 RegisterConn {

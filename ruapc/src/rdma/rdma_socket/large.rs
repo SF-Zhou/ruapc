@@ -1140,7 +1140,7 @@ mod lifecycle_tests {
                     progress: Default::default(),
                 },
             );
-            socket.session.attach(&socket).unwrap();
+            crate::rdma::RdmaSession::attach(&socket).unwrap();
             socket.mark_active();
             let (state, stop) = State::create(
                 Router::default(),

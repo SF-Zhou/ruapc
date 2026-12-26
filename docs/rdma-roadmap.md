@@ -18,16 +18,14 @@ needs a separate design decision before implementation.
 
 ## Path ownership
 
-The initiating pool already exposes an active path snapshot in `PeerState`
-and a membership snapshot in `RdmaSession`. Trace how both change during
-activation, replacement, failure and shutdown. Give each transition one
-owner and derive the views needed by readers. Keep the healthy request path
-independent of the controller's setup lock.
+The [peer publishes one session](rdma-connection.md#acquisition-repair-and-backoff).
+Keep the request path independent of placement locks and check these
+boundaries when changing activation, replacement or shutdown.
 
 | Scope | Responsibility to preserve |
 |---|---|
 | Peer and `PeerController` | Track the [complete endpoint group](endpoints.md#identity-and-caller-obligations), desired placement, pending attempts and backoff across session generations. |
-| `RdmaSession` | Admit and retire members within one generation, bind requests and route replies over surviving members. |
+| `RdmaSession` | Admit and retire members within one generation, bind calls and route requests and replies over surviving members. |
 | Physical path (`RdmaSocket`) | Own the NIC pair, QP, physical controls and transfer state through settlement. |
 
 The [controller tests](../ruapc/src/rdma/rdma_socket_pool/reconcile.rs)
@@ -36,11 +34,10 @@ reopening after the last member closes with a prepare still pending.
 [Migration tests](../ruapc/src/rdma/rdma_socket_pool/mod.rs) cover keeping
 the incumbent usable when its replacement fails.
 
-Before moving state, document the transitions and extend these tests. Delay
-a prepare reply until a new session has opened. Separately, delay a
-retirement notice until its slot has been reused. Verify that each event
-is checked against the applicable session, slot, attempt and connection
-identities. Keep placement decisions in
+[Publication tests](../ruapc/src/rdma/rdma_socket_pool/handshake.rs)
+hold a verified candidate across a generation change and deliver a
+retirement notice after slot reuse. Extend these checks to delayed prepare
+replies and shutdown during publication. Keep placement decisions in
 [`ruapc-rdma-policy`](../ruapc-rdma-policy/README.md).
 
 ## Recovery under load

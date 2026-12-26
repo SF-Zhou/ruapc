@@ -57,7 +57,7 @@ impl RdmaSocketPool {
     ) -> &'a PeerController {
         peer.controller.get_or_init(|| {
             // Backpressure only distinct simultaneous slow-path commands.
-            // Ordinary requests select from the lock-free active snapshot.
+            // Ordinary requests select from the published session.
             let (queue, commands) = mpsc::channel(32);
             self.task_supervisor.handle().try_spawn(run(
                 Arc::downgrade(peer),
@@ -123,15 +123,13 @@ impl PeerController {
             // Each waiter can have a different attachment size. Share the
             // setup result, then rank the live snapshot for this request.
             let ready = || {
-                let stripes = peer.active_view();
-                peer.pick_stripe_for_read(&stripes, avoided, read_charge)
-                    .or_else(|| {
-                        if RdmaSocketPool::all_remotes_avoided(peer, avoided) {
-                            peer.pick_stripe_for_read(&stripes, &HashSet::new(), read_charge)
-                        } else {
-                            None
-                        }
-                    })
+                peer.pick_stripe_for_read(avoided, read_charge).or_else(|| {
+                    if RdmaSocketPool::all_remotes_avoided(peer, avoided) {
+                        peer.pick_stripe_for_read(&HashSet::new(), read_charge)
+                    } else {
+                        None
+                    }
+                })
             };
             loop {
                 let published = peer.published.notified();
@@ -245,13 +243,13 @@ async fn acquire(
     result: watch::Sender<Option<Result<Socket>>>,
 ) -> Option<NextPass> {
     let mut connect = peer.connect.lock().await;
-    peer.prune_dead();
+    peer.observe_losses();
     let preference = avoided.iter().cloned().collect();
-    let mut cached = peer.pick_stripe(&peer.active_view(), &preference);
+    let mut cached = peer.pick_stripe(&preference);
     if cached.is_none()
         && let Some(at) = peer.group_retry_at()
     {
-        cached = peer.pick_stripe(&peer.active_view(), &HashSet::new());
+        cached = peer.pick_stripe(&HashSet::new());
         if cached.is_none() {
             // No path in this endpoint group is usable. Keep the shared
             // outcome pending without pinning State or blocking a different group.

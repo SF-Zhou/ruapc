@@ -1,5 +1,5 @@
-//! One outbound connection attempt. Pool placement and publication live in
-//! `connect`; local verbs/resource setup is shared with the acceptor in `setup`.
+//! One outbound connection attempt. The peer commits verified paths.
+//! Local resource setup is shared with the acceptor in `setup`.
 
 use std::{
     sync::{Arc, OnceLock},
@@ -103,21 +103,7 @@ pub(super) struct PreparedSocket {
 
 /// The peer acknowledged activation on this QP. Rollback stays armed until
 /// the controller rechecks the candidate under the peer's publication lock.
-pub(super) struct VerifiedSocket(PreparedSocket);
-
-/// A published outbound path. Only a verified candidate can claim a slot.
-/// The ordinal stays with the remote device during local NIC migration.
-#[derive(Clone)]
-pub(super) struct Stripe {
-    slot: usize,
-    pub(super) socket: Arc<RdmaSocket>,
-}
-
-impl Stripe {
-    pub(super) fn slot(&self) -> usize {
-        self.slot
-    }
-}
+pub(in crate::rdma) struct VerifiedSocket(PreparedSocket);
 
 impl PreparedSocket {
     pub(super) fn socket(&self) -> &Arc<RdmaSocket> {
@@ -137,15 +123,14 @@ impl PreparedSocket {
 }
 
 impl VerifiedSocket {
-    pub(super) fn socket(&self) -> &Arc<RdmaSocket> {
+    pub(in crate::rdma) fn socket(&self) -> &Arc<RdmaSocket> {
         self.0.socket()
     }
 
-    pub(super) fn publish(self, slot: usize) -> Stripe {
+    pub(in crate::rdma) fn commit(self) -> Arc<RdmaSocket> {
         let PreparedSocket { socket, rollback } = self.0;
         rollback.disarm();
-        socket.mark_active();
-        Stripe { socket, slot }
+        socket
     }
 }
 
@@ -532,7 +517,7 @@ mod tests {
         failed.set_error();
         tokio::task::yield_now().await;
         assert!(matches!(
-            pool.admit_established(&peer, verified, 1),
+            peer.admit_established(verified, 1),
             Err(PathFailure::TryNext(_))
         ));
         assert!(!failed.is_active());
@@ -561,11 +546,20 @@ mod tests {
         // Hold a successful activation across the loss of the only published QP.
         let late = verify().await;
         connection.socket.set_error();
-        peer.prune_dead();
+        // Do not let the controller observe this loss until a replacement
+        // generation is visible. The delayed observation cannot clear it.
+        assert!(peer.placement().active.is_empty());
+        assert!(peer.needs_connections());
         let current = verify().await;
         let live = current.socket().clone();
         assert!(!Arc::ptr_eq(&live.session, &late.socket().session));
-        pool.admit_established(&peer, current, 0).unwrap();
+        peer.admit_established(current, 0).unwrap();
+        live.set_stalled(true);
+        let pick = || peer.pick_stripe(&Default::default()).unwrap().conn_id();
+        assert_eq!(pick(), Some(live.conn_id));
+        peer.observe_losses();
+        assert_eq!(pick(), Some(live.conn_id));
+        live.set_stalled(false);
 
         // A vacant slot in the wrong generation and an occupied slot in
         // the right one both require rollback, even for a healthy candidate.
@@ -574,11 +568,11 @@ mod tests {
             assert_eq!(Arc::ptr_eq(&path.session, &live.session), slot == 0);
             assert!(path.state.is_ok());
             assert!(matches!(
-                pool.admit_established(&peer, candidate, slot),
+                peer.admit_established(candidate, slot),
                 Err(PathFailure::Stop(_))
             ));
             assert!(!path.state.is_ok() && !path.is_active());
-            assert_eq!(peer.active_view().len(), 1);
+            assert_eq!(peer.active_snapshot().len(), 1);
             assert!(peer.contains_active(&live) && live.state.is_ok());
         }
         drop(guard);
@@ -617,7 +611,7 @@ mod tests {
         assert!(!rejected.state.is_ok());
         assert!(live.is_active() && peer.contains_active(&live));
         {
-            let stripes = peer.lock_stripes();
+            let stripes = peer.placement();
             let draining = stripes.draining.as_ref().unwrap();
             assert!(Arc::ptr_eq(&draining.socket, old));
             assert_eq!(draining.slot, stripes.active[0].slot);
