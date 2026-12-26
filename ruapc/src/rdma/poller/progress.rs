@@ -1,6 +1,6 @@
 //! Soft routing evidence, independent of CQ ownership and hard deadlines.
-//! Only QPs with accepted work need a timer. The CQ thread samples the
-//! active set, so tracking a completion needs neither a clock nor a lock.
+//! The CQ thread samples QPs with outstanding work or ongoing recovery.
+//! Tracking a completion needs neither a clock nor a lock.
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -77,11 +77,16 @@ impl Activity {
     }
 }
 
+/// Track SQ completions and peer DATA acknowledgements on separate clocks.
 #[derive(Default)]
-struct Clock {
-    since: Option<Instant>,
-    previous: u64,
-    blocked: bool,
+enum Clock {
+    #[default]
+    Idle,
+    Waiting {
+        since: Instant,
+        progress: u64,
+    },
+    Stalled(u64),
 }
 
 impl Clock {
@@ -93,24 +98,42 @@ impl Clock {
         timeout: Duration,
         allowance: impl FnOnce() -> Duration,
     ) -> bool {
-        if progress != self.previous {
-            self.previous = progress;
-            self.since = None;
-            self.blocked = false;
-        }
-        // Only a CQE or DATA acknowledgement can clear its own stall.
-        // Additional posts can change the allowance, never prove recovery.
-        if self.blocked {
-            return true;
-        }
-        if !pending {
-            self.since = None;
+        let since = match *self {
+            // Only a CQE or DATA acknowledgement can clear its own stall.
+            Self::Stalled(last) if last == progress => return true,
+            _ if !pending => {
+                *self = Self::Idle;
+                return false;
+            }
+            Self::Waiting {
+                since,
+                progress: last,
+            } if last == progress => since,
+            _ => {
+                *self = Self::Waiting {
+                    since: now,
+                    progress,
+                };
+                now
+            }
+        };
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed < timeout || elapsed - timeout < allowance() {
             return false;
         }
-        let elapsed = now.saturating_duration_since(*self.since.get_or_insert(now));
-        self.blocked = elapsed >= timeout && elapsed - timeout >= allowance();
-        self.blocked
+        *self = Self::Stalled(progress);
+        true
     }
+}
+
+#[derive(Default)]
+enum StallState {
+    #[default]
+    Clear,
+    Stalled,
+    /// Neither clock is stalled. Require a stable interval and, when enabled,
+    /// two successful challenges on this QP before restoring the route.
+    Recovering(Instant),
 }
 
 #[derive(Default)]
@@ -122,8 +145,7 @@ pub(super) struct Monitor {
     reads: u64,
     sq: Clock,
     ack: Clock,
-    avoiding: bool,
-    recovering: Option<Instant>,
+    stall: StallState,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -187,37 +209,38 @@ impl Monitor {
                 Duration::ZERO
             });
         if sq || ack {
-            let relapse = self.recovering.take().is_some();
-            if !self.avoiding || relapse {
-                self.avoiding = true;
-                return Action::Avoid(if !sq {
-                    Stall::Ack
-                } else if sample.reading {
-                    Stall::Read
-                } else {
-                    Stall::Send
-                });
+            if matches!(self.stall, StallState::Stalled) {
+                return Action::Watch;
             }
-        } else if self.avoiding {
-            // A single CQE isn't enough. Require a stable interval and,
-            // when enabled, two successful challenges on this physical QP.
-            let Some(since) = self.recovering else {
-                self.recovering = Some(now);
-                return if verified {
+            // A relapse invalidates verification even on the tick that
+            // would otherwise restore the path.
+            self.stall = StallState::Stalled;
+            return Action::Avoid(if !sq {
+                Stall::Ack
+            } else if sample.reading {
+                Stall::Read
+            } else {
+                Stall::Send
+            });
+        }
+        match self.stall {
+            StallState::Clear if !sending && !sample.reading && !sample.ack_blocked => Action::Idle,
+            StallState::Stalled => {
+                self.stall = StallState::Recovering(now);
+                if verified {
                     Action::Watch
                 } else {
                     Action::Verify
-                };
-            };
-            if verified && now.saturating_duration_since(since) >= timeout {
-                self.avoiding = false;
-                self.recovering = None;
-                return Action::Restore;
+                }
             }
-        } else if !sending && !sample.reading && !sample.ack_blocked {
-            return Action::Idle;
+            StallState::Recovering(since)
+                if verified && now.saturating_duration_since(since) >= timeout =>
+            {
+                self.stall = StallState::Clear;
+                Action::Restore
+            }
+            _ => Action::Watch,
         }
-        Action::Watch
     }
 
     /// Sample after draining completions for this turn.
@@ -299,6 +322,19 @@ mod tests {
     use super::*;
 
     const TIMEOUT: Duration = Duration::from_millis(3);
+
+    #[test]
+    fn idle_time_cancels_a_timer_but_cannot_clear_a_stall() {
+        let now = Instant::now();
+        let mut clock = Clock::default();
+        assert!(!clock.stalled(now, true, 0, TIMEOUT, || unreachable!()));
+        assert!(!clock.stalled(now + TIMEOUT, false, 0, TIMEOUT, || unreachable!()));
+        let restart = now + 2 * TIMEOUT;
+        assert!(!clock.stalled(restart, true, 0, TIMEOUT, || unreachable!()));
+        assert!(clock.stalled(restart + TIMEOUT, true, 0, TIMEOUT, || Duration::ZERO));
+        assert!(clock.stalled(restart + 2 * TIMEOUT, false, 0, TIMEOUT, || unreachable!()));
+        assert!(!clock.stalled(restart + 3 * TIMEOUT, false, 1, TIMEOUT, || unreachable!()));
+    }
 
     #[test]
     fn sq_and_peer_acks_require_independent_progress() {
@@ -477,5 +513,38 @@ mod tests {
             monitor.observe(now + 5 * TIMEOUT, sample, TIMEOUT, false, || Duration::ZERO),
             Action::Idle
         );
+    }
+
+    #[test]
+    fn a_relapse_on_the_restore_tick_requires_fresh_verification() {
+        let mut monitor = Monitor::default();
+        let now = Instant::now();
+        let mut observe = |elapsed, sample, verified| {
+            monitor.observe(now + elapsed, sample, TIMEOUT, verified, || unreachable!())
+        };
+        let mut sample = Sample {
+            ack_blocked: true,
+            ..Default::default()
+        };
+        assert_eq!(observe(Duration::ZERO, sample, false), Action::Watch);
+        assert_eq!(observe(TIMEOUT, sample, false), Action::Avoid(Stall::Ack));
+
+        // One ACK made progress, but a full window is waiting again.
+        sample.confirmed += 1;
+        assert_eq!(observe(2 * TIMEOUT, sample, false), Action::Verify);
+        assert_eq!(
+            observe(3 * TIMEOUT, sample, true),
+            Action::Avoid(Stall::Ack)
+        );
+        assert_eq!(observe(4 * TIMEOUT, sample, true), Action::Watch);
+
+        sample.confirmed += 1;
+        sample.ack_blocked = false;
+        assert_eq!(observe(5 * TIMEOUT, sample, false), Action::Verify);
+        assert_eq!(
+            observe(5 * TIMEOUT + TIMEOUT / 2, sample, true),
+            Action::Watch
+        );
+        assert_eq!(observe(6 * TIMEOUT, sample, true), Action::Restore);
     }
 }

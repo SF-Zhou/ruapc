@@ -27,16 +27,17 @@ pub struct QpConnectionConfig {
     pub max_dest_rd_atomic: u8,
     /// RoCE GRH traffic class. Unused for native InfiniBand paths.
     pub traffic_class: u8,
-    /// Local ACK timeout exponent (0..=31): each transport retry waits
-    /// 4.096 us * 2^`ack_timeout`. Together with `retry_count` this bounds how
-    /// long an unreachable path takes to fail. Zero waits forever.
+    /// Local ACK timeout exponent (0..=31). Zero requests an infinite
+    /// timeout. Otherwise the nominal ACK timeout is `4.096 µs × 2^ack_timeout`.
+    /// This setting and `retry_count` do not bound the time until the provider
+    /// reports a SEND failure.
     pub ack_timeout: u8,
     /// Transport retries (0..=7) before a send fails with RETRY_EXC.
     pub retry_count: u8,
 }
 
 impl QpConnectionConfig {
-    /// About 1.07 s per retry, tolerant of congested lossless fabrics.
+    /// Nominal ACK timeout of about 1.07 s.
     pub const DEFAULT_ACK_TIMEOUT: u8 = 18;
     pub const DEFAULT_RETRY_COUNT: u8 = 6;
 }

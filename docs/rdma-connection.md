@@ -690,9 +690,10 @@ these negotiated values, the initiator rolls back setup.
 zero when absent. Each peer sets its own
 [`max_inflight_large_bytes` budget](rdma-capacity.md#large-payload-admission-and-cleanup),
 SGE limits, inline SEND capacity, P_Key index, selective signaling,
-transport ACK timeout, retry count and CQ settings. The default
-`ack_timeout` of 18 with `retry_count` 6 makes a SEND on an unreachable
-path fail after about 7.5 s.
+transport ACK timeout, retry count and CQ settings. The defaults
+(`ack_timeout = 18`, `retry_count = 6`) request a nominal ACK timeout of
+about 1.07 s and allow six transport retries. These settings do not bound
+the elapsed time until the provider reports a SEND failure.
 
 Lease IDs identify lifecycle operations. Bootstrap assumes a trusted control plane.
 

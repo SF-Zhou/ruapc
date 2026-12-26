@@ -588,7 +588,7 @@ impl PollLoop {
                 "conn dump: qp={} ok={} pending={} flow={:?}",
                 conn.socket.queue_pair.qp_num(),
                 conn.socket.state.is_ok(),
-                conn.pending_sends.len(),
+                conn.staged_len(),
                 conn.flow,
             );
         }
@@ -1429,6 +1429,10 @@ mod tests {
             batch.is_empty(),
             "closed connections must not dispatch messages"
         );
+        assert!(
+            !conn.ready_to_remove(),
+            "even an empty backlog must be handed off before removal"
+        );
         conn.update_flow_control().unwrap();
         assert!(conn.ready_to_remove());
         poll_loop.maintain_connections(Instant::now(), false, false);
@@ -1457,6 +1461,7 @@ mod tests {
         let peer = register_idle_socket(&poller, device, &pool, &state);
         connect_read_pair(device, &socket.queue_pair, &peer.queue_pair);
         assert!(poll_loop.drain_incoming(false));
+        fill_blocked_send_stages(&mut poll_loop, &socket, &pool);
 
         // Reproduce the interleaving without a timing-dependent race: the poller
         // has checked health when another task requests closure. Its in-progress
@@ -1464,11 +1469,7 @@ mod tests {
         assert!(socket.state.is_ok());
         socket.set_error();
         assert!(
-            !poll_loop
-                .conns
-                .get_mut(&socket.queue_pair.qp_num())
-                .unwrap()
-                .ready_to_remove(),
+            !poll_loop.conns[&socket.queue_pair.qp_num()].ready_to_remove(),
             "software closure cannot remove the QP before requesting its provider flush"
         );
         socket.queue_pair.recv(pool.allocate(64).unwrap()).unwrap();
@@ -1478,7 +1479,17 @@ mod tests {
             .unwrap();
         conn.flow.receive_posted();
         assert!(!conn.ready_to_remove());
+        assert!(!socket.pending_sender.is_closed());
         conn.update_flow_control().unwrap();
+        assert!(socket.pending_sender.is_closed());
+        assert!(conn.staged_for_test().is_none());
+
+        // A second wake before the flush CQE can neither reclaim the
+        // transferred queues nor settle the outstanding receive.
+        socket.set_error();
+        conn.drain_pending();
+        conn.update_flow_control().unwrap();
+        assert!(conn.staged_for_test().is_none());
         assert!(
             !conn.ready_to_remove(),
             "the posted receive still needs its CQE"
@@ -2225,7 +2236,7 @@ mod tests {
         }
         let staged = stopped.conns.get_mut(&staged_qpn).unwrap();
         staged.drain_pending();
-        assert_eq!(staged.pending_sends.len(), 1);
+        assert_eq!(staged.staged_len(), 1);
         let waker = Waker::from(probe.clone());
         let mut context = Context::from_waker(&waker);
         let mut closed = probe
@@ -2243,7 +2254,7 @@ mod tests {
             .get_mut(&survivor.queue_pair.qp_num())
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while live.pending_sends.len() < pending.len() {
+            while live.staged_len() < pending.len() {
                 tokio::task::yield_now().await;
                 live.drain_pending();
             }
@@ -2251,7 +2262,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(state.waiter.pending_count(), pending.len());
-        for frame in live.pending_sends.drain(..) {
+        for frame in live.staged_for_test().unwrap().drain(..) {
             ruapc_wire::frame::decode_frames::<Error>(&bytes::Bytes::from_owner(frame), |bytes| {
                 let message = crate::Message::parse(bytes)?;
                 assert_eq!(
@@ -2436,7 +2447,7 @@ mod tests {
         );
     }
 
-    /// Fill both pending stages without posting to the fixture's unconnected QP.
+    /// Fill both pending stages without posting to the QP.
     /// Byte markers make FIFO order observable without involving frame decoding.
     fn fill_blocked_send_stages(
         poll_loop: &mut PollLoop,
@@ -2465,9 +2476,7 @@ mod tests {
         }
         assert_eq!(socket.pending_sender.capacity(), 0);
         assert_eq!(
-            poll_loop.conns[&socket.queue_pair.qp_num()]
-                .pending_sends
-                .len(),
+            poll_loop.conns[&socket.queue_pair.qp_num()].staged_len(),
             capacity
         );
     }
@@ -2503,7 +2512,7 @@ mod tests {
         // backlog into an ever-growing FIFO while the SEND window is exhausted.
         for _ in 0..8 {
             poll_loop.maintain_connections(Instant::now(), false, false);
-            assert_eq!(poll_loop.conns[&qp_num].pending_sends.len(), 4);
+            assert_eq!(poll_loop.conns[&qp_num].staged_len(), 4);
             assert_eq!(socket.pending_sender.capacity(), 0);
             assert!(futures_util::poll!(sending.as_mut()).is_pending());
         }
@@ -2515,10 +2524,11 @@ mod tests {
         // Releasing one staging slot permits exactly one ingress dequeue. The
         // cancelled producer must not retain the newly available channel slot.
         let conn = poll_loop.conns.get_mut(&qp_num).unwrap();
-        assert_eq!(conn.pending_sends.pop_front().unwrap()[0], 0);
+        assert_eq!(conn.staged_for_test().unwrap().pop_front().unwrap()[0], 0);
         conn.drain_pending();
         assert_eq!(
-            conn.pending_sends
+            conn.staged_for_test()
+                .unwrap()
                 .iter()
                 .map(|frame| frame[0])
                 .collect::<Vec<_>>(),
@@ -2568,7 +2578,7 @@ mod tests {
                 // must wake admission without depending on queue destruction.
                 assert!(!socket.pending_sender.is_closed());
                 assert_eq!(socket.pending_sender.capacity(), 0);
-                assert_eq!(poll_loop.conns[&qp_num].pending_sends.len(), 4);
+                assert_eq!(poll_loop.conns[&qp_num].staged_len(), 4);
             }
             let error = tokio::time::timeout(Duration::from_secs(1), sending.as_mut())
                 .await
@@ -2671,11 +2681,7 @@ mod tests {
             poll_loop.maintain_connections(Instant::now(), false, false);
         }
         assert_eq!(socket.state.try_acquire(), SendPermit::Full);
-        assert!(
-            poll_loop.conns[&socket.queue_pair.qp_num()]
-                .pending_sends
-                .is_empty()
-        );
+        assert_eq!(poll_loop.conns[&socket.queue_pair.qp_num()].staged_len(), 0);
         // A copy into a temporary aggregate would release both claims here.
         assert!(grants.iter_mut().all(|grant| grant.try_recover().is_none()));
 
@@ -2784,12 +2790,12 @@ mod tests {
                 }
             }
             assert_eq!(socket.pending_sender.capacity(), 0);
-            assert_eq!(poll_loop.conns[&qp_num].pending_sends.len(), capacity);
+            assert_eq!(poll_loop.conns[&qp_num].staged_len(), capacity);
 
             // No CQ polling occurs between batches. The second SEND credit must
             // drain the ingress stage after the first FIFO batch is posted.
             poll_loop.maintain_connections(Instant::now(), false, false);
-            assert!(poll_loop.conns[&qp_num].pending_sends.is_empty());
+            assert_eq!(poll_loop.conns[&qp_num].staged_len(), 0);
             assert_eq!(socket.pending_sender.capacity(), capacity);
             assert_eq!(socket.state.try_acquire(), SendPermit::Full);
             assert!(socket.state.is_ok());
@@ -2876,9 +2882,9 @@ mod tests {
         mark_dirty(&mut poll_loop, first_qp);
         assert_eq!(poll_loop.dirty_qps, [first_qp]);
         poll_loop.maintain_dirty_connections(Instant::now(), false);
-        assert!(poll_loop.conns[&second_qp].pending_sends.is_empty());
+        assert_eq!(poll_loop.conns[&second_qp].staged_len(), 0);
         poll_loop.maintain_connections(Instant::now(), false, false);
-        assert_eq!(poll_loop.conns[&second_qp].pending_sends.len(), 1);
+        assert_eq!(poll_loop.conns[&second_qp].staged_len(), 1);
         assert!(
             poll_loop.dirty_qps.is_empty(),
             "a full window must not force retry polling"
