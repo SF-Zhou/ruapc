@@ -156,18 +156,25 @@ impl RdmaSocketPool {
     }
 
     fn join_session(&self, token: [u64; 2]) -> Result<Arc<RdmaSession>> {
-        self.inbound_session(token)
-            .filter(|session| session.has_join_anchor(|path| self.can_introduce(path)))
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::ConnectionClosed,
-                    "unknown or closed RDMA session".into(),
-                )
-            })
+        // Only absence from the index proves that a previously issued
+        // token is gone. An indexed session can be between join anchors.
+        let session = self.inbound_session(token).ok_or_else(|| {
+            Error::new(
+                ErrorKind::RdmaSessionGone,
+                "unknown RDMA session token".into(),
+            )
+        })?;
+        if !session.has_join_anchor(|path| self.can_introduce(path)) {
+            return Err(ErrorKind::ConnectionClosed.into());
+        }
+        Ok(session)
     }
 
     fn require_anchor(&self, session: &Arc<RdmaSession>) -> Result<()> {
-        if !Arc::ptr_eq(&self.join_session(session.token)?, session) {
+        if !self
+            .join_session(session.token)
+            .is_ok_and(|s| Arc::ptr_eq(&s, session))
+        {
             return Err(ErrorKind::ConnectionClosed.into());
         }
         Ok(())
@@ -598,7 +605,7 @@ mod tests {
             let err = pool
                 .accept_session(SessionRequest::Join(token), &ctx.state)
                 .unwrap_err();
-            assert_eq!(err.kind, ErrorKind::ConnectionClosed);
+            assert_eq!(err.kind, ErrorKind::RdmaSessionGone);
         }
     }
 
@@ -640,7 +647,7 @@ mod tests {
                 pool.accept_session(SessionRequest::Join(token), &ctx.state)
                     .unwrap_err()
                     .kind,
-                ErrorKind::ConnectionClosed
+                ErrorKind::RdmaSessionGone
             );
         }
 
@@ -737,7 +744,10 @@ mod tests {
         // a new prepare once the last physical member has failed.
         inbound.set_error();
         assert!(!acceptor.inbound.contains_key(&session.token));
-        assert!(acceptor.accept_session(request, server).is_err());
+        assert_eq!(
+            acceptor.accept_session(request, server).unwrap_err().kind,
+            ErrorKind::RdmaSessionGone
+        );
         assert!(acceptor.accept_session(batch, server).is_err());
         drop(inbound);
         connection.shutdown().await;
@@ -861,7 +871,10 @@ mod tests {
         anchor.retire_from_peer();
         assert!(pool.path_report().await.paths.is_empty());
         for (request, socket) in [(join, &a), (batch, &b)] {
-            assert!(pool.accept_session(request, state).is_err());
+            assert_eq!(
+                pool.accept_session(request, state).unwrap_err().kind,
+                ErrorKind::ConnectionClosed
+            );
             let id = super::super::next_attempt_id();
             assert_eq!(
                 pool.issue_lease(request, id, socket).unwrap_err().kind,

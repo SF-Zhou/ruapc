@@ -204,6 +204,19 @@ impl HandshakeBatch {
             .map_or(self.request, |session| SessionRequest::Join(session.token))
     }
 
+    /// Attribute the response to the exact batch and request sent. A late
+    /// opening can return after a sibling has already bound the batch.
+    fn reject_join(&self, request: SessionRequest) -> bool {
+        if let SessionRequest::Join(token) = request
+            && let Some(session) = self.session.get()
+            && token == session.token
+        {
+            session.retire_from_peer();
+            return true;
+        }
+        false
+    }
+
     fn bind(&self, token: [u64; 2], state: &State) -> PathResult<Arc<RdmaSession>> {
         let session = self
             .session
@@ -357,6 +370,9 @@ impl RdmaSocketPool {
                 self.invalidate_advertisement_cache(peer);
                 let err = at_stage("peer prepare RPC", err);
                 match err.kind {
+                    ErrorKind::RdmaSessionGone if batch.reject_join(request.session) => {
+                        PathFailure::SessionGone(err)
+                    }
                     // The acceptor's CQ can be full on just this NIC.
                     ErrorKind::Overloaded => PathFailure::PrepareOverloaded(err),
                     // A provider can reject just this route on the acceptor.
@@ -576,6 +592,35 @@ mod tests {
         ));
         assert!(peer.active_snapshot().is_empty());
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn a_late_join_rejection_retires_only_the_generation_that_sent_it() {
+        let connection = RdmaConnection::establish().await;
+        let state = &connection.context.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let guard = peer.controller.pass.lock().await;
+        let batch = HandshakeBatch::new(&peer).unwrap();
+        let join = batch.request();
+        let old = verify_addition(&peer, state).await;
+        let old_path = old.socket().clone();
+        connection.socket.set_error();
+        let replacement = verify_addition(&peer, state).await;
+        let live = replacement.socket().clone();
+        peer.admit_established(replacement, 0).unwrap();
+
+        batch.reject_join(SessionRequest::OpenBatch([1, 2]));
+        batch.reject_join(SessionRequest::Join(live.session.token));
+        assert!(old_path.state.is_ok());
+        batch.reject_join(join);
+        assert!(batch.is_closed());
+        assert!(!old_path.state.is_ok());
+        assert!(peer.admit_established(old, 1).is_err());
+        assert!(live.state.is_ok() && peer.contains_active(&live));
+
+        drop(guard);
+        connection.shutdown().await;
     }
 
     #[tokio::test]

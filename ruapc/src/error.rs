@@ -87,6 +87,9 @@ pub enum ErrorKind {
     /// RDMA provider error relayed to a client without local verbs.
     #[cfg(not(feature = "rdma"))]
     RdmaError(String),
+    /// The RDMA acceptor no longer recognizes the session token in a join.
+    /// This concerns connection setup and never authorizes replay of an RPC.
+    RdmaSessionGone,
     /// Unknown or unclassified error with a custom message.
     #[serde(untagged)]
     Unknown(String),

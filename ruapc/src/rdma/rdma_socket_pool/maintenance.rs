@@ -14,7 +14,7 @@ use ruapc_rdma_policy::{
 };
 
 use super::super::{RdmaNicInfo, RdmaSocket};
-use super::connect::ConnectPlan;
+use super::connect::{ConnectPlan, PathFailure};
 use super::placement::PathCandidate;
 use super::retry::RetryBackoff;
 use super::{PeerState, RdmaSocketPool, Stripe, pseudo_random};
@@ -148,7 +148,7 @@ impl RdmaSocketPool {
         let remote = &best.path.remote.device;
         match result {
             Ok(true) => timers.remote_succeeded(remote),
-            Ok(false) => {}
+            Ok(false) | Err(PathFailure::SessionGone(_)) => {}
             Err(failure) => {
                 if !failure.is_local() {
                     timers.remote_failed(remote);

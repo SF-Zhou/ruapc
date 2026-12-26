@@ -278,6 +278,8 @@ pub(super) enum PathFailure {
     PrepareOverloaded(Error),
     /// Local setup or registration failed. Do not penalize the peer.
     Local(Error),
+    /// A join confirmed the loss of this generation. No NIC is at fault.
+    SessionGone(Error),
     /// Stop this pass, including when activation may have succeeded.
     Stop(Error),
 }
@@ -293,6 +295,7 @@ impl PathFailure {
             Self::DeviceFull(err) => Self::DeviceFull(f(err)),
             Self::PrepareOverloaded(err) => Self::PrepareOverloaded(f(err)),
             Self::Local(err) => Self::Local(f(err)),
+            Self::SessionGone(err) => Self::SessionGone(f(err)),
             Self::Stop(err) => Self::Stop(f(err)),
         }
     }
@@ -303,6 +306,7 @@ impl PathFailure {
             | Self::DeviceFull(err)
             | Self::PrepareOverloaded(err)
             | Self::Local(err)
+            | Self::SessionGone(err)
             | Self::Stop(err) => err,
         }
     }
@@ -334,7 +338,9 @@ impl ConnectPlan {
             PathFailure::PrepareOverloaded(_) => self
                 .candidates
                 .retain(|other| other.path.remote.device != candidate.path.remote.device),
-            PathFailure::Local(_) | PathFailure::Stop(_) => return false,
+            PathFailure::Local(_) | PathFailure::SessionGone(_) | PathFailure::Stop(_) => {
+                return false;
+            }
         }
         true
     }

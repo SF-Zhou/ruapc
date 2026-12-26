@@ -39,6 +39,12 @@ lookup can still authorize it. A failed join never opens a session implicitly.
 The last detach closes the generation permanently, even if a handler
 still holds an old socket.
 
+If the acceptor has no record of the token, it rejects the join with
+`RdmaSessionGone`. The initiator closes only the generation that sent
+that join, including pending candidates. It can reopen without waiting
+for the last QP to report a transport error. A generic `ConnectionClosed`
+or a temporarily missing join anchor cannot revoke a session.
+
 The token identifies a session within the trusted bootstrap control plane.
 It does not establish endpoint equivalence. Each side allocates
 a process-local session ID and a separate connection ID per physical QP.
@@ -452,8 +458,9 @@ NIC once in the same pass. It reconsiders every compatible local route
 that still has capacity. A late failure from the previous round cannot
 penalize the new one. The pass ends when no handshakes remain.
 A successful connection clears backoff unless that round exhausted the
-NIC's routes and left the fill incomplete. If the session or incumbent
-changes, discarding the replacement preserves the target's retry history.
+NIC's routes and left the fill incomplete. `RdmaSessionGone` does not
+count against the selected NIC. If the session or incumbent changes,
+discarding the replacement preserves the target's retry history.
 
 If the last verified path fails while every compatible NIC is in backoff
 from earlier fills, recovery can try the NIC with the earliest retry time
@@ -659,7 +666,10 @@ closes an inbound connection, the original initiator detects that closure
 through a retirement notice, its probes or transport errors and rebuilds
 the connection. An inbound NIC address never establishes peer identity.
 Without a surviving path for notification or local detection, an idle peer
-with probes disabled may need another application call.
+with probes disabled may need another application call. A full DATA window
+can also block new SENDs after all posted work has completed. If no new
+join is attempted, periodic probes can be the only remaining way to detect
+the loss of the peer.
 
 Timeouts accumulate across scheduled rounds, not three immediate attempts.
 With defaults, persistent probe timeouts normally close a connection after

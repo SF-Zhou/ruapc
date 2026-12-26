@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 - Recover RDMA coverage without keeping extra QPs after a NIC returns.
   A capacity failure on one route no longer blocks other feasible replacements.
+- Retire a lost RDMA session when the acceptor explicitly rejects its token.
+  Exhaustive matches on `ErrorKind` must handle the new `RdmaSessionGone` variant.
 
 ## [0.2.0-alpha.11] - 2026-12-25
 

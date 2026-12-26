@@ -125,6 +125,7 @@ impl From<&ErrorKind> for CallStatus {
             }
             NotConnected
             | ConnectionClosed
+            | RdmaSessionGone
             | TcpConnectFailed
             | TcpBindFailed
             | WebSocketConnectFailed

@@ -321,6 +321,7 @@ pub(super) fn is_connection_failure(err: &Error) -> bool {
             | ErrorKind::HttpWaitRspFailed
             | ErrorKind::HttpSendReqFailed
             | ErrorKind::ConnectionClosed
+            | ErrorKind::RdmaSessionGone
             | ErrorKind::RdmaSendFailed
             | ErrorKind::RdmaRecvFailed
             | ErrorKind::RdmaReadTimeout
@@ -377,6 +378,15 @@ mod tests {
         assert!(is_connection_failure(&Error::kind(
             ErrorKind::TcpConnectFailed
         )));
+    }
+
+    #[test]
+    fn session_loss_allows_retry_only_before_acceptance() {
+        let error = Error::kind(ErrorKind::RdmaSessionGone);
+        let acquire = AttemptFailure::acquire(error.clone());
+        assert_eq!(acquire.disposition, AttemptDisposition::Retryable);
+        let response = AttemptFailure::from(error);
+        assert_eq!(response.disposition, AttemptDisposition::Terminal);
     }
 
     #[test]

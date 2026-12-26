@@ -412,6 +412,16 @@ impl PlacementPass<'_> {
                 published.insert(remote.clone());
                 continue;
             };
+            // A rejected generation invalidates the entire batch, including
+            // outstanding siblings. Reopen once without penalizing the NIC.
+            if matches!(failure, PathFailure::SessionGone(_)) {
+                if matches!(phase, FillPhase::Adding | FillPhase::WaitingForSiblings) {
+                    phase = FillPhase::Retrying;
+                    continue;
+                }
+                last_failure = Some(failure);
+                break;
+            }
             // An old sibling may finish after the timer fired. Its failure
             // cannot discard a newly reopened route or charge the new round.
             if !resumed && retries.resumed.contains(remote) && !failure.is_local() {
@@ -484,6 +494,7 @@ impl PlacementPass<'_> {
                     }
                     return Ok(changed);
                 }
+                Err(PathFailure::SessionGone(_)) => return Ok(false),
                 Err(err @ PathFailure::Local(_)) => return Err(err),
                 Err(err @ PathFailure::DeviceFull(_)) => full = Some(err),
                 Err(failure) => {
@@ -785,7 +796,7 @@ mod tests {
         rdma.peers.connections_per_remote_nic = 1;
         let router = if remote_overload {
             // Reject the first replacement after all three initial prepares.
-            failing_prepare_router(3)
+            failing_prepare_router(3, ErrorKind::Overloaded)
         } else {
             rdma.polling.device_cq_len = 64;
             Router::default()
@@ -1131,7 +1142,7 @@ mod tests {
     /// Fails the `fail_call`-th `prepare_connection` request with a peer error
     /// and forwards every other call, so a background fill can fail once and
     /// then succeed when a later trigger retries it.
-    fn failing_prepare_router(fail_call: usize) -> Router {
+    fn failing_prepare_router(fail_call: usize, kind: ErrorKind) -> Router {
         let mut router = Router::default();
         let calls = Arc::new(AtomicUsize::new(0));
         router.wrap_method("RdmaService/prepare_connection", move |original| {
@@ -1139,8 +1150,9 @@ mod tests {
             let calls = calls.clone();
             Box::new(move |mut context, payload| {
                 if calls.fetch_add(1, Ordering::SeqCst) == fail_call {
+                    let error = kind.clone();
                     tokio::spawn(async move {
-                        context.send_err_rsp(ErrorKind::Overloaded.into()).await;
+                        context.send_err_rsp(error.into()).await;
                     });
                     return Ok(());
                 }
@@ -1758,6 +1770,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_join_to_a_retired_session_reopens_and_fills_in_one_pass() {
+        check_failed_join(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_generic_connection_closed_during_join_preserves_the_session() {
+        check_failed_join(false).await;
+    }
+
+    async fn check_failed_join(retire_session: bool) {
+        let mut config = small_rdma_config();
+        config.rdma.as_mut().unwrap().peers.connections_per_peer = 2;
+        let router = if retire_session {
+            Router::default()
+        } else {
+            failing_prepare_router(1, ErrorKind::ConnectionClosed)
+        };
+        let server = Server::create(router, &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        let ctx = Context::create(&config).unwrap();
+        let state = &ctx.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peer(&endpoint);
+        let mut guard = peer.controller.pass.lock().await;
+
+        // Publish one path so filling the second slot must join its session.
+        let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
+        let batch = super::HandshakeBatch::new(&peer).unwrap();
+        let id = super::super::next_attempt_id();
+        let first = pool
+            .connect_addition(&peer, state, &batch, &plan.candidates[0], id)
+            .await
+            .unwrap();
+        let old = first.socket().clone();
+        peer.admit_established(first, 0).unwrap();
+        let acceptor = server.state().socket_pool.rdma_pool().unwrap();
+        if retire_session {
+            // No surviving sibling can report the loss. The idle initiator
+            // has no outstanding work to produce a failed completion.
+            acceptor.inbound_paths().next().unwrap().set_error();
+            assert!(acceptor.inbound_session(old.session.token).is_none());
+        }
+        assert!(peer.contains_active(&old));
+        let progress = pool
+            .placement_pass(&peer, state, &mut guard)
+            .apply_placement(plan)
+            .await
+            .unwrap();
+        if retire_session {
+            assert!(old.session.is_closed());
+            assert!(guard.remotes.is_empty());
+            assert!(progress);
+            assert_eq!(peer.healthy_count(), 2);
+            assert!(!peer.needs_connections());
+            assert_ne!(peer.live_session().unwrap().token, old.session.token);
+            assert_eq!(acceptor.inbound_paths().count(), 2);
+        } else {
+            assert!(peer.contains_active(&old));
+            assert!(old.state.is_ok());
+            assert!(acceptor.inbound_session(old.session.token).is_some());
+        }
+        drop(guard);
+        state.socket_pool.stop();
+        server.stop();
+        tokio::join!(state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test]
+    async fn a_rejected_generation_does_not_penalize_the_replacement_nic() {
+        let mut config = small_rdma_config();
+        let peers = &mut config.rdma.as_mut().unwrap().peers;
+        peers.connections_per_remote_nic = 1;
+        peers.preconnect_max_per_peer = 1;
+        let server = Server::create(Router::default(), &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        let ctx = Context::create(&config).unwrap();
+        let state = &ctx.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peer(&endpoint);
+        let mut guard = peer.controller.pass.lock().await;
+        let mut plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
+        pool.placement_pass(&peer, state, &mut guard)
+            .apply_placement(plan.clone())
+            .await
+            .unwrap();
+        let acceptor = server.state().socket_pool.rdma_pool().unwrap();
+        acceptor.inbound_paths().next().unwrap().retire_from_peer();
+
+        // A change in the advertised NICs calls for replacement at the cap.
+        for pair in &mut plan.candidates {
+            pair.path.remote.device = "replacement".into();
+        }
+        assert!(
+            !pool
+                .placement_pass(&peer, state, &mut guard)
+                .apply_placement(plan)
+                .await
+                .unwrap()
+        );
+        assert!(guard.remotes.is_empty());
+        assert!(peer.live_session().is_none() && peer.needs_connections());
+        drop(guard);
+        state.socket_pool.stop();
+        server.stop();
+        tokio::join!(state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test]
     async fn a_rejected_opening_batch_gets_only_one_fresh_generation_per_pass() {
         let config = small_rdma_config();
         let (router, mut prepares) = gated_router();
@@ -2120,7 +2242,8 @@ mod tests {
 
         // The second prepare request (the first background fill) fails; every
         // later request is served normally.
-        let server = Server::create(failing_prepare_router(1), &config).unwrap();
+        let server =
+            Server::create(failing_prepare_router(1, ErrorKind::Overloaded), &config).unwrap();
         let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let endpoint = Endpoint::rdma(Transport::TCP, [address]).unwrap();
         let context = Context::create(&config)

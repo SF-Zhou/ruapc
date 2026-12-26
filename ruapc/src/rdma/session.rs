@@ -322,6 +322,15 @@ impl RdmaSession {
         *self.generation.lock().unwrap() == Generation::Closed
     }
 
+    /// The acceptor has lost this generation. Fence late preparations before
+    /// retiring its members. Each close takes the generation lock on detach.
+    pub(super) fn retire_from_peer(&self) {
+        *self.generation.lock().unwrap() = Generation::Closed;
+        for path in self.registered_paths() {
+            path.retire_from_peer();
+        }
+    }
+
     /// Registration can only join the socket's own generation.
     pub(super) fn attach(socket: &Arc<RdmaSocket>) -> Result<()> {
         let session = &socket.session;
