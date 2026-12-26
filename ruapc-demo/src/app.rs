@@ -146,6 +146,10 @@ struct RdmaOptions {
     #[arg(long, default_value = "50")]
     poll_spin_us: u64,
 
+    /// RDMA: dispatch polling window in microseconds. Workers yield between bursts.
+    #[arg(long, default_value = "50")]
+    dispatch_spin_us: u64,
+
     /// RDMA: dispatch worker tasks shared by all poll threads.
     #[arg(long, default_value = "32")]
     dispatch_workers: u32,
@@ -166,6 +170,7 @@ impl RdmaOptions {
         let mut config = RdmaSocketPoolConfig::default();
         config.polling.poll_threads_per_device = self.poll_threads;
         config.polling.poll_spin_us = self.poll_spin_us;
+        config.polling.dispatch_spin_us = self.dispatch_spin_us;
         config.polling.dispatch_workers = self.dispatch_workers;
         config.peers.connections_per_remote_nic = self.conns_per_remote_nic;
         config.peers.connections_per_peer = self.conns_per_peer;

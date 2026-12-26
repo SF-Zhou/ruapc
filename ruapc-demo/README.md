@@ -262,7 +262,7 @@ cargo run -p ruapc-demo --release --features rdma --bin client -- \
 ```
 
 Feature-enabled builds also expose `--poll-threads`, `--poll-spin-us`,
-`--dispatch-workers`, `--recv-queue-len` and `--traffic-class`.
+`--dispatch-workers`, `--dispatch-spin-us`, `--recv-queue-len` and `--traffic-class`.
 Inspect `--help` with `--features rdma` for their defaults.
 See [RDMA connection setup](../docs/rdma-connection.md) for path selection and
 configuration details.
@@ -366,10 +366,14 @@ python3 ruapc-demo/bench_rdma.py --device mlx5_0 --numa-node 0 --cpu-base 0 \
 - `--worker-threads` selects Tokio workers per process (default 3).
   Use `--sdk-workers` and `--daemon-workers` to tune the managed client and
   daemon independently. For a larger host see the [small RPC configuration](../docs/rdma-manager.md#tuning-small-rpcs).
-  The server, direct clients and manager share the same settings for
-  `--poll-threads` (default 1 CQ poll thread per device),
-  `--poll-spin-us` (50 µs), `--dispatch-workers` (32 tasks) and
-  `--recv-queue-len` (8 posted receives per connection, range 2–64).
+- The script applies the same RDMA settings to the server, direct clients
+  and `ruapcd`. Defaults are one CQ poll thread per device (`--poll-threads`),
+  32 dispatch tasks (`--dispatch-workers`) and eight posted receives per
+  connection (`--recv-queue-len`, range 2–64).
+  `--poll-spin-us` sets how long CQ threads busy-poll after a completion.
+  `--dispatch-spin-us` sets how long dispatch tasks check for more work
+  after a batch. They yield to Tokio between short bursts of checks.
+  Both windows default to 50 µs. Set either to 0 to disable it.
 
 `echo16-p4` runs four clients with eight coroutines each. `mixed-p4` runs echo,
 read, write and write-lent in separate processes with four coroutines each.

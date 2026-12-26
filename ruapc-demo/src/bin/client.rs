@@ -553,6 +553,20 @@ mod tests {
 
     #[cfg(feature = "rdma")]
     #[test]
+    fn cq_and_dispatch_spin_windows_are_independent() {
+        let polling = |args: &[&str]| {
+            let args = Args::try_parse_from(args).unwrap();
+            args.pool.config(true).rdma.unwrap().polling
+        };
+        let defaults = polling(&["client"]);
+        assert_eq!(defaults, ruapc::rdma::RdmaPollingConfig::default());
+        let tuned = polling(&["client", "--poll-spin-us=100", "--dispatch-spin-us=0"]);
+        assert_eq!(tuned.poll_spin_us, 100);
+        assert_eq!(tuned.dispatch_spin_us, 0);
+    }
+
+    #[cfg(feature = "rdma")]
+    #[test]
     fn rdma_targets_and_connectivity_domains_are_independent() {
         let defaults = Args::try_parse_from(["client"]).unwrap();
         let pool = defaults.pool.config(true).rdma.unwrap();

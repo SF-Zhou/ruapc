@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Changed
+
+- Prefer the same idle dispatch worker across a session's QPs for single
+  receive buffers. Check the queue in short bursts while spinning.
+- Recheck an empty shared-memory ring in short bursts during active polling
+  between the SDK and `ruapcd`.
+
 ### Fixed
 
 - Recover RDMA coverage without keeping extra QPs after a NIC returns.
