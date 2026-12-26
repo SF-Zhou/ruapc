@@ -316,17 +316,6 @@ impl PeerState {
             .count()
     }
 
-    pub(super) fn drain_blocks_replacement(&self, cap: usize) -> bool {
-        let view = self.placement();
-        view.draining.is_some()
-            && view
-                .active
-                .iter()
-                .filter(|s| s.socket.state.is_ok())
-                .count()
-                >= cap
-    }
-
     pub(super) fn fill_state(&self) -> FillState {
         self.controller
             .intent
@@ -366,7 +355,7 @@ impl PeerState {
             &HashSet::new(),
             config.connections_per_remote_nic as usize,
             config.connections_per_peer as usize,
-            config.preconnect_max_per_peer as usize,
+            config.active_target(remote_names.len()),
         )
         .is_some()
         {

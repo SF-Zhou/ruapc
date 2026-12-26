@@ -200,8 +200,9 @@ impl RdmaSocketPool {
                 if let Some(at) = timers.retry_at() {
                     return NextPass::At(at);
                 }
-                if peer.drain_blocks_replacement(self.config.peers.preconnect_max_per_peer as usize)
-                {
+                // Additions can run during a drain. With no progress or timer,
+                // the next replacement waits for the drain's explicit wakeup.
+                if peer.placement().draining.is_some() {
                     return NextPass::Idle;
                 }
                 // The incumbent or generation changed during a handshake.
@@ -299,31 +300,17 @@ impl PlacementPass<'_> {
         let blocked = self
             .timers
             .blocked_remotes(&remotes, view.active.len(), fill);
-        let cap = config.preconnect_max_per_peer as usize;
+        // Keep the same target through backoff and parallel handshakes.
+        // A returning NIC may need to displace a fallback connection.
+        let cap = config.active_target(remotes.len());
         if view.active.len() >= cap && view.draining.is_none() {
-            let names: Vec<_> = view
-                .active
-                .iter()
-                .map(|s| s.socket.path.remote.device.clone())
-                .collect();
-            if let Some(ReconcileAction::ReplaceCoverage { remote, victim }) =
-                next_connection_action(
-                    &remotes,
-                    &names,
-                    &blocked,
-                    config.connections_per_remote_nic as usize,
-                    config.connections_per_peer as usize,
-                    cap,
-                )
-            {
-                let work = self.replace_coverage(&mut plan, view.active, &remote, &victim);
-                let result = peer.until_path_failure(work).await.unwrap_or(Ok(false));
-                peer.finish_recovery(&remotes, config);
-                return result;
-            }
+            let work = self.restore_coverage(&mut plan, &view.active, &remotes, blocked, cap);
+            let result = peer.until_path_failure(work).await.unwrap_or(Ok(false));
+            peer.finish_recovery(&remotes, config);
+            return result;
         }
         drop(view);
-        self.fill_slots(plan, &remotes, blocked, avoided).await
+        self.fill_slots(plan, &remotes, blocked, avoided, cap).await
     }
 
     async fn fill_slots(
@@ -332,6 +319,7 @@ impl PlacementPass<'_> {
         remotes: &[String],
         blocked: HashSet<String>,
         avoided: &HashSet<String>,
+        cap: usize,
     ) -> PathResult<bool> {
         let Self {
             pool,
@@ -384,6 +372,7 @@ impl PlacementPass<'_> {
                     &plan,
                     &projected,
                     avoided,
+                    cap,
                     PARALLELISM - pending.len(),
                 ) {
                     let batch = match &batch {
@@ -464,56 +453,100 @@ impl PlacementPass<'_> {
         Ok(!published.is_empty())
     }
 
-    async fn replace_coverage(
+    /// Stage at most one successful move. A full device or an exhausted
+    /// route must not keep a different missing NIC waiting behind it.
+    async fn restore_coverage(
         &mut self,
         plan: &mut ConnectPlan,
-        mut existing: Vec<Stripe>,
+        active: &[Stripe],
+        remotes: &[String],
+        mut blocked: HashSet<String>,
+        cap: usize,
+    ) -> PathResult<bool> {
+        let config = &self.pool.config.peers;
+        let names: Vec<_> = active
+            .iter()
+            .map(|s| s.socket.path.remote.device.clone())
+            .collect();
+        let mut full = None;
+        while let Some(ReconcileAction::ReplaceCoverage { remote, victim }) = next_connection_action(
+            remotes,
+            &names,
+            &blocked,
+            config.connections_per_remote_nic as usize,
+            config.connections_per_peer as usize,
+            cap,
+        ) {
+            match self.replace_coverage(plan, active, &remote, &victim).await {
+                Ok(changed) => {
+                    if changed {
+                        self.timers.remote_succeeded(&remote);
+                    }
+                    return Ok(changed);
+                }
+                Err(err @ PathFailure::Local(_)) => return Err(err),
+                Err(err @ PathFailure::DeviceFull(_)) => full = Some(err),
+                Err(failure) => {
+                    self.timers.remote_failed(&remote);
+                    tracing::debug!(peer = %self.peer.endpoint, remote, ?failure, "RDMA coverage replacement failed");
+                    if matches!(failure, PathFailure::Stop(_)) {
+                        return Ok(false);
+                    }
+                }
+            }
+            // Failover already pruned the routes it ruled out. A full local
+            // CQ may have eliminated other targets too. Keep those NICs in
+            // the donor calculation without charging them a remote failure.
+            let available = self.pool.eligible_remote_nics(&plan.candidates);
+            blocked.insert(remote);
+            blocked.extend(
+                remotes
+                    .iter()
+                    .filter(|nic| !available.contains(nic))
+                    .cloned(),
+            );
+        }
+        full.map_or(Ok(false), Err)
+    }
+
+    async fn replace_coverage(
+        &self,
+        plan: &mut ConnectPlan,
+        existing: &[Stripe],
         remote: &str,
         donor: &str,
     ) -> PathResult<bool> {
         let Self {
-            pool,
-            peer,
-            state,
-            ref mut timers,
+            pool, peer, state, ..
         } = *self;
-        let index = existing
+        let victim = &existing
             .iter()
-            .position(|s| s.socket.path.remote.device == donor)
-            .expect("placement selected an existing path");
-        let victim = existing.swap_remove(index).socket;
+            .find(|s| s.socket.path.remote.device == donor)
+            .expect("placement selected an existing path")
+            .socket;
         let avoided = HashSet::new();
         let preference = PathPreference {
             remote_device: Some(remote),
             avoided_remote_nics: &avoided,
         };
-        let projected: Vec<_> = existing.iter().map(|s| s.socket.path.clone()).collect();
-        let victim = &victim;
-        let existing = existing.as_slice();
-        let result = pool
-            .with_path_failover(peer, plan, preference, &projected, |candidate| async move {
-                let prepared = pool.connect_stripe(peer, state, &candidate).await?;
-                // A fallback may use another local NIC on this donor.
-                let victim = existing
-                    .iter()
-                    .find(|s| {
-                        s.socket.path.remote.device == donor
-                            && s.socket.path.local.device == candidate.path.local.device
-                    })
-                    .map_or(victim, |s| &s.socket);
-                pool.admit_replacing(peer, state, victim, prepared).await
-            })
-            .await;
-        match result {
-            Ok(true) => timers.remote_succeeded(remote),
-            Err(ref failure) if !failure.is_local() => {
-                timers.remote_failed(remote);
-                tracing::debug!(peer = %peer.endpoint, remote, ?failure, "RDMA coverage replacement failed");
-                return Ok(false);
-            }
-            _ => {}
-        }
-        result
+        let projected: Vec<_> = existing
+            .iter()
+            .filter(|s| s.socket.conn_id != victim.conn_id)
+            .map(|s| s.socket.path.clone())
+            .collect();
+        pool.with_path_failover(peer, plan, preference, &projected, |candidate| async move {
+            let prepared = pool.connect_stripe(peer, state, &candidate).await?;
+            // A fallback may use another local NIC on this donor.
+            let victim = existing
+                .iter()
+                .find(|s| {
+                    s.socket.path.remote.device == donor
+                        && s.socket.path.local.device == candidate.path.local.device
+                })
+                .map_or(victim, |s| &s.socket);
+            pool.admit_replacing(peer, state, victim, prepared).await
+        })
+        .await
     }
 }
 
@@ -670,6 +703,130 @@ mod tests {
             Some(peer.placement().draining.as_ref().unwrap().socket.conn_id),
             first.conn_id()
         );
+        drop(guard);
+        state.socket_pool.stop();
+        server.stop();
+        tokio::join!(state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test]
+    async fn returning_remote_recovers_coverage_without_growing_the_peer() {
+        let mut config = small_rdma_config();
+        let peers = &mut config.rdma.as_mut().unwrap().peers;
+        peers.connections_per_peer = 4;
+        peers.connections_per_remote_nic = 2;
+        let server = Server::create(Router::default(), &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        let context = Context::create(&config).unwrap();
+        let state = &context.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peer(&endpoint);
+        let mut guard = peer.controller.pass.lock().await;
+
+        // Two placement labels share the same physical route on single-NIC CI.
+        let mut plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
+        let mut second = plan.candidates[0].clone();
+        second.path.remote.device = "second".into();
+        plan.candidates.push(second);
+        guard.remotes.insert(
+            "second".into(),
+            RetryBackoff {
+                failures: 1,
+                retry_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+        let step = async |timers: &mut super::RetryState, on_second, progress| {
+            let changed = pool
+                .placement_pass(&peer, state, timers)
+                .apply_placement(plan.clone())
+                .await
+                .unwrap();
+            assert_eq!(changed, progress);
+            let live = peer.active_snapshot();
+            assert_eq!(live.len(), 4);
+            assert_eq!(
+                live.iter()
+                    .filter(|s| s.socket.path.remote.device == "second")
+                    .count(),
+                on_second
+            );
+            assert_eq!(peer.needs_connections(), on_second < 2);
+        };
+
+        // Fill the total floor on the only available NIC. Once the second
+        // returns, replace one at a time even with the default unlimited cap.
+        step(&mut guard, 0, true).await;
+        guard.remote_succeeded("second");
+        step(&mut guard, 1, true).await;
+        step(&mut guard, 1, false).await;
+        peer.placement().draining.unwrap().socket.set_error();
+        step(&mut guard, 2, true).await;
+        drop(guard);
+        state.socket_pool.stop();
+        server.stop();
+        tokio::join!(state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test]
+    async fn coverage_replacement_skips_a_full_local_cq() {
+        check_replacement_fallback(false).await;
+    }
+
+    #[tokio::test]
+    async fn coverage_replacement_skips_an_overloaded_remote() {
+        check_replacement_fallback(true).await;
+    }
+
+    async fn check_replacement_fallback(remote_overload: bool) {
+        let mut config = small_rdma_config();
+        let rdma = config.rdma.as_mut().unwrap();
+        rdma.peers.connections_per_peer = 3;
+        rdma.peers.connections_per_remote_nic = 1;
+        let router = if remote_overload {
+            // Reject the first replacement after all three initial prepares.
+            failing_prepare_router(3)
+        } else {
+            rdma.polling.device_cq_len = 64;
+            Router::default()
+        };
+        let server = Server::create(router, &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        let context = Context::create(&config).unwrap();
+        let state = &context.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peer(&endpoint);
+        let mut guard = peer.controller.pass.lock().await;
+        let mut plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
+        pool.placement_pass(&peer, state, &mut guard)
+            .apply_placement(plan.clone())
+            .await
+            .unwrap();
+        assert_eq!(peer.healthy_count(), 3);
+
+        // Both missing NICs share the real route. Only the first must fail.
+        let mut busy = plan.candidates[0].clone();
+        let mut spare = busy.clone();
+        busy.path.remote.device = "busy".into();
+        spare.path.remote.device = "spare".into();
+        if !remote_overload {
+            // Four ordinary QPs fit in 64 entries. This one needs over 127.
+            busy.config.recv_queue_len = 64;
+            busy.config.qp.max_recv_wr = 64;
+        }
+        plan.candidates.extend([busy, spare.clone()]);
+        assert!(
+            pool.placement_pass(&peer, state, &mut guard)
+                .apply_placement(plan)
+                .await
+                .unwrap()
+        );
+        let live = peer.active_snapshot();
+        assert_eq!(live.len(), 3);
+        assert!(live.iter().any(|s| s.socket.path == spare.path));
+        assert_eq!(guard.remotes.contains_key("busy"), remote_overload);
+        assert!(peer.needs_connections());
         drop(guard);
         state.socket_pool.stop();
         server.stop();

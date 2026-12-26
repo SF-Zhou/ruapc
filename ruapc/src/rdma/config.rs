@@ -260,6 +260,15 @@ impl Default for RdmaPeerPoolConfig {
 }
 
 impl RdmaPeerPoolConfig {
+    pub(super) fn active_target(&self, remote_count: usize) -> usize {
+        ruapc_rdma_policy::coverage::connection_target(
+            remote_count,
+            self.connections_per_remote_nic as usize,
+            self.connections_per_peer as usize,
+            self.preconnect_max_per_peer as usize,
+        )
+    }
+
     fn validate(&self) -> Result<()> {
         if self.connections_per_peer == 0 {
             return Err(invalid_config(

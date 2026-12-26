@@ -31,6 +31,21 @@ pub fn eligible_remote_nics<'a>(
     remotes.into_iter().map(str::to_owned).collect()
 }
 
+/// Desired active count for a peer. Count all compatible remote NICs
+/// before excluding temporarily blocked paths. Pass this as the limit for
+/// both additions and coverage replacements in the same planning pass.
+pub fn connection_target(
+    remote_count: usize,
+    min_per_remote: usize,
+    target: usize,
+    max: usize,
+) -> usize {
+    remote_count
+        .saturating_mul(min_per_remote)
+        .max(target)
+        .min(max)
+}
+
 /// A single action for the peer's connection controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReconcileAction {
@@ -118,6 +133,14 @@ mod tests {
     use super::*;
 
     use super::super::{PathClass, path_candidate};
+
+    #[test]
+    fn connection_target_combines_coverage_and_total_floor_within_the_cap() {
+        assert_eq!(connection_target(2, 0, 4, 8), 4);
+        assert_eq!(connection_target(2, 1, 4, 8), 4);
+        assert_eq!(connection_target(2, 3, 4, 8), 6);
+        assert_eq!(connection_target(2, usize::MAX, 4, 8), 8);
+    }
 
     #[test]
     fn an_undiscovered_peer_keeps_its_fill_target() {

@@ -475,10 +475,15 @@ maintenance disabled.
 
 ### Replacement and drain
 
-At the active cap, the controller can restore missing remote coverage by
-replacing a path to an ineligible NIC or a NIC with at least two more
-connections than the target. It scores candidates against the paths that
-would remain. A cap below the full target can leave some NICs uncovered.
+Once the [desired count](#connection-targets) is reached, the controller
+restores coverage by replacing one path at a time, even if the cap allows
+more connections. It prefers a path to an ineligible NIC, then one to a
+NIC with at least two more connections than the target. It scores candidates
+against the paths that would remain. A low cap can leave some NICs uncovered.
+
+If a local CQ is full or the acceptor refuses a prepare for lack of capacity,
+the controller tries other feasible coverage targets in the same pass.
+Only a successful replacement starts a drain.
 
 Each maintenance pass considers one group for rebalancing. Optional
 migration skips penalized pairs and preserves remote coverage. A remote

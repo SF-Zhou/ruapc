@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- Recover RDMA coverage without keeping extra QPs after a NIC returns.
+  A capacity failure on one route no longer blocks other feasible replacements.
+
 ## [0.2.0-alpha.11] - 2026-12-25
 
 Calls with write attachments require both peers to upgrade together.
