@@ -104,7 +104,7 @@ impl<Req: Serialize> RequestBody for Direct<'_, Req> {
         let read_regions = path.socket.export_regions(self.read.buffers())?;
         #[cfg(feature = "rdma")]
         if let (Socket::RDMA(rdma), Some(target)) = (path.socket, _target) {
-            target.check_registration(rdma.queue_pair.device_index)?;
+            target.check_registration(rdma.device_index())?;
         }
         Ok(Prepared {
             read_regions,
@@ -171,9 +171,7 @@ impl RequestBody for managed::Forward {
             .await
             .map_err(|err| AttemptFailure::on_path(err, path.socket, path.binding, deadline))?;
         Ok(Prepared {
-            read_regions: self
-                .attachments
-                .initial_regions(rdma.queue_pair.device_index)?,
+            read_regions: self.attachments.initial_regions(rdma.device_index())?,
             dispatch,
         })
     }

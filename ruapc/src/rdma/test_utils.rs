@@ -118,7 +118,7 @@ impl RdmaConnection {
                     }],
                 };
                 self.socket
-                    .queue_pair
+                    .qp()
                     .prepare_recoverable_reads(destinations, vec![read])
                     .map_err(|(error, buffers)| (error.into(), buffers))
             })

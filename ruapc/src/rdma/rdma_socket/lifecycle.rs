@@ -19,12 +19,6 @@ impl RdmaSocket {
         self.send_released.load(Ordering::Acquire)
     }
 
-    /// Schedules poll-thread maintenance of this connection. Use after any
-    /// change that produces no completion: pending sends or errors.
-    pub(crate) fn wake_poller(&self) {
-        self.queue_pair.wake_poller(&self.maintenance_queued);
-    }
-
     /// These phase transitions run under the session's membership lock.
     pub(in crate::rdma) fn enable_submissions(&self) -> bool {
         self.state
@@ -166,7 +160,7 @@ impl RdmaSocket {
         if binding == RdmaBinding::Session {
             self.wait_for_withdrawal(true).await;
         } else {
-            self.read_credits.closed().await;
+            self.read_credits().closed().await;
         }
     }
 
@@ -250,11 +244,7 @@ impl RdmaSocket {
             self.session.begin_retirement();
         }
         self.session_send_closed.notify_waiters();
-        self.read_credits.close();
-        // Notify callers even if the provider never produces flush CQEs.
-        // Failure notification preserves posted buffers and READ permits.
-        self.fail_read_batches();
-        self.large.close();
+        self.transport.close();
         self.session.detach(self.conn_id);
         if let Some(failed) = self.failure.lock().unwrap().take() {
             let _ = failed.send(notify_peer);

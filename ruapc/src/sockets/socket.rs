@@ -103,7 +103,7 @@ impl Socket {
                 .collect()),
             #[cfg(feature = "rdma")]
             Socket::RDMA(socket) => {
-                let device = socket.queue_pair.device_index;
+                let device = socket.device_index();
                 // Collecting through Result loses the exact size hint, so even
                 // a single region would grow the ThinVec to four slots.
                 let mut regions = ThinVec::with_capacity(buffers.len());
@@ -254,7 +254,7 @@ mod tests {
         let connection = RdmaConnection::establish().await;
         let socket = Socket::from(&connection.socket);
         let pool = &connection.context.state.buffer_pool;
-        let device = connection.socket.queue_pair.device_index;
+        let device = connection.socket.device_index();
         let buffers = [pool.allocate(8).unwrap(), pool.allocate(16).unwrap()];
         let expected = buffers
             .each_ref()

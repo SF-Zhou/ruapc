@@ -245,6 +245,7 @@ with `rdma/`.
 | `write_target/managed.rs` | Granting and recovering SDK destinations through the daemon |
 | `read_source.rs` | Mailbox and source operations driven by the original borrowing future |
 | `reply.rs` | Write receipts and shared reply types with local destination availability |
+| `rdma/rdma_socket/transport.rs` | QP lifetime, large-transfer holds and final READ settlement |
 | `rdma/rdma_socket/read.rs` | Concrete READ planning and execution |
 | `rdma/rdma_socket/read/credits.rs` | SQ/NIC admission, closure and completion credits |
 | `rdma/rdma_socket/read/pending.rs` | Weak READ tracking, deadline policy and failure notification |

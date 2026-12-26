@@ -232,7 +232,7 @@ impl RdmaSocket {
                 // order so that whichever WR actually closes the window
                 // produces a CQE. Imported buffers must also settle on idle.
                 let forced = window_tail || buffer.is_imported();
-                let posted = self.queue_pair.send_with_signal_if(
+                let posted = self.qp().send_with_signal_if(
                     buffer,
                     ibv_send_flags::IBV_SEND_SIGNALED,
                     || forced || self.progress.signal_first() || self.state.window_full(),
@@ -301,7 +301,7 @@ impl RdmaSocket {
         frames: Box<[Buffer]>,
         deadline: Instant,
     ) -> Result<bool> {
-        if !(2..=self.queue_pair.gather_limit()).contains(&frames.len()) {
+        if !(2..=self.gather_limit()).contains(&frames.len()) {
             return Err(ErrorKind::InvalidArgument.into());
         }
         let _submission = self.begin_framed_send(meta, frames.iter().map(Buffer::len).sum())?;
@@ -313,7 +313,7 @@ impl RdmaSocket {
             SendPermit::Granted { .. } => {
                 // Always signaled. The QP holds every imported buffer until
                 // completion, even if the application cancels the entire group.
-                let sequence = self.queue_pair.send_gather(frames, None).map_err(|e| {
+                let sequence = self.qp().send_gather(frames, None).map_err(|e| {
                     self.set_error();
                     Error::new(ErrorKind::RdmaSendFailed, e.to_string())
                 })?;

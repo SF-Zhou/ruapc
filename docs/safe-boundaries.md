@@ -132,8 +132,9 @@ for capacity requirements during nested calls.
 
 Cancelling a receive task, abandoning a posted READ or failing confirmation
 moves the connection to ERR. A cleanup timeout closes the connection.
-`RdmaSocket` destroys its QP before dropping the table, retaining all
-unconfirmed sources until provider QP destruction succeeds.
+The socket's `QpTransport` destroys the provider QP before dropping the
+table or refunding credits for unpolled READs. Session removal alone
+releases neither resource.
 
 A successful offer response acknowledges only the start of a receive task.
 A `finish` RPC is the peer's assertion that its READs have settled. It carries

@@ -46,7 +46,7 @@ impl AcceptLease {
             tracing::warn!(
                 attempt_id,
                 conn_id = self.accepted_connection_id,
-                local_qp = socket.queue_pair.qp_num(),
+                local_qp = socket.qp_num(),
                 path = ?socket.path,
                 "RDMA accept lease expired before activation"
             );
@@ -290,7 +290,7 @@ impl RdmaSocketPool {
         tracing::debug!(
             conn_id = socket.conn_id,
             session_id = socket.session.conn_id,
-            local_qp = socket.queue_pair.qp_num(),
+            local_qp = socket.qp_num(),
             lease_ms = self.config.peers.connect_lease_ms,
             limits = ?limits,
             "RDMA connection prepared; awaiting data-plane activation"

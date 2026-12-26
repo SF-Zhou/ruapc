@@ -202,7 +202,7 @@ impl Forward {
         let Some((send, receive)) = self.demand else {
             return Ok(None);
         };
-        let Some((device, account)) = peer.slots.device(path.queue_pair.device_index) else {
+        let Some((device, account)) = peer.slots.device(path.device_index()) else {
             return Ok(None);
         };
         #[cfg(feature = "metrics")]

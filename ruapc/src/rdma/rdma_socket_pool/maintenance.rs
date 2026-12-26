@@ -109,7 +109,7 @@ impl RdmaSocketPool {
             if socket.state.is_ok() && self.local_nic_dead(&socket.path.local) {
                 tracing::warn!(
                     device = %socket.path.local.device,
-                    qp = socket.queue_pair.qp_num(),
+                    qp = socket.qp_num(),
                     "local RDMA port down; failing connection"
                 );
                 socket.set_error();
@@ -292,7 +292,7 @@ impl RdmaSocketPool {
             // ACK cannot keep a QP or its receive ring alive indefinitely.
             tokio::select! {
                 () = guard.stopped() => {}
-                () = socket.read_credits.closed() => {}
+                () = socket.send_closed(ruapc_wire::RdmaBinding::Path) => {}
                 _ = tokio::time::timeout_at(deadline.into(), notify_and_drain) => {}
             }
             socket.set_error();

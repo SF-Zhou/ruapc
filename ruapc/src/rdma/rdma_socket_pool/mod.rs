@@ -746,7 +746,7 @@ mod session_tests {
             let mut source = self.server.state().buffer_pool.allocate(LEN).unwrap();
             source.set_len(LEN);
             source.fill(0xa5);
-            let regions = [source.remote_buffer_info(peer.queue_pair.device_index)?];
+            let regions = [source.remote_buffer_info(peer.device_index())?];
             let remote = RemoteSpace::new(&regions)?;
             let mut destination = self.context.state.buffer_pool.allocate(LEN).unwrap();
             destination.set_len(LEN);
@@ -1432,7 +1432,7 @@ mod session_tests {
         let pointers = destinations.each_ref().map(|b| b.as_ptr() as usize);
         let write_len = destinations.iter().map(|b| b.len() as u64).sum::<u64>();
         let expected_reads = (stage == FaultStage::Queued).then(|| {
-            let device = paths[1].0.queue_pair.device_index;
+            let device = paths[1].0.device_index();
             sources
                 .each_ref()
                 .map(|b| b.remote_buffer_info(device).unwrap())
@@ -1488,9 +1488,9 @@ mod session_tests {
                         .unwrap();
                     // Waiting on this NIC holds the ingress QP's first SQ credit,
                     // but the provider has received no WR.
-                    let blocked = origin.read_credits.hold_device_capacity();
+                    let blocked = origin.read_credits().hold_device_capacity();
                     gate.resume.send(()).unwrap();
-                    while origin.read_credits.is_idle() {
+                    while origin.read_credits().is_idle() {
                         tokio::task::yield_now().await;
                     }
                     if stage == FaultStage::StalledAdmission {
@@ -1501,12 +1501,12 @@ mod session_tests {
                             .iter()
                             .find(|(_, s)| s.conn_id != gate.inbound)
                             .unwrap();
-                        while sibling.read_credits.is_idle() {
+                        while sibling.read_credits().is_idle() {
                             tokio::task::yield_now().await;
                         }
                         assert!(origin.is_active() && origin.state.is_ok());
-                        assert!(origin.read_credits.is_idle());
-                        assert_eq!(origin.queue_pair.pending_read_count(), 0);
+                        assert!(origin.read_credits().is_idle());
+                        assert_eq!(origin.qp().pending_read_count(), 0);
                     } else {
                         close(gate.inbound);
                     }
@@ -1638,11 +1638,11 @@ mod session_tests {
     async fn queued_write_after_path_loss(config: SocketPoolConfig, cross_nic: bool) {
         let mut fixture = Fixture::with_config(queued_sends(config), Router::default()).await;
         let mut paths = fixture.connect(&fixture.endpoint).await;
-        paths.sort_by_key(|(path, _)| path.queue_pair.device_index);
+        paths.sort_by_key(|(path, _)| path.device_index());
         let (out, incoming) = &paths[0];
         let (other, sibling) = &paths[1];
-        assert_eq!(out.queue_pair.device_index, 0);
-        assert_eq!(other.queue_pair.device_index, usize::from(cross_nic));
+        assert_eq!(out.device_index(), 0);
+        assert_eq!(other.device_index(), usize::from(cross_nic));
         let state = &fixture.context.state;
         let peer = state
             .socket_pool
@@ -1765,7 +1765,7 @@ mod session_tests {
         assert!(
             paths
                 .iter()
-                .all(|(_, s)| s.queue_pair.pending_read_count() == 0 && s.state.is_ok())
+                .all(|(_, s)| s.qp().pending_read_count() == 0 && s.state.is_ok())
         );
         fixture.shutdown().await;
     }
@@ -2593,20 +2593,20 @@ mod session_tests {
         let sibling = &paths[1].0;
 
         // Hold half the NIC credits through each QP, leaving both SQs idle.
-        let mut left = first.read_credits.hold_device_capacity();
+        let mut left = first.read_credits().hold_device_capacity();
         assert_eq!(left.num_permits(), 32);
         drop(left.split(16).unwrap());
-        let mut right = sibling.read_credits.hold_device_capacity();
+        let mut right = sibling.read_credits().hold_device_capacity();
         assert_eq!(right.num_permits(), 16);
         let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
         let report = pool.path_report().await;
-        let device = &report.devices[first.queue_pair.device_index];
+        let device = &report.devices[first.device_index()];
         assert_eq!(device.read_wr_limit, 32);
         assert_eq!(device.read_wrs_in_use, 32);
         let mut read = Box::pin(fixture.read_on(&paths[0]));
         assert!(futures_util::poll!(&mut read).is_pending());
-        assert!(!first.read_credits.is_idle());
-        assert_eq!(first.queue_pair.pending_read_count(), 0);
+        assert!(!first.read_credits().is_idle());
+        assert_eq!(first.qp().pending_read_count(), 0);
 
         // Releasing a single credit on the sibling admits the waiting READ.
         // Its completion must return that same credit for the sibling's READ.

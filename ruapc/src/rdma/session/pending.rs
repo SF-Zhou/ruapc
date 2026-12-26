@@ -53,7 +53,7 @@ impl RdmaSession {
         let recovery = Recovery {
             session: self.clone(),
             state: state.clone(),
-            device: failed.queue_pair.device_index,
+            device: failed.device_index(),
             port: failed.bandwidth_limiter.clone(),
         };
         let path_id = failed.conn_id;
@@ -227,11 +227,10 @@ impl Recovery {
         loop {
             request.check()?;
             let path = self.session.acquire(Some(deadline)).await?;
-            let path = if device_bound && path.queue_pair.device_index != self.device {
+            let path = if device_bound && path.device_index() != self.device {
                 self.session
                     .select_where(0, &self.session.cursor, |s| {
-                        s.queue_pair.device_index == self.device
-                            && !s.should_reroute(RdmaBinding::Session)
+                        s.device_index() == self.device && !s.should_reroute(RdmaBinding::Session)
                     })
                     .ok_or(ErrorKind::ConnectionClosed)?
             } else {
@@ -241,12 +240,12 @@ impl Recovery {
             // The ingress hint on the receiver will name this new port.
             // A READ must not use a key or bandwidth grant from another one.
             if !meta.read_regions.is_empty()
-                && (self.device != path.queue_pair.device_index
+                && (self.device != path.device_index()
                     || !Arc::ptr_eq(&self.port, &path.bandwidth_limiter))
             {
                 let (source, _) = waiter.read_source(id, conn).ok_or(ErrorKind::Timeout)?;
                 let export = source.regions(
-                    path.queue_pair.device_index,
+                    path.device_index(),
                     &path.bandwidth_limiter,
                     deadline,
                     false,
@@ -260,11 +259,11 @@ impl Recovery {
             }
             // The write length stays valid on every path. The local READ
             // destinations still need registration on the replacement device.
-            if meta.write_len != 0 && self.device != path.queue_pair.device_index {
+            if meta.write_len != 0 && self.device != path.device_index() {
                 waiter
                     .write_target(id, conn)
                     .ok_or(ErrorKind::Timeout)?
-                    .check_registration(path.queue_pair.device_index)?;
+                    .check_registration(path.device_index())?;
             }
             match path
                 .resume_unposted(&mut meta, message.payload.as_slice(), request)
@@ -299,7 +298,7 @@ mod tests {
         let recovery = Recovery {
             session: path.session.clone(),
             state: state.clone(),
-            device: path.queue_pair.device_index + 1,
+            device: path.device_index() + 1,
             port: path.bandwidth_limiter.clone(),
         };
         let pool = BufferPoolBuilder::new(Vec::new()).build();
@@ -331,9 +330,7 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::InvalidArgument);
         let recovered = target.seal_now().unwrap();
         assert_eq!(recovered[0].as_slice(), b"keep");
-        let missing = recovered[0]
-            .memory_key(path.queue_pair.device_index)
-            .unwrap_err();
+        let missing = recovered[0].memory_key(path.device_index()).unwrap_err();
         assert_eq!(error.msg, missing.to_string());
         connection.shutdown().await;
     }

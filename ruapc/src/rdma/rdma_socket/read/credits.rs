@@ -9,16 +9,15 @@ use crate::Result;
 
 /// Owns this QP's READ admission and its share of the NIC-wide limit.
 ///
-/// The socket must declare this owner after its QP. Normal completions return
-/// both permits immediately; final destruction returns only the NIC permits
-/// for WRs whose completions were never processed, after destroying the QP.
+/// The poller returns both permits for each processed completion. After QP
+/// destruction, this owner refunds only the NIC permits for unpolled WRs.
 #[derive(Debug)]
-pub(crate) struct ReadCredits {
+pub(in crate::rdma) struct ReadCredits {
     pub(super) device: Arc<Semaphore>,
     pub(in crate::rdma::rdma_socket) sq: Arc<Semaphore>,
     cap: usize,
     closed: Notify,
-    /// Captured from the QP during exclusive socket destruction. SQ occupancy
+    /// Captured from the QP during exclusive transport destruction. SQ occupancy
     /// is insufficient: an unposted task may hold SQ capacity while awaiting
     /// the NIC, and forgetting that future need not keep the socket alive.
     unpolled_on_drop: usize,
@@ -38,7 +37,7 @@ async fn wait_for<'a>(
 }
 
 impl ReadCredits {
-    pub(crate) fn new(device: Arc<Semaphore>, cap: u32) -> Self {
+    pub(in crate::rdma::rdma_socket) fn new(device: Arc<Semaphore>, cap: u32) -> Self {
         let cap = cap.max(1) as usize;
         Self {
             device,
@@ -50,7 +49,7 @@ impl ReadCredits {
     }
 
     #[cfg(test)]
-    pub(crate) fn hold_device_capacity(&self) -> tokio::sync::OwnedSemaphorePermit {
+    pub(in crate::rdma) fn hold_device_capacity(&self) -> tokio::sync::OwnedSemaphorePermit {
         self.device
             .clone()
             .try_acquire_many_owned(self.device.available_permits() as u32)
@@ -124,23 +123,23 @@ impl ReadCredits {
 
     /// Returns the permits of `count` authentic READ completions, including
     /// errors. The poll thread batches a drain's completions per connection.
-    pub(crate) fn complete(&self, count: usize) {
+    pub(in crate::rdma::rdma_socket) fn complete(&self, count: usize) {
         if count != 0 {
             self.device.add_permits(count);
             self.sq.add_permits(count);
         }
     }
 
-    pub(crate) fn close(&self) {
+    pub(in crate::rdma::rdma_socket) fn close(&self) {
         self.sq.close();
         self.closed.notify_waiters();
     }
 
-    pub(crate) fn is_closed(&self) -> bool {
+    pub(in crate::rdma) fn is_closed(&self) -> bool {
         self.sq.is_closed()
     }
 
-    pub(crate) async fn closed(&self) {
+    pub(in crate::rdma::rdma_socket) async fn closed(&self) {
         let notified = self.closed.notified();
         tokio::pin!(notified);
         // Register before checking the persistent close state so a close
@@ -151,9 +150,9 @@ impl ReadCredits {
         }
     }
 
-    /// Record the outstanding WR count during exclusive socket destruction.
+    /// Record the outstanding WR count during exclusive transport destruction.
     /// Returning those credits is deferred until this owner drops after the QP.
-    pub(crate) fn record_unpolled(&mut self, count: usize) {
+    pub(in crate::rdma::rdma_socket) fn record_unpolled(&mut self, count: usize) {
         self.unpolled_on_drop = count;
     }
 
@@ -163,11 +162,11 @@ impl ReadCredits {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn device_exhausted(&self) -> bool {
+    pub(in crate::rdma::rdma_socket) fn device_exhausted(&self) -> bool {
         self.device.available_permits() == 0
     }
 
-    pub(crate) fn is_idle(&self) -> bool {
+    pub(in crate::rdma) fn is_idle(&self) -> bool {
         self.sq.available_permits() == self.cap
     }
 }

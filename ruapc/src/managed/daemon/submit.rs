@@ -262,7 +262,7 @@ impl Prepared {
         let max = if first.progress || !aggregate {
             1
         } else if direct {
-            MAX_FRAMES.min(path.queue_pair.gather_limit())
+            MAX_FRAMES.min(path.gather_limit())
         } else {
             MAX_FRAMES
         };

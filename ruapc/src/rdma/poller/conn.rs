@@ -124,13 +124,11 @@ impl ConnState {
         let registration = RegisteredConnection::new(reg.state, reg.socket.conn_id);
         // Registration marks the connection dirty, covering any wake that was
         // queued before the poll thread could route it.
-        reg.socket
-            .maintenance_queued
-            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        reg.socket.clear_maintenance_wake();
         Self {
             dirty: false,
             progress: Default::default(),
-            identity: reg.socket.queue_pair.identity(),
+            identity: reg.socket.qp().identity(),
             flow: FlowControl::new(reg.send_window, reg.recv_submitted, Instant::now()),
             pending: Some(PendingSends {
                 staged: VecDeque::new(),
@@ -155,7 +153,7 @@ impl ConnState {
     pub(super) fn handle_wc(&mut self, completion: Completion<'_>, batch: &mut DispatchBatch) {
         let completed = match self
             .socket
-            .queue_pair
+            .qp()
             .complete(completion, &mut self.completion_cursor)
         {
             Ok(completed) => completed,
@@ -181,7 +179,7 @@ impl ConnState {
             if self.socket.state.is_ok() {
                 tracing::warn!(
                     conn_id = self.socket.conn_id,
-                    local_qp = self.socket.queue_pair.qp_num(),
+                    local_qp = self.socket.qp_num(),
                     path = ?self.socket.path,
                     wr_id = ?wc.wr_id,
                     status = ?wc.status,
@@ -299,7 +297,7 @@ impl ConnState {
             self.pending_reposts.clear();
             return;
         }
-        let (posted, result) = self.socket.queue_pair.recv_many(&mut self.pending_reposts);
+        let (posted, result) = self.socket.qp().recv_many(&mut self.pending_reposts);
         self.flow.receive_posted_n(posted);
         if let Err(error) = result {
             tracing::error!("recv repost failed: {error}");
@@ -330,7 +328,7 @@ impl ConnState {
                     Err(_) => return,
                 },
             };
-            match self.socket.queue_pair.recv(buf) {
+            match self.socket.qp().recv(buf) {
                 Ok(()) => {
                     self.flow.receive_posted();
                     self.recv_deficit -= 1;
@@ -393,8 +391,7 @@ impl ConnState {
     /// Returns READ permits settled by completions since the last call.
     pub(super) fn return_read_credits(&mut self) {
         self.socket
-            .read_credits
-            .complete(std::mem::take(&mut self.read_credits_due));
+            .complete_reads(std::mem::take(&mut self.read_credits_due));
     }
 
     pub(super) fn staged_len(&self) -> usize {
@@ -435,7 +432,7 @@ impl ConnState {
         if staged != 0 && self.flow.stalled(now) {
             tracing::warn!(
                 "flow stall: qp={} pending={staged} finished={finished} ok={} flow={:?}",
-                self.socket.queue_pair.qp_num(),
+                self.socket.qp_num(),
                 self.socket.state.is_ok(),
                 self.flow,
             );
@@ -463,7 +460,7 @@ impl ConnState {
             } else if self.flow.should_warn_blocked_ack(now) {
                 tracing::warn!(
                     "ack starvation: qp={} ok={} flow={:?}",
-                    self.socket.queue_pair.qp_num(),
+                    self.socket.qp_num(),
                     self.socket.state.is_ok(),
                     self.flow,
                 );
@@ -538,7 +535,7 @@ impl ConnState {
 
             // Gather an already-bound run directly from client arenas. One
             // signaled WR retains all claims. Never wait to fill a batch.
-            let gather = count.min(self.socket.queue_pair.gather_limit());
+            let gather = count.min(self.socket.gather_limit());
             if gather >= 2 && staged.iter().take(gather).any(Buffer::is_imported) {
                 let frames = staged.drain(..gather).collect();
                 self.post_gather(frames, ack)?;
@@ -573,7 +570,7 @@ impl ConnState {
                     // The gather list is capped by the QP's SGE limit; any
                     // remainder of the run is handled on the next loop
                     // iteration.
-                    let take = count.min(self.socket.queue_pair.gather_limit());
+                    let take = count.min(self.socket.gather_limit());
                     if take < 2 {
                         let buf = staged.pop_front().unwrap();
                         self.post_data(buf, ack)?;
@@ -602,10 +599,10 @@ impl ConnState {
     fn post_data(&mut self, buf: Buffer, ack: &mut Option<u32>) -> Result<()> {
         let result = match ack.take() {
             Some(imm) => {
-                let posted =
-                    self.socket
-                        .queue_pair
-                        .send_imm(buf, imm, ibv_send_flags::IBV_SEND_SIGNALED);
+                let posted = self
+                    .socket
+                    .qp()
+                    .send_imm(buf, imm, ibv_send_flags::IBV_SEND_SIGNALED);
                 if posted.is_ok() {
                     self.flow.mark_acked(imm, Instant::now());
                 }
@@ -613,7 +610,7 @@ impl ConnState {
             }
             None => self
                 .socket
-                .queue_pair
+                .qp()
                 .send_signaled(buf, ibv_send_flags::IBV_SEND_SIGNALED),
         };
         result
@@ -635,7 +632,7 @@ impl ConnState {
     /// [`post_data`]: Self::post_data
     fn post_gather(&mut self, frames: Box<[Buffer]>, ack: &mut Option<u32>) -> Result<()> {
         let imm = ack.take();
-        match self.socket.queue_pair.send_gather(frames, imm) {
+        match self.socket.qp().send_gather(frames, imm) {
             Ok(sequence) => {
                 self.socket.progress.sent(&self.socket, sequence);
                 if let Some(imm) = imm {
@@ -657,7 +654,7 @@ impl ConnState {
     fn submit_ack(&mut self, imm_data: u32) -> Result<()> {
         let ret = self
             .socket
-            .queue_pair
+            .qp()
             .send_imm_only(imm_data, ibv_send_flags::IBV_SEND_SIGNALED);
         self.flow.ack_posted(ret.is_ok());
         match ret {
@@ -677,18 +674,10 @@ impl ConnState {
     /// permits stay held until completion processing or successful QP destruction.
     pub(super) fn sweep_read_timeouts(&self, now: Instant) {
         self.socket.sweep_large_transfers(now);
-        // Skip the scan while every READ permit is available: no accepted WR
-        // can carry a deadline. A READ starting after this check is covered by
-        // the next sweep; an accepted WR retains its SQ permit until completion
-        // processing. Idle QPs likewise skip pending-list pruning, which a
-        // bounded registration cadence handles instead of a sweep.
-        if self.socket.read_credits.is_idle() {
-            return;
-        }
         if self.socket.expire_read_batches(now) {
             tracing::error!(
                 "RDMA READ timeout on qp={}, moving connection to error state",
-                self.socket.queue_pair.qp_num()
+                self.socket.qp_num()
             );
             self.socket.set_error();
         }
@@ -721,9 +710,7 @@ impl ConnState {
         !self.socket.state.is_ok()
             && self.pending.is_none()
             && self.flow.flushed()
-            && self.socket.read_credits.is_closed()
-            && self.socket.read_credits.is_idle()
-            && !self.socket.queue_pair.has_pending_reads()
+            && self.socket.reads_settled()
     }
 }
 

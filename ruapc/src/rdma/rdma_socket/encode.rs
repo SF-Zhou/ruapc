@@ -158,7 +158,7 @@ impl RdmaSocket {
                 bytes += BufferPool::allocation_capacity(tail.len())?;
             }
             let permit = match self
-                .large
+                .large()
                 .send_bytes
                 .clone()
                 .try_acquire_many_owned(bytes as u32)
@@ -202,7 +202,7 @@ impl RdmaSocket {
                 permit: None,
             },
             pool: &self.rdmabuf_pool,
-            budget: &self.large.send_bytes,
+            budget: &self.large().send_bytes,
             budget_failed: false,
             inline_limit: self.max_msg_size,
             limit: self.max_msg_size.max(self.max_large_msg_size),
@@ -211,7 +211,7 @@ impl RdmaSocket {
         if let Err(error) = meta.serialize_to(payload, &mut message) {
             if message.budget_failed {
                 self.check_route(binding)?;
-                if self.large.send_bytes.is_closed() {
+                if self.large().send_bytes.is_closed() {
                     return Err(ErrorKind::ConnectionClosed.into());
                 }
             }
@@ -413,7 +413,7 @@ mod tests {
         std::thread::spawn(move || worker.serve(daemon).unwrap());
         let mut meta = MsgMeta::request("test/echo".into(), 0, PayloadFormat::MessagePack)
             .with_timeout_ms(u32::MAX);
-        let budget = &socket.large.send_bytes;
+        let budget = &socket.large().send_bytes;
         let available = budget.available_permits();
         for size in [8192, 65533, 1 << 20] {
             let value = "r".repeat(size);
@@ -496,7 +496,7 @@ mod tests {
 
         let connection = RdmaConnection::establish().await;
         let socket = &connection.socket;
-        let budget = &socket.large.send_bytes;
+        let budget = &socket.large().send_bytes;
         let permits = budget
             .try_acquire_many(budget.available_permits().try_into().unwrap())
             .unwrap();

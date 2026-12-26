@@ -85,11 +85,10 @@ async fn check_recovery(
 ) {
     const INITIAL: Duration = Duration::from_millis(10);
     let timeout = timeout.min(Duration::from_millis(50));
-    let Some(slots) = state.upgrade().map(|s| {
-        s.rdma_devices[path.queue_pair.device_index]
-            .recovery_probes
-            .clone()
-    }) else {
+    let Some(slots) = state
+        .upgrade()
+        .map(|s| s.rdma_devices[path.device_index()].recovery_probes.clone())
+    else {
         return;
     };
     let mut delay = INITIAL;
@@ -440,7 +439,7 @@ mod tests {
             let observer = self.clone();
             router.wrap_method("RdmaService/probe", move |original| {
                 Box::new(move |ctx, payload| {
-                    let qp = socket(&ctx).queue_pair.qp_num();
+                    let qp = socket(&ctx).qp_num();
                     assert_eq!(
                         ctx.msg_meta()
                             .read_regions
@@ -478,7 +477,7 @@ mod tests {
             let observer = self.clone();
             router.wrap_method("MemoryService/validate_read_source", move |original| {
                 Box::new(move |ctx, payload| {
-                    let qp = socket(&ctx).queue_pair.qp_num();
+                    let qp = socket(&ctx).qp_num();
                     let drop_response = {
                         let mut observations = observer.0.lock().unwrap();
                         *observations.reads.entry(qp).or_default() += 1;
@@ -635,7 +634,7 @@ mod tests {
                 .peers
                 .iter()
                 .flat_map(|peer| peer.all_sockets())
-                .find(|socket| socket.queue_pair.qp_num() == qp)
+                .find(|socket| socket.qp_num() == qp)
                 .expect("initial client QP exists");
             socket.control_context(self.context.state.clone(), None)
         }
@@ -720,7 +719,7 @@ mod tests {
             assert_eq!(
                 sockets
                     .iter()
-                    .map(|socket| socket.queue_pair.qp_num())
+                    .map(|socket| socket.qp_num())
                     .collect::<BTreeSet<_>>(),
                 *expected
             );
@@ -763,7 +762,6 @@ mod tests {
             .unwrap()
             .member(path.accepted_id)
             .unwrap()
-            .queue_pair
             .qp_num();
         fixture.server_observer.arm(target, Fault::DropProbe);
         path.state.set_suspect(true);
@@ -827,7 +825,7 @@ mod tests {
         drop(held);
         wait_until(|| other.state.recovery_confirmed()).await;
         assert!(!blocked.state.recovery_confirmed());
-        assert!(fixture.client_observer.0.lock().unwrap().reads[&other.queue_pair.qp_num()] >= 2);
+        assert!(fixture.client_observer.0.lock().unwrap().reads[&other.qp_num()] >= 2);
         drop((blocked, other));
         fixture.shutdown().await;
     }
@@ -837,7 +835,7 @@ mod tests {
         let fixture = Fixture::new(60_000, 0, 500).await;
         let qp = *fixture.outbound.first().unwrap();
         let path = socket(&fixture.connected_client(qp)).clone();
-        let device = &fixture.context.state.rdma_devices[path.queue_pair.device_index];
+        let device = &fixture.context.state.rdma_devices[path.device_index()];
         for drain in [false, true] {
             let held = device.recovery_probes.try_acquire_many(4).unwrap();
             path.set_stalled(true);

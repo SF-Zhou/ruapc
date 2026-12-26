@@ -16,7 +16,7 @@ use crate::rdma::read_metrics::Wait;
 
 mod credits;
 mod pending;
-pub(crate) use credits::ReadCredits;
+pub(super) use credits::ReadCredits;
 pub(super) use pending::PendingReads;
 
 use super::RdmaSocket;
@@ -217,7 +217,7 @@ impl RdmaSocket {
         let dst = SpaceLayout::from_lens([buffer.len() as u64])?;
         let ops = [CopyOp::new(0, 0, buffer.len() as u64)];
         let batch = CopyBatch::new(&ops)?;
-        let reads = build_planned_reads(&src, &dst, &batch, self.queue_pair.gather_limit())?;
+        let reads = build_planned_reads(&src, &dst, &batch, self.gather_limit())?;
         let mut buffers = self
             .execute_reads(
                 reads,
@@ -226,33 +226,6 @@ impl RdmaSocket {
             )
             .await?;
         Ok(buffers.pop().expect("one owned payload destination"))
-    }
-
-    pub(crate) fn fail_read_batches(&self) {
-        self.pending_reads.fail();
-    }
-
-    pub(crate) fn expire_read_batches(&self, now: Instant) -> bool {
-        self.pending_reads.expire(now)
-    }
-
-    pub(in crate::rdma) fn largest_in_flight_read(&self) -> u64 {
-        self.pending_reads.largest_in_flight()
-    }
-
-    pub(crate) fn register_read_batch(
-        &self,
-        posting: &ReadPosting,
-        largest_wr: u64,
-        read_deadline: Option<Instant>,
-        request_deadline: Option<Instant>,
-    ) {
-        self.pending_reads.register(
-            posting.handle(),
-            largest_wr,
-            read_deadline,
-            request_deadline,
-        );
     }
 
     /// Preparation takes real buffer ownership; local addresses and keys never
@@ -273,7 +246,7 @@ impl RdmaSocket {
             .has_multiple_members()
             .then(|| self.state.estimate_read(bytes));
         let (mut posting, receiver) = self
-            .queue_pair
+            .qp()
             .prepare_reads(local, reads)
             .map_err(|(error, buffers)| RemoteIoError::new(plan_error(error), Some(buffers)))?;
         if let Err(error) = self.post_reads(&mut posting, admission).await {
@@ -425,7 +398,7 @@ impl RdmaSocket {
         binding: RdmaBinding,
     ) -> Result<()> {
         let first = self
-            .read_credits
+            .read_credits()
             .acquire_while(
                 deadline,
                 self.send_closed(binding),
@@ -438,7 +411,7 @@ impl RdmaSocket {
         let mut permits = vec![first];
         let wanted = posting.remaining().min(ruapc_rdma::MAX_READ_CHAIN);
         while permits.len() < wanted {
-            let Some(pair) = self.read_credits.try_acquire() else {
+            let Some(pair) = self.read_credits().try_acquire() else {
                 break;
             };
             permits.push(pair);
@@ -452,7 +425,7 @@ impl RdmaSocket {
         // The held SQ permits keep the completion route registered even if
         // closing the connection races this final check and the actual post.
         let _submission = self.begin_submission(binding)?;
-        let (accepted, result) = self.queue_pair.post_reads(posting, permits.len());
+        let (accepted, result) = self.qp().post_reads(posting, permits.len());
         // Accepted WRs keep their permits until completion; the rest return.
         for (sq_permit, device_permit) in permits.drain(..accepted) {
             sq_permit.forget();
@@ -504,16 +477,15 @@ impl RdmaSocket {
         // Validate the layout before admission. Destination ownership is
         // checked at checkout afterwards. No await separates checkout from
         // the plan that owns their way back.
-        let reads = target.plan_read(|layout| {
-            build_planned_reads(source, layout, ops, self.queue_pair.gather_limit())
-        })?;
+        let reads = target
+            .plan_read(|layout| build_planned_reads(source, layout, ops, self.gather_limit()))?;
         let bytes = self.admit_reads(&reads, admission).await?;
         let _load = self
             .session
             .has_multiple_members()
             .then(|| self.state.estimate_read(bytes));
         let (mut posting, status) = target.start_read(Arc::downgrade(self), |destinations| {
-            self.queue_pair
+            self.qp()
                 .prepare_recoverable_reads(destinations, reads)
                 .map_err(|(error, buffers)| (plan_error(error), buffers))
         })?;
@@ -681,7 +653,7 @@ impl ReadRoute<'_> {
                         remote,
                         local.layout(),
                         &transfer.ops,
-                        path.queue_pair.gather_limit(),
+                        path.gather_limit(),
                     )?;
                     Ok((path, reads))
                 });
@@ -788,7 +760,7 @@ mod timeout_tests {
         // Client and server can use the same physical NIC with different State
         // instances. Take the semaphore of this exact receiving connection.
         let permit = socket
-            .read_credits
+            .read_credits()
             .device
             .clone()
             .try_acquire_many_owned(READ_PERMITS)
@@ -934,8 +906,8 @@ mod timeout_tests {
         let held = held
             .as_ref()
             .expect("the real RDMA handler entered admission");
-        assert_eq!(held.socket.read_credits.device.available_permits(), 0);
-        assert_eq!(held.socket.queue_pair.pending_read_count(), 0);
+        assert_eq!(held.socket.read_credits().device.available_permits(), 0);
+        assert_eq!(held.socket.qp().pending_read_count(), 0);
         assert!(held.socket.state.is_ok());
     }
 
@@ -1050,7 +1022,7 @@ mod timeout_tests {
                 if let Some(target) = target
                     && let Some(held) = blocked.lock().unwrap().as_ref()
                     && target
-                        .check_registration(held.socket.queue_pair.device_index)
+                        .check_registration(held.socket.device_index())
                         .is_err_and(|e| e.kind == ErrorKind::BuffersInUse)
                 {
                     break;

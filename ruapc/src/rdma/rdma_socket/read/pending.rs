@@ -62,7 +62,7 @@ impl PendingReads {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(super) fn register(
+    pub(in super::super) fn register(
         &self,
         handle: ReadHandle,
         largest_wr: u64,
@@ -128,7 +128,7 @@ impl PendingReads {
         }
     }
 
-    pub(super) fn fail(&self) {
+    pub(in super::super) fn fail(&self) {
         let scan = Self::collect(&mut self.lock(), |_, _| Some(ReadFailure::ConnectionClosed));
         for (observation, reason) in &scan {
             if let Some(reason) = reason {
@@ -140,7 +140,7 @@ impl PendingReads {
 
     /// Only consulted when the base stall interval has already elapsed.
     /// Keep the same weak observations and drop discipline as the watchdog.
-    pub(super) fn largest_in_flight(&self) -> u64 {
+    pub(in super::super) fn largest_in_flight(&self) -> u64 {
         let mut largest = 0;
         let scan = Self::collect(&mut self.lock(), |entry, observation| {
             if observation.has_in_flight() {
@@ -152,7 +152,7 @@ impl PendingReads {
         largest
     }
 
-    pub(super) fn expire(&self, now: Instant) -> bool {
+    pub(in super::super) fn expire(&self, now: Instant) -> bool {
         let mut expired = false;
         let scan = Self::collect(&mut self.lock(), |entry, observation| {
             // Remaining includes admission-blocked work. A deadline can imply

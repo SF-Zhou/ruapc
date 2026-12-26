@@ -359,7 +359,7 @@ impl RdmaService for () {
         let deadline = ctx.deadline.map_or(deadline, |parent| deadline.min(parent));
         source
             .regions(
-                socket.queue_pair.device_index,
+                socket.device_index(),
                 &socket.bandwidth_limiter,
                 deadline,
                 request.read_timeout_limited,

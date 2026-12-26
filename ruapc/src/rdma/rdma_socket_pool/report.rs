@@ -70,7 +70,7 @@ fn path_entry(
         slot,
         direction: socket.direction,
         path: socket.path.clone(),
-        qp_num: socket.queue_pair.qp_num(),
+        qp_num: socket.qp_num(),
         healthy: socket.state.is_ok(),
         suspect,
         stalled,
