@@ -2158,7 +2158,7 @@ mod tests {
                     recovered: AtomicBool::new(false),
                 });
                 let waker = Waker::from(probe.clone());
-                let mut refund = Box::pin(permits.acquire());
+                let mut refund = std::pin::pin!(permits.acquire());
                 assert!(
                     refund
                         .as_mut()
