@@ -2685,16 +2685,18 @@ mod tests {
         let mut meta = MsgMeta::request("Echo/echo".into(), 0, PayloadFormat::Json);
         let mut grants = issue();
         if immediate {
-            assert!(
-                !socket
-                    .try_submit_gather(&meta, claim(&grants), deadline)
-                    .unwrap()
-            );
-            meta.timeout_ms = u32::MAX;
-            assert!(
+            assert_eq!(
                 socket
                     .try_submit_gather(&meta, claim(&grants), deadline)
-                    .unwrap()
+                    .unwrap(),
+                crate::sockets::TrySubmit::Deferred
+            );
+            meta.timeout_ms = u32::MAX;
+            assert_eq!(
+                socket
+                    .try_submit_gather(&meta, claim(&grants), deadline)
+                    .unwrap(),
+                crate::sockets::TrySubmit::Accepted
             );
         } else {
             for buffer in claim(&grants).into_vec() {
@@ -2739,17 +2741,19 @@ mod tests {
             let cap = tx.max_capacity();
             let reserved = tx.try_reserve_many(cap - 1).unwrap();
             grants = issue();
-            assert!(
-                !socket
+            assert_eq!(
+                socket
                     .try_submit_gather(&meta, claim(&grants), deadline)
-                    .unwrap()
+                    .unwrap(),
+                crate::sockets::TrySubmit::Deferred
             );
             assert_eq!(tx.capacity(), 1);
             drop(reserved);
-            assert!(
+            assert_eq!(
                 socket
                     .try_submit_gather(&meta, claim(&grants), deadline)
-                    .unwrap()
+                    .unwrap(),
+                crate::sockets::TrySubmit::Accepted
             );
             assert_eq!(tx.capacity(), cap - 2);
             assert!(grants.iter_mut().all(|grant| grant.try_recover().is_none()));

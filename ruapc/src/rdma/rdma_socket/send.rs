@@ -1,6 +1,8 @@
 //! Bandwidth admission and transport acceptance for direct and forwarded sends.
 
 #[cfg(target_os = "linux")]
+use crate::sockets::TrySubmit;
+#[cfg(target_os = "linux")]
 use std::sync::RwLockReadGuard;
 use std::{sync::Arc, time::Instant};
 
@@ -13,9 +15,9 @@ use tokio::sync::mpsc::error::TrySendError;
 
 use super::{RdmaSocket, encode::Encoded};
 use crate::{
-    Buffer, Error, ErrorKind, MsgMeta, Result, State,
+    Buffer, Error, ErrorKind, MsgMeta, State,
     rdma::{SendPermit, SendReservations, rdma_service::is_payload_method},
-    sockets::{SendRequest, reserve_send},
+    sockets::{SendRequest, SubmitError, SubmitResult, reserve_send},
 };
 
 impl RdmaSocket {
@@ -27,25 +29,22 @@ impl RdmaSocket {
         request_deadline: Option<Instant>,
         binding: RdmaBinding,
         reservations: &mut SendReservations,
-    ) -> Result<()> {
+    ) -> SubmitResult<()> {
         if bytes == 0 {
             return self
                 .bandwidth_limiter
                 .reserve_send(bytes, request_deadline)
-                .await;
+                .await
+                .map_err(SubmitError::Terminal);
         }
         // A probe stays on one QP after acceptance. Before acceptance its
         // caller can retry on a sibling sharing the same port reservation.
         self.check_route(binding)?;
-        let ready = reservations
-            .reserve(&self.bandwidth_limiter, bytes, request_deadline)
-            .map_err(|error| self.admission_error(binding, request_deadline, error))?;
+        let ready = reservations.reserve(&self.bandwidth_limiter, bytes, request_deadline)?;
         if ready > Instant::now() {
             tokio::select! {
                 biased;
-                () = self.send_closed(binding) => {
-                    return Err(ErrorKind::ConnectionClosed.into());
-                }
+                failure = self.send_closed(binding) => return Err(failure),
                 () = self.bandwidth_limiter.wait_send_until(ready) => {}
             }
         }
@@ -61,7 +60,7 @@ impl RdmaSocket {
         meta: &mut MsgMeta,
         payload: &P,
         state: &Arc<State>,
-    ) -> Result<()> {
+    ) -> crate::Result<()> {
         self.send_on_path(
             RdmaBinding::Path,
             meta,
@@ -71,6 +70,7 @@ impl RdmaSocket {
             &mut SendReservations::default(),
         )
         .await
+        .map_err(SubmitError::into_error)
     }
 
     pub(crate) async fn send_on_path(
@@ -81,7 +81,7 @@ impl RdmaSocket {
         state: &Arc<State>,
         response_deadline: Option<Instant>,
         reservations: &mut SendReservations,
-    ) -> Result<()> {
+    ) -> SubmitResult<()> {
         self.send_encoded(
             binding,
             meta,
@@ -101,7 +101,7 @@ impl RdmaSocket {
         forward: &crate::managed::Forward,
         state: &Arc<State>,
         reservations: &mut SendReservations,
-    ) -> Result<()> {
+    ) -> SubmitResult<()> {
         self.send_encoded(
             binding,
             meta,
@@ -120,18 +120,19 @@ impl RdmaSocket {
         self: &Arc<Self>,
         binding: RdmaBinding,
         meta: &mut MsgMeta,
-        encode: impl FnOnce(&mut MsgMeta) -> Result<Encoded>,
+        encode: impl FnOnce(&mut MsgMeta) -> SubmitResult<Encoded>,
         state: &Arc<State>,
         response_deadline: Option<Instant>,
         reservations: &mut SendReservations,
-    ) -> Result<()> {
+    ) -> SubmitResult<()> {
         // Only the transport can promise that its READs have settled. Public
         // raw calls must not fabricate offer/finish requests on a live QP.
         if meta.is_req() && is_payload_method(&meta.method) {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
                 "RDMA payload RPCs may only be sent by the transport".into(),
-            ));
+            )
+            .into());
         }
         let request = SendRequest::bind(meta, &state.waiter, self.rpc_id(binding));
         self.check_route(binding)?;
@@ -156,8 +157,7 @@ impl RdmaSocket {
                 deadline,
                 reservations,
             ))
-            .await
-            .map_err(|error| self.admission_error(binding, deadline, error));
+            .await;
         }
         self.send_buffer(meta, encoded, &request, deadline).await
     }
@@ -170,7 +170,7 @@ impl RdmaSocket {
         meta: &mut MsgMeta,
         payload: &[u8],
         request: &SendRequest<'_>,
-    ) -> Result<()> {
+    ) -> SubmitResult<()> {
         self.check_route(RdmaBinding::Session)?;
         request.refresh(meta)?;
         // The failed QP may still be selectable at the receiver.
@@ -193,7 +193,7 @@ impl RdmaSocket {
         mut encoded: Encoded,
         request: &SendRequest<'_>,
         deadline: Option<Instant>,
-    ) -> Result<()> {
+    ) -> SubmitResult<()> {
         let binding = encoded.binding;
         {
             let _submission = self.begin_submission(binding)?;
@@ -210,7 +210,7 @@ impl RdmaSocket {
         let slot =
             reserve_send(&self.pending_sender, deadline, || self.send_closed(binding)).await?;
         if !self.state.is_ok() {
-            return Err(ErrorKind::ConnectionClosed.into());
+            return Err(SubmitError::closed());
         }
         let old_timeout = meta.timeout_ms;
         request.refresh(meta)?;
@@ -225,7 +225,7 @@ impl RdmaSocket {
     // Direct and managed traffic must consume exactly the same window
     // credits and use the same selective signaling and failure rules.
     // Hold the submission gate across the last deadline check and post.
-    fn try_post(&self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn try_post(&self, buffer: Buffer) -> SubmitResult<Option<Buffer>> {
         match self.state.try_acquire() {
             SendPermit::Granted { window_tail } => {
                 // The last credit can post first. Recheck fullness in SQ
@@ -243,22 +243,26 @@ impl RdmaSocket {
                 // the request was not accepted and remains retryable.
                 let (sequence, tracked) = posted.map_err(|e| {
                     self.set_error();
-                    Error::new(ErrorKind::RdmaSendFailed, e.to_string())
+                    SubmitError::PathLost(Error::new(ErrorKind::RdmaSendFailed, e.to_string()))
                 })?;
                 if tracked {
                     self.progress.sent(self, sequence);
                 }
                 return Ok(None);
             }
-            SendPermit::Error => return Err(ErrorKind::ConnectionClosed.into()),
+            SendPermit::Error => return Err(SubmitError::closed()),
             SendPermit::Full => {}
         }
         Ok(Some(buffer))
     }
 
-    fn enqueue(&self, slot: tokio::sync::mpsc::Permit<'_, Buffer>, buffer: Buffer) -> Result<()> {
+    fn enqueue(
+        &self,
+        slot: tokio::sync::mpsc::Permit<'_, Buffer>,
+        buffer: Buffer,
+    ) -> SubmitResult<()> {
         if !self.state.is_ok() {
-            return Err(ErrorKind::ConnectionClosed.into());
+            return Err(SubmitError::closed());
         }
         slot.send(buffer);
         // The poll thread may be sleeping; enqueueing a pending send
@@ -275,20 +279,20 @@ impl RdmaSocket {
         meta: &MsgMeta,
         buffer: Buffer,
         deadline: Instant,
-    ) -> Result<bool> {
+    ) -> SubmitResult<TrySubmit> {
         let _submission = self.begin_framed_send(meta, buffer.len())?;
         if !Self::timeout_matches(meta, deadline) {
-            return Ok(false);
+            return Ok(TrySubmit::Deferred);
         }
         if let Some(buffer) = self.try_post(buffer)? {
             match self.pending_sender.try_reserve() {
                 Ok(slot) if Self::timeout_matches(meta, deadline) => self.enqueue(slot, buffer)?,
-                Ok(_) => return Ok(false),
-                Err(TrySendError::Full(())) => return Ok(false),
-                Err(TrySendError::Closed(())) => return Err(ErrorKind::ConnectionClosed.into()),
+                Ok(_) => return Ok(TrySubmit::Deferred),
+                Err(TrySendError::Full(())) => return Ok(TrySubmit::Deferred),
+                Err(TrySendError::Closed(())) => return Err(SubmitError::closed()),
             }
         }
-        Ok(true)
+        Ok(TrySubmit::Accepted)
     }
 
     /// Gather independently claimed frames under a single window credit.
@@ -300,36 +304,36 @@ impl RdmaSocket {
         meta: &MsgMeta,
         frames: Box<[Buffer]>,
         deadline: Instant,
-    ) -> Result<bool> {
+    ) -> SubmitResult<TrySubmit> {
         if !(2..=self.gather_limit()).contains(&frames.len()) {
             return Err(ErrorKind::InvalidArgument.into());
         }
         let _submission = self.begin_framed_send(meta, frames.iter().map(Buffer::len).sum())?;
         if !Self::timeout_matches(meta, deadline) {
-            return Ok(false);
+            return Ok(TrySubmit::Deferred);
         }
         match self.state.try_acquire() {
-            SendPermit::Error => return Err(ErrorKind::ConnectionClosed.into()),
+            SendPermit::Error => return Err(SubmitError::closed()),
             SendPermit::Granted { .. } => {
                 // Always signaled. The QP holds every imported buffer until
                 // completion, even if the application cancels the entire group.
                 let sequence = self.qp().send_gather(frames, None).map_err(|e| {
                     self.set_error();
-                    Error::new(ErrorKind::RdmaSendFailed, e.to_string())
+                    SubmitError::PathLost(Error::new(ErrorKind::RdmaSendFailed, e.to_string()))
                 })?;
                 self.progress.sent(self, sequence);
             }
             SendPermit::Full => {
                 let slots = match self.pending_sender.try_reserve_many(frames.len()) {
                     Ok(slots) => slots,
-                    Err(TrySendError::Full(())) => return Ok(false),
-                    Err(TrySendError::Closed(())) => return Err(ErrorKind::ConnectionClosed.into()),
+                    Err(TrySendError::Full(())) => return Ok(TrySubmit::Deferred),
+                    Err(TrySendError::Closed(())) => return Err(SubmitError::closed()),
                 };
                 if !self.state.is_ok() {
-                    return Err(ErrorKind::ConnectionClosed.into());
+                    return Err(SubmitError::closed());
                 }
                 if !Self::timeout_matches(meta, deadline) {
-                    return Ok(false);
+                    return Ok(TrySubmit::Deferred);
                 }
                 // From the first publication on, acceptance is final for
                 // the whole group. No fallible step may restart a suffix.
@@ -339,7 +343,7 @@ impl RdmaSocket {
                 self.wake_poller();
             }
         }
-        Ok(true)
+        Ok(TrySubmit::Accepted)
     }
 
     #[cfg(target_os = "linux")]
@@ -347,7 +351,7 @@ impl RdmaSocket {
         &self,
         meta: &MsgMeta,
         len: usize,
-    ) -> Result<Option<RwLockReadGuard<'_, ()>>> {
+    ) -> SubmitResult<Option<RwLockReadGuard<'_, ()>>> {
         let binding = RdmaBinding::Session;
         if is_payload_method(&meta.method)
             || Self::application_binding(&meta.method) != binding
@@ -380,13 +384,16 @@ mod tests {
         let credits = ReadCredits::new(device.clone(), 1);
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         sender.try_send(1).unwrap();
-        let acquiring = reserve_send(&sender, None, || credits.closed());
+        let acquiring = reserve_send(&sender, None, || async {
+            credits.closed().await;
+            SubmitError::closed()
+        });
         tokio::pin!(acquiring);
         assert!(futures_util::poll!(&mut acquiring).is_pending());
 
         credits.close();
         assert_eq!(
-            acquiring.await.unwrap_err().kind,
+            acquiring.await.unwrap_err().into_error().kind,
             ErrorKind::ConnectionClosed
         );
         assert_eq!(receiver.try_recv().unwrap(), 1);
@@ -400,11 +407,14 @@ mod tests {
         let credits = ReadCredits::new(Arc::new(Semaphore::new(2)), 1);
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         sender.try_send(1).unwrap();
-        let acquiring = reserve_send(&sender, None, || credits.closed());
+        let acquiring = reserve_send(&sender, None, || async {
+            credits.closed().await;
+            SubmitError::closed()
+        });
         credits.close();
 
         assert_eq!(
-            acquiring.await.unwrap_err().kind,
+            acquiring.await.unwrap_err().into_error().kind,
             ErrorKind::ConnectionClosed
         );
         assert_eq!(receiver.try_recv().unwrap(), 1);

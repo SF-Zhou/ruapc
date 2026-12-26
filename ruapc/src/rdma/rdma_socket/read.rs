@@ -22,11 +22,12 @@ pub(super) use pending::PendingReads;
 use super::RdmaSocket;
 use crate::{
     Buffer, Client, Context, CopyOp, Error, ErrorKind, RemoteIoError, RemoteSpace, Result,
-    rdma::{RdmaService, RecvReservations, rdma_service::ReadRegionsRequest},
+    rdma::{RecvReservations, rdma_service::ReadRegionsRequest},
     remote_memory::{
         MemoryService, ValidateSourceRequest, WriteTarget,
         transfer::{PreparedRead, ReadRoute},
     },
+    sockets::{SubmitError, SubmitResult},
 };
 
 fn build_planned_reads(
@@ -128,16 +129,18 @@ impl ReadDeadline {
 
     async fn wait_for_regions(
         self,
-        refresh: impl Future<Output = Result<Vec<RemoteBufferInfo>>>,
-    ) -> Result<Vec<RemoteBufferInfo>> {
+        refresh: impl Future<Output = SubmitResult<Vec<RemoteBufferInfo>>>,
+    ) -> SubmitResult<Vec<RemoteBufferInfo>> {
         match tokio::time::timeout_at(self.at.into(), refresh).await {
-            Ok(Ok(regions)) => Ok(regions),
             // The control waiter or send queue can observe our deadline before
             // timeout_at does. Preserve a source's own earlier Timeout.
-            Ok(Err(error)) if error.kind != ErrorKind::Timeout || Instant::now() < self.at => {
-                Err(error)
+            Ok(Err(SubmitError::Terminal(error)))
+                if error.kind == ErrorKind::Timeout && Instant::now() >= self.at =>
+            {
+                Err(SubmitError::Terminal(read_failure_error(self.reason)))
             }
-            _ => Err(read_failure_error(self.reason)),
+            Ok(result) => result,
+            Err(_) => Err(SubmitError::Terminal(read_failure_error(self.reason))),
         }
     }
 }
@@ -180,29 +183,14 @@ impl ReadAdmission {
         }
     }
 
-    fn can_move(&self, path: &RdmaSocket, error: &Error) -> bool {
-        path.can_move_submission(self.binding, error)
+    fn can_move(&self, failure: &SubmitError) -> bool {
+        self.binding == RdmaBinding::Session && failure.can_move()
     }
 }
 
-enum TargetError {
-    BeforePost(Error),
-    AfterPost(Error),
-}
-
-impl From<Error> for TargetError {
-    fn from(error: Error) -> Self {
-        Self::BeforePost(error)
-    }
-}
-
-impl TargetError {
-    fn into_error(self) -> Error {
-        match self {
-            Self::BeforePost(error) | Self::AfterPost(error) => error,
-        }
-    }
-}
+// A caller can move a READ only with both an explicit route withdrawal and
+// ownership of the entire destination vector returned by the posting cursor.
+type ReadAttempt = std::result::Result<Vec<Buffer>, (SubmitError, Option<Vec<Buffer>>)>;
 
 impl RdmaSocket {
     /// Transport payload READs use the same owned plans and completion evidence
@@ -224,7 +212,8 @@ impl RdmaSocket {
                 vec![buffer],
                 &mut ReadAdmission::new(self.read_timeout, request_deadline, RdmaBinding::Path),
             )
-            .await?;
+            .await
+            .map_err(|(failure, _)| failure.into_error())?;
         Ok(buffers.pop().expect("one owned payload destination"))
     }
 
@@ -236,29 +225,31 @@ impl RdmaSocket {
         reads: Vec<ReadRequest>,
         local: Vec<Buffer>,
         admission: &mut ReadAdmission,
-    ) -> std::result::Result<Vec<Buffer>, RemoteIoError> {
+    ) -> ReadAttempt {
         let bytes = match self.admit_reads(&reads, admission).await {
             Ok(bytes) => bytes,
-            Err(error) => return Err(RemoteIoError::new(error, Some(local))),
+            Err(error) => return Err((error, Some(local))),
         };
         let _load = self
             .session
             .has_multiple_members()
             .then(|| self.state.estimate_read(bytes));
-        let (mut posting, receiver) = self
-            .qp()
-            .prepare_reads(local, reads)
-            .map_err(|(error, buffers)| RemoteIoError::new(plan_error(error), Some(buffers)))?;
+        let (mut posting, receiver) =
+            self.qp()
+                .prepare_reads(local, reads)
+                .map_err(|(error, buffers)| {
+                    (SubmitError::Terminal(plan_error(error)), Some(buffers))
+                })?;
         if let Err(error) = self.post_reads(&mut posting, admission).await {
             // The cursor returns buffers only before the first post;
             // otherwise it accounts the suffix and preserves posted DMA.
-            return Err(RemoteIoError::new(error, posting.cancel()));
+            return Err((error, posting.cancel()));
         }
         let result = self.finish_reads(receiver, bytes).await;
         // Retain the posting owner's Arc until notification so the runtime
         // task, rather than the CQ poller, normally destroys the batch.
         drop(posting);
-        result.map_err(Into::into)
+        result.map_err(|error| (SubmitError::Terminal(error), None))
     }
 
     /// Count bytes once when the owner observes a successful whole READ plan.
@@ -282,8 +273,7 @@ impl RdmaSocket {
         &self,
         reads: &[ReadRequest],
         admission: &mut ReadAdmission,
-    ) -> Result<u64> {
-        self.check_route(admission.binding)?;
+    ) -> SubmitResult<u64> {
         let mut bytes = 0;
         admission.largest_wr = 0;
         for read in reads {
@@ -295,6 +285,7 @@ impl RdmaSocket {
             admission.largest_wr = admission.largest_wr.max(len);
             bytes += len;
         }
+        self.check_route(admission.binding)?;
         let ready = admission
             .ports
             .reserve(&self.bandwidth_limiter, bytes, admission.expires())
@@ -303,20 +294,14 @@ impl RdmaSocket {
                 if error.kind == ErrorKind::RdmaRateLimited {
                     self.bandwidth_limiter.metrics.rate_limited.increment(1);
                 }
-                admission.timeout(self.admission_error(
-                    admission.binding,
-                    admission.expires(),
-                    error,
-                ))
+                SubmitError::Terminal(admission.timeout(error))
             })?;
         if ready > Instant::now() {
             #[cfg(feature = "metrics")]
             let _timer = Wait::start(&self.bandwidth_limiter.metrics.bandwidth);
             tokio::select! {
                 biased;
-                () = self.send_closed(admission.binding) => {
-                    return Err(read_closed_error());
-                }
+                failure = self.send_closed(admission.binding) => return Err(failure),
                 () = self.bandwidth_limiter.wait_recv_until(ready) => {}
             }
         }
@@ -324,7 +309,11 @@ impl RdmaSocket {
         Ok(bytes)
     }
 
-    async fn post_reads(&self, posting: &mut ReadPosting, admission: &ReadAdmission) -> Result<()> {
+    async fn post_reads(
+        &self,
+        posting: &mut ReadPosting,
+        admission: &ReadAdmission,
+    ) -> SubmitResult<()> {
         let mut registered = false;
         while posting.remaining() != 0 {
             let before = posting.remaining();
@@ -361,12 +350,16 @@ impl RdmaSocket {
                 // Waiting for admission does not prove a QP failure. The
                 // poller still applies the independent READ watchdog to any
                 // outstanding work after this caller's deadline has expired.
-                if registered
-                    && !matches!(error.kind, ErrorKind::Timeout | ErrorKind::RdmaReadTimeout)
-                {
+                if !registered {
+                    return Err(error);
+                }
+                // This includes partial chains and indeterminate provider
+                // acceptance. The plan is pinned even when a later post fails.
+                let error = error.into_error();
+                if !matches!(error.kind, ErrorKind::Timeout | ErrorKind::RdmaReadTimeout) {
                     self.set_error();
                 }
-                return Err(error);
+                return Err(SubmitError::Terminal(error));
             }
         }
         Ok(())
@@ -396,7 +389,7 @@ impl RdmaSocket {
         posting: &mut ReadPosting,
         deadline: Option<ReadDeadline>,
         binding: RdmaBinding,
-    ) -> Result<()> {
+    ) -> SubmitResult<()> {
         let first = self
             .read_credits()
             .acquire_while(
@@ -417,7 +410,7 @@ impl RdmaSocket {
             permits.push(pair);
         }
         if !self.state.is_ok() {
-            return Err(read_closed_error());
+            return Err(SubmitError::PathLost(read_closed_error()));
         }
         // Covers uncontended admission and credits becoming ready together
         // with expiry, without creating a timer for the fast path.
@@ -436,7 +429,7 @@ impl RdmaSocket {
             .metrics
             .posted
             .increment(accepted as u64);
-        result.map_err(plan_error)
+        result.map_err(|error| SubmitError::Terminal(plan_error(error)))
     }
 
     #[cfg(test)]
@@ -454,7 +447,7 @@ impl RdmaSocket {
             &mut ReadAdmission::new(self.read_timeout, request_deadline, RdmaBinding::Path),
         )
         .await
-        .map_err(TargetError::into_error)
+        .map_err(SubmitError::into_error)
     }
 
     /// READs `source` into the attached destinations of an original call.
@@ -468,7 +461,7 @@ impl RdmaSocket {
         ops: &CopyBatch<'_>,
         target: &WriteTarget,
         admission: &mut ReadAdmission,
-    ) -> std::result::Result<(), TargetError> {
+    ) -> SubmitResult<()> {
         ops.check_bounds(source.total_len(), target.write_len())
             .map_err(Error::from)?;
         if ops.byte_count() == 0 {
@@ -489,26 +482,19 @@ impl RdmaSocket {
                 .prepare_recoverable_reads(destinations, reads)
                 .map_err(|(error, buffers)| (plan_error(error), buffers))
         })?;
-        let count = posting.remaining();
-        if let Err(error) = self.post_reads(&mut posting, admission).await {
-            return Err(if posting.remaining() == count {
-                TargetError::BeforePost(error)
-            } else {
-                TargetError::AfterPost(error)
-            });
-        }
+        self.post_reads(&mut posting, admission).await?;
         let result = self.finish_reads(status, bytes).await;
         drop(posting);
-        result.map_err(TargetError::AfterPost)
+        result.map_err(SubmitError::Terminal)
     }
 
     /// Fetch fresh keys and charge SEND bandwidth on this replacement path.
-    /// None indicates local withdrawal, separate from a remote error.
+    /// Only local withdrawal can move this READ. Peer errors are terminal.
     async fn refresh_read_regions(
         self: &Arc<Self>,
         ctx: &Context,
         deadline: Option<ReadDeadline>,
-    ) -> Result<Option<Vec<RemoteBufferInfo>>> {
+    ) -> SubmitResult<Vec<RemoteBufferInfo>> {
         let expires = deadline.map(|d| d.at);
         let path_ctx = self.control_context(ctx.state.clone(), expires);
         let mut client = Client {
@@ -522,18 +508,15 @@ impl RdmaSocket {
             request_id: ctx.msg_meta().msgid,
             read_timeout_limited: deadline.is_some_and(|d| d.reason == ReadFailure::Timeout),
         };
-        let refresh = client.read_regions(&path_ctx, &request);
-        tokio::pin!(refresh);
+        let refresh = client.read_control(
+            &path_ctx,
+            &request,
+            crate::__method_name!("RdmaService/read_regions"),
+        );
         // The control waiter's sweep may run after the absolute READ deadline.
-        tokio::select! {
-            biased;
-            () = self.send_closed(RdmaBinding::Session) => Ok(None),
-            result = async {
-                match deadline {
-                    Some(d) => d.wait_for_regions(refresh).await,
-                    None => refresh.await,
-                }
-            } => result.map(Some),
+        match deadline {
+            Some(d) => d.wait_for_regions(refresh).await,
+            None => refresh.await,
         }
     }
 }
@@ -589,10 +572,9 @@ impl ReadRoute<'_> {
             // Allocate its future when a different domain or port needs it.
             let result = Box::pin(path.refresh_read_regions(ctx, admission.deadline)).await;
             let regions = match result {
-                Ok(None) => continue,
-                Err(error) if path.failed_path(&error) => continue,
-                Ok(Some(regions)) => regions,
-                Err(error) => return Err(error),
+                Ok(regions) => regions,
+                Err(failure) if admission.can_move(&failure) => continue,
+                Err(failure) => return Err(failure.into_error()),
             };
             if !regions
                 .iter()
@@ -627,10 +609,10 @@ impl ReadRoute<'_> {
                 .read_target_attempt(source, ops, &target, &mut admission)
                 .await
             {
-                Err(TargetError::BeforePost(error)) if admission.can_move(&path, &error) => {
+                Err(error) if admission.can_move(&error) => {
                     continue;
                 }
-                result => return result.map_err(TargetError::into_error),
+                result => return result.map_err(SubmitError::into_error),
             }
         }
     }
@@ -666,16 +648,11 @@ impl ReadRoute<'_> {
                 .await
             {
                 Ok(buffers) => break buffers,
-                Err(mut failure) => {
-                    // Only an attempt that never posted can return its owned
-                    // buffers here. A post-completion error cannot replay a READ.
-                    if admission.can_move(&path, &failure.error)
-                        && let Some(buffers) = failure.take_recovered_buffers()
-                    {
-                        local = BufferSet::new(buffers);
-                    } else {
-                        return Err(failure);
-                    }
+                Err((failure, Some(buffers))) if admission.can_move(&failure) => {
+                    local = BufferSet::new(buffers);
+                }
+                Err((failure, buffers)) => {
+                    return Err(RemoteIoError::new(failure.into_error(), buffers));
                 }
             }
         };
@@ -727,6 +704,7 @@ mod timeout_tests {
                 .wait_for_regions(timeout())
                 .await
                 .unwrap_err()
+                .into_error()
                 .kind,
             ErrorKind::Timeout
         );
@@ -736,9 +714,77 @@ mod timeout_tests {
                 .wait_for_regions(timeout())
                 .await
                 .unwrap_err()
+                .into_error()
                 .kind,
             ErrorKind::RdmaReadTimeout
         );
+    }
+
+    #[tokio::test]
+    async fn key_refresh_preserves_local_refusal_and_remote_source_loss() {
+        use super::{ReadRegionsRequest, RemoteBufferInfo, SubmitError};
+        let connection = crate::rdma::test_utils::RdmaConnection::establish().await;
+        let ctx = connection
+            .socket
+            .control_context(connection.context.state.clone(), None);
+        let client = Client {
+            max_retries: 0,
+            timeout: TEST_TIMEOUT,
+            ..Client::default()
+        };
+        let request = ReadRegionsRequest {
+            request_id: u64::MAX,
+            read_timeout_limited: false,
+        };
+        let refresh = || {
+            client.read_control::<_, Vec<RemoteBufferInfo>>(
+                &ctx,
+                &request,
+                crate::__method_name!("RdmaService/read_regions"),
+            )
+        };
+        let missing = refresh().await.unwrap_err();
+        assert!(matches!(missing, SubmitError::Terminal(_)));
+        assert_eq!(missing.into_error().kind, ErrorKind::Timeout);
+
+        connection.socket.set_error();
+        assert!(matches!(refresh().await, Err(SubmitError::PathLost(_))));
+        drop(ctx);
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn drain_after_key_refresh_acceptance_preserves_the_peer_error() {
+        use super::SubmitError;
+        use crate::rdma::test_utils::RdmaConnection;
+
+        let (accepted, mut requests) = mpsc::unbounded_channel();
+        let mut router = Router::default();
+        router.wrap_method("RdmaService/read_regions", move |_| {
+            Box::new(move |ctx, _| {
+                accepted
+                    .send(ctx)
+                    .map_err(|_| ErrorKind::ConnectionClosed.into())
+            })
+        });
+        let connection = RdmaConnection::with_router(router).await;
+        let path = &connection.socket;
+        let ctx = path.control_context(connection.context.state.clone(), None);
+        let (result, ()) = tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(path.refresh_read_regions(&ctx, None), async {
+                let mut request = requests.recv().await.unwrap();
+                assert!(path.mark_draining());
+                request.send_err_rsp(ErrorKind::InvalidCopyOp.into()).await;
+            })
+        })
+        .await
+        .unwrap();
+        let failure = result.unwrap_err();
+        assert!(matches!(failure, SubmitError::Terminal(_)), "{failure:?}");
+        assert_eq!(failure.into_error().kind, ErrorKind::InvalidCopyOp);
+        assert!(requests.try_recv().is_err());
+        drop(ctx);
+        connection.shutdown().await;
     }
 
     struct BlockedAdmission {

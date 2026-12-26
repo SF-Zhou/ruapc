@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 
 use super::{ReadDeadline, read_closed_error, read_failure_error};
-use crate::Result;
+use crate::sockets::{SubmitError, SubmitResult};
 
 /// Owns this QP's READ admission and its share of the NIC-wide limit.
 ///
@@ -26,14 +26,17 @@ pub(in crate::rdma) struct ReadCredits {
 async fn wait_for<'a>(
     semaphore: &'a Semaphore,
     #[cfg(feature = "metrics")] histogram: Option<&metrics::Histogram>,
-) -> Result<SemaphorePermit<'a>> {
+) -> SubmitResult<SemaphorePermit<'a>> {
     #[cfg(feature = "metrics")]
     let _wait = if let Ok(permit) = semaphore.try_acquire() {
         return Ok(permit);
     } else {
         histogram.map(super::Wait::start)
     };
-    semaphore.acquire().await.map_err(|_| read_closed_error())
+    semaphore
+        .acquire()
+        .await
+        .map_err(|_| SubmitError::PathLost(read_closed_error()))
 }
 
 impl ReadCredits {
@@ -60,14 +63,18 @@ impl ReadCredits {
     pub(super) async fn acquire(
         &self,
         deadline: Option<ReadDeadline>,
-    ) -> Result<(SemaphorePermit<'_>, SemaphorePermit<'_>)> {
+    ) -> crate::Result<(SemaphorePermit<'_>, SemaphorePermit<'_>)> {
         self.acquire_while(
             deadline,
-            self.closed(),
+            async {
+                self.closed().await;
+                SubmitError::PathLost(read_closed_error())
+            },
             #[cfg(feature = "metrics")]
             None,
         )
         .await
+        .map_err(SubmitError::into_error)
     }
 
     /// Closure of a logical route also cancels admission for the first WR.
@@ -75,11 +82,11 @@ impl ReadCredits {
     pub(super) async fn acquire_while(
         &self,
         deadline: Option<ReadDeadline>,
-        closed: impl Future<Output = ()>,
+        closed: impl Future<Output = SubmitError>,
         #[cfg(feature = "metrics")] metrics: Option<&crate::rdma::read_metrics::ReadMetrics>,
-    ) -> Result<(SemaphorePermit<'_>, SemaphorePermit<'_>)> {
+    ) -> SubmitResult<(SemaphorePermit<'_>, SemaphorePermit<'_>)> {
         if self.is_closed() {
-            return Err(read_closed_error());
+            return Err(SubmitError::PathLost(read_closed_error()));
         }
         // Only contended admission registers a closure waiter and timer.
         if let Ok(sq) = self.sq.try_acquire()
@@ -89,7 +96,7 @@ impl ReadCredits {
         }
         tokio::select! {
             biased;
-            () = closed => Err(read_closed_error()),
+            failure = closed => Err(failure),
             error = async {
                 match deadline {
                     Some(deadline) => {
@@ -98,7 +105,7 @@ impl ReadCredits {
                     }
                     None => std::future::pending().await,
                 }
-            } => Err(error),
+            } => Err(SubmitError::Terminal(error)),
             permits = async {
                 // A congested connection must not reserve the whole NIC's capacity.
                 let sq = wait_for(&self.sq,

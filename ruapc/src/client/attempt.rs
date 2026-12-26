@@ -8,15 +8,12 @@ use std::{
 };
 
 #[cfg(feature = "rdma")]
-use ruapc_wire::RdmaBinding;
-
-#[cfg(feature = "rdma")]
 use crate::rdma::SendReservations;
 use crate::{
     Context, Socket,
     core::ContextEndpoint,
     error::{Error, ErrorKind},
-    sockets::AcquireOptions,
+    sockets::{AcquireOptions, SubmitError},
 };
 
 pub(super) struct AttemptOptions<'a> {
@@ -47,7 +44,8 @@ pub(super) enum AttemptDisposition {
     Terminal,
 }
 
-pub(super) struct AttemptFailure {
+#[derive(Clone)]
+pub(crate) struct AttemptFailure {
     pub(super) disposition: AttemptDisposition,
     pub(super) error: Error,
     /// Remote RDMA NIC of the connection the attempt failed on, if any;
@@ -56,23 +54,34 @@ pub(super) struct AttemptFailure {
 }
 
 impl AttemptFailure {
-    pub(super) fn on_path(
-        error: Error,
-        socket: &Socket,
-        #[cfg(feature = "rdma")] binding: RdmaBinding,
+    pub(crate) fn submission(
+        failure: SubmitError,
+        remote_nic: Option<&str>,
         #[cfg(feature = "rdma")] deadline: Instant,
     ) -> Self {
-        #[cfg(feature = "rdma")]
-        if let Socket::RDMA(path) = socket
-            && path.yielded_submission(binding, &error)
-        {
-            return Self {
+        match failure {
+            #[cfg(feature = "rdma")]
+            SubmitError::Yielded => Self {
                 disposition: AttemptDisposition::Reroute(deadline),
-                error,
+                error: ErrorKind::ConnectionClosed.into(),
                 failed_remote_nic: None,
-            };
+            },
+            SubmitError::PathLost(error) => Self {
+                disposition: AttemptDisposition::Retryable,
+                error,
+                failed_remote_nic: remote_nic.map(str::to_owned),
+            },
+            SubmitError::Unaccepted(error) => Self::send(error, remote_nic.map(str::to_owned)),
+            SubmitError::Terminal(error) => error.into(),
         }
-        Self::send(error, socket.rdma_remote_device().map(str::to_owned))
+    }
+
+    #[cfg(all(feature = "rdma", target_os = "linux"))]
+    pub(crate) fn reroute_deadline(&self) -> Option<Instant> {
+        match self.disposition {
+            AttemptDisposition::Reroute(deadline) => Some(deadline),
+            _ => None,
+        }
     }
 
     pub(super) fn deadline() -> Self {
@@ -407,6 +416,23 @@ mod tests {
         assert_eq!(avoided.len(), 2);
         assert!(avoided.contains("mlx5_1"));
         assert!(avoided.contains("mlx5_2"));
+    }
+
+    #[cfg(feature = "rdma")]
+    #[test]
+    fn identical_public_errors_retain_distinct_submission_evidence() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let nic = Some("mlx5_0");
+        let failure = AttemptFailure::submission(SubmitError::Yielded, nic, deadline);
+        assert_eq!(failure.disposition, AttemptDisposition::Reroute(deadline));
+        assert!(failure.failed_remote_nic.is_none());
+        let terminal = SubmitError::Terminal(ErrorKind::ConnectionClosed.into());
+        let failure = AttemptFailure::submission(terminal, nic, deadline);
+        assert_eq!(failure.disposition, AttemptDisposition::Terminal);
+        assert!(failure.failed_remote_nic.is_none());
+        let failure = AttemptFailure::submission(SubmitError::closed(), nic, deadline);
+        assert_eq!(failure.disposition, AttemptDisposition::Retryable);
+        assert_eq!(failure.failed_remote_nic.as_deref(), nic);
     }
 
     #[cfg(feature = "rdma")]

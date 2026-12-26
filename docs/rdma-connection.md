@@ -576,8 +576,11 @@ stalled QP while a healthy sibling exists on the original NIC, the retry
 uses that sibling without spending another attempt.
 
 Replies and READs waiting for their first post can move within their deadlines.
-If all paths are suspect the session can still use them. Physical control
-traffic stays pinned. A stall alone leaves accepted sends on their QP.
+If a change of port or registration domain requires fresh keys, the
+`read_regions` control RPC stays on the chosen QP once accepted. A drain
+cannot turn a peer error or a lost reply into permission to replay it.
+If all paths are suspect the session can still use them. A stall alone
+leaves accepted sends on their QP.
 Only [hard closure](#unposted-requests-on-a-failed-qp) transfers unposted
 requests. After the first accepted READ, the entire plan stays there. A stall
 leaves session waiters, DMA ownership and credit accounting intact.

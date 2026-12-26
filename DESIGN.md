@@ -97,7 +97,9 @@ clearing incoming metadata. Pools key connections by the
    A full queue waits for capacity, expiry or closure. The sender rechecks
    the request and advertises its remaining budget in milliseconds, rounded
    up. Streams share `sockets/channel.rs`. RDMA uses the same admission
-   helper in `sockets/send_queue.rs`.
+   helper in `sockets/send_queue.rs`. The submission result records whether
+   a path yielded, a transport refused the work or the operation must stop.
+   A later change in QP health cannot change that decision.
 5. **Retry.** Only transient failures before acceptance can trigger another
    client attempt. Accepted messages normally stay queued even after expiry.
    An RDMA session can [move unposted requests](docs/rdma-connection.md#unposted-requests-on-a-failed-qp)

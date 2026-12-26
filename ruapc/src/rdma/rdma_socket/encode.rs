@@ -21,7 +21,11 @@ use crate::managed::HEADROOM;
 use ruapc_wire::{EncodedPayload, frame::prepend_message};
 
 use super::RdmaSocket;
-use crate::{Buffer, BufferPool, Error, ErrorKind, MsgMeta, Result, msg::SendMsg};
+use crate::{
+    Buffer, BufferPool, Error, ErrorKind, MsgMeta, Result,
+    msg::SendMsg,
+    sockets::{SubmitError, SubmitResult},
+};
 
 /// Smallest and largest chunk appended for small writes to a large message.
 /// Chunk sizes follow the encoded length, so a message at the 64 MiB limit
@@ -105,9 +109,10 @@ struct GrowingMessage<'a> {
     encoded: Encoded,
     pool: &'a Arc<BufferPool>,
     budget: &'a Arc<Semaphore>,
-    // Payload codecs can erase the writer's I/O error. Remember when the
-    // selected QP's storage budget caused the failure.
-    budget_failed: bool,
+    route: Option<&'a RdmaSocket>,
+    // A codec can erase the I/O error or run more user code before returning.
+    // Capture a withdrawal at storage admission, before handing control back.
+    withdrawal: Option<SubmitError>,
     inline_limit: usize,
     limit: usize,
     /// Bytes the fast path may append to the current chunk without growth,
@@ -123,7 +128,7 @@ impl RdmaSocket {
         meta: &mut MsgMeta,
         mut buffer: Buffer,
         tail: &[u8],
-    ) -> Result<Encoded> {
+    ) -> SubmitResult<Encoded> {
         meta.set_rdma_binding(binding);
         let copy = |meta: &mut MsgMeta, storage: &[u8]| {
             self.serialize_msg(
@@ -149,7 +154,8 @@ impl RdmaSocket {
                 return Err(Error::new(
                     ErrorKind::SerializeFailed,
                     "message exceeds negotiated RDMA message limit".into(),
-                ));
+                )
+                .into());
             }
             // Charge the allocation class, including the unused prefix. A
             // normal chunked encoding may still fit a tight connection budget.
@@ -164,7 +170,7 @@ impl RdmaSocket {
                 .try_acquire_many_owned(bytes as u32)
             {
                 Ok(permit) => permit,
-                Err(TryAcquireError::Closed) => return Err(ErrorKind::ConnectionClosed.into()),
+                Err(TryAcquireError::Closed) => return Err(SubmitError::closed()),
                 Err(TryAcquireError::NoPermits) => return copy(meta, &buffer),
             };
             if !tail.is_empty() {
@@ -191,7 +197,7 @@ impl RdmaSocket {
         binding: RdmaBinding,
         meta: &mut MsgMeta,
         payload: impl ruapc_wire::EncodePayload + Copy,
-    ) -> Result<Encoded> {
+    ) -> SubmitResult<Encoded> {
         meta.set_rdma_binding(binding);
         let mut message = GrowingMessage {
             encoded: Encoded {
@@ -203,19 +209,14 @@ impl RdmaSocket {
             },
             pool: &self.rdmabuf_pool,
             budget: &self.large().send_bytes,
-            budget_failed: false,
+            route: Some(self),
+            withdrawal: None,
             inline_limit: self.max_msg_size,
             limit: self.max_msg_size.max(self.max_large_msg_size),
             room: 0,
         };
         if let Err(error) = meta.serialize_to(payload, &mut message) {
-            if message.budget_failed {
-                self.check_route(binding)?;
-                if self.large().send_bytes.is_closed() {
-                    return Err(ErrorKind::ConnectionClosed.into());
-                }
-            }
-            return Err(error);
+            return Err(message.withdrawal.unwrap_or(SubmitError::Terminal(error)));
         }
         Ok(message.encoded)
     }
@@ -261,13 +262,23 @@ impl GrowingMessage<'_> {
     }
 
     fn reserve_budget(&mut self, bytes: usize) -> std::io::Result<OwnedSemaphorePermit> {
+        if let Some(path) = self.route
+            && let Err(failure) = path.check_route(self.encoded.binding)
+        {
+            self.withdrawal = Some(failure);
+            return Err(std::io::Error::other(
+                "RDMA path withdrawn during serialization",
+            ));
+        }
         self.budget
             .clone()
             .try_acquire_many_owned(u32::try_from(bytes).map_err(std::io::Error::other)?)
             .map_err(|error| {
-                self.budget_failed = true;
                 std::io::Error::other(match error {
-                    TryAcquireError::Closed => "RDMA connection closed during serialization",
+                    TryAcquireError::Closed => {
+                        self.withdrawal = Some(SubmitError::closed());
+                        "RDMA connection closed during serialization"
+                    }
                     TryAcquireError::NoPermits => "RDMA large-message send byte budget exhausted",
                 })
             })
@@ -360,7 +371,7 @@ impl SendMsg for GrowingMessage<'_> {
         self.encoded.buffer.set_len(0);
         self.encoded.chunks.clear();
         self.encoded.permit = None;
-        self.budget_failed = false;
+        self.withdrawal = None;
         self.room = 0;
         self.write_all(&[0; HEADER_LEN])?;
         Ok(())
@@ -501,13 +512,38 @@ mod tests {
             .try_acquire_many(budget.available_permits().try_into().unwrap())
             .unwrap();
         let mut meta = MsgMeta::response(0, PayloadFormat::MessagePack, ReplyKind::Application);
-        socket.mark_draining();
+        struct DrainAfterWrite<'a>(&'a RdmaSocket, &'a str);
+
+        impl Serialize for DrainAfterWrite<'_> {
+            fn serialize<S: Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                let result = serializer.serialize_str(self.1);
+                self.0.mark_draining();
+                result
+            }
+        }
+
         let large = "x".repeat(socket.max_msg_size * 2);
+        // Exhaust the storage budget on a live QP. A subsequent drain must
+        // not turn this failure into permission to run the serializer again.
+        let failure = socket
+            .serialize_msg(
+                RdmaBinding::Session,
+                &mut meta,
+                &DrainAfterWrite(socket, &large),
+            )
+            .err()
+            .unwrap();
+        assert!(matches!(failure, SubmitError::Terminal(_)));
+        assert_eq!(failure.into_error().kind, ErrorKind::SerializeFailed);
         assert_eq!(
             socket
                 .serialize_msg(RdmaBinding::Session, &mut meta, &large)
                 .err()
                 .unwrap()
+                .into_error()
                 .kind,
             ErrorKind::ConnectionClosed
         );
@@ -516,6 +552,7 @@ mod tests {
                 .serialize_msg(RdmaBinding::Session, &mut meta, &Reject)
                 .err()
                 .unwrap()
+                .into_error()
                 .kind,
             ErrorKind::SerializeFailed
         );
@@ -524,6 +561,7 @@ mod tests {
                 .serialize_msg(RdmaBinding::Path, &mut meta, &large)
                 .err()
                 .unwrap()
+                .into_error()
                 .kind,
             ErrorKind::SerializeFailed
         );
@@ -565,7 +603,8 @@ mod tests {
             },
             pool,
             budget,
-            budget_failed: false,
+            route: None,
+            withdrawal: None,
             inline_limit,
             limit,
             room: 0,

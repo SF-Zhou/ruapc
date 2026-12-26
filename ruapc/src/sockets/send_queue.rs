@@ -9,6 +9,58 @@ use tokio::sync::mpsc;
 
 use crate::{Error, ErrorKind, MsgMeta, Result, Waiter};
 
+/// A nonblocking submission either commits the entire group or leaves it
+/// to normal admission without spending a retry.
+#[cfg(all(feature = "rdma", target_os = "linux"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TrySubmit {
+    Accepted,
+    Deferred,
+}
+
+/// Submission ends at transport acceptance. Once accepted, even a lost
+/// acknowledgement belongs to the waiter and cannot restart this operation.
+pub(crate) type SubmitResult<T> = std::result::Result<T, SubmitError>;
+
+#[derive(Clone, Debug)]
+pub(crate) enum SubmitError {
+    /// A pre-acceptance error subject to the client's transport retry policy.
+    Unaccepted(Error),
+    /// A stalled member yielded to a healthy sibling. Keep the original budget.
+    #[cfg(feature = "rdma")]
+    Yielded,
+    /// This connection closed, drained or rejected a post before acceptance.
+    PathLost(Error),
+    /// Local admission, encoding or an operation whose effects cannot be replayed.
+    Terminal(Error),
+}
+
+impl SubmitError {
+    pub(crate) fn closed() -> Self {
+        Self::PathLost(ErrorKind::ConnectionClosed.into())
+    }
+
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            #[cfg(feature = "rdma")]
+            Self::Yielded => ErrorKind::ConnectionClosed.into(),
+            Self::Unaccepted(e) | Self::PathLost(e) | Self::Terminal(e) => e,
+        }
+    }
+
+    #[cfg(feature = "rdma")]
+    pub(crate) fn can_move(&self) -> bool {
+        matches!(self, Self::Yielded | Self::PathLost(_))
+    }
+}
+
+// Only a failure site with evidence of non-acceptance can authorize a retry.
+impl<E: Into<Error>> From<E> for SubmitError {
+    fn from(error: E) -> Self {
+        Self::Terminal(error.into())
+    }
+}
+
 /// The local waiter and absolute budget of an outgoing request. Responses
 /// carry the peer's message ID and must never consult our waiter table.
 pub(crate) struct SendRequest<'a> {
@@ -92,17 +144,17 @@ impl<'a> SendRequest<'a> {
 
 /// Reserve capacity without accepting the message. Only a full queue creates
 /// a timer; callers recheck connection/request state before synchronous commit.
-pub(crate) async fn reserve_send<T, F: Future<Output = ()>>(
+pub(crate) async fn reserve_send<T, F: Future<Output = SubmitError>>(
     sender: &mpsc::Sender<T>,
     deadline: Option<Instant>,
     closed: impl FnOnce() -> F,
-) -> Result<mpsc::Permit<'_, T>> {
+) -> SubmitResult<mpsc::Permit<'_, T>> {
     if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
         return Err(ErrorKind::Timeout.into());
     }
     match sender.try_reserve() {
         Ok(permit) => Ok(permit),
-        Err(mpsc::error::TrySendError::Closed(())) => Err(ErrorKind::ConnectionClosed.into()),
+        Err(mpsc::error::TrySendError::Closed(())) => Err(SubmitError::closed()),
         Err(mpsc::error::TrySendError::Full(())) => {
             // Keep timer and notification state out of every send's future.
             // This concrete future uses static dispatch and allocates only
@@ -116,8 +168,8 @@ pub(crate) async fn reserve_send<T, F: Future<Output = ()>>(
 pub(super) async fn wait_for_slot<T>(
     sender: &mpsc::Sender<T>,
     deadline: Option<Instant>,
-    closed: impl Future<Output = ()>,
-) -> Result<mpsc::Permit<'_, T>> {
+    closed: impl Future<Output = SubmitError>,
+) -> SubmitResult<mpsc::Permit<'_, T>> {
     tokio::select! {
         biased;
         () = async {
@@ -126,8 +178,8 @@ pub(super) async fn wait_for_slot<T>(
                 None => std::future::pending().await,
             }
         } => Err(ErrorKind::Timeout.into()),
-        () = closed => Err(ErrorKind::ConnectionClosed.into()),
-        permit = sender.reserve() => permit.map_err(|_| ErrorKind::ConnectionClosed.into()),
+        failure = closed => Err(failure),
+        permit = sender.reserve() => permit.map_err(|_| SubmitError::closed()),
     }
 }
 
@@ -143,7 +195,7 @@ mod tests {
         let error = reserve_send(&sender, Some(Instant::now()), pending)
             .await
             .unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Timeout);
+        assert_eq!(error.into_error().kind, ErrorKind::Timeout);
         assert_eq!(sender.capacity(), 1);
         assert!(receiver.try_recv().is_err());
     }
@@ -160,9 +212,28 @@ mod tests {
         .await
         .expect("queue admission must observe its deadline")
         .unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Timeout);
+        assert_eq!(error.into_error().kind, ErrorKind::Timeout);
         assert_eq!(receiver.recv().await, Some(1));
         assert!(receiver.try_recv().is_err());
+        assert_eq!(sender.capacity(), 1);
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn yielding_while_queued_takes_precedence_over_new_capacity() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        sender.try_send(()).unwrap();
+        let stalled = tokio_util::sync::CancellationToken::new();
+        let reservation = reserve_send(&sender, None, || async {
+            stalled.cancelled().await;
+            SubmitError::Yielded
+        });
+        tokio::pin!(reservation);
+        assert!(futures_util::poll!(reservation.as_mut()).is_pending());
+
+        stalled.cancel();
+        receiver.try_recv().unwrap();
+        assert!(matches!(reservation.await, Err(SubmitError::Yielded)));
         assert_eq!(sender.capacity(), 1);
     }
 
@@ -172,14 +243,20 @@ mod tests {
         sender.try_send(()).unwrap();
         let closed = tokio_util::sync::CancellationToken::new();
         let deadline = Instant::now() + Duration::from_millis(20);
-        let reservation = reserve_send(&sender, Some(deadline), || closed.cancelled());
+        let reservation = reserve_send(&sender, Some(deadline), || async {
+            closed.cancelled().await;
+            SubmitError::closed()
+        });
         tokio::pin!(reservation);
         assert!(futures_util::poll!(reservation.as_mut()).is_pending());
 
         tokio::time::sleep_until((deadline + Duration::from_millis(1)).into()).await;
         closed.cancel();
         receiver.try_recv().unwrap();
-        assert_eq!(reservation.await.unwrap_err().kind, ErrorKind::Timeout);
+        assert_eq!(
+            reservation.await.unwrap_err().into_error().kind,
+            ErrorKind::Timeout
+        );
         assert_eq!(sender.capacity(), 1);
     }
 }

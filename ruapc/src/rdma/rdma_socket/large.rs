@@ -10,7 +10,7 @@ use std::{
 use bytes::Bytes;
 use ruapc_memory::SpaceLayout;
 use ruapc_wire::frame::{HEADER_LEN, MAX_MSG_SIZE};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use super::{RdmaSocket, encode::Encoded};
 #[cfg(feature = "metrics")]
@@ -19,7 +19,7 @@ use crate::{
     Buffer, BufferPool, Error, ErrorKind, Message, MsgMeta, PayloadFormat, Result, Socket, State,
     client::decode_response,
     rdma::rdma_service::{FinishPayloadRequest, LargePayloadOffer},
-    sockets::{SendRequest, reserve_send},
+    sockets::{SendRequest, SubmitError, SubmitResult, reserve_send},
 };
 
 // Cleanup is independent of the business deadline. A peer that disappears
@@ -168,23 +168,23 @@ impl RdmaSocket {
         state: &Arc<State>,
         business_deadline: Option<Instant>,
         reservations: &mut crate::rdma::SendReservations,
-    ) -> Result<()> {
+    ) -> SubmitResult<()> {
         let payload_len = encoded.len() - encoded.payload_offset;
         let binding = encoded.binding;
         self.reserve_send_bandwidth(payload_len as u64, business_deadline, binding, reservations)
             .await?;
-        let permit = self
-            .large()
-            .offers
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| {
-                if self.state.is_ok() {
-                    Error::kind(ErrorKind::Overloaded)
-                } else {
-                    Error::kind(ErrorKind::ConnectionClosed)
-                }
-            })?;
+        self.check_route(binding)?;
+        let permit =
+            self.large()
+                .offers
+                .clone()
+                .try_acquire_owned()
+                .map_err(|error| match error {
+                    TryAcquireError::Closed => SubmitError::closed(),
+                    TryAcquireError::NoPermits => {
+                        SubmitError::Terminal(ErrorKind::Overloaded.into())
+                    }
+                })?;
         // Reserve a queue slot before publishing the source. After this await,
         // ownership installation and transport acceptance are one synchronous
         // transaction; cancelling send cannot leave a half-published offer.
@@ -196,7 +196,7 @@ impl RdmaSocket {
         })
         .await?;
         if !self.state.is_ok() {
-            return Err(ErrorKind::ConnectionClosed.into());
+            return Err(SubmitError::closed());
         }
         request.refresh(meta)?;
         // One region per chunk: the first starts after the metadata, which
@@ -206,7 +206,7 @@ impl RdmaSocket {
         first.addr = first
             .addr
             .checked_add(encoded.payload_offset as u64)
-            .ok_or_else(|| protocol_error("payload address overflow"))?;
+            .ok_or_else(|| SubmitError::Unaccepted(protocol_error("payload address overflow")))?;
         first.len = (encoded.buffer.len() - encoded.payload_offset) as u64;
         if first.len != 0 {
             regions.push(first);
@@ -218,13 +218,14 @@ impl RdmaSocket {
         state.waiter.bind_connection(msgid, self.conn_id);
         {
             let mut sources = self.large().sources.lock().unwrap();
+            self.check_route(binding)?;
             if sources.active.len() >= MAX_TRANSFERS {
                 return Err(ErrorKind::Overloaded.into());
             }
             let id = sources
                 .next
                 .checked_add(1)
-                .ok_or_else(|| protocol_error("transfer IDs exhausted"))?;
+                .ok_or_else(|| SubmitError::Unaccepted(protocol_error("transfer IDs exhausted")))?;
             let offer = LargePayloadOffer {
                 transfer_id: id,
                 payload_len: payload_len as u64,
@@ -244,12 +245,13 @@ impl RdmaSocket {
                 return Err(Error::new(
                     ErrorKind::SerializeFailed,
                     "RDMA large-payload descriptor exceeds receive buffer".into(),
-                ));
+                )
+                .into());
             }
             request.check()?;
             let _submission = self.begin_submission(binding)?;
             if !self.state.is_ok() {
-                return Err(ErrorKind::ConnectionClosed.into());
+                return Err(SubmitError::closed());
             }
             sources.next = id;
             sources.active.insert(
@@ -539,16 +541,19 @@ impl RdmaSocket {
         )
         .with_timeout_ms(TRANSFER_TIMEOUT.as_millis() as u32);
         let request = SendRequest::bind(&mut meta, &state.waiter, self.conn_id)?;
-        let encoded = self.serialize_msg(
-            ruapc_wire::RdmaBinding::Path,
-            &mut meta,
-            &FinishPayloadRequest { transfer_id: id },
-        )?;
+        let encoded = self
+            .serialize_msg(
+                ruapc_wire::RdmaBinding::Path,
+                &mut meta,
+                &FinishPayloadRequest { transfer_id: id },
+            )
+            .map_err(SubmitError::into_error)?;
         if encoded.len() > self.max_msg_size {
             return Err(protocol_error("payload finish RPC exceeds receive buffer"));
         }
         self.send_buffer(&mut meta, encoded, &request, request.deadline())
-            .await?;
+            .await
+            .map_err(SubmitError::into_error)?;
         receiver.recv().await
     }
 

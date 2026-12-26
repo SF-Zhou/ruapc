@@ -252,7 +252,7 @@ impl Recovery {
                 );
                 let regions = tokio::select! {
                     biased;
-                    () = path.send_closed(RdmaBinding::Session) => continue,
+                    _ = path.send_closed(RdmaBinding::Session) => continue,
                     result = export => result?,
                 };
                 meta.read_regions = regions.into_iter().collect();
@@ -269,8 +269,8 @@ impl Recovery {
                 .resume_unposted(&mut meta, message.payload.as_slice(), request)
                 .await
             {
-                Err(error) if path.can_move_submission(RdmaBinding::Session, &error) => continue,
-                result => return result,
+                Err(error) if error.can_move() => continue,
+                result => return result.map_err(crate::sockets::SubmitError::into_error),
             }
         }
     }

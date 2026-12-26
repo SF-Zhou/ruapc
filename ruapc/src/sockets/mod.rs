@@ -6,9 +6,11 @@ mod channel;
 mod outbound;
 pub(crate) use outbound::{Outbound, OutboundQueue};
 mod send_queue;
+#[cfg(all(feature = "rdma", target_os = "linux"))]
+pub(crate) use send_queue::TrySubmit;
 #[cfg(test)]
 pub(crate) mod test_util;
-pub(crate) use send_queue::{SendRequest, reserve_send};
+pub(crate) use send_queue::{SendRequest, SubmitError, SubmitResult, reserve_send};
 mod connect;
 pub(crate) use channel::ChannelConnection;
 #[cfg(test)]

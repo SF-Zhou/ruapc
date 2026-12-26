@@ -1,14 +1,15 @@
 //! Path activation, admission during a drain, and failure notification.
 
-use std::{
-    sync::{RwLockReadGuard, atomic::Ordering},
-    time::Instant,
-};
+use std::sync::{RwLockReadGuard, atomic::Ordering};
 
 use ruapc_wire::RdmaBinding;
 
 use super::RdmaSocket;
-use crate::{Error, ErrorKind, Result, rdma::StripePhase};
+use crate::{
+    Result,
+    rdma::StripePhase,
+    sockets::{SubmitError, SubmitResult},
+};
 
 impl RdmaSocket {
     pub(crate) fn release_sends(&self) {
@@ -58,12 +59,12 @@ impl RdmaSocket {
     pub(super) fn begin_submission(
         &self,
         binding: RdmaBinding,
-    ) -> Result<Option<RwLockReadGuard<'_, ()>>> {
+    ) -> SubmitResult<Option<RwLockReadGuard<'_, ()>>> {
         if binding == RdmaBinding::Path {
             return Ok(None);
         }
         if !self.is_active() {
-            return Err(ErrorKind::ConnectionClosed.into());
+            return Err(SubmitError::closed());
         }
         let guard = self.session_submission.read().unwrap();
         self.check_route(binding)?;
@@ -78,58 +79,14 @@ impl RdmaSocket {
             && self.session.has_healthy_sibling(self.conn_id)
     }
 
-    /// Classify only local pre-acceptance errors. Hard closure and drain
-    /// are irreversible. A live session member with an open queue could
-    /// only have withdrawn admission for a stall, even if it has since
-    /// recovered. Never infer this from a peer response.
-    pub(crate) fn yielded_submission(&self, binding: RdmaBinding, error: &Error) -> bool {
-        binding == RdmaBinding::Session
-            && error.kind == ErrorKind::ConnectionClosed
-            && self.is_active()
-            && self.state.is_ok()
-            && !self.pending_sender.is_closed()
-    }
-
-    pub(in crate::rdma) fn can_move_submission(&self, binding: RdmaBinding, error: &Error) -> bool {
-        self.yielded_submission(binding, error)
-            || (binding == RdmaBinding::Session && self.failed_path(error))
-    }
-
-    pub(super) fn failed_path(&self, error: &Error) -> bool {
-        (!self.state.is_ok() || !self.is_active())
-            && matches!(
-                error.kind,
-                ErrorKind::ConnectionClosed | ErrorKind::RdmaSendFailed
-            )
-    }
-
-    pub(super) fn check_route(&self, binding: RdmaBinding) -> Result<()> {
-        if !self.state.is_ok()
-            || (binding == RdmaBinding::Session
-                && (!self.is_active() || self.should_reroute(binding)))
-        {
-            return Err(ErrorKind::ConnectionClosed.into());
+    pub(super) fn check_route(&self, binding: RdmaBinding) -> SubmitResult<()> {
+        if !self.state.is_ok() || (binding == RdmaBinding::Session && !self.is_active()) {
+            return Err(SubmitError::closed());
+        }
+        if self.should_reroute(binding) {
+            return Err(SubmitError::Yielded);
         }
         Ok(())
-    }
-
-    pub(super) fn admission_error(
-        &self,
-        binding: RdmaBinding,
-        deadline: Option<Instant>,
-        error: Error,
-    ) -> Error {
-        if binding == RdmaBinding::Session
-            && matches!(
-                error.kind,
-                ErrorKind::Overloaded | ErrorKind::RdmaRateLimited | ErrorKind::Timeout
-            )
-            && deadline.is_none_or(|at| at > Instant::now())
-            && let Err(unavailable) = self.check_route(RdmaBinding::Session)
-        {
-            return unavailable;
-        }
-        error
     }
 
     pub(in crate::rdma) fn wake_session_waiters(&self) {
@@ -141,26 +98,27 @@ impl RdmaSocket {
         self.wait_for_withdrawal(false).await;
     }
 
-    async fn wait_for_withdrawal(&self, movable: bool) {
+    async fn wait_for_withdrawal(&self, movable: bool) -> SubmitError {
         loop {
             // A short stall may clear or lose its only alternative
             // between the notification and this task being polled.
             let closed = self.session_send_closed.notified();
-            if !self.is_active()
-                || !self.state.is_ok()
-                || (movable && self.should_reroute(RdmaBinding::Session))
-            {
-                return;
+            if !self.is_active() || !self.state.is_ok() {
+                return SubmitError::closed();
+            }
+            if movable && self.should_reroute(RdmaBinding::Session) {
+                return SubmitError::Yielded;
             }
             closed.await;
         }
     }
 
-    pub(crate) async fn send_closed(&self, binding: RdmaBinding) {
+    pub(crate) async fn send_closed(&self, binding: RdmaBinding) -> SubmitError {
         if binding == RdmaBinding::Session {
-            self.wait_for_withdrawal(true).await;
+            self.wait_for_withdrawal(true).await
         } else {
             self.read_credits().closed().await;
+            SubmitError::closed()
         }
     }
 

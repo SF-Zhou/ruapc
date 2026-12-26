@@ -292,7 +292,7 @@ impl RdmaSocketPool {
             // ACK cannot keep a QP or its receive ring alive indefinitely.
             tokio::select! {
                 () = guard.stopped() => {}
-                () = socket.send_closed(ruapc_wire::RdmaBinding::Path) => {}
+                _ = socket.send_closed(ruapc_wire::RdmaBinding::Path) => {}
                 _ = tokio::time::timeout_at(deadline.into(), notify_and_drain) => {}
             }
             socket.set_error();

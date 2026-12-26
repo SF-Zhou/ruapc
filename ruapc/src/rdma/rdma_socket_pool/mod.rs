@@ -2680,7 +2680,7 @@ mod session_tests {
             path.mark_draining();
         }
         let interrupted = timeout(WAIT, waiting).await.unwrap().unwrap_err();
-        assert_eq!(interrupted.kind, ErrorKind::ConnectionClosed);
+
         let overload = path
             .bandwidth_limiter
             .reserve_send_delay(1, budget)
@@ -2691,16 +2691,20 @@ mod session_tests {
             .reserve_send_bandwidth(1, Some(budget), RdmaBinding::Session, &mut other_send)
             .await
             .unwrap_err();
-        assert_eq!(error.kind, ErrorKind::ConnectionClosed);
+        // Withdraw the original path after a stall. Classification must use
+        // the original wake even if the path subsequently recovers and drains.
         if stall {
             path.set_stalled(false);
+            path.mark_draining();
         }
-        // Classify the admission decision even if recovery raced it.
-        assert_eq!(
-            path.yielded_submission(RdmaBinding::Session, &interrupted),
-            stall
-        );
-        assert_eq!(path.yielded_submission(RdmaBinding::Session, &error), stall);
+        for failure in [interrupted, error] {
+            assert!(failure.can_move());
+            assert_eq!(
+                matches!(failure, crate::sockets::SubmitError::Yielded),
+                stall
+            );
+            assert_eq!(failure.into_error().kind, ErrorKind::ConnectionClosed);
+        }
         // The interrupted reservation can still be reused on this port.
         assert!(
             ticket

@@ -3,8 +3,8 @@ use std::{sync::Arc, time::Instant, vec::Drain};
 
 use super::{Completions, Peer};
 use crate::{
-    Buffer, Context, CopyOp, Error, ErrorKind, MsgMeta, PayloadFormat, Result, Socket,
-    client::wire_timeout_ms,
+    Buffer, Context, CopyOp, ErrorKind, MsgMeta, PayloadFormat, Result, Socket,
+    client::{AttemptFailure, wire_timeout_ms},
     managed::{
         Permit,
         ids::Issued,
@@ -14,7 +14,7 @@ use crate::{
         },
     },
     rdma::{ManagedTraffic, RdmaSocket},
-    sockets::AcquireOptions,
+    sockets::{AcquireOptions, SubmitError, SubmitResult, TrySubmit},
 };
 use bytes::Bytes;
 use ruapc_bufpool::managed::Region;
@@ -48,7 +48,7 @@ impl Gather {
         self.frames.push(buffer);
     }
 
-    fn submit(self, path: &RdmaSocket, meta: &MsgMeta, end: Instant) -> Result<bool> {
+    fn submit(self, path: &RdmaSocket, meta: &MsgMeta, end: Instant) -> SubmitResult<TrySubmit> {
         match self.first {
             Some(buffer) => path.try_submit_frames(meta, buffer, end),
             None => path.try_submit_gather(meta, self.frames.into_boxed_slice(), end),
@@ -132,9 +132,8 @@ pub(super) enum Resume {
     Fresh,
     // The queue did not accept this attempt. Its timeout is already running.
     Deferred(Instant),
-    // An interrupted submission consumes one retry but excludes no NIC.
-    Rerouted(Instant),
-    Failed(Error, String),
+    // Preserve retry accounting and NIC placement when handing off to a worker.
+    Failed(AttemptFailure),
 }
 
 pub(super) struct PendingRequest {
@@ -346,12 +345,9 @@ impl Prepared {
             Some(buffer) => path.try_submit_frames(&self.meta, buffer, end),
             None => gather.submit(path, &self.meta, end),
         };
-        let rerouted = sent
-            .as_ref()
-            .is_err_and(|e| path.yielded_submission(RdmaBinding::Session, e));
         for (ticket, permit, plan) in ready.into_iter().take(count).flatten() {
             let frame = pending.next().unwrap();
-            if matches!(sent, Ok(true)) {
+            if matches!(sent, Ok(TrySubmit::Accepted)) {
                 ticket.commit(permit);
                 continue;
             }
@@ -365,15 +361,26 @@ impl Prepared {
                 continue;
             }
             let resume = match &sent {
-                Ok(false) => Resume::Deferred(end),
-                Err(_) if rerouted => Resume::Rerouted(end),
-                Err(err) => Resume::Failed(err.clone(), path.path.remote.device.clone()),
-                Ok(true) => unreachable!(),
+                Ok(TrySubmit::Deferred) => Resume::Deferred(end),
+                Err(SubmitError::Terminal(error)) => {
+                    let Op(Descriptor::Submit { request, .. }) = frame.0 else {
+                        unreachable!()
+                    };
+                    drop(permit);
+                    peer.respond(request.id, Err(error.clone()));
+                    continue;
+                }
+                Err(failure) => Resume::Failed(AttemptFailure::submission(
+                    failure.clone(),
+                    Some(&path.path.remote.device),
+                    end,
+                )),
+                Ok(TrySubmit::Accepted) => unreachable!(),
             };
             self.forward(base, peer, frame, permit, plan, resume)?;
         }
         #[cfg(feature = "metrics")]
-        if matches!(sent, Ok(true)) {
+        if matches!(sent, Ok(TrySubmit::Accepted)) {
             peer.metrics.submitted(count);
             if let Some(traffic) = peer.traffic.get() {
                 traffic.accepted.increment(count as u64);

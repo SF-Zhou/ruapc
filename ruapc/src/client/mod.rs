@@ -1,6 +1,6 @@
 mod attempt;
 #[cfg(all(target_os = "linux", feature = "rdma"))]
-pub(crate) use attempt::wire_timeout_ms;
+pub(crate) use attempt::{AttemptFailure, wire_timeout_ms};
 mod call;
 pub use call::{RawCall, ResponseContract};
 mod with_buffers;

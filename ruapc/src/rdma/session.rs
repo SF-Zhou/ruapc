@@ -646,14 +646,14 @@ impl RdmaSession {
                 )
                 .await
             {
-                Err(e) if path.can_move_submission(RdmaBinding::Session, &e) => {
+                Err(e) if e.can_move() => {
                     // A recovering path may rejoin selection. Preserve the
                     // original response budget across every route change.
                     if deadline.is_some_and(|d| d <= Instant::now()) {
                         return Err(ErrorKind::Timeout.into());
                     }
                 }
-                result => return result,
+                result => return result.map_err(crate::sockets::SubmitError::into_error),
             }
         }
     }

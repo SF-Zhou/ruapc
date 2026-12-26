@@ -82,8 +82,12 @@ pub(crate) struct RdmaConnection {
 
 impl RdmaConnection {
     pub(crate) async fn establish() -> Self {
+        Self::with_router(Router::default()).await
+    }
+
+    pub(crate) async fn with_router(router: Router) -> Self {
         let config = small_rdma_config();
-        let server = Server::create(Router::default(), &config).unwrap();
+        let server = Server::create(router, &config).unwrap();
         let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let context = Context::create(&config).unwrap();
         let endpoint = Endpoint::rdma(Transport::TCP, [address]).unwrap();
