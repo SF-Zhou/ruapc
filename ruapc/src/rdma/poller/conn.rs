@@ -1,7 +1,12 @@
 //! Per-connection state owned by the poll thread: flow control, pending
 //! sends, receive-ring accounting and teardown readiness.
 
-use std::{collections::VecDeque, sync::Arc, time::Instant};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Weak},
+    task::{Context, Wake, Waker},
+    time::Instant,
+};
 
 use bytes::Bytes;
 use ruapc_rdma::{
@@ -70,18 +75,41 @@ impl Drop for RegisteredConnection {
 struct PendingSends {
     staged: VecDeque<Buffer>,
     ingress: tokio::sync::mpsc::Receiver<Buffer>,
+    // A stored channel waker must not retain the socket which owns its sender.
+    waker: Waker,
+}
+
+struct PendingWake(Weak<RdmaSocket>);
+
+impl Wake for PendingWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(socket) = self.0.upgrade() {
+            socket.wake_poller();
+        }
+    }
 }
 
 impl PendingSends {
     /// Bound the FIFO by the ingress capacity. Only the poller refills it,
     /// after any batch removed for synchronous posting has been submitted.
     fn refill(&mut self) {
-        for _ in self.staged.len()..self.ingress.max_capacity() {
-            let Ok(buf) = self.ingress.try_recv() else {
-                break;
-            };
-            self.staged.push_back(buf);
+        let limit = self.ingress.max_capacity() - self.staged.len();
+        if limit == 0 {
+            return;
         }
+        // Reuse the FIFO allocation and return ingress capacity in one batch.
+        // Pending registers a single wake for the next publication. When data
+        // was returned, flush_pending polls again after consuming it; a blocked
+        // FIFO is resumed when the CQ produces a send credit.
+        let mut frames = Vec::from(std::mem::take(&mut self.staged));
+        let _ =
+            self.ingress
+                .poll_recv_many(&mut Context::from_waker(&self.waker), &mut frames, limit);
+        self.staged = frames.into();
     }
 }
 
@@ -148,6 +176,7 @@ impl ConnState {
             pending: Some(PendingSends {
                 staged: VecDeque::new(),
                 ingress: reg.pending_receiver,
+                waker: Waker::from(Arc::new(PendingWake(Arc::downgrade(&reg.socket)))),
             }),
             completion_cursor: CompletionCursor::default(),
             recv_buf_size: reg.recv_buf_size,
@@ -769,6 +798,44 @@ mod tests {
     use crate::test_utils::{DebugValue, TestRecorder};
     use crate::{Context, SocketPoolConfig};
     use std::time::Duration;
+
+    #[test]
+    fn pending_ingress_wakes_on_publication_after_each_empty_poll() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Wakes(AtomicUsize);
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let wakes = Arc::new(Wakes::default());
+        let (sender, ingress) = tokio::sync::mpsc::channel(2);
+        let mut pending = PendingSends {
+            ingress,
+            staged: VecDeque::new(),
+            waker: wakes.clone().into(),
+        };
+        let pool = ruapc_bufpool::BufferPoolBuilder::new(vec![]).build();
+        for round in 1..=2 {
+            // A previously reserved slot has not published its buffer yet.
+            let slot = sender.try_reserve().unwrap();
+            pending.refill();
+            let mut first = pool.allocate(1).unwrap();
+            first.set_len(1);
+            slot.send(first);
+            let mut second = pool.allocate(2).unwrap();
+            second.set_len(2);
+            sender.try_send(second).unwrap();
+            assert_eq!(wakes.0.load(Ordering::Relaxed), round);
+            pending.refill();
+            assert_eq!(sender.capacity(), 2);
+            assert_eq!(pending.staged.pop_front().unwrap().len(), 1);
+            assert_eq!(pending.staged.pop_front().unwrap().len(), 2);
+        }
+    }
 
     #[test]
     fn completion_length_obeys_the_negotiated_limit_before_rounding() {

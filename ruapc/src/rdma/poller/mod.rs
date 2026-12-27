@@ -2907,7 +2907,6 @@ mod tests {
             );
             let peer = register_idle_socket(&poller, device, &pool, &state);
             connect_read_pair(device, socket.qp(), peer.qp());
-            assert!(poll_loop.drain_incoming(false));
             for _ in 0..2 {
                 peer.qp().recv(pool.allocate(64).unwrap()).unwrap();
             }
@@ -2921,6 +2920,10 @@ mod tests {
                     socket.pending_sender.try_send(buffer).unwrap();
                 }
                 if batch == 0 {
+                    // Frames published before registration have no receiver
+                    // waker yet. Registration schedules the initial drain.
+                    assert!(poll_loop.drain_incoming(false));
+                    assert!(poll_loop.dirty_qps.contains(&qp_num));
                     poll_loop.conns.get_mut(&qp_num).unwrap().drain_pending();
                 }
             }
@@ -2971,6 +2974,64 @@ mod tests {
                 })
                 .collect();
             assert_eq!(received, expected);
+
+            // A producer chose the FIFO against a full published window and
+            // immediately got a software slot. Complete credit accounting while
+            // it still holds that slot. No more CQEs will wake this connection.
+            assert!(socket.state.window_full());
+            let slot = socket.pending_sender.try_reserve().unwrap();
+            poll_loop.conns.get_mut(&qp_num).unwrap().flow.peer_ack(2);
+            poll_loop
+                .shared
+                .waker
+                .pending
+                .store(false, Ordering::SeqCst);
+            poll_loop.drain_woken_connections();
+            poll_loop.maintain_connections(Instant::now(), false, false);
+            assert!(!socket.state.window_full());
+            assert!(
+                poller
+                    .cq()
+                    .poll_batch(&mut storage)
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+
+            // Publishing the reserved frame must wake the actual poll fd
+            // even though nobody is polling the CQ or running housekeeping.
+            peer.qp().recv(pool.allocate(64).unwrap()).unwrap();
+            let mut next = pool.allocate(1).unwrap();
+            next.set_len(1);
+            poll_loop
+                .shared
+                .waker
+                .sleeping
+                .store(true, Ordering::SeqCst);
+            slot.send(next);
+            let ready = poll_readable2(
+                poll_loop.comp_channel.fd().as_raw_fd(),
+                poll_loop.wake_rx.as_raw_fd(),
+                0,
+            )
+            .unwrap();
+            poll_loop
+                .shared
+                .waker
+                .sleeping
+                .store(false, Ordering::Relaxed);
+            assert_eq!(ready, (false, true));
+            assert!(poll_loop.shared.waker.pending.swap(false, Ordering::AcqRel));
+            poll_loop.drain_woken_connections();
+            poll_loop.maintain_dirty_connections(Instant::now(), false);
+            assert_eq!(socket.pending_sender.capacity(), capacity);
+            assert_eq!(poll_loop.conns[&qp_num].staged_len(), 0);
+            assert!(socket.state.is_ok());
+            // One of the two newly available credits was spent on this frame.
+            assert_eq!(
+                socket.state.try_acquire(),
+                SendPermit::Granted { window_tail: true }
+            );
             poll_loop.shutdown_cleanup();
         }
     }

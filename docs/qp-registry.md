@@ -82,6 +82,13 @@ After `rdma.polling.poll_spin_us` (default 50 microseconds), the poller arms CQ
 notifications, re-polls to close the event race, and sleeps on the completion
 channel and wake pipe. Zero disables spinning.
 
+When the published SEND window is full, a sender can go directly to the
+bounded business queue. It still checks the route and request lifetime before
+publishing the frame. The poller drains ingress in batches and returns those
+queue slots together. Polling an empty queue arms a wake for its next
+publication. If the FIFO already holds work and SEND credits run out, credit
+return schedules the next drain.
+
 While flushing, the poller refills an empty business FIFO so remaining SEND
 credits can serve ingress messages in the same pass. Queued messages retain
 priority over direct senders. The initial body delivery request uses the

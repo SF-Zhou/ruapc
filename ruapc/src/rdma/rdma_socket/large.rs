@@ -305,7 +305,6 @@ impl RdmaSocket {
             );
             slot.send(descriptor);
         }
-        self.wake_poller();
         Ok(())
     }
 
@@ -2674,6 +2673,52 @@ mod lifecycle_tests {
         drop(response);
         drop(fixture);
         state.socket_pool.join().await;
+    }
+
+    #[tokio::test]
+    async fn full_window_preserves_binding_error_order_when_deadline_and_close_race() {
+        use crate::rdma::rdma_socket::encode::Encoded;
+
+        for full_queue in [false, true] {
+            for (binding, expected) in [
+                (RdmaBinding::Path, ErrorKind::Timeout),
+                (RdmaBinding::Session, ErrorKind::ConnectionClosed),
+            ] {
+                let fixture = Fixture::new();
+                let state = fixture.state.clone();
+                if full_queue {
+                    fixture.block_inline_queue();
+                } else {
+                    assert!(matches!(
+                        fixture.socket.state.try_acquire(),
+                        SendPermit::Granted { .. }
+                    ));
+                }
+                let mut meta =
+                    MsgMeta::response(81, PayloadFormat::MessagePack, ReplyKind::Application);
+                let Encoded::Inline(frame) = fixture
+                    .socket
+                    .serialize_msg(binding, &mut meta, &27, None)
+                    .unwrap()
+                else {
+                    panic!("expected an inline frame");
+                };
+                let request =
+                    SendRequest::bind(&mut meta, &state.waiter, fixture.socket.rpc_id(binding))
+                        .unwrap();
+                // Both events occur after encoding and before final admission.
+                fixture.socket.set_error();
+                let error = fixture
+                    .socket
+                    .send_buffer(&mut meta, frame, &request, Some(Instant::now()))
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.into_error().kind, expected);
+                assert_eq!(fixture.pending.len(), if full_queue { 4 } else { 0 });
+                drop(fixture);
+                state.socket_pool.join().await;
+            }
+        }
     }
 
     #[tokio::test]

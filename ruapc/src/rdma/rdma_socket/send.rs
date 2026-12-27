@@ -208,7 +208,10 @@ impl RdmaSocket {
         deadline: Option<Instant>,
     ) -> SubmitResult<()> {
         let binding = meta.rdma_binding();
-        {
+        // Only compete for the submission gate when a direct post could use
+        // a credit. This snapshot never authorizes a post: a competing sender
+        // can take the last credit, and a newly free credit can drain the FIFO.
+        if !self.state.window_full() {
             let _submission = self.begin_submission(binding)?;
             // Do not consume a send-window credit for an expired request.
             request.check_before_send(deadline)?;
@@ -220,16 +223,43 @@ impl RdmaSocket {
         // Window exhausted: hand the framed message to the poll
         // thread, which flushes (and opportunistically aggregates)
         // pending sends as credits free up.
-        let slot =
-            reserve_send(&self.pending_sender, deadline, || self.send_closed(binding)).await?;
+        let slot = match self.pending_sender.try_reserve() {
+            Ok(slot) => slot,
+            Err(_) => {
+                // Before parking, reject a lost route or cancelled request
+                // even when the software queue remains full.
+                if binding == RdmaBinding::Session {
+                    self.check_route(binding)?;
+                }
+                request.check_before_send(deadline)?;
+                reserve_send(&self.pending_sender, deadline, || self.send_closed(binding)).await?
+            }
+        };
         if !self.state.is_ok() {
+            // A session submission checks route eligibility first. Physical
+            // submissions check the deadline before observing the closed QP.
+            if binding == RdmaBinding::Path {
+                request.check_before_send(deadline)?;
+            }
             return Err(SubmitError::closed());
         }
-        let old_timeout = meta.timeout_ms;
-        request.refresh(meta)?;
-        if meta.timeout_ms != old_timeout {
-            frame.refresh_timeout(meta)?;
+        {
+            let _submission = self.begin_submission(binding)?;
+            let old_timeout = meta.timeout_ms;
+            if request.deadline().is_some() {
+                // Refresh checks both the live waiter and the clock. The same
+                // check can authorize enqueue when the wire bytes still match.
+                request.refresh(meta)?;
+            } else {
+                request.check_before_send(deadline)?;
+            }
+            if meta.timeout_ms == old_timeout {
+                return self.enqueue(slot, frame.buffer);
+            }
         }
+        // Re-encoding can allocate and move a large inline payload. Do it
+        // outside the gate, then revalidate before publishing the changed frame.
+        frame.refresh_timeout(meta)?;
         let _submission = self.begin_submission(binding)?;
         request.check_before_send(deadline)?;
         self.enqueue(slot, frame.buffer)
@@ -281,9 +311,6 @@ impl RdmaSocket {
             return Err(SubmitError::closed());
         }
         slot.send(buffer);
-        // The poll thread may be sleeping; enqueueing a pending send
-        // produces no completion event, so wake it explicitly.
-        self.wake_poller();
         Ok(())
     }
 
@@ -356,7 +383,6 @@ impl RdmaSocket {
                 for (slot, frame) in slots.zip(frames.into_vec()) {
                     slot.send(frame);
                 }
-                self.wake_poller();
             }
         }
         Ok(TrySubmit::Accepted)
