@@ -463,7 +463,7 @@ impl Manager {
                 tokio::select! {
                     biased;
                     () = stop.cancelled() => {}
-                    () = link.deadlines.sweep() => unreachable!(),
+                    () = link.deadlines.sweep(&link.calls) => unreachable!(),
                     () = link.staging.reclaim_idle(), if link.lane == 0 => unreachable!(),
                     _ = stream.run(true, |control, data| link.receive(&state, control, data)) => {
                         // EOF cannot establish DMA completion. Losing even
@@ -564,35 +564,33 @@ impl Manager {
             .memory
             .as_ref()
             .is_some_and(|memory| !memory.body.is_empty());
-        let exchange = pin!(async {
-            let control = if let ContextEndpoint::Endpoint(peer) = &ctx.endpoint
-                && let Some(template) = link
-                    .templates
-                    .get(&link.tx, peer, method, client, end)
-                    .await?
-            {
-                Op(Descriptor::Submit { template, request })
-            } else {
-                let route = match &ctx.endpoint {
-                    ContextEndpoint::Endpoint(peer) => Route::Peer(peer.clone()),
-                    ContextEndpoint::ManagedCallback(route) => Route::Callback(route.token),
-                    _ => return Err(ErrorKind::NotConnected.into()),
-                };
-                Control::Call(Call {
-                    request,
-                    route,
-                    timeout: client.timeout,
-                    max_retries: client.max_retries,
-                    use_msgpack: client.use_msgpack,
-                    method: method.clone(),
-                })
+        let control = if let ContextEndpoint::Endpoint(peer) = &ctx.endpoint
+            && let Some(template) = link
+                .templates
+                .get(&link.tx, peer, method, client, end)
+                .await?
+        {
+            Op(Descriptor::Submit { template, request })
+        } else {
+            let route = match &ctx.endpoint {
+                ContextEndpoint::Endpoint(peer) => Route::Peer(peer.clone()),
+                ContextEndpoint::ManagedCallback(route) => Route::Callback(route.token),
+                _ => return Err(ErrorKind::NotConnected.into()),
             };
-            link.exchange(&ticket, attachment.source, control, data, end)
-                .await
-        });
+            Control::Call(Call {
+                request,
+                route,
+                timeout: client.timeout,
+                max_retries: client.max_retries,
+                use_msgpack: client.use_msgpack,
+                method: method.clone(),
+            })
+        };
         // The grant remains live across connection setup and any safe retry.
         // Dropping this future seals it even if Cancel is delayed in the ring.
-        let response = link.deadlines.run(&ticket, end.into(), exchange).await?;
+        let response = link
+            .exchange(&ticket, attachment.source, control, data, end)
+            .await?;
         #[cfg(all(feature = "rdma", feature = "test-support"))]
         let from_shared = !matches!(response, reply::Response::Inline(..));
         let (header, body) = match response {
@@ -753,7 +751,8 @@ impl Manager {
                 return Err(error);
             }
         };
-        if Instant::now() >= deadline {
+        let start = Instant::now();
+        if start >= deadline {
             return Err(ErrorKind::Timeout.into());
         }
         let ticket = link.reserve().inspect_err(notify_overload)?;
@@ -765,17 +764,16 @@ impl Manager {
         };
         // Acceptance ends further path retries. An accepted network source still
         // owns its claim when this function seals and releases its local grant.
-        let by = deadline.into();
         // Only a multi-block callback needs the exchange future. Keeping it
         // off the ordinary reply future also keeps each TCP handler task small.
-        let exchange = link.exchange(
+        let response = Box::pin(link.exchange(
             &ticket,
             None,
             control,
             RingBody::Inline(Vec::new()),
             deadline,
-        );
-        let response = Box::pin(link.deadlines.run(&ticket, by, exchange)).await?;
+        ))
+        .await?;
         response.check_read_ack()?;
         #[cfg(all(feature = "rdma", feature = "test-support"))]
         link.shared_submissions.fetch_add(1, Ordering::Relaxed);
@@ -814,12 +812,16 @@ impl Link {
             Box::pin(self.tx.finish_queued(frame, deadline)).await?;
         }
         cancel.published = true;
+        let response = self.deadlines.response(ticket, deadline.into());
         let result = match driver {
-            Some((source, rx)) => drive_probes(source, deadline, rx, ticket.response()).await,
-            None => ticket.response().await,
+            Some((source, rx)) => drive_probes(source, deadline, rx, response).await,
+            None => response.await,
         };
-        // Collecting a reply already retired the ID, even for an RPC error.
-        cancel.link = None;
+        // A local timer can end the wait while the published ID is still live.
+        // Collecting any matched reply (including an RPC error) retires it.
+        if ticket.is_retired() {
+            cancel.link = None;
+        }
         result
     }
 
@@ -1028,6 +1030,59 @@ mod tests {
             deadlines: Default::default(),
         });
         (link, pool)
+    }
+
+    #[tokio::test]
+    async fn only_an_outstanding_published_call_sends_cancel_on_timeout() {
+        let (tx, _stream, _socket, mut reader) = crate::managed::stream::test_sender();
+        let (link, _pool) = test_link(tx);
+        for deliver in [false, true] {
+            let ticket = link.reserve().unwrap();
+            let id = ticket.id();
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let mut exchange = pin!(link.exchange(
+                &ticket,
+                None,
+                Op(Descriptor::Submit {
+                    template: 0,
+                    request: Submission {
+                        id,
+                        shared: None,
+                        memory: None,
+                        connect_by: Deadline::new(deadline).0,
+                        parent_deadline: None
+                    }
+                }),
+                RingBody::Inline(Vec::new()),
+                deadline
+            ));
+            assert!(futures_util::poll!(exchange.as_mut()).is_pending());
+            let mut input = bytes::BytesMut::new();
+            reader.read(&mut input, ring::CAPACITY).unwrap();
+            let (control, _) = ruapc_wire::ipc::decode_frame::<Control>(&mut input)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(control, Op(Descriptor::Submit { request, .. }) if request.id == id));
+            if deliver {
+                link.calls.complete(
+                    id,
+                    Ok(reply::Response::Inline(READ_ACK, crate::Payload::empty())),
+                );
+            }
+            tokio::time::sleep_until(deadline.into()).await;
+            assert_eq!(exchange.await.err().unwrap().kind, ErrorKind::Timeout);
+            assert!(!link.calls.contains_key(&id));
+            reader.read(&mut input, ring::CAPACITY).unwrap();
+            if !deliver {
+                let (control, _) = ruapc_wire::ipc::decode_frame::<Control>(&mut input)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    matches!(control, Op(Descriptor::Cancel { id: cancelled }) if cancelled == id)
+                );
+            }
+            assert!(input.is_empty());
+        }
     }
 
     fn test_manager(link: Arc<Link>) -> Manager {

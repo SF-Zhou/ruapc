@@ -46,8 +46,12 @@ impl Templates {
         );
         let index = self.hash.hash_one(key) as usize % TEMPLATES;
         let template = index as u16;
-        let spec = self.slots[index]
-            .get_or_try_init(|| async {
+        let cell = &self.slots[index];
+        let spec = if let Some(spec) = cell.get() {
+            spec
+        } else {
+            // Another caller may own the definition with a later deadline.
+            let define = cell.get_or_try_init(|| async {
                 let spec = Template {
                     endpoint: endpoint.clone(),
                     method: method.clone(),
@@ -66,8 +70,11 @@ impl Templates {
                     )
                     .await?;
                 Ok::<_, crate::Error>(spec)
-            })
-            .await?;
+            });
+            tokio::time::timeout_at(deadline.into(), define)
+                .await
+                .map_err(|_| crate::ErrorKind::Timeout)??
+        };
         Ok((key
             == (
                 &spec.endpoint,
@@ -245,6 +252,46 @@ mod tests {
         );
         assert!(
             matches!(controls(&mut reader).as_slice(), [Control::Define { template, .. }] if *template == original)
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_for_another_definition_uses_the_waiting_calls_deadline() {
+        let (sender, _stream, _peer, mut reader) = pair();
+        let templates = Templates::default();
+        let client = Client::default();
+        let endpoint: Endpoint = "tcp+rdma://127.0.0.1:23".parse().unwrap();
+        let method: MethodName = "echo".into();
+        let key = (
+            &endpoint,
+            &method,
+            client.timeout,
+            client.max_retries,
+            client.use_msgpack,
+        );
+        let index = templates.hash.hash_one(key) as usize % TEMPLATES;
+        {
+            let mut defining =
+                std::pin::pin!(templates.slots[index].get_or_init(std::future::pending));
+            assert!(futures_util::poll!(defining.as_mut()).is_pending());
+            let end = Instant::now() + Duration::from_millis(10);
+            let waiting = templates.get(&sender, &endpoint, &method, &client, end);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), waiting)
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .kind,
+                crate::ErrorKind::Timeout
+            );
+            assert!(controls(&mut reader).is_empty());
+        }
+        assert_eq!(
+            templates
+                .get(&sender, &endpoint, &method, &client, deadline())
+                .await
+                .unwrap(),
+            Some(index as u16)
         );
     }
 

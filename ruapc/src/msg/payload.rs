@@ -18,6 +18,8 @@ enum Storage {
     /// Empty payload (no data).
     #[default]
     Empty,
+    /// Short owned bytes stored directly in the payload.
+    Inline(InlinePayload),
     /// A shared byte slice.
     Shared(Bytes),
     /// A buffer and the byte offset where the payload starts.
@@ -25,6 +27,19 @@ enum Storage {
     Registered { buffer: Buffer, start: usize },
     /// Disjoint owned pieces of one encoded payload.
     Segmented(Box<SegmentedPayload>),
+}
+
+/// Short owned bytes whose storage fits within the other payload variants.
+#[derive(Debug)]
+struct InlinePayload {
+    bytes: [u8; 32],
+    len: u8,
+}
+
+impl InlinePayload {
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
 }
 
 /// Storage for a segmented RPC payload. Use [`Payload::from_segments`] to
@@ -44,6 +59,28 @@ impl Payload {
     /// Creates an empty payload.
     pub const fn empty() -> Self {
         Self(Storage::Empty)
+    }
+
+    /// Move the body of a complete IPC frame out of its receive batch. Keeping
+    /// short values inline lets the reader reclaim storage as soon as it drains.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_frame(buf: &mut BytesMut, body: std::ops::Range<usize>) -> Self {
+        let len = body.len();
+        if len > 32 {
+            buf.advance(body.start);
+            return Self::from(buf.split_to(len).freeze());
+        }
+        if len == 0 {
+            buf.advance(body.end);
+            return Self::empty();
+        }
+        let mut bytes = [0; 32];
+        bytes[..len].copy_from_slice(&buf[body.clone()]);
+        buf.advance(body.end);
+        Self(Storage::Inline(InlinePayload {
+            bytes,
+            len: len as u8,
+        }))
     }
 
     /// Takes ownership of the segments in wire order. A single nonempty
@@ -126,6 +163,7 @@ impl Payload {
     pub fn len(&self) -> usize {
         match &self.0 {
             Storage::Empty => 0,
+            Storage::Inline(p) => usize::from(p.len),
             Storage::Shared(bytes) => bytes.len(),
             #[cfg(feature = "rdma")]
             Storage::Registered { buffer, start } => buffer.len() - start,
@@ -150,6 +188,7 @@ impl Payload {
     fn view(&self) -> View<'_> {
         match &self.0 {
             Storage::Empty => View::Contiguous(&[]),
+            Storage::Inline(p) => View::Contiguous(p.as_slice()),
             Storage::Shared(bytes) => View::Contiguous(bytes),
             #[cfg(feature = "rdma")]
             Storage::Registered { buffer, start } => View::Contiguous(&buffer[*start..]),
@@ -182,6 +221,7 @@ impl Payload {
             Storage::Segmented(body) => body.parts.collect(),
             #[cfg(feature = "rdma")]
             Storage::Registered { buffer, start } => vec![Bytes::from_owner(buffer).slice(start..)],
+            Storage::Inline(p) => vec![Bytes::copy_from_slice(p.as_slice())],
             Storage::Shared(bytes) => vec![bytes],
             Storage::Empty => Vec::new(),
         }
@@ -192,6 +232,7 @@ impl Payload {
     pub fn into_bytes(self) -> Bytes {
         match self.0 {
             Storage::Empty => Bytes::new(),
+            Storage::Inline(p) => Bytes::copy_from_slice(p.as_slice()),
             Storage::Shared(bytes) => bytes,
             #[cfg(feature = "rdma")]
             Storage::Registered { buffer, start } => Bytes::copy_from_slice(&buffer[start..]),
@@ -214,6 +255,11 @@ impl Payload {
     pub fn advance(&mut self, offset: usize) {
         match &mut self.0 {
             Storage::Empty => assert_eq!(offset, 0, "offset exceeds payload length"),
+            Storage::Inline(p) => {
+                let len = usize::from(p.len);
+                p.bytes.copy_within(offset..len, 0);
+                p.len = (len - offset) as u8;
+            }
             Storage::Shared(bytes) => bytes.advance(offset),
             #[cfg(feature = "rdma")]
             Storage::Registered { buffer, start } => {
@@ -330,6 +376,28 @@ mod tests {
         MsgMeta::request(Default::default(), 0, PayloadFormat::MessagePack)
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn short_ipc_payloads_detach_from_the_batch_at_the_storage_boundary() {
+        for len in [0, 1, 17, 31, 32, 33] {
+            let data: Vec<u8> = (0..len as u8).collect();
+            let mut buf = BytesMut::from(&b"head"[..]);
+            buf.extend_from_slice(&data);
+            buf.extend_from_slice(b"next");
+            let mut p = Payload::take_frame(&mut buf, 4..4 + len);
+            assert_eq!(buf.as_ref(), b"next");
+            assert_eq!(p.contiguous(), Some(data.as_slice()));
+            assert_eq!(p.len(), len);
+            assert_eq!(p.is_empty(), len == 0);
+            if len != 0 {
+                assert_eq!(matches!(p.0, Storage::Inline(_)), len <= 32);
+                p.advance(1);
+                assert_eq!(p.contiguous(), Some(&data[1..]));
+                assert_eq!(p.into_bytes().as_ref(), &data[1..]);
+            }
+        }
+    }
+
     #[test]
     fn test_empty_payload_properties() {
         let p = Payload::default();
@@ -402,6 +470,8 @@ mod tests {
             Bytes::from_static(b"a"),
             Bytes::from_static(b"bc"),
         ]));
+        #[cfg(target_os = "linux")]
+        check(Payload::take_frame(&mut BytesMut::from(&b"abc"[..]), 0..3));
         #[cfg(feature = "rdma")]
         {
             let pool = ruapc_bufpool::BufferPoolBuilder::new(Vec::new()).build();

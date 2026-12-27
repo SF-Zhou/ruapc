@@ -445,7 +445,8 @@ skip lanes when the two request types use different counts.
 This applies even on a single Tokio worker because the daemon can process
 other lanes concurrently. The configured lane count caps this rotation.
 The active set shrinks as pressure falls. The SDK
-allocates each lane's private request slots and deadline alarms on first use.
+allocates each lane's private request slots on first use. A waiting slot holds
+the task waker and the deadline for that reply.
 
 Lane zero has its own receive task. The SDK distributes the remaining
 lanes across one additional task per four lanes, rounding up and capping
@@ -503,7 +504,8 @@ Both sides yield between batches and arm socket notifications when idle.
 After more than 250 µs without a read, the next isolated read returns
 straight to waiting. A second read within 250 µs opens a 40 µs polling
 window. During that window an empty read can spin up to 24 times before
-yielding. The first nonempty read ends the burst. Gaps up to 120 µs
+yielding. A multi-worker runtime allows up to 96 spins after a batch of one
+complete frame. The first nonempty read ends the burst. Gaps up to 120 µs
 keep reopening the window. For sustained gaps above
 120 µs and up to 250 µs the reader polls after two of every eight reads
 to check whether the traffic has picked up again.
@@ -534,10 +536,12 @@ The SDK bounds the exchange by `connect_timeout + timeout`, capped at the
 parent deadline. It checks this deadline during encoding at block and staging
 growth, under the queue lock when admitting a frame, and before delivering
 a successful reply to the SDK caller. An admitted frame drains in full
-even if the call expires. The daemon separately enforces the connection and response budgets. With more
-than 75 ms left, the SDK records a wakeup in the reserved slot. A lane with
-alarms checks every 25 ms for approaching deadlines. Once at most 75 ms
-remain, the calling task arms a Tokio timer for the absolute deadline.
+even if the call expires. Waiting for another caller to install a template or
+for ring credit uses the caller's absolute deadline. While waiting for a
+reply, a lane checks approaching deadlines every 25 ms and wakes the same
+task that would receive the reply. Once at most 75 ms remain, that task arms
+a Tokio timer for the absolute deadline. The daemon separately enforces the
+connection and response budgets.
 
 Only the original task can service a borrowed read source.
 The daemon forwards validation probes directly to the SDK while the

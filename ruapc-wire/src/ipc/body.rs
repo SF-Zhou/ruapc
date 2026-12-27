@@ -56,6 +56,13 @@ impl<T, G> Default for BodyDecoder<T, G> {
 }
 
 impl<T: DeserializeOwned + From<Descriptor>, G> BodyDecoder<T, G> {
+    /// True when the next frame can be decoded directly with [`decode_frame`].
+    /// A pending segmented body must first be drained with [`Self::next_frame`].
+    #[inline]
+    pub fn is_inline(&self, input: &[u8]) -> bool {
+        self.pending.is_none() && input.first() != Some(&TAG[0])
+    }
+
     /// Bound a transport read following an incomplete frame. Filling exactly the
     /// admitted block keeps the next bytes from growing its backing allocation.
     /// Headers and refused bodies use the transport's ordinary read quota.
@@ -80,7 +87,7 @@ impl<T: DeserializeOwned + From<Descriptor>, G> BodyDecoder<T, G> {
         admit: impl FnOnce(&T, usize) -> CodecResult<Option<G>>,
     ) -> CodecResult<Option<(T, Body<G>)>> {
         if self.pending.is_none() {
-            if input.first() != Some(&TAG[0]) {
+            if self.is_inline(input) {
                 return Ok(decode_frame(input)?.map(|(op, data)| (op, Body::Inline(data))));
             }
             if input.len() < PREFIX_LEN {

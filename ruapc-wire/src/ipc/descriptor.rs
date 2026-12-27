@@ -7,7 +7,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use ruapc_bufpool::managed::Region;
 use serde::de::DeserializeOwned;
 
-use super::{PREFIX, check, complete, decode, take_payload};
+use super::{PREFIX, check, complete, parse_control, take_payload};
 use crate::{CodecErrorKind, CodecResult, ReplyHeader};
 
 const SUBMIT: u8 = 0x80;
@@ -271,11 +271,22 @@ pub fn decode_frame<T>(input: &mut BytesMut) -> CodecResult<Option<(T, Bytes)>>
 where
     T: DeserializeOwned + From<Descriptor>,
 {
+    Ok(parse_frame(input)?.map(|(item, body)| (item, take_payload(input, body.start, body.len()))))
+}
+
+/// Parse the next complete frame without consuming it. The range identifies
+/// the payload inside `input`; its end is the number of bytes in the frame.
+/// A receiver can copy a short payload or retain a slice of a longer one.
+#[inline]
+pub fn parse_frame<T>(input: &mut BytesMut) -> CodecResult<Option<(T, std::ops::Range<usize>)>>
+where
+    T: DeserializeOwned + From<Descriptor>,
+{
     if input.len() < PREFIX {
         return Ok(None);
     }
     if input[0] < SUBMIT {
-        return decode(input);
+        return parse_control(input);
     }
 
     let mut prefix = &input[..PREFIX];
@@ -401,7 +412,7 @@ where
         _ => unreachable!("validated descriptor opcode"),
     };
     debug_assert!(src.is_empty());
-    Ok(Some((item.into(), take_payload(input, head, payload))))
+    Ok(Some((item.into(), head..head + payload)))
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ pub use body::{Body, BodyDecoder, segmented_header};
 mod descriptor;
 #[cfg(target_os = "linux")]
 pub use descriptor::{
-    Descriptor, INLINE_DESCRIPTOR, IPC_REGIONS, Memory, Submission, decode_frame,
+    Descriptor, INLINE_DESCRIPTOR, IPC_REGIONS, Memory, Submission, decode_frame, parse_frame,
 };
 
 const PREFIX: usize = 8;
@@ -47,6 +47,13 @@ pub fn header(control: &impl Serialize, payload: usize) -> CodecResult<Bytes> {
 
 /// Decodes one complete frame, leaving incomplete or subsequent frames buffered.
 pub fn decode<T: DeserializeOwned>(input: &mut BytesMut) -> CodecResult<Option<(T, Bytes)>> {
+    Ok(parse_control(input)?
+        .map(|(meta, body)| (meta, take_payload(input, body.start, body.len()))))
+}
+
+fn parse_control<T: DeserializeOwned>(
+    input: &mut BytesMut,
+) -> CodecResult<Option<(T, std::ops::Range<usize>)>> {
     if input.len() < PREFIX {
         return Ok(None);
     }
@@ -61,7 +68,7 @@ pub fn decode<T: DeserializeOwned>(input: &mut BytesMut) -> CodecResult<Option<(
     let mut decoder = rmp_serde::Deserializer::from_read_ref(&input[PREFIX..head]);
     decoder.set_max_depth(MAX_DECODE_DEPTH);
     let meta = T::deserialize(&mut decoder)?;
-    Ok(Some((meta, take_payload(input, head, payload))))
+    Ok(Some((meta, head..head + payload)))
 }
 
 fn complete(input: &mut BytesMut, total: usize) -> bool {

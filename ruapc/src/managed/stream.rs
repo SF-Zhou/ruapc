@@ -661,6 +661,14 @@ impl Stream {
     ) -> Result<usize> {
         let mut frames = 0;
         while frames < MAX_BATCH {
+            if decoder.is_inline(buf) {
+                let Some((control, body)) = ipc::parse_frame(buf)? else {
+                    break;
+                };
+                receive(control, Payload::take_frame(buf, body))?;
+                frames += 1;
+                continue;
+            }
             let Some((control, body)) = decoder.next_frame(buf, |op, len| {
                 let allowed = match op {
                     Op(Descriptor::Reply { .. }) | Control::Callback { shared: None, .. } => {
@@ -742,6 +750,8 @@ impl Stream {
         let mut polling = Polling::default();
         let mut buffered = false;
         let mut decoder = BodyDecoder::default();
+        let parallel = tokio::runtime::Handle::current().metrics().num_workers() > 1;
+        let mut empty_spins = EMPTY_SPINS;
         loop {
             if link.credit.is_closed() {
                 return Err(ErrorKind::ConnectionClosed.into());
@@ -765,7 +775,7 @@ impl Stream {
                     // Recheck a hot lane before yielding it to the scheduler.
                     // Stop at the first publication to preserve the byte limit
                     // and the producer's wakeup for this turn.
-                    for _ in 0..EMPTY_SPINS {
+                    for _ in 0..empty_spins {
                         std::hint::spin_loop();
                         read = reader.read(&mut buf, read_limit)?;
                         if read.0 != 0 {
@@ -784,6 +794,15 @@ impl Stream {
                 }
             }
             let frames = decode(&mut decoder, &mut buf)?;
+            if frames != 0 {
+                // On a multi-worker runtime, give an isolated frame's successor
+                // a longer chance to arrive before yielding this lane.
+                empty_spins = if frames == 1 && parallel {
+                    4 * EMPTY_SPINS
+                } else {
+                    EMPTY_SPINS
+                };
+            }
 
             // Yield between batches, including on current-thread runtimes.
             // Short bursts can continue without a syscall or a blocking poll.
