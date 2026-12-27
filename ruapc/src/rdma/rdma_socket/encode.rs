@@ -521,10 +521,11 @@ impl SendMsg for GrowingMessage<'_> {
     }
 
     fn prepare(&mut self) -> Result<()> {
-        match &mut self.encoded {
+        let capacity = match &mut self.encoded {
             Encoded::Inline(frame) => {
                 frame.buffer.set_len(0);
                 frame.payload_offset = 0;
+                frame.buffer.capacity()
             }
             Encoded::Remote(body) => {
                 let mut buffer = match body.blocks.pop() {
@@ -532,16 +533,18 @@ impl SendMsg for GrowingMessage<'_> {
                     None => self.pool.allocate(HEADER_LEN)?,
                 };
                 buffer.set_len(0);
+                let capacity = buffer.capacity();
                 self.encoded = Encoded::Inline(InlineFrame {
                     buffer,
                     payload_offset: 0,
                 });
+                capacity
             }
-        }
+        };
         self.admission_error = None;
         self.failure = None;
         self.tail.clear();
-        self.room = 0;
+        self.room = self.inline_limit.min(capacity);
         self.metadata = true;
         self.write_all(&[0; HEADER_LEN])?;
         Ok(())
