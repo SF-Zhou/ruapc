@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{io::Write, num::NonZeroU64, ops::Deref};
 use thin_vec::ThinVec;
 
-// Both the borrowed inline metadata and the owned remote-body offer decode this field.
+// Inline RPCs and the inner message of a body delivery share this attachment limit.
 mod read_regions {
     use super::{RemoteBufferInfo, ThinVec};
     use ruapc_memory::MAX_REGIONS;
@@ -62,6 +62,9 @@ const MESSAGE_PACK: u8 = 1 << 2;
 const FRAMEWORK_ERROR: u8 = 1 << 3;
 const RDMA_PATH_BOUND: u8 = 1 << 4;
 const RDMA_PREFER_INGRESS: u8 = 1 << 5;
+
+/// Flags of the borrowed metadata view for the internal delivery request.
+pub(crate) const PATH_MSGPACK_REQUEST: u8 = REQUEST | MESSAGE_PACK | RDMA_PATH_BOUND;
 
 fn set_flag(flags: &mut u8, mask: u8, enabled: bool) {
     if enabled {
@@ -196,7 +199,8 @@ pub type MsgMeta = Metadata<MethodName>;
 #[serde(default, rename = "MsgMeta")]
 pub struct Metadata<M: Deref<Target = str>> {
     /// The fully qualified method name (e.g., "ServiceName/method_name").
-    /// Responses omit the name and use the transport binding and `msgid` for routing.
+    /// Business responses omit the name. Internal RDMA delivery replies keep
+    /// their method to identify the QP-local operation and direction.
     #[serde(skip_serializing_if = "str::is_empty")]
     pub method: M,
     flags: u8,

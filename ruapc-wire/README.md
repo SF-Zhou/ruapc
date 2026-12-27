@@ -32,8 +32,8 @@ erasing old bytes or releasing capacity. They validate offsets and require a
 nonempty metadata section whose length fits in a `u32`.
 Discard partially written content after an error.
 
-RuaPC's stream frames and `serialize_to` with a `Buffer` or `BytesMut` use
-`PatchablePayload`.
+RuaPC's stream frames, direct RDMA and Linux SDK body writers, and
+`serialize_to` with a `Buffer` or `BytesMut` use `PatchablePayload`.
 For a MessagePack sequence or map whose element count is unknown to Serde
 (including a flattened struct), `encode_patchable` reserves a five-byte
 `array32` or `map32` header. It writes each element through the destination's
@@ -104,9 +104,24 @@ The caller takes the indicated byte count, possibly across chunks.
 `parse_message`, `FrameDecoder::decode` and the aggregate decoders reject
 data frames. The runtime checks the [target and placement](https://github.com/SF-Zhou/ruapc/blob/main/docs/remote-memory.md#stream-transports-data-frames).
 
-RDMA SENDs carry ordinary message frames. Larger serialized payloads use
-[offer and finish RPCs](https://github.com/SF-Zhou/ruapc/blob/main/docs/builtin-services.md#payload-transfer).
-The runtime owns transfer state and [completion validation](https://github.com/SF-Zhou/ruapc/blob/main/docs/safe-boundaries.md).
+### RDMA remote bodies
+
+Large bodies use two runtime-private, path-bound RPC methods in ordinary
+`RUA!` frames. Both are always inline and use MessagePack. A single RDMA
+SEND can pack these frames with application requests and responses.
+
+- `RdmaDelivery/deliver` advertises the serialized body's ordered registered
+  regions as the outer request's read attachment. Its payload contains the
+  inner `MsgMeta` and a 64-bit encoded length. The inner message retains its
+  own codec, ID, parent, binding and application attachments.
+- `RdmaDelivery/validate` checks that same delivery ID after all READs
+  complete. Both methods identify their replies by method and outer ID.
+  The final delivery response records handoff, discard, or explicit refusal
+  before READ. The business response uses the inner message ID.
+
+See the [runtime ownership protocol](https://github.com/SF-Zhou/ruapc/blob/main/docs/safe-boundaries.md#large-payload-source-ownership)
+for source retirement and [capacity](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-capacity.md#large-payload-admission-and-cleanup)
+for the inline descriptor limit.
 
 ## Local manager IPC
 

@@ -9,10 +9,16 @@ use crate::{CodecError, CodecErrorKind, CodecResult, MsgMeta};
 use serde::Serialize;
 
 mod data;
+mod rdma;
 use data::HeadParse;
 pub use data::{
     DATA_MAGIC_NUM, DataHead, DataPlacement, DataRange, MAX_DATA_HEAD_LEN, MAX_DATA_LEN,
     MAX_DATA_RANGES, deserialize_ranges, encode_data_head,
+};
+pub use rdma::{
+    DELIVER_METHOD, DeliveryRequest, DeliveryRpc, DeliveryTerminal, MAX_DELIVERY_TERMINAL_LEN,
+    PayloadReject, VALIDATE_METHOD, bind_delivery, decode_delivery_rpc, encode_delivery_terminal,
+    is_delivery_method, prepare_delivery,
 };
 
 /// Magic prefix of a message frame on all framed transports.
