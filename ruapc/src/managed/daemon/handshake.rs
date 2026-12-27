@@ -215,7 +215,7 @@ pub(super) async fn serve_client(
     let mut slots = slots.for_process(process);
     let _connected =
         clients.map(|clients| clients.register(pid, &mut slots, &arenas, &replies.pool));
-    let credits = Credits::default();
+    let credits = Credits::with_incoming_budget(placement.incoming_bodies);
     let mut last_sweep = Instant::now();
     let stop = CancellationToken::new();
     let _guard = stop.clone().drop_guard();
@@ -282,10 +282,10 @@ mod tests {
     use std::process::{Command, Stdio};
 
     #[tokio::test]
-    async fn ipc16_is_rejected_before_sending_the_growth_descriptor() {
+    async fn ipc17_is_rejected_before_sending_the_growth_descriptor() {
         let ctx = Context::create(&SocketPoolConfig::stream_only()).unwrap();
         let (mut client, daemon) = UnixStream::pair().unwrap();
-        client.write_all(b"RUAIPC16").unwrap();
+        client.write_all(b"RUAIPC17").unwrap();
         client.shutdown(Shutdown::Write).unwrap();
 
         let Err(error) = handshake(
@@ -296,7 +296,7 @@ mod tests {
             1,
             None,
         ) else {
-            panic!("accepted an SDK using the old attachment limit");
+            panic!("accepted an SDK without segmented IPC framing");
         };
         assert_eq!(error.kind, ErrorKind::InvalidArgument);
         assert_eq!(

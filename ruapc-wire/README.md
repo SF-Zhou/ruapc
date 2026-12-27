@@ -111,7 +111,9 @@ The runtime owns transfer state and [completion validation](https://github.com/S
 ## Local manager IPC
 
 `ipc::header` and `ipc::decode` frame named MessagePack controls and inline
-payload bytes. On Linux, `ipc::decode_frame` also recognizes binary
+payload bytes. An ordinary frame accepts up to 4 MiB of inline payload.
+Linux `ipc::BodyDecoder` accepts extended bodies above that limit and up to
+4 GiB, and `ipc::decode_frame` also recognizes binary
 [ring descriptors](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-manager.md#data-flow-and-resource-sizing).
 The payload retains its original encoding.
 

@@ -1,6 +1,6 @@
 mod deadline;
 mod reply;
-mod request;
+pub(super) mod request;
 mod slots;
 mod templates;
 
@@ -514,7 +514,13 @@ impl Manager {
             Vec::new()
         };
         let format = PayloadFormat::from_use_msgpack(client.use_msgpack);
-        let (data, grant) = request::encode(req, format, &link.staging, &link.reclaimer)?;
+        let (data, grant) = request::encode(
+            req,
+            format,
+            &link.staging,
+            &link.reclaimer,
+            link.tx.body_budget(),
+        )?;
         let shared = grant.as_ref().map(|grant| grant.regions()[0]);
         let len = request_len(shared.as_ref(), data.len())?;
         let _slot = self.slots.acquire(request_slots(len))?;
@@ -569,20 +575,19 @@ impl Manager {
         #[cfg(all(feature = "rdma", feature = "test-support"))]
         let from_shared = !matches!(response, reply::Response::Inline(..));
         let (header, body) = match response {
-            reply::Response::Inline(header, data) | reply::Response::Rx(header, data) => {
-                (header, data)
-            }
+            reply::Response::Inline(header, body) => (header, body),
+            reply::Response::Rx(header, data) => (header, data.into()),
             reply::Response::Reused {
                 header,
                 generation,
                 len,
-            } => (header, reply::recover(grant, generation, len)?),
+            } => (header, reply::recover(grant, generation, len)?.into()),
         };
         #[cfg(all(feature = "rdma", feature = "test-support"))]
         if from_shared {
             link.shared_replies.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(Message::new(header.into_meta(0), body.into()))
+        Ok(Message::new(header.into_meta(0), body))
     }
 
     #[cfg(all(feature = "rdma", feature = "test-support"))]
@@ -621,7 +626,12 @@ impl Manager {
             };
             let response = tokio::time::timeout_at(
                 deadline.into(),
-                link.exchange(&ticket, None, request, Bytes::new()),
+                link.exchange(
+                    &ticket,
+                    None,
+                    request,
+                    request::EncodedBody::Inline(Bytes::new()),
+                ),
             )
             .await
             .map_err(|_| ErrorKind::Timeout)??;
@@ -660,7 +670,7 @@ impl Link {
         ticket: &slots::Ticket<'_>,
         borrow: Option<(&ReadSource<'_>, Instant)>,
         control: Control,
-        data: Bytes,
+        data: request::EncodedBody,
     ) -> Result<reply::Response> {
         let id = ticket.id();
         let (source, driver) = borrow
@@ -675,7 +685,7 @@ impl Link {
             id,
             published: false,
         };
-        self.tx.send(control, data).await?;
+        self.tx.send_encoded(control, data).await?;
         cancel.published = true;
         let result = match driver {
             Some((source, end, rx)) => drive_probes(source, end, rx, ticket.response()).await,
@@ -686,7 +696,13 @@ impl Link {
         result
     }
 
-    fn receive(self: &Arc<Self>, state: &Weak<State>, control: Control, data: Bytes) -> Result<()> {
+    fn receive(
+        self: &Arc<Self>,
+        state: &Weak<State>,
+        control: Control,
+        data: impl Into<crate::Payload>,
+    ) -> Result<()> {
+        let data = data.into();
         match control {
             Control::Ids { start } if data.is_empty() => self.calls.install(start)?,
             Op(Descriptor::Reply { id, header }) => {
@@ -743,6 +759,9 @@ impl Link {
                     });
                 }
             }
+            Control::CallbackOverloaded { token } => {
+                self.tx.notify(Control::CallbackOverloaded { token })
+            }
             Control::Callback {
                 id,
                 token,
@@ -760,7 +779,7 @@ impl Link {
                         Some(by.instant()),
                     );
                     if self.calls.contains_key(&id) {
-                        state.router.dispatch(ctx, data.into());
+                        state.router.dispatch(ctx, data);
                     } else {
                         tokio::spawn(async move {
                             ctx.send_err_rsp(ErrorKind::Timeout.into()).await;

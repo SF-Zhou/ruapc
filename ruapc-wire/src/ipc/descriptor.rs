@@ -355,7 +355,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::MAX_MSG_SIZE;
+    use crate::BODY_CHUNK_SIZE;
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -406,6 +406,26 @@ mod tests {
             assert_eq!(decoded, named);
             assert!(body.is_empty() && buf.is_empty());
         }
+    }
+
+    #[test]
+    fn fixed_inline_body_limit_matches_named_frames() {
+        let request = submit(None);
+        let mut scratch = [0; INLINE_DESCRIPTOR];
+        let header = request.encode(BODY_CHUNK_SIZE, &mut scratch).unwrap();
+        let mut input = BytesMut::from(header);
+        input.resize(header.len() + BODY_CHUNK_SIZE, 0xab);
+        let (op, body) = decode_frame::<Control>(&mut input).unwrap().unwrap();
+        assert_eq!(op, Control::Fixed(request.clone()));
+        assert_eq!(body.len(), BODY_CHUNK_SIZE);
+        assert!(input.is_empty());
+
+        let over = BODY_CHUNK_SIZE + 1;
+        input.extend_from_slice(&header[..PREFIX]);
+        input[4..8].copy_from_slice(&(over as u32).to_be_bytes());
+        assert!(decode_frame::<Control>(&mut input).is_err());
+        assert_eq!(input.len(), PREFIX);
+        assert!(request.encode(over, &mut scratch).is_err());
     }
 
     #[test]
@@ -589,7 +609,6 @@ mod tests {
         };
         assert!(cancel.encode(1, &mut scratch).is_err());
         assert!(reply.encode(1, &mut scratch).is_err());
-        assert!(submit(None).encode(MAX_MSG_SIZE + 1, &mut scratch).is_err());
         for (desc, index, byte) in [
             (cancel.clone(), 0, 0xff),
             (cancel.clone(), 1, 1),

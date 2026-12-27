@@ -106,8 +106,16 @@ impl RdmaSocket {
             binding,
             meta,
             |meta| match forward.claim_payload()? {
-                Some(buffer) => self.frame_shared(binding, meta, buffer, &forward.payload),
-                None => self.serialize_msg(binding, meta, EncodedPayload(&forward.payload)),
+                Some(buffer) => self.frame_shared(
+                    binding,
+                    meta,
+                    buffer,
+                    forward
+                        .payload
+                        .contiguous()
+                        .ok_or(ErrorKind::InvalidArgument)?,
+                ),
+                None => self.serialize_msg(binding, meta, &forward.payload),
             },
             state,
             None,

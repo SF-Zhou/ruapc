@@ -37,7 +37,7 @@ Build the server and daemon with `--features rdma` and the
 [RDMA prerequisites](../ruapc-rdma/README.md#requirements-and-discovery). The Linux SDK
 needs only the ordinary `ruapc` dependency, with no device or libibverbs.
 Upgrade the SDK and daemon together. The daemon checks the local protocol
-(`RUAIPC17`) before passing file descriptors or allocating shared buffers.
+(`RUAIPC18`) before passing file descriptors or allocating shared buffers.
 [Application callbacks](#reverse-calls) require a server that sends
 `MsgMeta.parent_msgid` so the daemon can route them to the originating SDK.
 
@@ -559,6 +559,16 @@ length and grant generation. It can also carry up to 4 KiB of trailing
 bytes when a request just exceeds an allocation class of 256 KiB or larger.
 This avoids rounding a 1 MiB body plus framing to a 4 MiB buffer.
 
+When the encoded body exceeds 4 MiB, the SDK moves the prefix into ordinary
+4 MiB blocks and continues the same serialization there. An extended ring
+frame carries a 64-bit body length, the operation header and the raw blocks
+in order. The daemon reads one block at a time and relays the encoded bytes
+into registered RDMA source buffers. Callback requests and replies use the
+same extended frame. The SDK and daemon can each decode a value across
+block boundaries without gathering the body into one allocation. The full
+4 GiB body size requires a 64-bit SDK and daemon with sufficient ring body
+credit.
+
 With a ready session, the daemon can group up to 16 adjacent requests
 using the same template and storage mode. Calls with memory extensions
 go through a worker. Calls with a parent deadline go alone. Setting
@@ -652,7 +662,8 @@ values can still allocate or copy data.
 | Ordinary SEND below 4 KiB | Inline ring payload |
 | Ordinary SEND from 4 KiB to below 64 KiB | Reuse the request grant if the payload fits and a new exclusive claim succeeds. Otherwise use the ring. |
 | Ordinary SEND from 64 KiB | Try grant reuse first, then copy the payload into an available RX buffer. A cold miss uses the ring and can start background registration. |
-| Large-payload offer from 4 KiB | READ into the SDK's RX pool after checking the offer, waiter and connection. Publish only after READ completion and positive `finish` confirmation. |
+| Large-payload offer from 4 KiB through 4 MiB | READ into the SDK's RX pool after checking the offer, waiter and connection. Publish only after READ completion and positive `finish` confirmation. |
+| Large-payload offer above 4 MiB | READ into daemon-owned blocks. After a positive `finish`, queue the blocks on the SDK ring. The FIFO releases each block as it drains. The final block releases the RDMA receive budget. |
 
 The network chooses SEND or offer from the complete framed size and
 negotiated limits. For an offer the daemon can register new RX storage on
@@ -679,10 +690,11 @@ for cancellation, publication races and DMA settlement.
 | Serialized request staging | Additional, lazy pool. Each state caps it at the smaller of 64 MiB and the client's `buffer_pool_memory`. Across all states the daemon caps it at the smaller of 64 MiB and its own `buffer_pool_memory` |
 | Registered reply storage | Lazy RX pool per SDK state, capped by the smaller of 64 MiB and the client's `buffer_pool_memory`. All RX registrations together have a separate daemon `buffer_pool_memory` budget. |
 | Transport and internal RDMA buffers | A separate daemon pool with the same `buffer_pool_memory` limit |
-| Outstanding work | The SDK limits outgoing requests to 4096 slots per state. The daemon limits work including callbacks to 4096 slots per process and 4096 overall. Each request costs one slot per started 64 KiB of serialized payload, minimum one. |
+| Outstanding work | The SDK limits outgoing requests to 4096 slots per state. The daemon limits work including callbacks to 4096 slots per process and 4096 overall. Each request costs at least one slot. The first 64 MiB costs one slot per started 64 KiB. Each additional 4 MiB costs one slot, rounding up. |
 | IPC rings | Under 4 MiB per client, including 512 bytes of cursor storage per lane. Private slot and template tables are additional |
-| Local send backlog per direction, shared across lanes | Two maximum IPC frames in bytes, with a minimum charge limiting the queue to 8192 entries. A separate 8 MiB control reserve admits up to 16384 small notifications |
-| IPC frame | Up to 1 MiB of control and 64 MiB of serialized payload, subject to the RDMA peer's own limits |
+| Local send backlog per direction, shared across lanes | Two maximum ordinary IPC frames (10 MiB + 16 bytes), with a minimum charge limiting this part of the queue to 8192 entries. Extended bodies have a separate 4 GiB budget shared across lanes. A separate 8 MiB control reserve admits up to 16384 small notifications |
+| IPC frame | Up to 1 MiB of control and 4 MiB of ordinary inline body. An extended frame carries more than 4 MiB and up to 4 GiB of encoded body, subject to the [RDMA body limit](rdma-connection.md#parameter-negotiation-and-validation). |
+| Extended receive bodies | Up to 4 GiB in flight per SDK state and 4 GiB across the daemon's clients. The receiver reserves capacity before retaining blocks and returns each block’s credit when its last view drops. If admission fails it drains the frame and returns an overload error for that operation. |
 
 The manager groups all lanes and states of a process together. Processes
 with no work hold no slots. One process can use all 4096 slots when alone.

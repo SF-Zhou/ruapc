@@ -16,15 +16,16 @@ use crate::{
     rdma::{ManagedTraffic, RdmaSocket},
     sockets::{AcquireOptions, SubmitError, SubmitResult, TrySubmit},
 };
+#[cfg(test)]
 use bytes::Bytes;
 use ruapc_bufpool::managed::Region;
 use ruapc_memory::SpaceLayout;
 use ruapc_wire::{
-    EncodedPayload, RdmaBinding,
+    RdmaBinding,
     frame::{append_message, prepend_message},
 };
 
-type Pending<'a> = Drain<'a, (Control, Bytes)>;
+type Pending<'a> = Drain<'a, (Control, crate::Payload)>;
 
 // Keep the first frame inline. A group needs a heap allocation only
 // after a second shared frame has been claimed and bound to a waiter.
@@ -139,7 +140,7 @@ pub(super) enum Resume {
 pub(super) struct PendingRequest {
     pub call: Call,
     pub plan: RequestPlan,
-    pub payload: Bytes,
+    pub payload: crate::Payload,
     pub resume: Resume,
 }
 
@@ -321,9 +322,7 @@ impl Prepared {
             } else {
                 let buffer = packed.as_mut().unwrap();
                 let start = buffer.len();
-                if append_message(buffer, &self.meta, EncodedPayload(data)).is_err()
-                    || buffer.len() > limit
-                {
+                if append_message(buffer, &self.meta, data).is_err() || buffer.len() > limit {
                     buffer.set_len(start);
                     break;
                 }
@@ -407,7 +406,7 @@ impl Prepared {
         &self,
         base: &Context,
         peer: &Arc<Peer>,
-        (control, payload): (Control, Bytes),
+        (control, payload): (Control, crate::Payload),
         permit: Permit,
         plan: RequestPlan,
         resume: Resume,
@@ -572,7 +571,7 @@ mod tests {
                         parent_deadline: None,
                     },
                 }),
-                Bytes::from_static(&[0xc0]),
+                Bytes::from_static(&[0xc0]).into(),
             )
         };
         let mut bad = vec![frame(0), frame(1), frame(0)];
@@ -585,7 +584,10 @@ mod tests {
         }
         assert_eq!(peer.slots.available(), MAX_CALLS);
 
-        let cancel = (Op(Descriptor::Cancel { id: start + 2 }), Bytes::new());
+        let cancel = (
+            Op(Descriptor::Cancel { id: start + 2 }),
+            crate::Payload::empty(),
+        );
         let mut good = vec![frame(2), frame(3), cancel, frame(4)];
         let mut pending = good.drain(..);
         spec.submit(&base, &peer, &mut ids, &mut pending).unwrap();
@@ -648,7 +650,7 @@ mod tests {
                         template: 0,
                         request: request(id, memory),
                     }),
-                    Bytes::new(),
+                    crate::Payload::empty(),
                 )
             };
             let mut ready = vec![frame(id, None)];
@@ -750,7 +752,7 @@ mod tests {
                         parent_deadline: None,
                     },
                 }),
-                Bytes::new(),
+                crate::Payload::empty(),
             )
         };
         let mut bad = vec![frame(0, first), frame(0, second)];

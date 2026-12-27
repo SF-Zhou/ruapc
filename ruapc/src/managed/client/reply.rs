@@ -12,7 +12,7 @@ use bytes::Bytes;
 use std::sync::atomic::Ordering;
 
 pub(super) enum Response {
-    Inline(ReplyHeader, Bytes),
+    Inline(ReplyHeader, crate::Payload),
     Rx(ReplyHeader, Bytes),
     Reused {
         header: ReplyHeader,
@@ -79,15 +79,15 @@ mod tests {
 
     #[test]
     fn callback_read_requires_an_empty_inline_success() {
-        Response::Inline(READ_ACK, Bytes::new())
+        Response::Inline(READ_ACK, Bytes::new().into())
             .check_read_ack()
             .unwrap();
         let error = ReplyHeader::new(PayloadFormat::MessagePack, ReplyKind::FrameworkError);
         let json = ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application);
         for other in [
-            Response::Inline(error, Bytes::new()),
-            Response::Inline(json, Bytes::new()),
-            Response::Inline(READ_ACK, Bytes::from_static(b"unexpected")),
+            Response::Inline(error, Bytes::new().into()),
+            Response::Inline(json, Bytes::new().into()),
+            Response::Inline(READ_ACK, Bytes::from_static(b"unexpected").into()),
             Response::Rx(READ_ACK, Bytes::new()),
             Response::Reused {
                 header: READ_ACK,

@@ -5,13 +5,16 @@ use std::{
 
 use crate::{CopyOp, Endpoint, Error, ErrorKind, MsgMeta, Result};
 pub(super) use Control::Op;
+#[cfg(test)]
 use bytes::Bytes;
 use ruapc_bufpool::managed::Region;
+#[cfg(test)]
+use ruapc_wire::EncodePayload;
 pub(super) use ruapc_wire::ipc::{Descriptor, Submission};
-use ruapc_wire::{EncodePayload, MethodName, PayloadFormat, ReplyHeader, ReplyKind};
+use ruapc_wire::{MethodName, PayloadFormat, ReplyHeader, ReplyKind};
 use serde::{Deserialize, Serialize};
 
-pub(super) const HELLO: &[u8; 8] = b"RUAIPC17";
+pub(super) const HELLO: &[u8; 8] = b"RUAIPC18";
 /// A successful callback READ has an empty inline response. Failures use Control::Failed.
 pub(super) const READ_ACK: ReplyHeader =
     ReplyHeader::new(PayloadFormat::MessagePack, ReplyKind::Application);
@@ -37,14 +40,25 @@ pub(super) const MAX_TAIL: usize = 4096;
 // Charge at least one slot, limiting both outstanding work and
 // the aggregate serialized payload retained by the data workers.
 pub(super) fn request_slots(bytes: usize) -> u32 {
-    bytes.div_ceil(SLOT_BYTES).clamp(1, MAX_CALLS + 1) as u32
+    if bytes as u64 > ruapc_wire::MAX_BODY_BYTES {
+        return (MAX_CALLS + 1) as u32;
+    }
+    // Up to 64 MiB retain the existing small-call weights. Larger bodies
+    // pay a slot per additional block, leaving room for nested progress.
+    const SMALL: usize = 64 << 20;
+    (bytes.min(SMALL).div_ceil(SLOT_BYTES).max(1)
+        + bytes
+            .saturating_sub(SMALL)
+            .div_ceil(ruapc_wire::BODY_CHUNK_SIZE)) as u32
 }
 
 // Both endpoints charge the serialized payload even if only the descriptor
 // traverses the ring. The claim checks membership and the exact length later.
 pub(super) fn request_len(shared: Option<&Region>, inline: usize) -> Result<usize> {
     let Some(region) = shared else {
-        return Ok(inline);
+        return (inline as u64 <= ruapc_wire::MAX_BODY_BYTES)
+            .then_some(inline)
+            .ok_or_else(|| invalid("request exceeds the maximum encoded body length"));
     };
     if inline > MAX_TAIL
         || (inline != 0 && region.len < MIN_SPLIT as u64)
@@ -153,6 +167,16 @@ pub(super) enum Control {
         #[serde(rename = "flags")]
         header: ReplyHeader,
     },
+    /// A local receive decision. The decoder has drained this submission.
+    #[cfg(feature = "rdma")]
+    #[serde(skip)]
+    RejectedSubmission {
+        id: u64,
+    },
+    /// Either side can decline storage for a callback body.
+    CallbackOverloaded {
+        token: u64,
+    },
     RenewIds {
         start: u64,
     },
@@ -167,6 +191,7 @@ impl From<Descriptor> for Control {
     }
 }
 
+#[cfg(test)]
 pub(super) fn payload(value: &impl Serialize, format: PayloadFormat) -> Result<Bytes> {
     let mut bytes = Vec::new();
     value.encode_payload(format, &mut bytes)?;
@@ -212,7 +237,11 @@ mod tests {
         assert_eq!(request_slots(65536), 1);
         assert_eq!(request_slots(65537), 2);
         assert_eq!(request_slots(64 << 20), 1024);
-        assert!(request_slots(usize::MAX) as usize > MAX_CALLS);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(request_slots(1 << 32), 2032);
+            assert!(request_slots((1 << 32) + 1) as usize > MAX_CALLS);
+        }
     }
 
     #[test]

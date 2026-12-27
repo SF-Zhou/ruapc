@@ -272,7 +272,7 @@ mod tests {
     fn reply() -> Response {
         Response::Inline(
             ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
-            Bytes::from_static(b"ok"),
+            Bytes::from_static(b"ok").into(),
         )
     }
 
@@ -360,7 +360,7 @@ mod tests {
             id,
             Ok(Response::Inline(
                 ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
-                bytes,
+                bytes.into(),
             )),
         );
         assert!(!calls.cancel(id));
@@ -422,7 +422,7 @@ mod tests {
         calls.complete(id, Err(ErrorKind::Timeout.into()));
         assert!(matches!(
             first.poll_response(&Context::from_waker(Waker::noop())),
-            Poll::Ready(Ok(Response::Inline(_, data))) if data.as_ref() == b"ok"
+            Poll::Ready(Ok(Response::Inline(_, data))) if data.contiguous() == Some(b"ok".as_slice())
         ));
         assert!(calls.reserve(|_| unreachable!()).is_err());
         drop(first);

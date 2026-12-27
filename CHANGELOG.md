@@ -9,8 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Changed
 
 - Raise the per-call [attachment limits](docs/remote-memory.md#spaces-and-copy-operations)
-  from 64 to 1024 buffers for each of the read and write spaces. Upgrade the Linux SDK and `ruapcd`
-  together for local protocol `RUAIPC17`.
+  from 64 to 1024 buffers for each of the read and write spaces.
+- **Breaking** Upgrade the Linux SDK and `ruapcd` together for `RUAIPC18`. The
+  local ring streams encoded bodies above 4 MiB with bounded receive credit.
 - **Breaking** `Payload` owns its storage privately. Construct it with
   `Payload::empty()`, `From` or `Payload::from_segments`. Use `contiguous()`
   and `segments()` for borrowed access, or `into_bytes()` for owned contiguous bytes.

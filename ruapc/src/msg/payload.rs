@@ -70,6 +70,48 @@ impl Payload {
         }
     }
 
+    /// Bind an admitted receive reservation to its completed blocks. Each block
+    /// returns its own charge after its last byte view drops.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_reserved_segments<B: AsRef<[u8]> + Send + 'static>(
+        blocks: Vec<B>,
+        mut reservation: tokio::sync::OwnedSemaphorePermit,
+        charge: impl Fn(&B) -> usize,
+    ) -> Self {
+        struct Segment<B> {
+            bytes: B,
+            _permit: tokio::sync::OwnedSemaphorePermit,
+        }
+        impl<B: AsRef<[u8]>> AsRef<[u8]> for Segment<B> {
+            fn as_ref(&self) -> &[u8] {
+                self.bytes.as_ref()
+            }
+        }
+
+        let mut blocks = blocks.into_iter();
+        if blocks.len() == 1 {
+            let block = blocks.next().unwrap();
+            debug_assert_eq!(reservation.num_permits(), charge(&block));
+            return Self::from(Bytes::from_owner(Segment {
+                bytes: block,
+                _permit: reservation,
+            }));
+        }
+        let parts = blocks
+            .map(|block| {
+                let permit = reservation
+                    .split(charge(&block))
+                    .expect("whole-body reservation covers every block");
+                Bytes::from_owner(Segment {
+                    bytes: block,
+                    _permit: permit,
+                })
+            })
+            .collect();
+        debug_assert_eq!(reservation.num_permits(), 0);
+        Self::from_segments(parts)
+    }
+
     /// Returns the length of the payload in bytes.
     ///
     /// # Examples
@@ -439,6 +481,38 @@ mod tests {
             assert_eq!(payload.segments().next().unwrap().as_ptr(), first);
             assert_eq!(payload.into_segments()[0].as_ptr(), first);
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn four_gibibytes_of_segments_forward_without_narrowing_or_coalescing() {
+        #[derive(Default)]
+        struct Count(u64);
+
+        impl Write for Count {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += bytes.len() as u64;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let part = Bytes::from(vec![0; ruapc_wire::BODY_CHUNK_SIZE]);
+        let mut body = Payload::from_segments(vec![part.clone(); 1024]);
+        let mut count = Count::default();
+        (&body)
+            .encode_payload(PayloadFormat::MessagePack, &mut count)
+            .unwrap();
+        assert_eq!(count.0, 1_u64 << 32);
+        assert_eq!(body.len() as u64, count.0);
+        assert!(body.contiguous().is_none());
+        body.advance(body.len() - 1);
+        assert_eq!(
+            body.contiguous().unwrap().as_ptr(),
+            part[part.len() - 1..].as_ptr()
+        );
     }
 
     #[test]

@@ -2,10 +2,14 @@
 //! and completion descriptors alongside named MessagePack controls. The payload
 //! is relayed verbatim with its original codec.
 
-use crate::{CodecError, CodecErrorKind, CodecResult, MAX_DECODE_DEPTH, frame::MAX_MSG_SIZE};
+use crate::{BODY_CHUNK_SIZE, CodecError, CodecErrorKind, CodecResult, MAX_DECODE_DEPTH};
 use bytes::{Buf, Bytes, BytesMut};
 use serde::{Serialize, de::DeserializeOwned};
 
+#[cfg(target_os = "linux")]
+mod body;
+#[cfg(target_os = "linux")]
+pub use body::{Body, BodyDecoder, segmented_header};
 #[cfg(target_os = "linux")]
 mod descriptor;
 #[cfg(target_os = "linux")]
@@ -15,11 +19,11 @@ pub use descriptor::{
 
 const PREFIX: usize = 8;
 const MAX_CONTROL: usize = 1 << 20;
-/// Maximum space occupied by one frame on a manager stream.
-pub const MAX_FRAME: usize = PREFIX + MAX_CONTROL + MAX_MSG_SIZE;
+/// Maximum wire size of an ordinary manager frame, including control and payload.
+pub const MAX_FRAME: usize = PREFIX + MAX_CONTROL + BODY_CHUNK_SIZE;
 
 fn check(control: usize, payload: usize) -> CodecResult<()> {
-    if control == 0 || control > MAX_CONTROL || payload > MAX_MSG_SIZE {
+    if control == 0 || control > MAX_CONTROL || payload > BODY_CHUNK_SIZE {
         return Err(CodecError::new(
             CodecErrorKind::InvalidArgument,
             "invalid IPC envelope or payload length".into(),
@@ -86,6 +90,24 @@ mod tests {
     use std::num::NonZeroU64;
 
     #[test]
+    fn named_inline_body_limit_is_inclusive_and_checked_before_buffering() {
+        let header_bytes = header(&42u8, BODY_CHUNK_SIZE).unwrap();
+        let mut frame = BytesMut::from(header_bytes.as_ref());
+        frame.resize(header_bytes.len() + BODY_CHUNK_SIZE, 0x2a);
+        let (value, bytes) = decode::<u8>(&mut frame).unwrap().unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(bytes.len(), BODY_CHUNK_SIZE);
+        assert!(frame.is_empty());
+
+        let over = BODY_CHUNK_SIZE + 1;
+        assert!(header(&42u8, over).is_err());
+        frame.extend_from_slice(&header_bytes[..PREFIX]);
+        frame[4..8].copy_from_slice(&(over as u32).to_be_bytes());
+        assert!(decode::<u8>(&mut frame).is_err());
+        assert_eq!(frame.len(), PREFIX);
+    }
+
+    #[test]
     fn nested_unknown_fields_respect_the_shared_depth_limit() {
         let mut frame = BytesMut::zeroed(PREFIX);
         frame.extend_from_slice(&[0x81, 0xa1, b'x']); // map(1) with an unknown key
@@ -118,7 +140,6 @@ mod tests {
             }
             assert!(buf.is_empty());
         }
-        assert!(header(&meta, MAX_MSG_SIZE + 1).is_err());
         for invalid in [[0u8; PREFIX], [255; PREFIX]] {
             assert!(decode::<MsgMeta>(&mut BytesMut::from(invalid.as_slice())).is_err());
         }

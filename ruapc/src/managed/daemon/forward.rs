@@ -10,12 +10,13 @@ use std::{
     time::Instant,
 };
 
+#[cfg(test)]
 use bytes::Bytes;
 use dashmap::DashMap;
 use ruapc_bufpool::{RemoteBufferInfo, managed::Region};
 use ruapc_memory::SpaceLayout;
 use ruapc_rdma::ReadHandle;
-use ruapc_wire::{EncodedPayload, RdmaBinding, ipc::Memory};
+use ruapc_wire::{RdmaBinding, ipc::Memory};
 use thin_vec::ThinVec;
 use tokio::sync::oneshot;
 
@@ -189,7 +190,7 @@ pub(crate) struct Forward {
     demand: Option<(u64, u64)>,
     pub(crate) failed: Option<AttemptFailure>,
     pub(crate) attachments: Arc<Attachments>,
-    pub(crate) payload: Bytes,
+    pub(crate) payload: Payload,
     pub(crate) charge: u64,
 }
 
@@ -425,7 +426,7 @@ impl Attachments {
                 payload,
             )?;
             rx.await
-                .map_err(|_| Error::kind(ErrorKind::ConnectionClosed))
+                .map_err(|_| Error::kind(ErrorKind::ConnectionClosed))?
         };
         let (header, data) = tokio::select! {
             biased;
@@ -437,13 +438,7 @@ impl Attachments {
         let mut meta = callback_meta(ctx.msg_meta(), header)?;
         ingress
             .session
-            .respond(
-                &ingress.path,
-                &mut meta,
-                EncodedPayload(&data),
-                &ctx.state,
-                Some(deadline),
-            )
+            .respond(&ingress.path, &mut meta, &data, &ctx.state, Some(deadline))
             .await
     }
 }
@@ -649,7 +644,7 @@ mod tests {
                 max_retries,
                 use_msgpack: true,
             },
-            payload: Bytes::from_static(&[0xc0]),
+            payload: Bytes::from_static(&[0xc0]).into(),
             resume: Resume::Failed(AttemptFailure::submission(
                 crate::sockets::SubmitError::Yielded,
                 None,

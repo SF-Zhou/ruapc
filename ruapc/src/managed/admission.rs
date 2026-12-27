@@ -128,8 +128,9 @@ impl Shared {
         // The hint is advisory: racing fast-path calls still have to win the
         // same atomic subtraction as every call here.
         const TURN: Duration = Duration::from_millis(2);
-        const MAX_COST: usize =
-            ruapc_wire::frame::MAX_MSG_SIZE.div_ceil(super::protocol::SLOT_BYTES);
+        let max_cost = super::protocol::request_slots(
+            usize::try_from(ruapc_wire::MAX_BODY_BYTES).unwrap_or(usize::MAX),
+        ) as usize;
         let mut demand = self.demand.lock().unwrap();
         let now = Instant::now();
         if demand.as_ref().is_some_and(|d| now >= d.expires) {
@@ -146,7 +147,7 @@ impl Shared {
         let result = take(protected);
         match result {
             Ok(_) if own => *demand = None,
-            Err(left) if left < cost && demand.is_none() && cost <= MAX_COST => {
+            Err(left) if left < cost && demand.is_none() && cost <= max_cost => {
                 let share = share().min(MAX_CALLS / 2);
                 if used < share {
                     *demand = Some(Demand {
