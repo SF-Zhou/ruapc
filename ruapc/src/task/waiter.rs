@@ -57,8 +57,24 @@ impl Binding {
         (*self.conn_id.get_or_insert(conn_id) == conn_id).then_some(self.deadline)
     }
 
+    // The sweep wakes idle calls. A matching response can win the table
+    // entry before that sweep, including after RDMA source validation.
+    pub(crate) fn finish_response<T>(&self, response: Result<T>) -> Result<T> {
+        response.and_then(|value| {
+            if Instant::now() >= self.deadline {
+                Err(crate::ErrorKind::Timeout.into())
+            } else {
+                Ok(value)
+            }
+        })
+    }
+
+    pub(crate) fn connection_id(&self) -> Option<u64> {
+        self.conn_id.map(NonZeroU64::get)
+    }
+
     pub(crate) fn matches(&self, conn: Option<u64>) -> bool {
-        self.conn_id.map(NonZeroU64::get) == conn
+        self.connection_id() == conn
     }
 }
 
@@ -144,16 +160,12 @@ enum WaiterOwner<'a> {
     Borrowed(&'a Waiter),
     #[cfg(all(feature = "rdma", target_os = "linux"))]
     Managed(&'a Completions),
-    #[cfg(feature = "rdma")]
-    Owned(Arc<Waiter>),
     Disarmed,
 }
 
 impl WaiterCleaner<'_> {
     /// The waiter entry was removed by its completion path already.
     pub(crate) fn disarm(mut self) {
-        // Replacing the owner releases an owned Arc, unlike forgetting this
-        // guard. Disarmed cleanup must not remove a future reused entry.
         self.waiter = WaiterOwner::Disarmed;
     }
 }
@@ -164,8 +176,6 @@ impl Drop for WaiterCleaner<'_> {
             WaiterOwner::Borrowed(waiter) => waiter.remove(self.msgid),
             #[cfg(all(feature = "rdma", target_os = "linux"))]
             WaiterOwner::Managed(table) => table.withdraw(self.msgid),
-            #[cfg(feature = "rdma")]
-            WaiterOwner::Owned(waiter) => waiter.remove(self.msgid),
             WaiterOwner::Disarmed => {}
         }
     }
@@ -186,20 +196,24 @@ impl Waiter {
         deadline: Instant,
         routes: MemoryRoutes,
     ) -> (u64, Receiver<'_>) {
-        self.alloc_entry(deadline, routes, WaiterOwner::Borrowed(self))
-    }
-
-    /// Keeps the waiter alive for a supervised transport response observer.
-    /// Ordinary request receivers continue to borrow without cloning an Arc.
-    #[cfg(feature = "rdma")]
-    pub(crate) fn alloc_owned_until(
-        self: &Arc<Self>,
-        deadline: Instant,
-    ) -> (u64, Receiver<'static>) {
-        self.alloc_entry(
-            deadline,
-            MemoryRoutes::default(),
-            WaiterOwner::Owned(self.clone()),
+        let msgid = self.next_id();
+        let (pending, rx) = Pending::new(routes);
+        self.id_map.insert(
+            msgid,
+            WaiterEntry {
+                binding: Binding::new(deadline),
+                pending,
+            },
+        );
+        (
+            msgid,
+            Receiver::new(
+                rx,
+                WaiterCleaner {
+                    waiter: WaiterOwner::Borrowed(self),
+                    msgid,
+                },
+            ),
         )
     }
 
@@ -250,24 +264,6 @@ impl Waiter {
             .expect("RPC request identity space exhausted")
     }
 
-    fn alloc_entry<'a>(
-        &self,
-        deadline: Instant,
-        routes: MemoryRoutes,
-        waiter: WaiterOwner<'a>,
-    ) -> (u64, Receiver<'a>) {
-        let msgid = self.next_id();
-        let (pending, rx) = Pending::new(routes);
-        self.id_map.insert(
-            msgid,
-            WaiterEntry {
-                binding: Binding::new(deadline),
-                pending,
-            },
-        );
-        (msgid, Receiver::new(rx, WaiterCleaner { waiter, msgid }))
-    }
-
     /// Completes a request only on the connection that carries it. Local
     /// unary HTTP responses use `None` for their unbound waiter.
     pub fn post(&self, msgid: u64, conn_id: Option<u64>, result: Message) {
@@ -310,9 +306,34 @@ impl Waiter {
             .id_map
             .remove_if(&msgid, |_, entry| entry.binding.matches(conn_id))
         {
-            entry.pending.finish(result);
+            entry.pending.finish(entry.binding.finish_response(result));
         } else {
-            tracing::warn!(msgid, ?conn_id, "no matching waiter for response");
+            self.warn_unmatched_response(msgid, conn_id);
+        }
+    }
+
+    /// A live, possibly unbound response slot in either waiter table.
+    pub(crate) fn response_binding(&self, msgid: u64) -> Option<Option<u64>> {
+        let expected = self
+            .id_map
+            .get(&msgid)
+            .map(|entry| entry.binding.connection_id());
+        #[cfg(all(feature = "rdma", target_os = "linux"))]
+        let expected = expected.or_else(|| self.completions.get()?.response_binding(msgid));
+        expected
+    }
+
+    #[cold]
+    fn warn_unmatched_response(&self, msgid: u64, conn_id: Option<u64>) {
+        match self.response_binding(msgid) {
+            Some(expected_conn_id) if expected_conn_id != conn_id => tracing::warn!(
+                msgid,
+                ?conn_id,
+                ?expected_conn_id,
+                "response arrived on the wrong connection"
+            ),
+            None => tracing::warn!(msgid, ?conn_id, "response has no live waiter"),
+            Some(_) => tracing::warn!(msgid, ?conn_id, "response did not match the current waiter"),
         }
     }
 
@@ -364,13 +385,12 @@ impl Waiter {
         self.fail_matching(FailureScope::Connection(conn_id), err);
     }
 
-    /// Settle just the request whose unposted frame could not be handed
-    /// over. Other requests on the failed path may still receive replies.
+    /// Fail one bound call after an unposted send or an explicit remote-body rejection.
     #[cfg(feature = "rdma")]
-    pub(crate) fn fail_unposted(&self, msgid: u64, conn_id: u64, error: Error) {
+    pub(crate) fn fail_on_connection(&self, msgid: u64, conn_id: u64, error: Error) {
         #[cfg(target_os = "linux")]
         let error = if let Some(slots) = self.completions.get() {
-            match slots.fail_unposted(msgid, conn_id, error) {
+            match slots.fail_on_connection(msgid, conn_id, error) {
                 Ok(()) => return,
                 Err(error) => error,
             }
@@ -381,6 +401,7 @@ impl Waiter {
             .id_map
             .remove_if(&msgid, |_, entry| entry.binding.matches(Some(conn_id)))
         {
+            tracing::debug!(msgid, conn_id, reason = ?error.kind, "failed response waiter");
             entry.pending.finish(Err(error));
         }
     }
@@ -403,6 +424,7 @@ impl Waiter {
                 .id_map
                 .remove_if(&id, |_, entry| scope.matches(&entry.binding))
             {
+                tracing::debug!(msgid = id, conn_id = ?entry.binding.conn_id, reason = ?err.kind, "failed response waiter");
                 entry.pending.finish(Err(err.clone()));
             }
         }
@@ -506,7 +528,9 @@ impl Waiter {
     }
 
     fn remove(&self, msgid: u64) {
-        self.id_map.remove(&msgid);
+        if let Some((_, entry)) = self.id_map.remove(&msgid) {
+            tracing::debug!(msgid, conn_id = ?entry.binding.conn_id, "caller dropped pending response waiter");
+        }
     }
 
     /// Nominal expiry-sweep interval; scheduling can delay a sweep further.

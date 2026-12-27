@@ -13,10 +13,13 @@ use serde::Serialize;
 #[cfg(target_os = "linux")]
 use tokio::sync::mpsc::error::TrySendError;
 
-use super::{RdmaSocket, encode::Encoded};
+use super::{
+    RdmaSocket,
+    encode::{Encoded, InlineFrame},
+};
 use crate::{
     Buffer, Error, ErrorKind, MsgMeta, State,
-    rdma::{SendPermit, SendReservations, rdma_service::is_payload_method},
+    rdma::{SendPermit, SendReservations},
     sockets::{SendRequest, SubmitError, SubmitResult, reserve_send},
 };
 
@@ -85,7 +88,7 @@ impl RdmaSocket {
         self.send_encoded(
             binding,
             meta,
-            |meta| self.serialize_msg(binding, meta, payload),
+            |meta, by| self.serialize_msg(binding, meta, payload, by),
             state,
             response_deadline,
             reservations,
@@ -105,9 +108,23 @@ impl RdmaSocket {
         self.send_encoded(
             binding,
             meta,
-            |meta| match forward.claim_payload()? {
-                Some(buffer) => self.frame_shared(binding, meta, buffer, &forward.payload),
-                None => self.serialize_msg(binding, meta, EncodedPayload(&forward.payload)),
+            |meta, by| {
+                if let Some(blocks) = forward.claim_blocks()? {
+                    self.frame_body_blocks(binding, meta, blocks, by)
+                } else if let Some(buffer) = forward.claim_payload()? {
+                    self.frame_shared(
+                        binding,
+                        meta,
+                        buffer,
+                        forward
+                            .payload
+                            .contiguous()
+                            .ok_or(ErrorKind::InvalidArgument)?,
+                        by,
+                    )
+                } else {
+                    self.serialize_msg(binding, meta, &forward.payload, by)
+                }
             },
             state,
             None,
@@ -116,23 +133,17 @@ impl RdmaSocket {
         .await
     }
 
-    async fn send_encoded(
+    pub(in crate::rdma) async fn send_encoded(
         self: &Arc<Self>,
         binding: RdmaBinding,
         meta: &mut MsgMeta,
-        encode: impl FnOnce(&mut MsgMeta) -> SubmitResult<Encoded>,
+        encode: impl FnOnce(&mut MsgMeta, Option<Instant>) -> SubmitResult<Encoded>,
         state: &Arc<State>,
         response_deadline: Option<Instant>,
         reservations: &mut SendReservations,
     ) -> SubmitResult<()> {
-        // Only the transport can promise that its READs have settled. Public
-        // raw calls must not fabricate offer/finish requests on a live QP.
-        if meta.is_req() && is_payload_method(&meta.method) {
-            return Err(Error::new(
-                ErrorKind::InvalidArgument,
-                "RDMA payload RPCs may only be sent by the transport".into(),
-            )
-            .into());
+        if meta.is_req() {
+            Self::check_delivery_method(&meta.method)?;
         }
         let request = SendRequest::bind(meta, &state.waiter, self.rpc_id(binding));
         self.check_route(binding)?;
@@ -143,23 +154,20 @@ impl RdmaSocket {
         {
             meta.set_prefer_rdma_ingress(true);
         }
-        let encoded = encode(meta)?;
-        self.check_route(binding)?;
         let deadline = request.deadline().or(response_deadline);
-        if encoded.len() > self.max_msg_size {
-            request.check()?;
-            // Keep the rendezvous state out of every inline send's future.
-            return Box::pin(self.send_large(
-                meta,
-                encoded,
-                &request,
-                state,
-                deadline,
-                reservations,
-            ))
-            .await;
+        if response_deadline.is_some_and(|by| Instant::now() >= by) {
+            return Err(ErrorKind::Timeout.into());
         }
-        self.send_buffer(meta, encoded, &request, deadline).await
+        let encoded = encode(meta, deadline)?;
+        self.check_route(binding)?;
+        match encoded {
+            Encoded::Inline(frame) => self.send_buffer(meta, frame, &request, deadline).await,
+            Encoded::Remote(body) => {
+                request.check()?;
+                // Keep the rendezvous state out of every inline send's future.
+                Box::pin(self.deliver(meta, body, &request, deadline, reservations)).await
+            }
+        }
     }
 
     /// Continue the same inline submission after taking it out of a failed
@@ -177,11 +185,16 @@ impl RdmaSocket {
         if self.session.has_unconfirmed_retirement() {
             meta.set_prefer_rdma_ingress(true);
         }
-        let encoded = self.serialize_msg(RdmaBinding::Session, meta, EncodedPayload(payload))?;
-        if encoded.len() > self.max_msg_size {
+        let encoded = self.serialize_msg(
+            RdmaBinding::Session,
+            meta,
+            EncodedPayload(payload),
+            request.deadline(),
+        )?;
+        let Encoded::Inline(frame) = encoded else {
             return Err(ErrorKind::SerializeFailed.into());
-        }
-        self.send_buffer(meta, encoded, request, request.deadline())
+        };
+        self.send_buffer(meta, frame, request, request.deadline())
             .await
     }
 
@@ -190,36 +203,66 @@ impl RdmaSocket {
     pub(super) async fn send_buffer(
         &self,
         meta: &mut MsgMeta,
-        mut encoded: Encoded,
+        mut frame: InlineFrame,
         request: &SendRequest<'_>,
         deadline: Option<Instant>,
     ) -> SubmitResult<()> {
-        let binding = encoded.binding;
-        {
+        let binding = meta.rdma_binding();
+        // Only compete for the submission gate when a direct post could use
+        // a credit. This snapshot never authorizes a post: a competing sender
+        // can take the last credit, and a newly free credit can drain the FIFO.
+        if !self.state.window_full() {
             let _submission = self.begin_submission(binding)?;
             // Do not consume a send-window credit for an expired request.
-            request.check()?;
-            let Some(buffer) = self.try_post(meta, encoded.buffer)? else {
+            request.check_before_send(deadline)?;
+            let Some(buffer) = self.try_post(meta, frame.buffer)? else {
                 return Ok(());
             };
-            encoded.buffer = buffer;
+            frame.buffer = buffer;
         }
         // Window exhausted: hand the framed message to the poll
         // thread, which flushes (and opportunistically aggregates)
         // pending sends as credits free up.
-        let slot =
-            reserve_send(&self.pending_sender, deadline, || self.send_closed(binding)).await?;
+        let slot = match self.pending_sender.try_reserve() {
+            Ok(slot) => slot,
+            Err(_) => {
+                // Before parking, reject a lost route or cancelled request
+                // even when the software queue remains full.
+                if binding == RdmaBinding::Session {
+                    self.check_route(binding)?;
+                }
+                request.check_before_send(deadline)?;
+                reserve_send(&self.pending_sender, deadline, || self.send_closed(binding)).await?
+            }
+        };
         if !self.state.is_ok() {
+            // A session submission checks route eligibility first. Physical
+            // submissions check the deadline before observing the closed QP.
+            if binding == RdmaBinding::Path {
+                request.check_before_send(deadline)?;
+            }
             return Err(SubmitError::closed());
         }
-        let old_timeout = meta.timeout_ms;
-        request.refresh(meta)?;
-        if meta.timeout_ms != old_timeout {
-            encoded.refresh_timeout(meta)?;
+        {
+            let _submission = self.begin_submission(binding)?;
+            let old_timeout = meta.timeout_ms;
+            if request.deadline().is_some() {
+                // Refresh checks both the live waiter and the clock. The same
+                // check can authorize enqueue when the wire bytes still match.
+                request.refresh(meta)?;
+            } else {
+                request.check_before_send(deadline)?;
+            }
+            if meta.timeout_ms == old_timeout {
+                return self.enqueue(slot, frame.buffer);
+            }
         }
+        // Re-encoding can allocate and move a large inline payload. Do it
+        // outside the gate, then revalidate before publishing the changed frame.
+        frame.refresh_timeout(meta)?;
         let _submission = self.begin_submission(binding)?;
-        request.check()?;
-        self.enqueue(slot, encoded.buffer)
+        request.check_before_send(deadline)?;
+        self.enqueue(slot, frame.buffer)
     }
 
     // Direct and managed traffic must consume exactly the same window
@@ -268,9 +311,6 @@ impl RdmaSocket {
             return Err(SubmitError::closed());
         }
         slot.send(buffer);
-        // The poll thread may be sleeping; enqueueing a pending send
-        // produces no completion event, so wake it explicitly.
-        self.wake_poller();
         Ok(())
     }
 
@@ -343,10 +383,22 @@ impl RdmaSocket {
                 for (slot, frame) in slots.zip(frames.into_vec()) {
                     slot.send(frame);
                 }
-                self.wake_poller();
             }
         }
         Ok(TrySubmit::Accepted)
+    }
+
+    // The delivery service constructs its own physical-QP RPC envelopes.
+    // Ordinary calls from applications and daemon workers use these send paths.
+    fn check_delivery_method(method: &str) -> SubmitResult<()> {
+        if ruapc_wire::frame::is_delivery_method(method) {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!("reserved RDMA delivery method {method}"),
+            )
+            .into());
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -356,10 +408,8 @@ impl RdmaSocket {
         len: usize,
     ) -> SubmitResult<Option<RwLockReadGuard<'_, ()>>> {
         let binding = RdmaBinding::Session;
-        if is_payload_method(&meta.method)
-            || Self::application_binding(&meta.method) != binding
-            || len > self.max_msg_size
-        {
+        Self::check_delivery_method(&meta.method)?;
+        if Self::application_binding(&meta.method) != binding || len > self.max_msg_size {
             return Err(ErrorKind::InvalidArgument.into());
         }
         self.begin_submission(binding)

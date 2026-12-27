@@ -1,15 +1,11 @@
 //! Keep short-lived calls with long deadlines off the runtime's shared timer
-//! queue. The lane only wakes calls approaching their deadlines. An exact
-//! timer still covers the last part of each wait, including blocked sends.
+//! queue. A reply and the lane's deadline sweep wake the same ticket. Exact
+//! timers bound short reply waits, template initialization and backpressure.
 
 use std::{
     future::poll_fn,
-    pin::pin,
-    sync::{
-        LazyLock, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-    task::{Poll, Waker},
+    sync::atomic::{AtomicU64, Ordering},
+    task::Poll,
     time::Duration,
 };
 
@@ -18,18 +14,16 @@ use tokio::{
     time::{Instant, MissedTickBehavior, timeout_at},
 };
 
-use crate::{
-    ErrorKind, Result,
-    managed::{ids::slot, protocol::MAX_CALLS},
+use super::{
+    reply::Response,
+    slots::{Calls, Ticket},
 };
+use crate::{ErrorKind, Result};
 
 const TICK: Duration = Duration::from_millis(25);
 const LEAD: Duration = Duration::from_millis(75);
 
-type Alarm = Mutex<Option<(Instant, Waker)>>;
-
 pub(super) struct Deadlines {
-    alarms: LazyLock<Box<[Alarm]>>,
     active: Notify,
     origin: Instant,
     next: AtomicU64,
@@ -38,7 +32,6 @@ pub(super) struct Deadlines {
 impl Default for Deadlines {
     fn default() -> Self {
         Self {
-            alarms: LazyLock::new(|| (0..MAX_CALLS).map(|_| Alarm::default()).collect()),
             active: Notify::new(),
             origin: Instant::now(),
             next: AtomicU64::new(u64::MAX),
@@ -46,17 +39,8 @@ impl Default for Deadlines {
     }
 }
 
-struct Armed<'a>(&'a Alarm);
-
-impl Drop for Armed<'_> {
-    fn drop(&mut self) {
-        let old = self.0.lock().unwrap().take();
-        drop(old);
-    }
-}
-
 impl Deadlines {
-    pub(super) async fn sweep(&self) {
+    pub(super) async fn sweep(&self, calls: &Calls) {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
@@ -66,7 +50,7 @@ impl Deadlines {
                 self.active.notified().await;
             }
             tick.tick().await;
-            self.wake_before(Instant::now() + LEAD);
+            self.wake_before(calls, Instant::now() + LEAD);
         }
     }
 
@@ -84,78 +68,56 @@ impl Deadlines {
         }
     }
 
-    fn wake_before(&self, cutoff: Instant) {
+    fn wake_before(&self, calls: &Calls, cutoff: Instant) {
         if self.next.load(Ordering::Relaxed) > self.millis(cutoff) {
             return;
         }
-        // Clear the hint before taking any alarm lock. A concurrent insertion
+        // Clear the hint before taking any slot lock. A concurrent insertion
         // is either seen by this scan or updates the hint after its slot
         // was scanned. A cancelled alarm can only cause an extra scan.
         self.next.store(u64::MAX, Ordering::Relaxed);
-        for alarm in self.alarms.iter() {
-            let due = {
-                let mut entry = alarm.lock().unwrap();
-                if let Some((end, _)) = &*entry
-                    && *end > cutoff
-                {
-                    self.note(*end);
-                    continue;
-                }
-                entry.take()
-            };
-            if let Some((_, waker)) = due {
-                waker.wake();
-            }
-        }
+        calls.wake_before(cutoff, |end| self.note(end));
     }
 
-    // The ticket stays reserved for this entire wait. Only the calling task
-    // polls the exchange or its borrowed read source, even on timeout.
-    pub(super) async fn run<T>(
-        &self,
-        ticket: &super::slots::Ticket<'_>,
-        end: Instant,
-        work: impl Future<Output = Result<T>>,
-    ) -> Result<T> {
-        let mut work = pin!(work);
-        if end > Instant::now() + LEAD {
-            let alarm = &self.alarms[slot(ticket.id())];
-            let _armed = Armed(alarm);
-            let ready = poll_fn(|cx| {
-                if let Poll::Ready(value) = work.as_mut().poll(cx) {
-                    return Poll::Ready(Some(value));
-                }
-                let waker = cx.waker().clone();
-                let old = alarm.lock().unwrap().replace((end, waker));
-                drop(old);
+    // Only the matched reply is delivered to the caller. Recheck after
+    // taking it, including when polling it and the timer are both ready.
+    pub(super) async fn response(&self, ticket: &Ticket<'_>, end: Instant) -> Result<Response> {
+        let ready = poll_fn(|cx| match ticket.poll_response(cx, Some(end)) {
+            Poll::Ready(result) => Poll::Ready(Some(result)),
+            Poll::Pending => {
                 self.note(end);
-                // Check after registering in case a scan just passed us.
+                // Check after registration in case the sweep just passed.
                 if end <= Instant::now() + LEAD {
                     Poll::Ready(None)
                 } else {
                     Poll::Pending
                 }
-            })
-            .await;
-            if let Some(value) = ready {
-                return value;
             }
+        })
+        .await;
+        let reply = match ready {
+            Some(reply) => reply?,
+            None => timeout_at(end, poll_fn(|cx| ticket.poll_response(cx, None)))
+                .await
+                .map_err(|_| ErrorKind::Timeout)??,
+        };
+        if Instant::now() >= end {
+            return Err(ErrorKind::Timeout.into());
         }
-        timeout_at(end, work)
-            .await
-            .map_err(|_| ErrorKind::Timeout)?
+        Ok(reply)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::slots::Calls;
+    use super::super::Pending;
     use super::*;
-    use crate::managed::ids::ID_ALIGN;
+    use crate::{PayloadFormat, ReplyHeader, ReplyKind, managed::ids::ID_ALIGN};
+    use bytes::Bytes;
     use std::{
-        future::pending,
+        pin::pin,
         sync::{Arc, atomic::AtomicUsize},
-        task::{Context, Wake},
+        task::{Context, Wake, Waker},
     };
 
     #[derive(Default)]
@@ -166,16 +128,22 @@ mod tests {
         }
     }
 
+    fn pending(calls: &Calls) -> Ticket<'_> {
+        let ticket = calls.reserve(|_| unreachable!()).unwrap();
+        ticket.insert(Pending { source: None });
+        ticket
+    }
+
     #[test]
     fn cancellation_and_repoll_keep_only_the_current_alarm() {
         let deadlines = Deadlines::default();
         let calls = Calls::new(ID_ALIGN).unwrap();
-        let ticket = calls.reserve(|_| unreachable!()).unwrap();
         let end = Instant::now() + Duration::from_secs(20);
         let first = Arc::new(Count::default());
         let last = Arc::new(Count::default());
         {
-            let mut call = pin!(deadlines.run::<()>(&ticket, end, pending()));
+            let ticket = pending(&calls);
+            let mut call = pin!(deadlines.response(&ticket, end));
             for count in [&first, &last] {
                 let waker = Waker::from(count.clone());
                 assert!(
@@ -184,9 +152,9 @@ mod tests {
                         .is_pending()
                 );
             }
-            deadlines.wake_before(end - Duration::from_nanos(1));
+            deadlines.wake_before(&calls, end - Duration::from_nanos(1));
             assert_eq!(last.0.load(Ordering::Relaxed), 0);
-            deadlines.wake_before(end);
+            deadlines.wake_before(&calls, end);
             assert_eq!(first.0.load(Ordering::Relaxed), 0);
             assert_eq!(last.0.load(Ordering::Relaxed), 1);
             let waker = Waker::from(last.clone());
@@ -196,7 +164,7 @@ mod tests {
                     .is_pending()
             );
         }
-        deadlines.wake_before(end);
+        deadlines.wake_before(&calls, end);
         assert_eq!(last.0.load(Ordering::Relaxed), 1);
     }
 
@@ -204,48 +172,78 @@ mod tests {
     async fn idle_sweep_is_parked_until_the_first_long_budget() {
         let deadlines = Deadlines::default();
         let calls = Calls::new(ID_ALIGN).unwrap();
-        let ticket = calls.reserve(|_| unreachable!()).unwrap();
-        let short = Instant::now() + Duration::from_millis(15);
-        deadlines
-            .run(&ticket, short, async { Ok(()) })
-            .await
-            .unwrap();
-        assert!(LazyLock::get(&deadlines.alarms).is_none());
-        let sweep = deadlines.sweep();
+        let sweep = deadlines.sweep(&calls);
         tokio::pin!(sweep);
+        assert!(futures_util::poll!(sweep.as_mut()).is_pending());
+        assert_eq!(deadlines.next.load(Ordering::Relaxed), u64::MAX);
         for _ in 0..2 {
+            let ticket = pending(&calls);
             let end = Instant::now() + LEAD + 2 * TICK;
             let result = tokio::select! {
                 biased;
                 () = &mut sweep => unreachable!(),
-                result = deadlines.run::<()>(&ticket, end, pending()) => result,
+                result = deadlines.response(&ticket, end) => result,
                 () = tokio::time::sleep(Duration::from_secs(3)) => panic!("missed deadline"),
             };
-            assert_eq!(result.unwrap_err().kind, ErrorKind::Timeout);
+            assert_eq!(result.err().unwrap().kind, ErrorKind::Timeout);
             assert!(Instant::now() >= end);
         }
     }
 
     #[tokio::test]
-    async fn blocked_work_expires_at_the_original_deadline() {
+    async fn ready_results_observe_expiry_even_before_the_alarm_is_polled() {
         let deadlines = Deadlines::default();
         let calls = Calls::new(ID_ALIGN).unwrap();
-        let ticket = calls.reserve(|_| unreachable!()).unwrap();
-        for delay in [Duration::ZERO, LEAD + 2 * TICK] {
+        let owner: Arc<[u8]> = Arc::from(&b"data"[..]);
+        for delay in [Duration::ZERO, 2 * LEAD] {
+            let ticket = pending(&calls);
             let end = Instant::now() + delay;
-            let result = tokio::select! {
-                result = deadlines.run::<()>(&ticket, end, pending()) => result,
-                () = deadlines.sweep() => unreachable!(),
-                () = tokio::time::sleep(Duration::from_secs(3)) => panic!("missed deadline"),
-            };
-            assert_eq!(result.unwrap_err().kind, ErrorKind::Timeout);
-            assert!(Instant::now() >= end);
-            assert!(
-                deadlines.alarms[slot(ticket.id())]
-                    .lock()
-                    .unwrap()
-                    .is_none()
+            let mut call = pin!(deadlines.response(&ticket, end));
+            if !delay.is_zero() {
+                assert!(futures_util::poll!(&mut call).is_pending());
+            }
+            calls.complete(
+                ticket.id(),
+                Ok(Response::Inline(
+                    ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
+                    Bytes::from_owner(owner.clone()).into(),
+                )),
             );
+            tokio::time::sleep_until(end).await;
+            assert_eq!(call.await.err().unwrap().kind, ErrorKind::Timeout);
+            assert_eq!(Arc::strong_count(&owner), 1);
+        }
+        let ticket = pending(&calls);
+        calls.complete(ticket.id(), Err(ErrorKind::ConnectionClosed.into()));
+        assert_eq!(
+            deadlines
+                .response(&ticket, Instant::now())
+                .await
+                .err()
+                .unwrap()
+                .kind,
+            ErrorKind::ConnectionClosed
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_or_short_budget_needs_no_sweeper() {
+        let deadlines = Deadlines::default();
+        let calls = Calls::new(ID_ALIGN).unwrap();
+        for delay in [Duration::ZERO, Duration::from_millis(15)] {
+            let end = Instant::now() + delay;
+            let ticket = pending(&calls);
+            let call = deadlines.response(&ticket, end);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), call)
+                    .await
+                    .unwrap()
+                    .err()
+                    .unwrap()
+                    .kind,
+                ErrorKind::Timeout
+            );
+            assert!(Instant::now() >= end);
         }
     }
 }

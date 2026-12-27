@@ -2,7 +2,6 @@
 //! or drops, even if the ring reader delivers its reply earlier. Tickets keep
 //! their complete ID across lease renewals, including before publication.
 use std::{
-    future::poll_fn,
     mem,
     sync::{
         Arc, LazyLock, Mutex,
@@ -10,6 +9,8 @@ use std::{
     },
     task::{Context, Poll, Waker},
 };
+
+use tokio::time::Instant;
 
 use super::{Pending, reply::Response};
 use crate::{
@@ -42,7 +43,7 @@ struct Slot {
 enum State {
     #[default]
     Empty,
-    Waiting(Pending, Option<Waker>),
+    Waiting(Pending, Option<Waker>, Option<Instant>),
     Ready(Result<Response>),
 }
 
@@ -161,13 +162,40 @@ impl Calls {
         Err(ErrorKind::Overloaded.into())
     }
 
+    // Deadlines and replies wake the same task. Taking its current waker
+    // under the slot lock makes a concurrent registration visible to one
+    // of the sweeper or the registering task's own deadline check.
+    pub(super) fn wake_before(&self, cutoff: Instant, mut note: impl FnMut(Instant)) {
+        let Some(slots) = LazyLock::get(&self.slots) else {
+            return;
+        };
+        for slot in slots.iter() {
+            let due = {
+                let mut state = slot.state.lock().unwrap();
+                let State::Waiting(_, waker, alarm) = &mut *state else {
+                    continue;
+                };
+                let Some(end) = *alarm else { continue };
+                if end > cutoff {
+                    note(end);
+                    continue;
+                }
+                *alarm = None;
+                waker.take()
+            };
+            if let Some(waker) = due {
+                waker.wake();
+            }
+        }
+    }
+
     pub(super) fn with_mut<T>(&self, id: u64, f: impl FnOnce(&mut Pending) -> T) -> Option<T> {
         let entry = &self.slots[slot(id)];
         let mut state = entry.state.lock().unwrap();
         if entry.id.load(Ordering::Relaxed) != id {
             return None;
         }
-        let State::Waiting(pending, _) = &mut *state else {
+        let State::Waiting(pending, ..) = &mut *state else {
             return None;
         };
         Some(f(pending))
@@ -194,7 +222,7 @@ impl Calls {
         drop(state);
         // Both releasing pending resources and waking the receiver can
         // re-enter this table. The reply is already visible to the ticket.
-        if let State::Waiting(_, Some(waker)) = old {
+        if let State::Waiting(_, Some(waker), _) = old {
             waker.wake();
         }
     }
@@ -205,19 +233,23 @@ impl Ticket<'_> {
         self.id
     }
 
+    pub(super) fn is_retired(&self) -> bool {
+        self.calls.slots[slot(self.id)].id.load(Ordering::Acquire) != self.id
+    }
+
     pub(super) fn insert(&self, call: Pending) {
         let entry = &self.calls.slots[slot(self.id)];
         let mut state = entry.state.lock().unwrap();
         assert_eq!(entry.id.load(Ordering::Relaxed), self.id);
         assert!(matches!(*state, State::Empty));
-        *state = State::Waiting(call, None);
+        *state = State::Waiting(call, None, None);
     }
 
-    pub(super) async fn response(&self) -> Result<Response> {
-        poll_fn(|cx| self.poll_response(cx)).await
-    }
-
-    fn poll_response(&self, cx: &Context<'_>) -> Poll<Result<Response>> {
+    pub(super) fn poll_response(
+        &self,
+        cx: &Context<'_>,
+        alarm: Option<Instant>,
+    ) -> Poll<Result<Response>> {
         let entry = &self.calls.slots[slot(self.id)];
         // Waker clone and drop can both run arbitrary code. Deliberately
         // declare the replacement before the guard so it is dropped last.
@@ -225,7 +257,8 @@ impl Ticket<'_> {
         let mut state = entry.state.lock().unwrap();
         assert_eq!(entry.id.load(Ordering::Relaxed), self.id);
         match &mut *state {
-            State::Waiting(_, waker) => {
+            State::Waiting(_, waker, end) => {
+                *end = alarm;
                 mem::swap(waker, &mut replacement);
                 Poll::Pending
             }
@@ -272,7 +305,7 @@ mod tests {
     fn reply() -> Response {
         Response::Inline(
             ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
-            Bytes::from_static(b"ok"),
+            Bytes::from_static(b"ok").into(),
         )
     }
 
@@ -303,7 +336,7 @@ mod tests {
         }));
         assert!(
             ticket
-                .poll_response(&Context::from_waker(&waker))
+                .poll_response(&Context::from_waker(&waker), None)
                 .is_pending()
         );
     }
@@ -324,7 +357,7 @@ mod tests {
         assert_eq!(last.load(Ordering::Relaxed), 1);
         assert_eq!(Arc::strong_count(&last), 1);
         assert!(matches!(
-            ticket.poll_response(&Context::from_waker(Waker::noop())),
+            ticket.poll_response(&Context::from_waker(Waker::noop()), None),
             Poll::Ready(Err(error)) if error.kind == ErrorKind::Timeout
         ));
     }
@@ -360,7 +393,7 @@ mod tests {
             id,
             Ok(Response::Inline(
                 ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
-                bytes,
+                bytes.into(),
             )),
         );
         assert!(!calls.cancel(id));
@@ -396,7 +429,7 @@ mod tests {
                 id,
                 Ok(Response::Rx(
                     ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
-                    Bytes::from_owner(bytes.clone()),
+                    Bytes::from_owner(bytes.clone()).into(),
                 )),
             );
             assert_eq!(Arc::strong_count(&bytes), if cancel { 1 } else { 2 });
@@ -421,8 +454,8 @@ mod tests {
         assert!(!calls.cancel(id));
         calls.complete(id, Err(ErrorKind::Timeout.into()));
         assert!(matches!(
-            first.poll_response(&Context::from_waker(Waker::noop())),
-            Poll::Ready(Ok(Response::Inline(_, data))) if data.as_ref() == b"ok"
+            first.poll_response(&Context::from_waker(Waker::noop()), None),
+            Poll::Ready(Ok(Response::Inline(_, data))) if data.contiguous() == Some(b"ok".as_slice())
         ));
         assert!(calls.reserve(|_| unreachable!()).is_err());
         drop(first);

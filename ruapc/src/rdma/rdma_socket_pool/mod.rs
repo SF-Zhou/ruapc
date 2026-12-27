@@ -989,6 +989,50 @@ mod session_tests {
     }
 
     #[tokio::test]
+    async fn a_queued_delivery_fails_its_request_waiter_when_only_its_qp_is_lost() {
+        let fixture =
+            Fixture::with_config(queued_sends(small_rdma_config()), Router::default()).await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+        let failed = &paths[0].0;
+        let sibling = &paths[1].0;
+        fill_send_window(failed).await;
+        let state = &fixture.context.state;
+        let (id, waiting) = state.waiter.alloc(Duration::from_secs(60));
+        let (other, live) = state.waiter.alloc(Duration::from_secs(60));
+        state.waiter.bind_connection(other, sibling.session.conn_id);
+        let mut meta = MsgMeta::request("Session/queued".into(), id, PayloadFormat::MessagePack);
+        let socket = Socket::RDMA(failed.clone());
+        let body = "x".repeat(128 << 10);
+        socket.send(&mut meta, &body, state).await.unwrap();
+        // A queued response with a live local waiter's numeric ID belongs to the peer.
+        let mut response =
+            MsgMeta::response(other, PayloadFormat::MessagePack, ReplyKind::Application);
+        socket.send(&mut response, &body, state).await.unwrap();
+        assert!(
+            state
+                .waiter
+                .pending_on_connection(id, failed.session.conn_id)
+        );
+        failed.set_error();
+        assert_eq!(
+            timeout(WAIT, waiting.recv())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .kind,
+            ErrorKind::ConnectionClosed
+        );
+        assert!(sibling.state.is_ok());
+        assert!(
+            state
+                .waiter
+                .pending_on_connection(other, sibling.session.conn_id)
+        );
+        drop(live);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn recovery_rejects_a_foreign_waiter_with_the_same_session_token() {
         let fixture = Fixture::new().await;
         let paths = fixture.connect(&fixture.endpoint).await;
@@ -1007,14 +1051,13 @@ mod session_tests {
         fixture.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn hard_failure_moves_a_queued_reply_without_reexecuting_the_handler() {
+    async fn lose_path_with_queued_reply(len: u32) -> Result<String> {
         // Use the admission count as a barrier for reply submission below.
         let mut config = queued_sends(small_rdma_config());
         config.max_inflight_requests = usize::MAX;
         let mut fixture = Fixture::with_config(config, Router::default()).await;
         let paths = fixture.connect(&fixture.endpoint).await;
-        let (call, gate) = fixture.start(13).await;
+        let (call, gate) = fixture.start(len).await;
         let inflight = &fixture.server.state().server_inflight;
         assert!(inflight.load(Ordering::Relaxed) > 0);
         let peer = fixture
@@ -1041,13 +1084,27 @@ mod session_tests {
         paths[1].1.state.set_suspect(false);
         client.set_error();
         server.set_error();
-        assert_eq!(
-            timeout(WAIT, call).await.unwrap().unwrap().unwrap(),
-            "x".repeat(13)
-        );
+        let result = timeout(WAIT, call).await.unwrap().unwrap();
+        assert!(paths[1].0.state.is_ok() && paths[1].1.state.is_ok());
         assert_eq!(fixture.handler.executions.load(Ordering::Relaxed), 1);
         drop(connecting);
         fixture.shutdown().await;
+        result
+    }
+
+    #[tokio::test]
+    async fn hard_failure_moves_a_queued_reply_without_reexecuting_the_handler() {
+        assert_eq!(
+            lose_path_with_queued_reply(13).await.unwrap(),
+            "x".repeat(13)
+        );
+    }
+
+    #[tokio::test]
+    async fn hard_failure_reports_a_queued_large_reply_to_its_caller() {
+        let error = lose_path_with_queued_reply(128 << 10).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ConnectionClosed);
+        assert!(error.msg.contains("response was posted"));
     }
 
     #[tokio::test]
@@ -1293,7 +1350,7 @@ mod session_tests {
     }
 
     #[tokio::test]
-    async fn large_response_uses_the_remaining_qp_for_offer_read_and_finish() {
+    async fn large_response_is_delivered_over_the_remaining_qp() {
         // The fixture negotiates a 16 KiB inline limit.
         reply_after_path_loss(64 * 1024).await;
     }
@@ -1878,7 +1935,7 @@ mod session_tests {
         paths[1].0.retire_from_peer();
         paths[1].1.retire_from_peer();
 
-        // Block the only remaining QP before it can publish a large offer.
+        // Block the only remaining QP before it can publish the delivery request.
         // Holding permits leaves the queue empty and avoids posting test data.
         let slots = server
             .pending_sender
@@ -1900,7 +1957,7 @@ mod session_tests {
         drop(connecting);
 
         // Let the sibling join while the send waits. Only that new member
-        // can now carry the response, including its offer and finish.
+        // can now deliver the response and receive its receipt.
         fixture.connect(&fixture.endpoint).await;
         let connecting = peer.controller.pass.lock().await;
         client.retire_from_peer();

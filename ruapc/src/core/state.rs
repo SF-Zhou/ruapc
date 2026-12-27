@@ -1,6 +1,7 @@
 use std::{
     net::SocketAddr,
     sync::{Arc, atomic::AtomicUsize},
+    time::Instant,
 };
 
 use bytes::Bytes;
@@ -51,9 +52,8 @@ pub struct State {
     pub(crate) metrics: Metrics,
     /// Admission slots held across all methods. Unused when the cap is zero.
     pub(crate) server_inflight: AtomicUsize,
-    /// Shared server-side request cap for all methods (0 = unlimited).
-    /// Excess requests, including built-in payload-transfer RPCs,
-    /// are rejected with [`ErrorKind::Overloaded`](crate::ErrorKind).
+    /// Concurrent handler limit shared by generated and built-in services (0 = unlimited).
+    /// Excess requests receive [`ErrorKind::Overloaded`](crate::ErrorKind).
     pub(crate) max_inflight_requests: usize,
 }
 
@@ -184,6 +184,7 @@ impl State {
         self.handle_frame_in_batch(
             socket,
             body,
+            None,
             #[cfg(all(feature = "rdma", target_os = "linux"))]
             None,
         )
@@ -193,12 +194,15 @@ impl State {
         self: &Arc<Self>,
         socket: &Socket,
         body: Bytes,
+        received_at: Option<Instant>,
         #[cfg(all(feature = "rdma", target_os = "linux"))] batch: Option<
             &mut crate::managed::ReplyBatch,
         >,
     ) -> Result<()> {
         // One lookup supplies both the owned name and the synchronous dispatch
         // target. Neither the context nor the method table retains the frame.
+        #[cfg(feature = "rdma")]
+        let frame_len = ruapc_wire::frame::HEADER_LEN + body.len();
         let mut method = None;
         let msg = Message::parse_with(body.into(), |name| {
             if let Some((key, handler)) = self.router.resolve(name) {
@@ -208,23 +212,52 @@ impl State {
                 name.into()
             }
         })?;
+        // Intercept the two physical-path RPCs only on an inline network frame.
+        // Their IDs belong to the QP's delivery table, never the business waiter.
+        #[cfg(feature = "rdma")]
+        if let Socket::RDMA(path) = socket
+            && ruapc_wire::frame::is_delivery_method(&msg.meta.method)
+        {
+            if frame_len > path.max_msg_size {
+                return Err(ErrorKind::RdmaRecvFailed.into());
+            }
+            let began = received_at.unwrap_or_else(Instant::now);
+            return path.handle_delivery_rpc(msg.into_delivery_rpc()?, self, began);
+        }
+        let request_deadline = msg.meta.is_req().then(|| {
+            Context::received_deadline(&msg.meta, received_at.unwrap_or_else(Instant::now))
+        });
         self.handle_resolved(
             socket,
             msg,
             method,
+            request_deadline,
             #[cfg(all(feature = "rdma", target_os = "linux"))]
             batch,
         )
     }
 
-    /// Dispatch an already decoded message, including a completed large payload.
+    #[cfg(test)]
+    pub(crate) fn handle_recv(self: &Arc<Self>, socket: &Socket, msg: Message) -> Result<()> {
+        let deadline = Context::received_deadline(&msg.meta, Instant::now());
+        self.handle_confirmed(socket, msg, deadline)
+    }
+
+    /// The validated READ has already consumed part of the original call budget.
     #[cfg(any(feature = "rdma", test))]
-    pub(crate) fn handle_recv(self: &Arc<Self>, socket: &Socket, mut msg: Message) -> Result<()> {
+    pub(crate) fn handle_confirmed(
+        self: &Arc<Self>,
+        socket: &Socket,
+        mut msg: Message,
+        deadline: Instant,
+    ) -> Result<()> {
         let method = self.router.resolve_owned(&mut msg.meta.method);
+        let request_deadline = msg.meta.is_req().then_some(deadline);
         self.handle_resolved(
             socket,
             msg,
             method,
+            request_deadline,
             #[cfg(all(feature = "rdma", target_os = "linux"))]
             None,
         )
@@ -237,6 +270,7 @@ impl State {
         socket: &Socket,
         msg: Message,
         method: Option<&Method>,
+        request_deadline: Option<Instant>,
         #[cfg(all(feature = "rdma", target_os = "linux"))] batch: Option<
             &mut crate::managed::ReplyBatch,
         >,
@@ -245,8 +279,8 @@ impl State {
         if let Socket::RDMA(path) = socket {
             path.validate_received_binding(&msg.meta)?;
         }
-        if msg.meta.is_req() {
-            self.handle_request(socket, msg, method)?;
+        if let Some(deadline) = request_deadline {
+            self.handle_request(socket, msg, method, deadline)?;
         } else if msg.meta.is_rsp() {
             self.waiter.post_response(
                 msg.meta.msgid,
@@ -268,6 +302,7 @@ impl State {
         socket: &Socket,
         msg: Message,
         method: Option<&Method>,
+        deadline: Instant,
     ) -> Result<()> {
         debug_assert!(msg.meta.is_req());
         // The stream can close while a ready chunk is being decoded.
@@ -275,7 +310,7 @@ impl State {
         if channel.is_some_and(|ch| ch.close_requested()) {
             return Err(ErrorKind::ConnectionClosed.into());
         }
-        let ctx = Context::server_ctx(self, socket, msg.meta);
+        let ctx = Context::server_ctx_until(self, socket, msg.meta, deadline);
         #[cfg(all(feature = "rdma", target_os = "linux"))]
         if let Some(parent) = ctx.msg_meta.parent_msgid
             && method.is_none()
@@ -507,7 +542,7 @@ mod tests {
         let response = |msgid| {
             Message::new(
                 MsgMeta::response(msgid, PayloadFormat::Json, ReplyKind::Application),
-                Payload::Empty,
+                Payload::empty(),
             )
         };
 

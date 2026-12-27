@@ -1,4 +1,4 @@
-use std::{num::NonZeroU64, sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use ruapc_bufpool::RemoteBufferInfo;
 use ruapc_rdma::{DeviceInfo, Gid, LinkLayer, Port};
@@ -6,14 +6,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Context, CopyOp, Error, ErrorKind, MsgMeta, Result, Socket,
+    Context, CopyOp, Error, ErrorKind, Result, Socket,
     core::ContextEndpoint,
     rdma::{self, RdmaSocket, RdmaSocketPoolConfig},
     service,
 };
 
 /// Version of the RDMA bootstrap protocol.
-pub(crate) const RDMA_BOOTSTRAP_PROTOCOL_VERSION: u32 = 6;
+pub(crate) const RDMA_BOOTSTRAP_PROTOCOL_VERSION: u32 = 9;
 
 fn port_is_connectable(port: &Port) -> bool {
     port.is_usable() && (!port.port_attr.link_layer.is_ethernet() || !port.gids.is_empty())
@@ -87,7 +87,7 @@ impl RdmaDeviceInfo {
                 max_recv_wr,
                 recv_queue_len: config.connection.recv_queue_len.min(max_recv_wr),
                 max_msg_size: config.connection.max_msg_size,
-                max_large_msg_size: config.connection.max_large_msg_size,
+                max_body_bytes: config.connection.max_body_bytes,
             },
             ports,
         })
@@ -186,50 +186,9 @@ impl DrainPathRequest {
     }
 }
 
-/// An immutable serialized payload exposed for READ on this connection.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub(crate) struct LargePayloadOffer {
-    pub(crate) transfer_id: u64,
-    pub(crate) payload_len: u64,
-    pub(crate) regions: Vec<RemoteBufferInfo>,
-    #[schemars(with = "PayloadMetadataSchema")]
-    pub(crate) meta: MsgMeta,
-}
-
-// Schema-only projection: wire metadata has no dependency on schema generation.
-// Keep these wire shapes and defaults aligned with ruapc_wire::MsgMeta;
-// Vec projects the array representation of its ThinVec of read regions.
-#[derive(JsonSchema)]
-#[allow(dead_code)]
-struct PayloadMetadataSchema {
-    #[schemars(default)]
-    method: String,
-    #[schemars(default)]
-    flags: u8,
-    #[schemars(default)]
-    msgid: u64,
-    #[schemars(default, skip_serializing_if = "Option::is_none")]
-    parent_msgid: Option<NonZeroU64>,
-    #[schemars(default)]
-    read_regions: Vec<RemoteBufferInfo>,
-    #[schemars(default)]
-    write_len: u64,
-    #[schemars(default)]
-    timeout_ms: u32,
-}
-
-/// Identifies a source whose READs have settled, or were never posted.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub(crate) struct FinishPayloadRequest {
-    pub(crate) transfer_id: u64,
-}
-
 /// Service interface for RDMA operations.
 ///
-/// Manages RDMA connections, queries device information, checks connection
-/// health, and transfers connection-owned serialized payloads. Payload methods
-/// require delivery through the established RDMA connection. All methods share
-/// the configured handler concurrency limit.
+/// Manages RDMA connections, device discovery and physical path control.
 #[service]
 pub(crate) trait RdmaService {
     /// Discovers the peer's connectable RDMA devices and limits.
@@ -269,18 +228,12 @@ pub(crate) trait RdmaService {
         ctx: &Context,
         request: &ReadRegionsRequest,
     ) -> Result<Vec<RemoteBufferInfo>>;
-
-    /// Starts receiving a serialized payload on the incoming RDMA connection.
-    async fn offer(&self, ctx: &Context, offer: &LargePayloadOffer) -> Result<()>;
-
-    /// Releases a settled source and reports whether its payload remains valid.
-    async fn finish(&self, ctx: &Context, request: &FinishPayloadRequest) -> Result<bool>;
 }
 
 /// Default implementation of `RdmaService` for the unit type.
 ///
-/// Connection management delegates to the socket pool; payload transfers and
-/// health probes operate on the incoming RDMA socket.
+/// Connection setup delegates to the socket pool. Health probes and source
+/// region refresh use the incoming RDMA path.
 impl RdmaService for () {
     /// Retrieves RDMA device information from the socket pool.
     async fn discover(&self, ctx: &Context, (): &()) -> Result<rdma::RdmaPeerAdvertisement> {
@@ -390,21 +343,6 @@ impl RdmaService for () {
             )
             .await
     }
-
-    async fn offer(&self, ctx: &Context, offer: &LargePayloadOffer) -> Result<()> {
-        let socket = control_socket(ctx)?;
-        let began = ctx
-            .deadline()
-            .and_then(|deadline| {
-                deadline.checked_sub(Duration::from_millis(u64::from(ctx.msg_meta().timeout_ms)))
-            })
-            .ok_or_else(|| Error::kind(ErrorKind::InvalidArgument))?;
-        socket.start_large_receive(offer.clone(), &ctx.state, began)
-    }
-
-    async fn finish(&self, ctx: &Context, request: &FinishPayloadRequest) -> Result<bool> {
-        control_socket(ctx)?.finish_large(request.transfer_id, &ctx.state)
-    }
 }
 
 fn bootstrap_pool(ctx: &Context) -> Result<&rdma::RdmaSocketPool> {
@@ -437,13 +375,9 @@ fn control_socket(ctx: &Context) -> Result<&Arc<RdmaSocket>> {
     })
 }
 
-pub(crate) fn is_payload_method(method: &str) -> bool {
-    matches!(method, "RdmaService/offer" | "RdmaService/finish")
-}
-
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use ruapc_memory::ReadSource;
 
@@ -604,97 +538,11 @@ mod tests {
                 max_recv_wr: 64,
                 recv_queue_len: 64,
                 max_msg_size: 1024 * 1024,
-                max_large_msg_size: 0,
+                max_body_bytes: 0,
             },
             traffic_class: 0,
         };
         let result = ().prepare_connection(&ctx, &request).await;
         assert!(result.is_err());
-    }
-}
-
-#[cfg(test)]
-mod payload_tests {
-    use super::*;
-    use crate::{Client, Endpoint, Router, Server, SocketPoolConfig, Transport};
-
-    #[test]
-    fn payload_metadata_schema_allows_an_optional_nonzero_parent() {
-        let schema = schemars::schema_for!(PayloadMetadataSchema);
-        let fields = &schema.as_value()["properties"];
-        assert_eq!(fields["method"]["type"], "string");
-        assert_eq!(fields["method"]["default"], "");
-        let parent = &fields["parent_msgid"];
-        assert_eq!(parent["minimum"], 1);
-        assert!(parent.get("default").is_none());
-        assert!(
-            schema.as_value()["required"]
-                .as_array()
-                .is_none_or(|fields| fields.iter().all(|field| field != "parent_msgid"))
-        );
-    }
-
-    #[test]
-    fn payload_metadata_schema_advertises_an_optional_write_length() {
-        let schema = schemars::schema_for!(PayloadMetadataSchema);
-        let fields = &schema.as_value()["properties"];
-        let write_len = &fields["write_len"];
-        assert_eq!(write_len["type"], "integer");
-        assert_eq!(write_len["format"], "uint64");
-        assert_eq!(write_len["minimum"], 0);
-        assert_eq!(write_len["default"], 0);
-        assert!(fields.get("write_regions").is_none());
-        assert!(
-            schema.as_value()["required"]
-                .as_array()
-                .is_none_or(|fields| fields.iter().all(|field| field != "write_len"))
-        );
-    }
-
-    fn offer() -> LargePayloadOffer {
-        LargePayloadOffer {
-            transfer_id: 1,
-            payload_len: 1,
-            regions: Vec::new(),
-            meta: MsgMeta::default(),
-        }
-    }
-
-    #[tokio::test]
-    async fn payload_methods_reject_unconnected_and_tcp_contexts() {
-        let config = SocketPoolConfig {
-            rdma: None,
-            ..Default::default()
-        };
-        let context = Context::create(&config).unwrap();
-        let finish = FinishPayloadRequest { transfer_id: 1 };
-        assert_eq!(
-            ().offer(&context, &offer()).await.unwrap_err().kind,
-            ErrorKind::InvalidArgument
-        );
-        assert_eq!(
-            ().finish(&context, &finish).await.unwrap_err().kind,
-            ErrorKind::InvalidArgument
-        );
-        let server = Server::create(Router::default(), &config).unwrap();
-        let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let context = context.with_endpoint(Endpoint::new(Transport::TCP, [address]).unwrap());
-        for use_msgpack in [true, false] {
-            let client = Client {
-                use_msgpack,
-                ..Default::default()
-            };
-            for error in [
-                client.offer(&context, &offer()).await.unwrap_err(),
-                client.finish(&context, &finish).await.unwrap_err(),
-            ] {
-                assert_eq!(error.kind, ErrorKind::InvalidArgument);
-                assert!(error.msg.contains("established RDMA connection"));
-            }
-        }
-        context.state.socket_pool.stop();
-        context.state.socket_pool.join().await;
-        server.stop();
-        server.join().await;
     }
 }

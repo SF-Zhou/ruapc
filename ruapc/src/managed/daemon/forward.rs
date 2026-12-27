@@ -10,17 +10,19 @@ use std::{
     time::Instant,
 };
 
+#[cfg(test)]
 use bytes::Bytes;
 use dashmap::DashMap;
 use ruapc_bufpool::{RemoteBufferInfo, managed::Region};
 use ruapc_memory::SpaceLayout;
 use ruapc_rdma::ReadHandle;
-use ruapc_wire::{EncodedPayload, RdmaBinding, ipc::Memory};
+use ruapc_wire::{RdmaBinding, ipc::Memory};
 use thin_vec::ThinVec;
 use tokio::sync::oneshot;
 
 use super::{
-    Callback, Completion, Peer,
+    Callback, CallbackReply, Completion, Peer,
+    reply::CallbackBody,
     submit::{Operation, PendingRequest, Resume},
 };
 use crate::{
@@ -60,7 +62,7 @@ impl Peer {
                 .await
                 .map(|()| Completion::Inline {
                     header: READ_ACK,
-                    payload: Payload::Empty,
+                    payload: Payload::empty(),
                 }),
         };
         drop(slot);
@@ -106,6 +108,7 @@ impl Peer {
             id, shared, memory, ..
         } = request;
         let Memory {
+            body,
             read,
             write,
             charge,
@@ -162,6 +165,7 @@ impl Peer {
         });
         let forward = Forward {
             demand,
+            blocks: body,
             traffic: plan.traffic,
             failed,
             payload,
@@ -187,9 +191,10 @@ fn layout(regions: &[Region]) -> Result<Option<SpaceLayout>> {
 pub(crate) struct Forward {
     pub(crate) traffic: ManagedTraffic,
     demand: Option<(u64, u64)>,
+    blocks: Vec<Region>,
     pub(crate) failed: Option<AttemptFailure>,
     pub(crate) attachments: Arc<Attachments>,
-    pub(crate) payload: Bytes,
+    pub(crate) payload: Payload,
     pub(crate) charge: u64,
 }
 
@@ -215,6 +220,18 @@ impl Forward {
         #[cfg(feature = "metrics")]
         peer.metrics.dispatched(permit.limit, start);
         Ok(Some(permit))
+    }
+
+    pub(crate) fn claim_blocks(&self) -> Result<Option<Vec<Buffer>>> {
+        if self.blocks.is_empty() {
+            return Ok(None);
+        }
+        self.attachments
+            .peer
+            .arenas
+            .claim(&self.blocks)
+            .map(Some)
+            .map_err(invalid)
     }
 
     /// Each attempt obtains a fresh exclusive view. Only a failure before
@@ -381,10 +398,13 @@ impl Attachments {
     }
 
     pub(crate) fn callback(self: Arc<Self>, ctx: Context, payload: Payload) {
-        self.peer.worker.clone().callback(self, ctx, payload);
+        self.peer
+            .worker
+            .clone()
+            .callback(self, ctx, CallbackBody::Inline(payload));
     }
 
-    pub(super) async fn reverse(&self, ctx: &Context, payload: Payload) -> Result<()> {
+    pub(super) async fn reverse(&self, ctx: &Context, payload: CallbackBody) -> Result<()> {
         let ContextEndpoint::RdmaSession(ingress) = &ctx.endpoint else {
             return Err(ErrorKind::NotConnected.into());
         };
@@ -415,36 +435,77 @@ impl Attachments {
             region.key = Default::default();
         }
         let exchange = async {
+            let (payload, shared, publication) = match payload {
+                CallbackBody::Inline(p) => (p, None, None),
+                CallbackBody::Shared {
+                    mut publication, ..
+                } => {
+                    let (generation, _, _) = publication.descriptor();
+                    let parts = publication
+                        .take_group_descriptor()
+                        .expect("multi-block callback");
+                    (
+                        Payload::empty(),
+                        Some(crate::managed::protocol::RxGroup { generation, parts }),
+                        Some(publication),
+                    )
+                }
+            };
             self.peer.tx.send_received(
                 Control::Callback {
                     id: self.id,
                     token,
                     meta,
                     by: Deadline::new(deadline),
+                    shared,
                 },
                 payload,
             )?;
+            if let Some(publication) = publication {
+                publication.commit();
+            }
             rx.await
-                .map_err(|_| Error::kind(ErrorKind::ConnectionClosed))
+                .map_err(|_| Error::kind(ErrorKind::ConnectionClosed))?
         };
-        let (header, data) = tokio::select! {
+        let reply = tokio::select! {
             biased;
             () = self.peer.stop.cancelled() => return Err(ErrorKind::ConnectionClosed.into()),
             result = tokio::time::timeout_at(deadline.into(), exchange) => {
                 result.map_err(|_| ErrorKind::Timeout)??
             }
         };
-        let mut meta = callback_meta(ctx.msg_meta(), header)?;
-        ingress
-            .session
-            .respond(
-                &ingress.path,
-                &mut meta,
-                EncodedPayload(&data),
-                &ctx.state,
-                Some(deadline),
-            )
-            .await
+        match reply {
+            CallbackReply::Inline(header, data) => {
+                let mut meta = callback_meta(ctx.msg_meta(), header)?;
+                ingress
+                    .session
+                    .respond(&ingress.path, &mut meta, &data, &ctx.state, Some(deadline))
+                    .await
+            }
+            CallbackReply::Shared { id, header, blocks } => {
+                let result = async {
+                    let mut meta = callback_meta(ctx.msg_meta(), header)?;
+                    ingress
+                        .session
+                        .respond_shared(&ingress.path, &mut meta, &ctx.state, deadline, || {
+                            self.peer.arenas.claim(&blocks).map_err(invalid)
+                        })
+                        .await
+                }
+                .await;
+                self.peer.tx.notify(match &result {
+                    Ok(()) => Op(Descriptor::Reply {
+                        id,
+                        header: READ_ACK,
+                    }),
+                    Err(error) => Control::Failed {
+                        id,
+                        error: error.for_failed_reply(),
+                    },
+                });
+                result
+            }
+        }
     }
 }
 
@@ -649,7 +710,7 @@ mod tests {
                 max_retries,
                 use_msgpack: true,
             },
-            payload: Bytes::from_static(&[0xc0]),
+            payload: Bytes::from_static(&[0xc0]).into(),
             resume: Resume::Failed(AttemptFailure::submission(
                 crate::sockets::SubmitError::Yielded,
                 None,
@@ -758,7 +819,13 @@ mod tests {
             .unwrap()
             .commit(peer.slots.acquire(1).unwrap());
 
-        for timeout_ms in [0, 60_000, 10_000] {
+        let confirmed = deadline - Duration::from_secs(5);
+        for (timeout_ms, read_deadline) in [
+            (0, None),
+            (60_000, None),
+            (10_000, None),
+            (59_000, Some(confirmed)),
+        ] {
             let mut meta = MsgMeta::request(
                 "Reverse/test".into(),
                 u64::from(timeout_ms) + 1,
@@ -768,12 +835,30 @@ mod tests {
             meta.parent_msgid = NonZeroU64::new(parent);
             let wire = Duration::from_millis(u64::from(timeout_ms));
             let earliest = (Instant::now() + wire).min(deadline);
-            state
-                .handle_recv(
-                    &Socket::RDMA(connection.socket.clone()),
-                    Message::new(meta, Payload::Empty),
-                )
-                .unwrap();
+            if let Some(read_deadline) = read_deadline {
+                // The shared body was validated earlier. Its absolute deadline
+                // is earlier than both the parent and a freshly started wire budget.
+                let conn = connection.socket.session.conn_id;
+                let (route, _) = state.waiter.managed_route(parent, conn).unwrap();
+                let bytes = 2 * ruapc_wire::BODY_CHUNK_SIZE;
+                let (buffers, destination) = route
+                    .read_destination(bytes, bytes, read_deadline, || true)
+                    .await
+                    .unwrap();
+                let by = destination
+                    .callback_deadline(state, &meta, conn, read_deadline)
+                    .unwrap();
+                destination
+                    .deliver_callback(&connection.socket, state, meta, by, buffers)
+                    .unwrap();
+            } else {
+                state
+                    .handle_recv(
+                        &Socket::RDMA(connection.socket.clone()),
+                        Message::new(meta, Payload::empty()),
+                    )
+                    .unwrap();
+            }
             let latest = (Instant::now() + wire).min(deadline);
             let mut buf = bytes::BytesMut::new();
             if timeout_ms == 0 {
@@ -805,7 +890,11 @@ mod tests {
             // The daemon's token governs nested RPCs. The SDK gets the
             // same absolute limit, including any time already spent in IPC.
             let actual = peer.callbacks.get(&token).unwrap().ctx.deadline().unwrap();
-            assert!((earliest..=latest).contains(&actual));
+            if let Some(confirmed) = read_deadline {
+                assert_eq!(actual, confirmed);
+            } else {
+                assert!((earliest..=latest).contains(&actual));
+            }
             assert!(by.instant() <= actual);
         }
         state.waiter.cancel_managed(&peer, None);

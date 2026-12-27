@@ -449,7 +449,7 @@ impl Client {
     }
 }
 
-pub(crate) fn decode_response<Rsp, E>(
+fn decode_response<Rsp, E>(
     response: Result<Message, Error>,
     #[cfg(feature = "metrics")] call: MethodCall,
 ) -> Result<Rsp, E>

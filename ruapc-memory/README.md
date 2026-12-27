@@ -23,10 +23,11 @@ ends against actual space lengths. `byte_count()` sums the copy lengths,
 which can differ from either space's length.
 
 `SpaceLayout::from_lens` checks total length overflow and the `MAX_REGIONS`
-limit at construction. `from_buffers` is infallible. The buffers own disjoint
-allocations, so their lengths fit the address space. Copies, planning and
-public slice traversal check the region limit before access, including for
-empty batches. Use `check_region_limit()` to check it explicitly.
+limit of 1024 segments per space at construction. `from_buffers` is
+infallible. The buffers own disjoint allocations, so their lengths fit the
+address space. Copies, planning and public slice traversal check the region
+limit before access, including for empty batches. Use `check_region_limit()`
+to check it explicitly.
 
 `CopyBatch::plan_chunks` checks both layouts and returns chunks contiguous
 within one source segment. Each chunk has at most `max_sge` destination

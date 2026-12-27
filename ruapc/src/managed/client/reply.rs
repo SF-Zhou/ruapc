@@ -1,19 +1,17 @@
 //! IPC replies carry bytes, own a daemon RX view, or reuse the caller's
 //! request grant after the final transport claim is released.
-use super::Link;
 use crate::{
     ReplyHeader, Result,
     managed::{
         Grant,
-        protocol::{READ_ACK, STAGING_IDLE, invalid},
+        protocol::{READ_ACK, invalid},
     },
 };
 use bytes::Bytes;
-use std::sync::atomic::Ordering;
 
 pub(super) enum Response {
-    Inline(ReplyHeader, Bytes),
-    Rx(ReplyHeader, Bytes),
+    Inline(ReplyHeader, crate::Payload),
+    Rx(ReplyHeader, crate::Payload),
     Reused {
         header: ReplyHeader,
         generation: u64,
@@ -32,7 +30,11 @@ impl Response {
 
 pub(super) fn recover(grant: Option<Grant>, generation: u64, len: usize) -> Result<Bytes> {
     let mut grant = grant.ok_or_else(|| invalid("missing reply grant"))?;
-    let region = grant.regions()[0];
+    let [region] = grant.regions() else {
+        return Err(invalid(
+            "only a single-buffer request can be reused for a reply",
+        ));
+    };
     if generation != region.grant || len == 0 || len as u64 > region.len {
         return Err(invalid("invalid shared reply"));
     }
@@ -42,26 +44,6 @@ pub(super) fn recover(grant: Option<Grant>, generation: u64, len: usize) -> Resu
     let mut buffer = buffers.pop().expect("one reply buffer");
     buffer.set_len(len);
     Ok(Bytes::from_owner(buffer))
-}
-
-impl Link {
-    // One timer per state, independent of application traffic. Detach and
-    // deregister on a blocking worker, at most one exchange in flight.
-    pub(super) async fn reclaim_staging(&self) {
-        loop {
-            tokio::time::sleep(STAGING_IDLE).await;
-            if !self.staging_used.swap(false, Ordering::Relaxed)
-                && self.staging.allocated_memory() != 0
-            {
-                let pool = self.staging.clone();
-                match tokio::task::spawn_blocking(move || pool.release_idle_staging()).await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => tracing::warn!(%error, "staging release failed"),
-                    Err(error) => tracing::warn!(%error, "staging worker failed"),
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -79,16 +61,16 @@ mod tests {
 
     #[test]
     fn callback_read_requires_an_empty_inline_success() {
-        Response::Inline(READ_ACK, Bytes::new())
+        Response::Inline(READ_ACK, Bytes::new().into())
             .check_read_ack()
             .unwrap();
         let error = ReplyHeader::new(PayloadFormat::MessagePack, ReplyKind::FrameworkError);
         let json = ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application);
         for other in [
-            Response::Inline(error, Bytes::new()),
-            Response::Inline(json, Bytes::new()),
-            Response::Inline(READ_ACK, Bytes::from_static(b"unexpected")),
-            Response::Rx(READ_ACK, Bytes::new()),
+            Response::Inline(error, Bytes::new().into()),
+            Response::Inline(json, Bytes::new().into()),
+            Response::Inline(READ_ACK, Bytes::from_static(b"unexpected").into()),
+            Response::Rx(READ_ACK, Bytes::new().into()),
             Response::Reused {
                 header: READ_ACK,
                 generation: 1,

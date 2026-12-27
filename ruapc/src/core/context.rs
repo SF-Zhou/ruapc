@@ -259,22 +259,31 @@ impl Context {
         }
     }
 
-    /// Creates a server-side context with an established socket connection.
-    ///
-    /// Derives the request deadline from the client-provided `timeout_ms`
-    /// budget, anchored at arrival time.
-    #[must_use]
+    #[cfg(test)]
     pub(crate) fn server_ctx(
         state: &Arc<State>,
         socket: impl std::borrow::Borrow<Socket>,
         msg_meta: MsgMeta,
     ) -> Self {
-        let deadline = Some(
-            std::time::Instant::now()
-                + std::time::Duration::from_millis(u64::from(msg_meta.timeout_ms)),
-        );
-        let endpoint = ContextEndpoint::received(socket.borrow(), &msg_meta);
-        Self::on_connection(state.clone(), endpoint, msg_meta, deadline)
+        let deadline = Self::received_deadline(&msg_meta, std::time::Instant::now());
+        Self::server_ctx_until(state, socket.borrow(), msg_meta, deadline)
+    }
+
+    pub(crate) fn received_deadline(
+        meta: &MsgMeta,
+        received_at: std::time::Instant,
+    ) -> std::time::Instant {
+        received_at + std::time::Duration::from_millis(u64::from(meta.timeout_ms))
+    }
+
+    pub(crate) fn server_ctx_until(
+        state: &Arc<State>,
+        socket: &Socket,
+        msg_meta: MsgMeta,
+        deadline: std::time::Instant,
+    ) -> Self {
+        let endpoint = ContextEndpoint::received(socket, &msg_meta);
+        Self::on_connection(state.clone(), endpoint, msg_meta, Some(deadline))
     }
 
     pub(crate) fn on_connection(
@@ -294,8 +303,9 @@ impl Context {
 
     /// Attempts to send a response on this context's connection.
     ///
-    /// This preserves the request ID and payload encoding. Transport send
-    /// errors are discarded. An `Err` here uses the application's declared
+    /// This preserves the request ID and payload encoding. A pre-submission
+    /// encoding or admission failure can reach the caller as a framework error.
+    /// An `Err` supplied here uses the application's declared
     /// error type. Use
     /// [`send_err_rsp`](Self::send_err_rsp) for framework-generated errors.
     pub async fn send_rsp<Rsp, E>(&mut self, rsp: std::result::Result<Rsp, E>)
@@ -303,7 +313,7 @@ impl Context {
         Rsp: Serialize,
         E: std::error::Error + From<Error> + Serialize,
     {
-        let _ = self.send_rsp_inner(&rsp, ReplyKind::Application).await;
+        self.send_rsp_for_dispatch(rsp).await;
     }
 
     /// Sends the generated handler's response and reports its dispatch outcome.
@@ -323,6 +333,19 @@ impl Context {
             CallStatus::ApplicationError
         };
         let result = self.send_rsp_inner(&rsp, ReplyKind::Application).await;
+        #[cfg(feature = "rdma")]
+        if let Err(error) = &result
+            && matches!(
+                self.endpoint,
+                ContextEndpoint::RdmaSession(_) | ContextEndpoint::RdmaControl(_)
+            )
+            && !self.is_expired()
+        {
+            // Direct RDMA returns an error only before accepting the response.
+            // The handler has already run. Report that failure on the same RPC.
+            drop(rsp);
+            Box::pin(self.send_err_rsp(error.for_failed_reply())).await;
+        }
         #[cfg(feature = "metrics")]
         {
             result.map_or_else(|error| CallStatus::from(&error.kind), |()| status)

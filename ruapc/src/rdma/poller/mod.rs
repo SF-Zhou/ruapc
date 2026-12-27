@@ -116,6 +116,8 @@ pub struct RegisterConn {
     pub socket: Arc<RdmaSocket>,
     pub state: Arc<State>,
     pub pending_receiver: tokio::sync::mpsc::Receiver<Buffer>,
+    /// Dedicated SEND buffer for READ completion, disposition and clean refusal.
+    pub terminal_buffer: Option<Buffer>,
     /// Number of receive work requests already posted by the registrar.
     pub recv_submitted: u64,
     /// Negotiated receive buffer size (`max_msg_size`).
@@ -485,10 +487,11 @@ impl PollLoop {
 
         loop {
             let progressed = self.drain_completions(&cq, &mut wcs, &mut batch)?;
-            // Dispatch before maintenance: parsing on the workers overlaps it.
-            self.dispatcher.flush(&mut batch);
-
+            // The same timestamp anchors RPC budgets before queueing and
+            // schedules this drain's maintenance.
             let now = Instant::now();
+            self.dispatcher.flush(&mut batch, now);
+
             if self.inbox.shutdown.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -578,7 +581,7 @@ impl PollLoop {
             self.dispatch(wc, batch);
         }
         if batch.len() >= MAX_DISPATCH_BATCH {
-            self.dispatcher.flush(batch);
+            self.dispatcher.flush(batch, Instant::now());
         }
         Ok(count)
     }
@@ -930,7 +933,7 @@ mod tests {
         let connection = |recv_queue_len, max_send_wr| RdmaConnectionConfig {
             recv_queue_len,
             max_msg_size: 1024,
-            max_large_msg_size: 0,
+            max_body_bytes: 0,
             traffic_class: 0,
             qp: RdmaQueuePairConfig {
                 max_send_wr,
@@ -992,7 +995,7 @@ mod tests {
         let connection = RdmaConnectionConfig {
             recv_queue_len: 2,
             max_msg_size: 1024,
-            max_large_msg_size: 0,
+            max_body_bytes: 0,
             traffic_class: 0,
             qp: RdmaQueuePairConfig::default(),
         };
@@ -1064,7 +1067,7 @@ mod tests {
             .reserve(Demand::connection(&RdmaConnectionConfig {
                 recv_queue_len: 2,
                 max_msg_size: 1024,
-                max_large_msg_size: 0,
+                max_body_bytes: 0,
                 traffic_class: 0,
                 qp: RdmaQueuePairConfig::default(),
             }))
@@ -1116,6 +1119,7 @@ mod tests {
         session: Arc<crate::rdma::RdmaSession>,
         send_sge: u32,
         capacity: usize,
+        terminal_buffer: Option<Buffer>,
         window: u32,
         aggregate: bool,
         progress: Activity,
@@ -1128,6 +1132,7 @@ mod tests {
                 session: crate::rdma::RdmaSession::isolated(),
                 send_sge: 1,
                 capacity: 4,
+                terminal_buffer: None,
                 window: 1,
                 aggregate: false,
                 progress: Default::default(),
@@ -1147,7 +1152,7 @@ mod tests {
         let connection = RdmaConnectionConfig {
             recv_queue_len: pending.window * 2,
             max_msg_size: 1024,
-            max_large_msg_size: 0,
+            max_body_bytes: 0,
             traffic_class: 0,
             qp: RdmaQueuePairConfig {
                 max_send_wr: 4,
@@ -1188,7 +1193,7 @@ mod tests {
                 failure: None,
                 session: pending.session,
                 max_msg_size: 1024,
-                max_large_msg_size: 0,
+                max_body_bytes: 0,
                 max_inflight_large_bytes: 128 << 20,
                 send_window: pending.window,
                 path: RdmaPathInfo {
@@ -1212,6 +1217,7 @@ mod tests {
         poller
             .register(
                 RegisterConn {
+                    terminal_buffer: pending.terminal_buffer,
                     socket: socket.clone(),
                     state: state.clone(),
                     pending_receiver,
@@ -2770,6 +2776,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_send_reuses_its_buffer_ahead_of_a_full_application_fifo() {
+        use ruapc_wire::frame::{DeliveryRpc, encode_delivery_terminal};
+
+        let devices = make_rdma_devices();
+        let device = &devices[0];
+        let (poller, mut poll_loop) = manual_poller(device.context());
+        let pool = BufferPool::new(devices.iter().map(RdmaDevice::registrar).collect());
+        let (state, _stop) = State::create(
+            Router::default(),
+            &SocketPoolConfig {
+                rdma: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let terminal = pool.allocate(1024).unwrap();
+        let address = terminal.as_ptr();
+        let socket = register_socket_with_config(
+            &poller,
+            device,
+            &pool,
+            &state,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            SocketTestConfig {
+                terminal_buffer: Some(terminal),
+                window: 1,
+                capacity: 1,
+                ..Default::default()
+            },
+        );
+        let peer = register_idle_socket(&poller, device, &pool, &state);
+        connect_read_pair(device, socket.qp(), peer.qp());
+        assert!(poll_loop.drain_incoming(false));
+        let qpn = socket.qp_num();
+        for _ in 0..2 {
+            peer.qp().recv(pool.allocate(1024).unwrap()).unwrap();
+            socket
+                .pending_sender
+                .try_send(pool.allocate(1).unwrap())
+                .unwrap();
+            poll_loop.conns.get_mut(&qpn).unwrap().drain_pending();
+        }
+        assert_eq!(socket.pending_sender.capacity(), 0);
+        let mut peer_cursor = ruapc_rdma::CompletionCursor::default();
+        let mut storage = CompletionBatch::<1>::new();
+
+        // The first terminal uses the initial credit. The second must use the
+        // locally completed and peer-acknowledged credit before publication.
+        for control in [
+            DeliveryRpc::Validate { delivery_id: 17 },
+            DeliveryRpc::Validated {
+                delivery_id: 23,
+                valid: true,
+            },
+        ] {
+            let expected = encode_delivery_terminal(&control).unwrap();
+            socket.queue_delivery_terminal(&control).unwrap();
+            poll_loop.maintain_connections(Instant::now(), false, false);
+            assert!(poll_loop.conns[&qpn].terminal_buffer_for_test().is_none());
+            assert_eq!(socket.state.try_acquire(), SendPermit::Full);
+            assert_eq!(poll_loop.conns[&qpn].staged_len(), 1);
+            assert_eq!(socket.pending_sender.capacity(), 0);
+
+            let (mut sent, mut received) = (false, false);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !sent || !received {
+                    if let Some(wc) = poller.cq().poll_batch(&mut storage).unwrap().next() {
+                        assert!(wc.info().succ());
+                        if wc.qp_num() == qpn {
+                            assert!(!sent && !wc.info().is_recv());
+                            poll_loop.dispatch(wc, &mut Vec::new());
+                            let returned =
+                                poll_loop.conns[&qpn].terminal_buffer_for_test().unwrap();
+                            assert_eq!(returned.as_ptr(), address);
+                            sent = true;
+                        } else {
+                            assert!(wc.info().is_recv() && !received);
+                            let done = peer.qp().complete(wc, &mut peer_cursor).unwrap();
+                            let bytes = done.buffer.unwrap().into_single().unwrap();
+                            assert_eq!(&bytes[..done.wc.byte_len as usize], expected.as_ref());
+                            received = true;
+                        }
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            })
+            .await
+            .expect("terminal SEND must complete despite application backlog");
+
+            // Advance the poller's ACK ledger after the real peer receive.
+            // Direct senders still see a full window until maintenance runs.
+            poll_loop.conns.get_mut(&qpn).unwrap().flow.peer_ack(1);
+            assert_eq!(socket.state.try_acquire(), SendPermit::Full);
+        }
+        poll_loop.shutdown_cleanup();
+    }
+
+    #[tokio::test]
     async fn pending_send_refill_spends_remaining_window_in_one_maintenance_pass() {
         for aggregate in [false, true] {
             let devices = make_rdma_devices();
@@ -2803,7 +2908,6 @@ mod tests {
             );
             let peer = register_idle_socket(&poller, device, &pool, &state);
             connect_read_pair(device, socket.qp(), peer.qp());
-            assert!(poll_loop.drain_incoming(false));
             for _ in 0..2 {
                 peer.qp().recv(pool.allocate(64).unwrap()).unwrap();
             }
@@ -2817,6 +2921,10 @@ mod tests {
                     socket.pending_sender.try_send(buffer).unwrap();
                 }
                 if batch == 0 {
+                    // Frames published before registration have no receiver
+                    // waker yet. Registration schedules the initial drain.
+                    assert!(poll_loop.drain_incoming(false));
+                    assert!(poll_loop.dirty_qps.contains(&qp_num));
                     poll_loop.conns.get_mut(&qp_num).unwrap().drain_pending();
                 }
             }
@@ -2867,6 +2975,64 @@ mod tests {
                 })
                 .collect();
             assert_eq!(received, expected);
+
+            // A producer chose the FIFO against a full published window and
+            // immediately got a software slot. Complete credit accounting while
+            // it still holds that slot. No more CQEs will wake this connection.
+            assert!(socket.state.window_full());
+            let slot = socket.pending_sender.try_reserve().unwrap();
+            poll_loop.conns.get_mut(&qp_num).unwrap().flow.peer_ack(2);
+            poll_loop
+                .shared
+                .waker
+                .pending
+                .store(false, Ordering::SeqCst);
+            poll_loop.drain_woken_connections();
+            poll_loop.maintain_connections(Instant::now(), false, false);
+            assert!(!socket.state.window_full());
+            assert!(
+                poller
+                    .cq()
+                    .poll_batch(&mut storage)
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+
+            // Publishing the reserved frame must wake the actual poll fd
+            // even though nobody is polling the CQ or running housekeeping.
+            peer.qp().recv(pool.allocate(64).unwrap()).unwrap();
+            let mut next = pool.allocate(1).unwrap();
+            next.set_len(1);
+            poll_loop
+                .shared
+                .waker
+                .sleeping
+                .store(true, Ordering::SeqCst);
+            slot.send(next);
+            let ready = poll_readable2(
+                poll_loop.comp_channel.fd().as_raw_fd(),
+                poll_loop.wake_rx.as_raw_fd(),
+                0,
+            )
+            .unwrap();
+            poll_loop
+                .shared
+                .waker
+                .sleeping
+                .store(false, Ordering::Relaxed);
+            assert_eq!(ready, (false, true));
+            assert!(poll_loop.shared.waker.pending.swap(false, Ordering::AcqRel));
+            poll_loop.drain_woken_connections();
+            poll_loop.maintain_dirty_connections(Instant::now(), false);
+            assert_eq!(socket.pending_sender.capacity(), capacity);
+            assert_eq!(poll_loop.conns[&qp_num].staged_len(), 0);
+            assert!(socket.state.is_ok());
+            // One of the two newly available credits was spent on this frame.
+            assert_eq!(
+                socket.state.try_acquire(),
+                SendPermit::Granted { window_tail: true }
+            );
             poll_loop.shutdown_cleanup();
         }
     }
@@ -3084,7 +3250,7 @@ mod tests {
                     qp: RdmaQueuePairConfig::default(),
                     recv_queue_len: 1,
                     max_msg_size: 1024,
-                    max_large_msg_size: 0,
+                    max_body_bytes: 0,
                     traffic_class: 0,
                 }))
                 .unwrap()
@@ -3098,7 +3264,7 @@ mod tests {
                 failure: None,
                 session: crate::rdma::RdmaSession::isolated(),
                 max_msg_size: 1024,
-                max_large_msg_size: 0,
+                max_body_bytes: 0,
                 max_inflight_large_bytes: 128 << 20,
                 send_window: 2,
                 path: RdmaPathInfo {
@@ -3131,6 +3297,7 @@ mod tests {
         let counts = Arc::new(vec![AtomicUsize::new(0)]);
         let ring_total = Arc::new(AtomicUsize::new(0));
         let registration = RegisterConn {
+            terminal_buffer: None,
             socket: socket.clone(),
             state,
             pending_receiver,

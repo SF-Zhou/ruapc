@@ -1,6 +1,6 @@
 //! A definition is queued once per link, before its first submission.
 //! A hash collision can only cause fallback, never route substitution.
-use std::hash::BuildHasher;
+use std::{hash::BuildHasher, time::Instant};
 
 use bytes::Bytes;
 use tokio::sync::OnceCell;
@@ -32,6 +32,7 @@ impl Templates {
         endpoint: &Endpoint,
         method: &MethodName,
         client: &Client,
+        deadline: Instant,
     ) -> Result<Option<u16>> {
         if !Template::fits(endpoint, method) {
             return Ok(None);
@@ -45,8 +46,12 @@ impl Templates {
         );
         let index = self.hash.hash_one(key) as usize % TEMPLATES;
         let template = index as u16;
-        let spec = self.slots[index]
-            .get_or_try_init(|| async {
+        let cell = &self.slots[index];
+        let spec = if let Some(spec) = cell.get() {
+            spec
+        } else {
+            // Another caller may own the definition with a later deadline.
+            let define = cell.get_or_try_init(|| async {
                 let spec = Template {
                     endpoint: endpoint.clone(),
                     method: method.clone(),
@@ -61,11 +66,15 @@ impl Templates {
                             spec: spec.clone(),
                         },
                         Bytes::new(),
+                        deadline,
                     )
                     .await?;
                 Ok::<_, crate::Error>(spec)
-            })
-            .await?;
+            });
+            tokio::time::timeout_at(deadline.into(), define)
+                .await
+                .map_err(|_| crate::ErrorKind::Timeout)??
+        };
         Ok((key
             == (
                 &spec.endpoint,
@@ -91,6 +100,10 @@ mod tests {
         protocol::{Descriptor, Op, Submission},
         stream::test_sender as pair,
     };
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(30)
+    }
 
     fn controls(reader: &mut ring::Reader) -> Vec<Control> {
         let mut input = BytesMut::new();
@@ -124,7 +137,13 @@ mod tests {
             jobs.spawn(async move {
                 barrier.wait().await;
                 let template = templates
-                    .get(&sender, &endpoint, &crate::__method_name!("echo"), &client)
+                    .get(
+                        &sender,
+                        &endpoint,
+                        &crate::__method_name!("echo"),
+                        &client,
+                        deadline(),
+                    )
                     .await
                     .unwrap()
                     .unwrap();
@@ -141,6 +160,7 @@ mod tests {
                             },
                         }),
                         Bytes::new(),
+                        deadline(),
                     )
                     .await
                     .unwrap();
@@ -176,7 +196,13 @@ mod tests {
         let other: Endpoint = "tcp+rdma://127.0.0.1:80,127.0.0.1:81".parse().unwrap();
         let client = Client::default();
         let original = templates
-            .get(&sender, &endpoint, &crate::__method_name!("echo"), &client)
+            .get(
+                &sender,
+                &endpoint,
+                &crate::__method_name!("echo"),
+                &client,
+                deadline(),
+            )
             .await
             .unwrap()
             .unwrap();
@@ -200,7 +226,7 @@ mod tests {
         ] {
             assert_eq!(
                 templates
-                    .get(&sender, peer, &method.into(), settings)
+                    .get(&sender, peer, &method.into(), settings, deadline())
                     .await
                     .unwrap(),
                 None
@@ -217,7 +243,8 @@ mod tests {
                     &sender,
                     &endpoint,
                     &crate::__method_name!("echo"),
-                    &settings
+                    &settings,
+                    deadline(),
                 )
                 .await
                 .unwrap(),
@@ -225,6 +252,46 @@ mod tests {
         );
         assert!(
             matches!(controls(&mut reader).as_slice(), [Control::Define { template, .. }] if *template == original)
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_for_another_definition_uses_the_waiting_calls_deadline() {
+        let (sender, _stream, _peer, mut reader) = pair();
+        let templates = Templates::default();
+        let client = Client::default();
+        let endpoint: Endpoint = "tcp+rdma://127.0.0.1:23".parse().unwrap();
+        let method: MethodName = "echo".into();
+        let key = (
+            &endpoint,
+            &method,
+            client.timeout,
+            client.max_retries,
+            client.use_msgpack,
+        );
+        let index = templates.hash.hash_one(key) as usize % TEMPLATES;
+        {
+            let mut defining =
+                std::pin::pin!(templates.slots[index].get_or_init(std::future::pending));
+            assert!(futures_util::poll!(defining.as_mut()).is_pending());
+            let end = Instant::now() + Duration::from_millis(10);
+            let waiting = templates.get(&sender, &endpoint, &method, &client, end);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), waiting)
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .kind,
+                crate::ErrorKind::Timeout
+            );
+            assert!(controls(&mut reader).is_empty());
+        }
+        assert_eq!(
+            templates
+                .get(&sender, &endpoint, &method, &client, deadline())
+                .await
+                .unwrap(),
+            Some(index as u16)
         );
     }
 
@@ -241,14 +308,20 @@ mod tests {
         let method = MethodName::from("x".repeat(256));
         assert_eq!(
             templates
-                .get(&sender, &peer(17), &method, &client)
+                .get(&sender, &peer(17), &method, &client, deadline())
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(
             templates
-                .get(&sender, &endpoint, &"x".repeat(257).into(), &client)
+                .get(
+                    &sender,
+                    &endpoint,
+                    &"x".repeat(257).into(),
+                    &client,
+                    deadline()
+                )
                 .await
                 .unwrap(),
             None
@@ -257,7 +330,7 @@ mod tests {
         assert!(controls(&mut reader).is_empty());
         assert!(
             templates
-                .get(&sender, &endpoint, &method, &client)
+                .get(&sender, &endpoint, &method, &client, deadline())
                 .await
                 .unwrap()
                 .is_some()

@@ -5,7 +5,7 @@ use ruapc_bufpool::Buffer;
 use crate::{MemoryError, MemoryErrorKind, MemoryResult};
 
 /// Maximum number of segments in a logical memory space.
-pub const MAX_REGIONS: usize = 64;
+pub const MAX_REGIONS: usize = 1024;
 
 /// Prefix-sum view of a logical space built from segment lengths.
 #[derive(Debug, Clone)]

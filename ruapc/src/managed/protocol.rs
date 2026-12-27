@@ -7,11 +7,12 @@ use crate::{CopyOp, Endpoint, Error, ErrorKind, MsgMeta, Result};
 pub(super) use Control::Op;
 use bytes::Bytes;
 use ruapc_bufpool::managed::Region;
+use ruapc_wire::EncodePayload;
 pub(super) use ruapc_wire::ipc::{Descriptor, Submission};
-use ruapc_wire::{EncodePayload, MethodName, PayloadFormat, ReplyHeader, ReplyKind};
+use ruapc_wire::{MethodName, PayloadFormat, ReplyHeader, ReplyKind};
 use serde::{Deserialize, Serialize};
 
-pub(super) const HELLO: &[u8; 8] = b"RUAIPC16";
+pub(super) const HELLO: &[u8; 8] = b"RUAIPC19";
 /// A successful callback READ has an empty inline response. Failures use Control::Failed.
 pub(super) const READ_ACK: ReplyHeader =
     ReplyHeader::new(PayloadFormat::MessagePack, ReplyKind::Application);
@@ -25,7 +26,7 @@ pub(super) const SHARE_AT: usize = 4 * 1024;
 #[cfg(feature = "rdma")]
 pub(super) const SHARE_SEND_REPLY_AT: usize = 64 * 1024;
 // A request awaiting a reverse call must never tie up its application's pool.
-pub(super) const MAX_STAGING: usize = 64 << 20;
+pub(super) const MAX_STAGING: usize = (u32::MAX as usize).saturating_add(1 + (64 << 20));
 pub(super) const STAGING_IDLE: Duration = Duration::from_secs(30);
 // The daemon chooses the QP and writes the frame header after publication.
 pub(crate) const HEADROOM: usize = 256;
@@ -37,14 +38,47 @@ pub(super) const MAX_TAIL: usize = 4096;
 // Charge at least one slot, limiting both outstanding work and
 // the aggregate serialized payload retained by the data workers.
 pub(super) fn request_slots(bytes: usize) -> u32 {
-    bytes.div_ceil(SLOT_BYTES).clamp(1, MAX_CALLS + 1) as u32
+    if bytes as u64 > ruapc_wire::MAX_BODY_BYTES {
+        return (MAX_CALLS + 1) as u32;
+    }
+    // Up to 64 MiB retain the existing small-call weights. Larger bodies
+    // pay a slot per additional block, leaving room for nested progress.
+    const SMALL: usize = 64 << 20;
+    (bytes.min(SMALL).div_ceil(SLOT_BYTES).max(1)
+        + bytes
+            .saturating_sub(SMALL)
+            .div_ceil(ruapc_wire::BODY_CHUNK_SIZE)) as u32
 }
 
-// Both endpoints charge the serialized payload even if only the descriptor
-// traverses the ring. The claim checks membership and the exact length later.
-pub(super) fn request_len(shared: Option<&Region>, inline: usize) -> Result<usize> {
+// Derive admission from the received descriptors. The SDK charges the length
+// measured by its serializer. The claim verifies membership and exact lengths.
+#[cfg(any(feature = "rdma", test))]
+pub(super) fn request_len(
+    shared: Option<&Region>,
+    body: &[Region],
+    inline: usize,
+) -> Result<usize> {
+    if let Some((last, full)) = body.split_last() {
+        let chunk = ruapc_wire::BODY_CHUNK_SIZE as u64;
+        if body.len() < 2
+            || body.len() > crate::MAX_REGIONS
+            || inline != 0
+            || shared.is_some()
+            || last.grant == 0
+            || last.len == 0
+            || last.len > chunk
+            || full
+                .iter()
+                .any(|region| region.len != chunk || region.grant != last.grant)
+        {
+            return Err(invalid("invalid shared body vector"));
+        }
+        return usize::try_from(full.len() as u64 * chunk + last.len).map_err(invalid);
+    }
     let Some(region) = shared else {
-        return Ok(inline);
+        return (inline as u64 <= ruapc_wire::MAX_BODY_BYTES)
+            .then_some(inline)
+            .ok_or_else(|| invalid("request exceeds the maximum encoded body length"));
     };
     if inline > MAX_TAIL
         || (inline != 0 && region.len < MIN_SPLIT as u64)
@@ -71,18 +105,38 @@ fn now_ns() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
-impl Deadline {
-    pub(super) fn new(end: Instant) -> Self {
-        let now = now_ns();
-        Self(
-            now.saturating_add(
-                end.saturating_duration_since(Instant::now())
-                    .as_nanos()
-                    .try_into()
-                    .unwrap_or(u64::MAX),
-            ),
+// Sample the IPC clock first so translation can only shorten a budget, even
+// if this task is preempted between reads. One pair translates every deadline
+// derived from the same local call start.
+pub(super) struct ClockSample {
+    pub(super) instant: Instant,
+    wire_ns: u64,
+}
+
+impl ClockSample {
+    pub(super) fn now() -> Self {
+        let wire_ns = now_ns();
+        Self {
+            instant: Instant::now(),
+            wire_ns,
+        }
+    }
+
+    pub(super) fn deadline(&self, end: Instant) -> Deadline {
+        let remaining = end.saturating_duration_since(self.instant);
+        Deadline(
+            self.wire_ns
+                .saturating_add(remaining.as_nanos().try_into().unwrap_or(u64::MAX)),
         )
     }
+}
+
+impl Deadline {
+    #[cfg(any(feature = "rdma", test))]
+    pub(super) fn new(end: Instant) -> Self {
+        ClockSample::now().deadline(end)
+    }
+
     pub(super) fn instant(self) -> Instant {
         Instant::now() + Duration::from_nanos(self.0.saturating_sub(now_ns()))
     }
@@ -124,6 +178,12 @@ pub(super) struct Call {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(super) struct RxGroup {
+    pub generation: u64,
+    pub parts: Vec<ruapc_bufpool::managed::rx::Part>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(super) enum Control {
     Call(Call),
     Define {
@@ -147,11 +207,30 @@ pub(super) enum Control {
         token: u64,
         meta: MsgMeta,
         by: Deadline,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared: Option<RxGroup>,
     },
     Respond {
         token: u64,
         #[serde(rename = "flags")]
         header: ReplyHeader,
+    },
+    /// The SDK holds this grant until acceptance by the callback's network path.
+    RespondBlocks {
+        token: u64,
+        id: u64,
+        header: ReplyHeader,
+        blocks: Vec<Region>,
+    },
+    /// A local receive decision. The decoder has drained this submission.
+    #[cfg(feature = "rdma")]
+    #[serde(skip)]
+    RejectedSubmission {
+        id: u64,
+    },
+    /// Either side can decline storage for a callback body.
+    CallbackOverloaded {
+        token: u64,
     },
     RenewIds {
         start: u64,
@@ -190,6 +269,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_body_requires_canonical_blocks_and_excludes_other_body_representations() {
+        let block = Region {
+            arena: 3,
+            offset: 0,
+            len: ruapc_wire::BODY_CHUNK_SIZE as u64,
+            grant: 4,
+        };
+        let tail = Region {
+            offset: block.len,
+            len: 3,
+            ..block
+        };
+        assert_eq!(
+            request_len(None, &[block, tail], 0).unwrap(),
+            ruapc_wire::BODY_CHUNK_SIZE + 3
+        );
+        for (shared, regions, inline) in [
+            (None, vec![block], 0),
+            (Some(&block), vec![block, tail], 0),
+            (None, vec![block, tail], 1),
+            (None, vec![tail, block], 0),
+            (None, vec![block, Region { grant: 8, ..tail }], 0),
+            (None, vec![block; crate::MAX_REGIONS + 1], 0),
+        ] {
+            assert!(request_len(shared, &regions, inline).is_err());
+        }
+    }
+
+    #[test]
     fn callback_response_keeps_the_named_flags_byte() {
         let header = ReplyHeader::new(PayloadFormat::MessagePack, ReplyKind::FrameworkError);
         let bytes = b"\x81\xa7Respond\x82\xa5token\x2a\xa5flags\x0e";
@@ -212,7 +320,11 @@ mod tests {
         assert_eq!(request_slots(65536), 1);
         assert_eq!(request_slots(65537), 2);
         assert_eq!(request_slots(64 << 20), 1024);
-        assert!(request_slots(usize::MAX) as usize > MAX_CALLS);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(request_slots(1 << 32), 2032);
+            assert!(request_slots((1 << 32) + 1) as usize > MAX_CALLS);
+        }
     }
 
     #[test]
@@ -223,7 +335,8 @@ mod tests {
             len: MIN_SPLIT as u64,
             grant: 4,
         };
-        let slots = |region: &Region, inline| request_len(Some(region), inline).map(request_slots);
+        let slots =
+            |region: &Region, inline| request_len(Some(region), &[], inline).map(request_slots);
         assert_eq!(slots(&region, HEADROOM).unwrap(), 4);
         assert_eq!(slots(&region, HEADROOM + 1).unwrap(), 5);
         assert!(slots(&region, MAX_TAIL + 1).is_err());
@@ -238,6 +351,21 @@ mod tests {
         }
         region.len = ruapc_wire::frame::MAX_MSG_SIZE as u64;
         assert!(slots(&region, HEADROOM + 1).is_err());
+    }
+
+    #[test]
+    fn one_clock_sample_preserves_the_spacing_between_parent_and_connect_deadlines() {
+        let start = ClockSample::now();
+        let parent = start.instant + Duration::from_millis(10);
+        let connect = parent + Duration::from_millis(20);
+        assert_eq!(
+            start.deadline(connect).0 - start.deadline(parent).0,
+            20_000_000
+        );
+        assert_eq!(
+            start.deadline(start.instant - Duration::from_millis(1)).0,
+            start.wire_ns
+        );
     }
 
     #[test]

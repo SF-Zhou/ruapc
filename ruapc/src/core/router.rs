@@ -35,8 +35,8 @@ pub(crate) struct Method {
 /// Define services with [`#[service]`](crate::service) and call their generated
 /// `ruapc_export` before passing the router to [`Server::create`](crate::Server::create)
 /// or [`Context::create_with_router`]. The default router includes
-/// remote-memory services, plus RDMA bootstrap, payload transfers and
-/// connection probes when that feature is enabled.
+/// remote-memory services, plus RDMA bootstrap, session maintenance and
+/// health probes when that feature is enabled.
 ///
 /// All registered methods appear in [`method_names`](Self::method_names),
 /// [`method_schemas`](Self::method_schemas) and the generated OpenAPI document.
@@ -282,8 +282,6 @@ mod tests {
             "RdmaService/cancel_connection",
             "RdmaService/discover",
             "RdmaService/prepare_connection",
-            "RdmaService/finish",
-            "RdmaService/offer",
             "RdmaService/probe",
             "RdmaService/read_regions",
             "RdmaService/retire_path",
@@ -488,7 +486,7 @@ mod tests {
         ctx.msg_meta.method = "TestSvc/noop".into();
 
         // dispatch() calls the func synchronously when the method is found.
-        router.dispatch(ctx, Payload::Empty);
+        router.dispatch(ctx, Payload::empty());
     }
 
     #[tokio::test]

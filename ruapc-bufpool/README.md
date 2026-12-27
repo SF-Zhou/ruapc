@@ -98,7 +98,7 @@ the control sockets private.
 |---|---|---|---|
 | Application buffers | Client | Server | Client's `max_memory` |
 | Serialized request staging | Server | Server | Client's `staging_memory` and shared server `ArenaBudget` |
-| [Serialized replies](#manager-owned-replies) | Server | Server | Per-reader limit up to 64 MiB and a separate shared `ArenaBudget` |
+| [Serialized replies](#manager-owned-replies) | Server | Server | Per-reader limit and a separate shared `ArenaBudget` |
 
 Use `BufferPool::managed(stream, max_memory)` for application buffers alone.
 Create one `ArenaServer::new(registrars)` per session and run
@@ -231,19 +231,27 @@ the configured device order. `Pool::try_allocate` uses existing roots.
 `Pool::allocate` may register a new root on the calling thread. Both return
 a normal `Buffer` with its length set to the requested size. The allocator
 is private to this SDK and its buffers cannot become client write grants.
-Registration capacity is bounded by the per-SDK limit, 64 MiB and a shared
-`ArenaBudget`. The file reserves 128 MiB of virtual data space to allow
-2 MiB alignment even with 1 MiB roots. Registration covers only installed
-roots. The metadata uses an additional 256 KiB.
+Each reader has its own registration limit and shares a daemon
+`ArenaBudget`. The sparse file reserves the smallest supported power-of-two
+data range covering twice the reader's limit, starting at 128 MiB. This
+accommodates 2 MiB alignment for 1 MiB roots. On 64-bit Linux the largest
+data range is 16 GiB. On 32-bit Linux it is 128 MiB. Registration covers
+only installed roots. A 32-byte slot per 16 KiB of virtual data occupies
+the trailing sidecar.
 
-After a copy or a successful owned READ and transfer confirmation,
-`Pool::publish` consumes the buffer. The resulting `Publication` carries
-a generation, offset and length. Commit it when the delivery queue accepts
-the descriptor. Dropping it earlier revokes an unclaimed publication.
-The SDK calls `Reader::take` *before* looking up the waiting RPC and drops
-the result if the caller has gone away. Only the exact published descriptor
-can claim the range once. The last `Bytes` clone or slice releases it
-atomically, even after the link has closed.
+After a successful owned READ and transfer confirmation, the daemon calls
+`Pool::publish` for one buffer or `Pool::publish_group` for an ordered
+vector of up to 1024 buffers. Each member records the same generation,
+its ordinal, the group count and its logical length. A release store to
+the first slot publishes the entire group. Commit the resulting
+`Publication` when the delivery queue accepts its descriptor. Dropping it
+earlier revokes an unclaimed group.
+
+The reader validates every advertised slot, length and ordinal, then
+atomically acquires the head of the group once. It takes the publication
+before looking up the waiting RPC, so cancellation releases a late reply.
+Each returned `Bytes` view holds the group. The last view or slice releases
+all its allocations together, even after the link has closed.
 
 The daemon reclaims released buffers on allocation misses and during
 `Pool::release_idle`. Idle retirement requires all allocations back,

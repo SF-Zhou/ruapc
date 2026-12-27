@@ -34,6 +34,7 @@ pub(super) struct FlowControl {
     recv: RecvStats,
     send: SendStats,
     last_ack: Instant,
+    send_blocked_since: Option<Instant>,
     /// First blocked attempt or most recent starvation warning.
     ack_blocked_since: Option<Instant>,
     send_window: u32,
@@ -59,6 +60,7 @@ impl FlowControl {
             },
             send: SendStats::default(),
             last_ack: now,
+            send_blocked_since: None,
             ack_blocked_since: None,
             send_window,
             ack_threshold: u64::from((send_window / 2).max(1)).min(ACK_COUNTER_MAX),
@@ -120,8 +122,19 @@ impl FlowControl {
         )
     }
 
-    pub(super) fn stalled(&self, now: Instant) -> bool {
-        now.duration_since(self.last_ack) >= STALL_DELAY
+    /// Only a queued DATA SEND that actually failed to acquire a credit starts
+    /// this timer. An idle QP can legitimately go much longer without an ACK.
+    pub(super) fn should_warn_blocked_send(&mut self, now: Instant) -> bool {
+        let since = self.send_blocked_since.get_or_insert(now);
+        if now.duration_since(*since) < STALL_DELAY {
+            return false;
+        }
+        *since = now;
+        true
+    }
+
+    pub(super) fn queued_send_admitted(&mut self) {
+        self.send_blocked_since = None;
     }
 
     /// Called only when a due ACK could neither piggyback nor post.
@@ -217,6 +230,20 @@ impl FlowControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_send_warnings_start_at_the_first_blocked_attempt() {
+        let start = Instant::now();
+        let mut flow = FlowControl::new(4, 0, start);
+        let after_idle = start + 10 * STALL_DELAY;
+        assert!(!flow.should_warn_blocked_send(after_idle));
+        assert!(flow.should_warn_blocked_send(after_idle + STALL_DELAY));
+        assert!(!flow.should_warn_blocked_send(after_idle + STALL_DELAY));
+        flow.queued_send_admitted();
+        let next = after_idle + 4 * STALL_DELAY;
+        assert!(!flow.should_warn_blocked_send(next));
+        assert!(flow.should_warn_blocked_send(next + STALL_DELAY));
+    }
 
     #[test]
     fn only_a_locally_completed_full_window_requires_prompt_ack_progress() {

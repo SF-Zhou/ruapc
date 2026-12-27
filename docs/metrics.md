@@ -39,9 +39,9 @@ or decoding also records `timeout` and skips the handler. Unary HTTP
 requests rejected before RPC dispatch contribute no samples. Custom
 `Router::add_method` callbacks manage their own execution and reporting.
 
-Built-in RPCs have their own method labels. On the RDMA sender,
-`RdmaService/offer` timing runs from transport acceptance until the
-acknowledgement settles.
+Built-in methods in the router have their own method labels. A large-body call
+records the original RPC method. The internal delivery and validation RPCs use
+transport admission and add no application method samples.
 
 `method` is the registered wire name, such as `Echo/echo`. All unrecognized
 framed methods share the server label `_OTHER`. `transport` is `TCP`, `WS`,

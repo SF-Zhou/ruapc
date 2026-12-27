@@ -13,8 +13,6 @@ use std::time::Duration;
 
 mod request;
 pub(crate) use request::ReadAttachment;
-#[cfg(feature = "rdma")]
-pub(crate) use request::decode_response;
 
 /// Configuration shared by generated RPC client methods.
 ///
@@ -46,8 +44,8 @@ pub struct Client {
     /// the remaining deadline of the context (for nested RPCs issued while
     /// handling a request). The budget travels with the request so the
     /// server can drop work the client no longer waits for.
-    /// A matching reply can still complete the call after the deadline
-    /// until the expiry sweep removes the network waiter.
+    /// A network waiter checks its deadline before delivering a matching reply.
+    /// The expiry sweep wakes calls that are still waiting for a reply.
     /// The Linux SDK bounds the IPC exchange by `connect_timeout + timeout`,
     /// capped at the parent deadline.
     #[serde(with = "humantime_serde")]

@@ -12,11 +12,12 @@ mod worker;
 
 pub(crate) use forward::{Attachments, Forward};
 use handshake::{lane_count, serve_client};
-pub(crate) use reply::Receipt;
+pub(crate) use reply::{Destination as ReplyDestination, Receipt};
 pub(crate) use slots::{Completion, Completions, ReplyBatch};
 use submit::{Operation, PendingRequest, Prepared, RequestPlan, Resume};
 use worker::{Worker, Workers};
 
+#[cfg(test)]
 use bytes::Bytes;
 use dashmap::DashMap;
 use ruapc_bufpool::managed::{ArenaBudget, ArenaOptions, ArenaServer, ArenaUsage, refuse_stream};
@@ -32,7 +33,7 @@ use std::{
 use tokio::{
     net::UnixListener,
     signal::unix::{SignalKind, signal},
-    sync::oneshot,
+    sync::{Semaphore, oneshot},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -46,7 +47,9 @@ use super::{
     stream::{Sender, Stream},
     watchdog::daemon as watchdog,
 };
-use crate::{Context, ReplyHeader, Result, SocketPoolConfig, Transport, Waiter, rdma::RdmaSocket};
+use crate::{
+    Context, ErrorKind, ReplyHeader, Result, SocketPoolConfig, Transport, Waiter, rdma::RdmaSocket,
+};
 
 struct BoundSocket(PathBuf, u64);
 impl BoundSocket {
@@ -67,6 +70,7 @@ impl Drop for BoundSocket {
 
 struct Placement {
     options: ArenaOptions,
+    incoming_bodies: Arc<Semaphore>,
     opening: connections::Opening,
     rx_budget: Arc<ArenaBudget>,
     workers: Vec<Worker>,
@@ -145,6 +149,7 @@ pub async fn serve_with_admin(
     let mut stop = signal(SignalKind::terminate())?;
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
+    let incoming_bodies = super::stream::Credits::body_budget();
     let slots = Shared::new(base.state.rdma_devices.len());
     loop {
         let socket = tokio::select! {
@@ -177,6 +182,7 @@ pub async fn serve_with_admin(
         let clients = clients.clone();
         let staging = staging.clone();
         let placement = Placement {
+            incoming_bodies: incoming_bodies.clone(),
             options,
             opening,
             rx_budget: rx_budget.clone(),
@@ -196,9 +202,18 @@ pub async fn serve_with_admin(
     Ok(())
 }
 
+enum CallbackReply {
+    Inline(ReplyHeader, crate::Payload),
+    Shared {
+        id: u64,
+        header: ReplyHeader,
+        blocks: Vec<ruapc_bufpool::managed::Region>,
+    },
+}
+
 struct Callback {
     ctx: Context,
-    reply: oneshot::Sender<(ReplyHeader, Bytes)>,
+    reply: oneshot::Sender<Result<CallbackReply>>,
 }
 
 pub(crate) struct Peer {
@@ -293,7 +308,9 @@ async fn serve_lane(peer: Arc<Peer>, base: Context, stream: Stream, start: u64) 
                 request: Submission { id, .. },
                 ..
             })
-            | Control::Read { id, .. } = &control
+            | Control::Read { id, .. }
+            | Control::RespondBlocks { id, .. }
+            | Control::RejectedSubmission { id } = &control
             {
                 ids.accept(*id)?;
             }
@@ -364,7 +381,13 @@ impl Peer {
         }
     }
 
-    fn receive(self: &Arc<Self>, base: &Context, control: Control, data: Bytes) -> Result<()> {
+    fn receive(
+        self: &Arc<Self>,
+        base: &Context,
+        control: Control,
+        data: impl Into<crate::Payload>,
+    ) -> Result<()> {
+        let data = data.into();
         match control {
             Control::Call(call) => {
                 let plan = RequestPlan::new(
@@ -418,9 +441,40 @@ impl Peer {
                     let _ = tx.send(ok);
                 }
             }
+            Control::RejectedSubmission { id } => {
+                self.respond(id, Err(ErrorKind::Overloaded.into()))
+            }
+            Control::CallbackOverloaded { token } => {
+                if let Some((_, callback)) = self.callbacks.remove(&token) {
+                    let _ = callback.reply.send(Err(ErrorKind::Overloaded.into()));
+                }
+            }
             Control::Respond { token, header } => {
                 if let Some((_, callback)) = self.callbacks.remove(&token) {
-                    let _ = callback.reply.send((header, data));
+                    let _ = callback.reply.send(Ok(CallbackReply::Inline(header, data)));
+                }
+            }
+            Control::RespondBlocks {
+                token,
+                id,
+                header,
+                blocks,
+            } if data.is_empty() => {
+                crate::managed::protocol::request_len(None, &blocks, 0)?;
+                if blocks.is_empty() {
+                    return Err(invalid("missing callback body blocks"));
+                }
+                let delivered = self.callbacks.remove(&token).is_some_and(|(_, callback)| {
+                    callback
+                        .reply
+                        .send(Ok(CallbackReply::Shared { id, header, blocks }))
+                        .is_ok()
+                });
+                if !delivered {
+                    self.tx.notify(Control::Failed {
+                        id,
+                        error: ErrorKind::Timeout.into(),
+                    });
                 }
             }
             Op(Descriptor::CloseRead { id }) => {
@@ -482,7 +536,7 @@ mod tests {
         let (id, rx) = waiter.alloc_managed(end, MemoryRoutes::default(), owner.clone());
         waiter.bind_connection(id, 7);
         let (buffer, dest) = owner
-            .read_destination(SLOT_BYTES, SLOT_BYTES, end)
+            .read_destination(SLOT_BYTES, SLOT_BYTES, end, || true)
             .await
             .unwrap();
         drop(rx);

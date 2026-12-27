@@ -1085,14 +1085,10 @@ mod tests {
                 .waiter
                 .pending_on_connection(msgid, socket.session.conn_id)
         );
-        let mut offer = crate::Message {
-            meta: MsgMeta::request("RdmaService/offer".into(), 0, PayloadFormat::Json),
-            ..Default::default()
-        };
-        offer.meta.set_rdma_binding(ruapc_wire::RdmaBinding::Path);
+        // Even a physical binding cannot start a transfer on a staged path.
         assert_eq!(
-            server.handle_recv(&carrier, offer).unwrap_err().kind,
-            ErrorKind::InvalidArgument
+            socket.check_large_connection().unwrap_err().kind,
+            ErrorKind::RdmaRecvFailed
         );
         // Cancellation removes the lease before closing its QP. A second CQE
         // in that interval cannot rely on the first receive's SEND permission.

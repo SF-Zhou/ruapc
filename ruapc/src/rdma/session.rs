@@ -699,6 +699,38 @@ impl RdmaSession {
         state: &Arc<State>,
         deadline: Option<Instant>,
     ) -> Result<()> {
+        self.respond_with(origin, meta, state, deadline, |path, meta| {
+            path.serialize_msg(RdmaBinding::Session, meta, payload, deadline)
+        })
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn respond_shared(
+        &self,
+        origin: &Weak<RdmaSocket>,
+        meta: &mut MsgMeta,
+        state: &Arc<State>,
+        deadline: Instant,
+        claim: impl Fn() -> Result<Vec<Buffer>>,
+    ) -> Result<()> {
+        self.respond_with(origin, meta, state, Some(deadline), |path, meta| {
+            path.frame_body_blocks(RdmaBinding::Session, meta, claim()?, Some(deadline))
+        })
+        .await
+    }
+
+    async fn respond_with(
+        &self,
+        origin: &Weak<RdmaSocket>,
+        meta: &mut MsgMeta,
+        state: &Arc<State>,
+        deadline: Option<Instant>,
+        encode: impl Fn(
+            &RdmaSocket,
+            &mut MsgMeta,
+        ) -> crate::sockets::SubmitResult<super::rdma_socket::encode::Encoded>,
+    ) -> Result<()> {
         let mut reservations = SendReservations::default();
         let prefer_ingress = meta.prefer_rdma_ingress();
         meta.set_prefer_rdma_ingress(false);
@@ -713,10 +745,10 @@ impl RdmaSession {
                 None => self.acquire(deadline).await?,
             };
             match path
-                .send_on_path(
+                .send_encoded(
                     RdmaBinding::Session,
                     meta,
-                    payload,
+                    |meta, _| encode(&path, meta),
                     state,
                     deadline,
                     &mut reservations,

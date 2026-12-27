@@ -155,14 +155,18 @@ including handler errors. For `ReplyKind::FrameworkError`, it decodes
 and backfills lengths. [`parse_body`](ruapc-wire/src/message.rs) validates
 metadata bounds and returns metadata and a payload offset. The core's
 [`Message`](ruapc/src/msg/message.rs) advances the payload view without
-copying. The core also converts `CodecError` and typed RDMA errors into RPC
-errors and handles destination recovery through `RemoteIoError`.
+copying. A segmented `Payload` owns its blocks in wire order. Typed handlers
+and clients decode MessagePack and JSON across those blocks. Callers can borrow the slices with
+`segments()` or consume the payload with `into_bytes()` to join them. The core converts `CodecError` and
+typed RDMA errors into RPC errors and handles destination recovery through
+`RemoteIoError`.
 
 ### Frame layouts
 
 | Carrier | Frame |
 |---|---|
 | TCP, HTTP/2 stream, RDMA SEND | `[RUA!: 4B][body_len: 4B][meta_len: 4B][meta][payload]` |
+| RDMA SEND remote body | [Inline delivery and validation RPCs](ruapc-wire/README.md#rdma-remote-bodies) |
 | TCP, HTTP/2 stream data | `[RUAD: 4B][body_len: 4B][head_len: 4B][head][raw bytes]` |
 | WebSocket binary message | One or more complete `RUA!` frames or one complete `RUAD` frame |
 | [Local manager ring](docs/rdma-manager.md#data-flow-and-resource-sizing) | Binary descriptor with optional extensions and inline bytes, or `[control_len: 4B][inline_len: 4B][named MessagePack control][inline bytes]` |
@@ -171,7 +175,10 @@ errors and handles destination recovery through `RemoteIoError`.
 The four-byte lengths are big-endian. `body_len` counts everything after
 it. Each complete `RUA!` frame must be **smaller than 64 MiB**, including
 headers. The [shared frame codec](ruapc-wire/src/frame.rs) enforces this
-limit on all framed transports.
+limit on all framed transports. A [large RDMA payload](docs/rdma-capacity.md#large-payload-admission-and-cleanup)
+travels as registered blocks with a 64-bit length. Its delivery and validation RPCs fit in posted
+receive buffers. The [manager ring](docs/rdma-manager.md#request-submission)
+also supports a 64-bit extended body.
 
 A `RUAD` head identifies a pending request and selects placement. Packed
 reads advance the reader's local copy plan. Explicit writes supply
@@ -221,7 +228,7 @@ and connects Hyper bodies to the shared lifecycle.
 
 RDMA dispatch workers decode complete, concatenated frames outside the poll
 loop using the same `frame` module. The whole SEND consumes one receive credit.
-Large payloads use the [offer and finish RPCs](docs/builtin-services.md#payload-transfer),
+Large payloads use [physical-QP transfer controls](ruapc-wire/README.md#rdma-remote-bodies),
 with per-connection [storage and transfer budgets](docs/rdma-capacity.md#large-payload-admission-and-cleanup).
 The core checks connection identity, negotiated limits and transfer state.
 Only the RDMA crate can certify local DMA completion.
@@ -267,7 +274,7 @@ only `T`. The client adds the availability of owned destinations.
 RDMA transfers use READ in both directions. After READ completion,
 `remote_read` asks the original borrowing future to validate the source.
 For `remote_write`, the client completes its READs before replying to
-`read_into_target`. Large serialized messages use a separate finish protocol.
+`read_into_target`. Large serialized messages confirm their owned sources on the physical QP.
 See the [API guide](docs/remote-memory.md) for use and recovery, and
 [safety boundaries](docs/safe-boundaries.md) for success assumptions and failure behavior.
 

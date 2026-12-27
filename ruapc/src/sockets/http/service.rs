@@ -176,7 +176,8 @@ impl HttpService {
         let msg = Message::new(meta, bytes.into());
 
         let socket = Socket::HTTP(HttpSocket::ForResponse(msgid));
-        state.handle_request(&socket, msg, Some(handler))?;
+        let deadline = crate::Context::received_deadline(&msg.meta, std::time::Instant::now());
+        state.handle_request(&socket, msg, Some(handler), deadline)?;
 
         let msg = match rx.recv().await {
             Ok(msg) => msg,

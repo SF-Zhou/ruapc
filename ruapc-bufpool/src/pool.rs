@@ -135,6 +135,29 @@ impl BufferPool {
         handoffs.finish(self);
     }
 
+    /// Takes an already available buffer without growing the pool, registering
+    /// memory or refilling a slab. The returned length follows [`Self::allocate`].
+    /// A miss allows the caller to move blocking allocation to another thread.
+    #[must_use]
+    pub fn try_allocate_spare(self: &Arc<Self>, size: usize) -> Option<Buffer> {
+        self.available_buffer(size_to_level(size)?, size_to_class(size))
+    }
+
+    fn available_buffer(self: &Arc<Self>, level: usize, class: Option<usize>) -> Option<Buffer> {
+        if let Some(class) = class {
+            // Reuse returns from this thread, but a cold thread should not
+            // drain a whole slab into its magazine for a single small RPC.
+            crate::thread_cache::pop_cached(self, class)
+                .map(|chunk| chunk.into_buffer(class, self))
+                .or_else(|| self.try_take_chunk(class))
+        } else {
+            self.inner
+                .lock()
+                .unwrap()
+                .try_allocate_available(level, self)
+        }
+    }
+
     /// Allocates a buffer of at least the specified size.
     ///
     /// The returned buffer may be larger than requested, rounded up to the

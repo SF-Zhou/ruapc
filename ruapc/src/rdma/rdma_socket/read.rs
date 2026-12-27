@@ -9,7 +9,7 @@ use std::{
 use ruapc_bufpool::RemoteBufferInfo;
 use ruapc_memory::{BufferSet, CopyBatch, SpaceLayout};
 use ruapc_rdma::{ReadFailure, ReadPosting, ReadRequest, ReadSegment};
-use ruapc_wire::RdmaBinding;
+use ruapc_wire::{RdmaBinding, frame::PayloadReject};
 
 #[cfg(feature = "metrics")]
 use crate::rdma::read_metrics::Wait;
@@ -190,31 +190,67 @@ impl ReadAdmission {
 
 // A caller can move a READ only with both an explicit route withdrawal and
 // ownership of the entire destination vector returned by the posting cursor.
-type ReadAttempt = std::result::Result<Vec<Buffer>, (SubmitError, Option<Vec<Buffer>>)>;
+type ReadAttempt = std::result::Result<CompletedRead, (SubmitError, Option<Vec<Buffer>>)>;
+
+/// The provider has settled every WR in this batch. Only a successful
+/// post-READ source probe turns these destinations into a valid RPC result.
+pub(super) struct CompletedRead(Vec<Buffer>);
+
+impl CompletedRead {
+    pub(super) async fn validate<E>(
+        self,
+        probe: impl Future<Output = std::result::Result<(), E>>,
+    ) -> std::result::Result<Vec<Buffer>, (E, Vec<Buffer>)> {
+        match probe.await {
+            Ok(()) => Ok(self.0),
+            Err(error) => Err((error, self.0)),
+        }
+    }
+}
+
+pub(super) enum PayloadReadFailure {
+    /// No WR was posted and all local buffers were returned by the posting cursor.
+    Unposted(PayloadReject),
+    Failed(Error),
+}
 
 impl RdmaSocket {
-    /// Transport payload READs use the same owned plans and completion evidence
-    /// as remote memory, with a separate payload finish RPC for the source.
+    /// Transport and application memory use the same owned plans and completion evidence.
     pub(super) async fn read_payload(
         &self,
         regions: &[RemoteBufferInfo],
-        buffer: Buffer,
+        buffers: Vec<Buffer>,
         request_deadline: Option<Instant>,
-    ) -> Result<Buffer> {
-        let src = RemoteSpace::new(regions)?;
-        let dst = SpaceLayout::from_lens([buffer.len() as u64])?;
-        let ops = [CopyOp::new(0, 0, buffer.len() as u64)];
-        let batch = CopyBatch::new(&ops)?;
-        let reads = build_planned_reads(&src, &dst, &batch, self.gather_limit())?;
-        let mut buffers = self
-            .execute_reads(
-                reads,
-                vec![buffer],
-                &mut ReadAdmission::new(self.read_timeout, request_deadline, RdmaBinding::Path),
-            )
-            .await
-            .map_err(|(failure, _)| failure.into_error())?;
-        Ok(buffers.pop().expect("one owned payload destination"))
+    ) -> std::result::Result<CompletedRead, PayloadReadFailure> {
+        let plan = || -> Result<_> {
+            let src = RemoteSpace::new(regions)?;
+            let dst = SpaceLayout::from_buffers(&buffers);
+            let ops = [CopyOp::new(0, 0, dst.total())];
+            let batch = CopyBatch::new(&ops)?;
+            build_planned_reads(&src, &dst, &batch, self.gather_limit())
+        };
+        let reads = plan().map_err(PayloadReadFailure::Failed)?;
+        self.execute_reads(
+            reads,
+            buffers,
+            &mut ReadAdmission::new(self.read_timeout, request_deadline, RdmaBinding::Path),
+        )
+        .await
+        .map_err(|(failure, buffers)| {
+            let error = failure.into_error();
+            if buffers.is_some() {
+                match error.kind {
+                    ErrorKind::Timeout | ErrorKind::RdmaReadTimeout => {
+                        return PayloadReadFailure::Unposted(PayloadReject::Expired);
+                    }
+                    ErrorKind::Overloaded | ErrorKind::RdmaRateLimited => {
+                        return PayloadReadFailure::Unposted(PayloadReject::Overloaded);
+                    }
+                    _ => {}
+                }
+            }
+            PayloadReadFailure::Failed(error)
+        })
     }
 
     /// Preparation takes real buffer ownership; local addresses and keys never
@@ -249,7 +285,9 @@ impl RdmaSocket {
         // Retain the posting owner's Arc until notification so the runtime
         // task, rather than the CQ poller, normally destroys the batch.
         drop(posting);
-        result.map_err(|error| (SubmitError::Terminal(error), None))
+        result
+            .map(CompletedRead)
+            .map_err(|error| (SubmitError::Terminal(error), None))
     }
 
     /// Count bytes once when the owner observes a successful whole READ plan.
@@ -345,6 +383,16 @@ impl RdmaSocket {
             // Make the plan's size observable before arming the stall clock.
             if accepted != 0 {
                 self.progress.read(self, accepted);
+            }
+            #[cfg(test)]
+            if accepted != 0 && posting.remaining() != 0 && admission.binding == RdmaBinding::Path {
+                let gate = self.large().hold_partial_read.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    let (resume, wait) = tokio::sync::oneshot::channel();
+                    if gate.send(resume).is_ok() {
+                        let _ = wait.await;
+                    }
+                }
             }
             if let Err(error) = result {
                 // Waiting for admission does not prove a QP failure. The
@@ -659,10 +707,10 @@ impl ReadRoute<'_> {
         let request = ValidateSourceRequest {
             request_id: ctx.msg_meta().msgid,
         };
-        match Client::default().validate_read_source(ctx, &request).await {
-            Ok(()) => Ok(local),
-            Err(error) => Err(RemoteIoError::new(error, Some(local))),
-        }
+        local
+            .validate(Client::default().validate_read_source(ctx, &request))
+            .await
+            .map_err(|(error, buffers)| RemoteIoError::new(error, Some(buffers)))
     }
 }
 

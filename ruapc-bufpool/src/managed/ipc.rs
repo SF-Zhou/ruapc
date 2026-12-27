@@ -174,7 +174,7 @@ pub(crate) struct Mapping {
 
 impl Mapping {
     fn map(id: u64, fd: &OwnedFd, size: usize) -> Result<AlignedMemory> {
-        assert!(LEVEL_SIZES.contains(&size) || size == super::rx::MAPPING_SIZE);
+        assert!(LEVEL_SIZES.contains(&size) || super::rx::valid_mapping_size(size));
         let mapping = SharedMapping::new(fd, map_len(size))?;
         Ok(AlignedMemory::shared(Self {
             id,

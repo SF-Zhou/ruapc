@@ -20,6 +20,13 @@ type DispatchItem = (Arc<State>, Socket, Bytes);
 /// Received buffers dispatched together to amortize queueing and worker wakeups.
 pub(super) type DispatchBatch = Vec<DispatchItem>;
 
+/// Received buffers from one CQ drain share their publication time. The
+/// peer's request budget includes time spent waiting for a dispatch worker.
+struct ReceivedBatch {
+    received_at: Instant,
+    buffers: DispatchBatch,
+}
+
 /// Flush threshold for a dispatch batch (bounds latency and memory).
 pub(super) const MAX_DISPATCH_BATCH: usize = 256;
 
@@ -35,7 +42,7 @@ const SPINS_PER_YIELD: usize = 64;
 
 /// One worker's mpsc queue and unfinished-batch count, shared by the pollers.
 struct DispatchWorker {
-    tx: tokio::sync::mpsc::UnboundedSender<DispatchBatch>,
+    tx: tokio::sync::mpsc::UnboundedSender<ReceivedBatch>,
     /// Counts queued batches and the one currently being dispatched.
     /// Concurrent pollers can observe the same idle worker.
     backlog: Arc<std::sync::atomic::AtomicUsize>,
@@ -81,7 +88,7 @@ impl Dispatcher {
         debug_assert!(workers > 0);
         let workers: Arc<[DispatchWorker]> = (0..workers)
             .map(|_| {
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<DispatchBatch>();
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ReceivedBatch>();
                 let backlog = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 tokio::spawn(run_worker(rx, backlog.clone(), spin));
                 DispatchWorker { tx, backlog }
@@ -96,7 +103,7 @@ impl Dispatcher {
 
     /// Enqueues the accumulated buffers of one CQ drain for parsing.
     /// Called from the poll threads; never blocks.
-    pub(super) fn flush(&mut self, batch: &mut DispatchBatch) {
+    pub(super) fn flush(&mut self, batch: &mut DispatchBatch, received_at: Instant) {
         if batch.is_empty() {
             return;
         }
@@ -109,7 +116,10 @@ impl Dispatcher {
         };
         // Keep the next drain from regrowing its batch from zero capacity.
         let capacity = batch.len().next_power_of_two().min(MAX_DISPATCH_BATCH);
-        let batch = std::mem::replace(batch, Vec::with_capacity(capacity));
+        let batch = ReceivedBatch {
+            received_at,
+            buffers: std::mem::replace(batch, Vec::with_capacity(capacity)),
+        };
 
         let Some(worker) = self.next_worker(session) else {
             tokio::spawn(async move { DispatchScratch::default().run(batch) });
@@ -118,7 +128,10 @@ impl Dispatcher {
         worker.backlog.fetch_add(1, Ordering::AcqRel);
         if let Err(e) = worker.tx.send(batch) {
             worker.backlog.fetch_sub(1, Ordering::AcqRel);
-            tracing::debug!("dispatch worker gone; dropping {} buffer(s)", e.0.len());
+            tracing::debug!(
+                "dispatch worker gone; dropping {} buffer(s)",
+                e.0.buffers.len()
+            );
         }
     }
 
@@ -150,7 +163,7 @@ impl Dispatcher {
 
 /// One dispatch worker: drains its queue, spinning briefly before parking.
 async fn run_worker(
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<DispatchBatch>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<ReceivedBatch>,
     backlog: Arc<std::sync::atomic::AtomicUsize>,
     spin: Duration,
 ) {
@@ -208,19 +221,20 @@ struct DispatchScratch {
 }
 
 impl DispatchScratch {
-    fn run(&mut self, batch: DispatchBatch) {
-        for item in batch {
-            self.dispatch_item(item);
+    fn run(&mut self, batch: ReceivedBatch) {
+        for item in batch.buffers {
+            self.dispatch_item(item, batch.received_at);
         }
         #[cfg(target_os = "linux")]
         self.replies.flush();
     }
 
-    fn dispatch_item(&mut self, (state, socket, frames): DispatchItem) {
-        let result = decode_owned_frames(frames, |bytes| {
+    fn dispatch_item(&mut self, (state, socket, frames): DispatchItem, received_at: Instant) {
+        let result = decode_owned_frames(frames, |body| {
             state.handle_frame_in_batch(
                 &socket,
-                bytes,
+                body,
+                Some(received_at),
                 #[cfg(target_os = "linux")]
                 Some(&mut self.replies),
             )
@@ -236,9 +250,9 @@ impl DispatchScratch {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_owned_frames;
     use crate::{Error, ErrorKind};
     use bytes::Bytes;
+    use ruapc_wire::frame::decode_owned_frames;
 
     #[tokio::test]
     async fn dispatch_prefers_idle_workers_then_the_shortest_queue_from_home() {
@@ -273,20 +287,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_requests_take_their_budget_from_the_batch_handoff() {
+        use super::{Dispatcher, Duration, Instant};
+        use crate::{
+            MsgMeta, PayloadFormat, Router, Socket, SocketPoolConfig, State,
+            sockets::tcp::TcpSocket,
+        };
+        use ruapc_wire::frame::encode;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut router = Router::default();
+        router.add_method::<(), ()>(
+            "Service/check",
+            Box::new(move |ctx, _| {
+                tx.send((ctx.deadline().unwrap(), ctx.is_expired()))
+                    .unwrap();
+                Ok(())
+            }),
+        );
+        let (state, _guard) = State::create(router, &SocketPoolConfig::stream_only()).unwrap();
+        let socket = Socket::TCP(TcpSocket::new(tokio::sync::mpsc::channel(1).0));
+        let mut batch = Vec::new();
+        for (id, timeout_ms) in [(1, 1000), (2, 60_000)] {
+            let meta = MsgMeta::request("Service/check".into(), id, PayloadFormat::MessagePack)
+                .with_timeout_ms(timeout_ms);
+            batch.push((state.clone(), socket.clone(), encode(&meta, &()).unwrap()));
+        }
+        let received_at = Instant::now() - Duration::from_secs(2);
+        Dispatcher::start(1, Duration::ZERO).flush(&mut batch, received_at);
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            (received_at + Duration::from_secs(1), true)
+        );
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            (received_at + Duration::from_secs(60), false)
+        );
+    }
+
+    #[tokio::test]
     async fn spinning_worker_yields_before_rechecking_and_observes_shutdown() {
         use super::{Arc, Duration, Ordering, run_worker};
         use std::sync::atomic::AtomicUsize;
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let backlog = Arc::new(AtomicUsize::new(1));
-        tx.send(Vec::new()).unwrap();
+        tx.send(super::ReceivedBatch {
+            received_at: std::time::Instant::now(),
+            buffers: Vec::new(),
+        })
+        .unwrap();
         let worker = run_worker(rx, backlog.clone(), Duration::from_secs(5));
         tokio::pin!(worker);
         assert!(futures_util::poll!(&mut worker).is_pending());
         assert_eq!(backlog.load(Ordering::Acquire), 0);
         assert!(futures_util::poll!(&mut worker).is_pending());
         backlog.fetch_add(1, Ordering::Relaxed);
-        tx.send(Vec::new()).unwrap();
+        tx.send(super::ReceivedBatch {
+            received_at: std::time::Instant::now(),
+            buffers: Vec::new(),
+        })
+        .unwrap();
         drop(tx);
         assert!(futures_util::poll!(&mut worker).is_ready());
         assert_eq!(backlog.load(Ordering::Acquire), 0);
@@ -301,7 +362,11 @@ mod tests {
         let backlog = Arc::new(AtomicUsize::new(count));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         for _ in 0..count {
-            tx.send(Vec::new()).unwrap();
+            tx.send(super::ReceivedBatch {
+                received_at: std::time::Instant::now(),
+                buffers: Vec::new(),
+            })
+            .unwrap();
         }
         drop(tx);
         let worker = run_worker(rx, backlog.clone(), Duration::ZERO);

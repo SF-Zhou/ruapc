@@ -208,7 +208,7 @@ mod tests {
         let ctx = make_ctx(&SocketPoolConfig::stream_only(), 30_000);
         let state = ctx.state.clone();
         let (done, finished) = tokio::sync::oneshot::channel();
-        spawn_handler(ctx, "TestSvc/x", Payload::Empty, move |_, _| async move {
+        spawn_handler(ctx, "TestSvc/x", Payload::empty(), move |_, _| async move {
             done.send(()).unwrap();
         });
         // On this current-thread runtime, the task has not yet been polled.
@@ -239,7 +239,7 @@ mod tests {
                     barrier.wait();
                     let release = release.clone();
                     let admitted = admitted.clone();
-                    spawn_handler(ctx.clone(), "TestSvc/x", Payload::Empty, move |_, _| {
+                    spawn_handler(ctx.clone(), "TestSvc/x", Payload::empty(), move |_, _| {
                         admitted.fetch_add(1, Ordering::Relaxed);
                         async move {
                             let _permit = release.acquire().await.unwrap();
@@ -269,7 +269,7 @@ mod tests {
         let ctx = make_ctx(&limited_config(1), 50);
         let state = ctx.state.clone();
         let (started, ran) = tokio::sync::oneshot::channel();
-        spawn_handler(ctx, "TestSvc/x", Payload::Empty, move |_, _| {
+        spawn_handler(ctx, "TestSvc/x", Payload::empty(), move |_, _| {
             started.send(()).unwrap();
             async {}
         });
@@ -377,7 +377,7 @@ mod tests {
         let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ran_clone = ran.clone();
         let dispatch = || {
-            spawn_handler(ctx, "TestSvc/x", Payload::Empty, move |_, _| {
+            spawn_handler(ctx, "TestSvc/x", Payload::empty(), move |_, _| {
                 ran_clone.store(true, Ordering::SeqCst);
                 async {}
             });
@@ -404,7 +404,7 @@ mod tests {
         let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ran_clone = ran.clone();
         let dispatch = || {
-            spawn_handler(ctx, "TestSvc/x", Payload::Empty, move |_, _| {
+            spawn_handler(ctx, "TestSvc/x", Payload::empty(), move |_, _| {
                 ran_clone.store(true, Ordering::SeqCst);
                 async {}
             });
@@ -440,9 +440,9 @@ mod tests {
             .collect();
         // The first unknown method fills the queue. The next one must
         // return to the reader even with only one deferral slot left.
-        ctx.state.router.dispatch(ctx.clone(), Payload::Empty);
+        ctx.state.router.dispatch(ctx.clone(), Payload::empty());
         ctx.msg_meta.msgid = 2;
-        ctx.state.router.dispatch(ctx.clone(), Payload::Empty);
+        ctx.state.router.dispatch(ctx.clone(), Payload::empty());
         assert!(channel.try_defer_response().is_none());
         assert!(!channel.is_closed());
         assert_eq!(
@@ -458,9 +458,9 @@ mod tests {
 
         // Even with every slot held a writable queue is usable. Once
         // full, signal teardown instead of spawning an unbounded task.
-        ctx.state.router.dispatch(ctx.clone(), Payload::Empty);
+        ctx.state.router.dispatch(ctx.clone(), Payload::empty());
         assert!(!channel.is_closed());
-        ctx.state.router.dispatch(ctx.clone(), Payload::Empty);
+        ctx.state.router.dispatch(ctx.clone(), Payload::empty());
         tokio::time::timeout(Duration::from_secs(1), channel.closed())
             .await
             .unwrap();
@@ -470,13 +470,13 @@ mod tests {
     async fn blocked_handler_reply_releases_admission_at_its_deadline() {
         let (ctx, mut queue) = stream_ctx(&limited_config(1), 100);
         let state = ctx.state.clone();
-        state.router.dispatch(ctx.clone(), Payload::Empty);
+        state.router.dispatch(ctx.clone(), Payload::empty());
         let (started, ready) = tokio::sync::oneshot::channel();
         let (returned, done) = tokio::sync::oneshot::channel();
         spawn_handler(
             ctx,
             "TestSvc/x",
-            Payload::Empty,
+            Payload::empty(),
             move |mut ctx, _| async move {
                 started.send(()).unwrap();
                 ctx.send_rsp(Ok::<_, Error>(())).await;
@@ -501,7 +501,7 @@ mod tests {
         let ctx = make_ctx(&limited_config(usize::MAX), 30_000);
         let state = ctx.state.clone();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        spawn_handler(ctx, "TestSvc/x", Payload::Empty, move |_, _| async {
+        spawn_handler(ctx, "TestSvc/x", Payload::empty(), move |_, _| async {
             let _ = done_tx.send(());
         });
         assert_eq!(state.server_inflight.load(Ordering::Relaxed), 1);
@@ -524,7 +524,7 @@ mod tests {
             let _entered = runtime.enter();
             let ctx = make_ctx(&limited_config(1), 30_000);
             let state = ctx.state.clone();
-            spawn_handler_with_status(ctx, "TestSvc/x", Payload::Empty, |_, _| {
+            spawn_handler_with_status(ctx, "TestSvc/x", Payload::empty(), |_, _| {
                 std::future::pending()
             });
             state

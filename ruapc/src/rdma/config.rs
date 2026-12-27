@@ -1,7 +1,7 @@
 //! Public RDMA transport configuration.
 
 use ruapc_rdma_policy::RdmaSubnetPolicy;
-use ruapc_wire::frame::MAX_MSG_SIZE;
+use ruapc_wire::{MAX_BODY_BYTES, frame::MAX_MSG_SIZE};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -45,15 +45,15 @@ pub struct RdmaConnectionTuningConfig {
     /// Maximum complete inline RPC frame size, including metadata and framing.
     /// Must be at least 16 KiB and less than 64 MiB.
     pub max_msg_size: u32,
-    /// Maximum complete serialized message transferred with RDMA READ.
-    /// Zero disables large messages. Otherwise this must cover `max_msg_size`
-    /// and be less than 64 MiB, the shared exclusive frame-size limit.
-    /// Registered storage may round up to the maximum 64 MiB pool allocation.
-    pub max_large_msg_size: u32,
+    /// Inclusive limit on encoded payload bytes, excluding metadata and framing.
+    /// Zero selects inline-only transfer. Positive limits must cover
+    /// `max_msg_size` and may reach 4 GiB.
+    pub max_body_bytes: u64,
     /// Per-connection byte budget for large messages, applied independently
     /// to outgoing sources and incoming destinations. Must be nonzero and
-    /// cover `max_large_msg_size`; this setting is not negotiated.
-    pub max_inflight_large_bytes: u32,
+    /// cover `max_body_bytes`. Sources and destinations reserve their rounded
+    /// buffer capacities from this local limit as they allocate storage.
+    pub max_inflight_large_bytes: u64,
     pub msg_aggregation: bool,
     /// GRH traffic class selected by the connection initiator.
     pub traffic_class: u8,
@@ -68,14 +68,21 @@ pub struct RdmaConnectionTuningConfig {
 
 impl Default for RdmaConnectionTuningConfig {
     fn default() -> Self {
+        // Leave room for rounded allocations and keep the default budget
+        // representable by the local semaphore on 32-bit targets.
+        let max_body_bytes = if usize::BITS >= 64 {
+            MAX_BODY_BYTES
+        } else {
+            64 << 20
+        };
         Self {
             qp: RdmaQueuePairConfig::default(),
             recv_queue_len: 8,
             pkey_index: 0,
             send_signal_interval: 8,
             max_msg_size: 256 * 1024,
-            max_large_msg_size: Self::MAX_LARGE_MSG_SIZE,
-            max_inflight_large_bytes: 128 * 1024 * 1024,
+            max_body_bytes,
+            max_inflight_large_bytes: max_body_bytes + (64 << 20),
             msg_aggregation: true,
             traffic_class: 0,
             ack_timeout: ruapc_rdma::QpConnectionConfig::DEFAULT_ACK_TIMEOUT,
@@ -87,8 +94,8 @@ impl Default for RdmaConnectionTuningConfig {
 impl RdmaConnectionTuningConfig {
     pub const MIN_RECV_QUEUE_LEN: u32 = 2;
     pub const MIN_MAX_MSG_SIZE: u32 = 16 * 1024;
-    /// Largest complete message accepted by the shared frame codec.
-    pub const MAX_LARGE_MSG_SIZE: u32 = (MAX_MSG_SIZE - 1) as u32;
+    /// Largest complete inline message accepted by the shared frame codec.
+    pub const MAX_INLINE_FRAME_SIZE: u32 = (MAX_MSG_SIZE - 1) as u32;
 
     fn validate(&self) -> Result<()> {
         if self.qp.max_send_wr < Self::MIN_RECV_QUEUE_LEN {
@@ -123,24 +130,28 @@ impl RdmaConnectionTuningConfig {
                 "rdma.connection.send_signal_interval must be nonzero",
             ));
         }
-        if !(Self::MIN_MAX_MSG_SIZE..=Self::MAX_LARGE_MSG_SIZE).contains(&self.max_msg_size) {
+        if !(Self::MIN_MAX_MSG_SIZE..=Self::MAX_INLINE_FRAME_SIZE).contains(&self.max_msg_size) {
             return Err(invalid_config(format!(
                 "rdma.connection.max_msg_size must be at least {} and less than 64 MiB",
                 Self::MIN_MAX_MSG_SIZE
             )));
         }
-        if self.max_large_msg_size != 0
-            && !(self.max_msg_size..=Self::MAX_LARGE_MSG_SIZE).contains(&self.max_large_msg_size)
+        Self::validate_body_limit(self.max_body_bytes, self.max_msg_size)?;
+        if self.max_inflight_large_bytes == 0
+            || self.max_inflight_large_bytes < self.max_body_bytes
+            || self.max_inflight_large_bytes > tokio::sync::Semaphore::MAX_PERMITS as u64
         {
             return Err(invalid_config(
-                "rdma.connection.max_large_msg_size must be zero or at least max_msg_size and less than 64 MiB",
+                "rdma.connection.max_inflight_large_bytes must be nonzero, cover max_body_bytes and fit the local semaphore",
             ));
         }
-        if self.max_inflight_large_bytes == 0
-            || self.max_inflight_large_bytes < self.max_large_msg_size
-        {
+        Ok(())
+    }
+
+    pub(super) fn validate_body_limit(limit: u64, max_inline: u32) -> Result<()> {
+        if limit != 0 && !(u64::from(max_inline)..=MAX_BODY_BYTES).contains(&limit) {
             return Err(invalid_config(
-                "rdma.connection.max_inflight_large_bytes must be nonzero and cover max_large_msg_size",
+                "rdma.connection.max_body_bytes must be zero or between max_msg_size and 4 GiB inclusive",
             ));
         }
         Ok(())
@@ -592,17 +603,27 @@ mod tests {
     #[test]
     fn large_message_limits_and_byte_budgets_are_validated() {
         let defaults = RdmaConnectionTuningConfig::default();
-        assert_eq!(defaults.max_large_msg_size, 64 * 1024 * 1024 - 1);
-        assert_eq!(defaults.max_inflight_large_bytes, 128 * 1024 * 1024);
+        assert_eq!(
+            defaults.max_body_bytes,
+            if usize::BITS >= 64 {
+                1u64 << 32
+            } else {
+                64 << 20
+            }
+        );
+        assert_eq!(
+            defaults.max_inflight_large_bytes,
+            defaults.max_body_bytes + (64 << 20)
+        );
         defaults.validate().unwrap();
 
         for config in [
             RdmaConnectionTuningConfig {
-                max_large_msg_size: defaults.max_msg_size - 1,
+                max_body_bytes: u64::from(defaults.max_msg_size) - 1,
                 ..defaults.clone()
             },
             RdmaConnectionTuningConfig {
-                max_large_msg_size: RdmaConnectionTuningConfig::MAX_LARGE_MSG_SIZE + 1,
+                max_body_bytes: MAX_BODY_BYTES + 1,
                 ..defaults.clone()
             },
             RdmaConnectionTuningConfig {
@@ -610,7 +631,11 @@ mod tests {
                 ..defaults.clone()
             },
             RdmaConnectionTuningConfig {
-                max_inflight_large_bytes: defaults.max_large_msg_size - 1,
+                max_inflight_large_bytes: defaults.max_body_bytes - 1,
+                ..defaults.clone()
+            },
+            RdmaConnectionTuningConfig {
+                max_inflight_large_bytes: tokio::sync::Semaphore::MAX_PERMITS as u64 + 1,
                 ..defaults.clone()
             },
         ] {
@@ -618,14 +643,14 @@ mod tests {
         }
 
         RdmaConnectionTuningConfig {
-            max_large_msg_size: 0,
+            max_body_bytes: 0,
             max_inflight_large_bytes: 1,
             ..defaults.clone()
         }
         .validate()
         .unwrap();
         RdmaConnectionTuningConfig {
-            max_inflight_large_bytes: defaults.max_large_msg_size,
+            max_inflight_large_bytes: defaults.max_body_bytes,
             ..defaults
         }
         .validate()
@@ -654,12 +679,12 @@ mod tests {
     #[test]
     fn inline_limits_share_the_frame_boundary_when_large_messages_are_disabled() {
         let mut config = RdmaConnectionTuningConfig {
-            max_large_msg_size: 0,
+            max_body_bytes: 0,
             ..Default::default()
         };
         for limit in [
             RdmaConnectionTuningConfig::MIN_MAX_MSG_SIZE,
-            RdmaConnectionTuningConfig::MAX_LARGE_MSG_SIZE,
+            RdmaConnectionTuningConfig::MAX_INLINE_FRAME_SIZE,
         ] {
             config.max_msg_size = limit;
             config.validate().unwrap();

@@ -13,8 +13,10 @@ categories = ["network-programming", "encoding"]
 
 [dependencies]
 ruapc-bufpool.workspace = true
+ruapc-memory.workspace = true
 arcstr.workspace = true
 bytes.workspace = true
+rmp.workspace = true
 rmp-serde.workspace = true
 serde.workspace = true
 serde_json.workspace = true

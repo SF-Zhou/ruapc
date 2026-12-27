@@ -9,12 +9,17 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{FutureExt, Stream, StreamExt, stream};
-use ruapc_wire::{EncodedPayload, RdmaBinding, frame::decode_owned_frames};
+use ruapc_wire::{
+    EncodePayload, RdmaBinding,
+    frame::{
+        DELIVER_METHOD, DeliveryRpc, decode_delivery_rpc, decode_owned_frames, is_delivery_method,
+    },
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use super::RdmaSession;
 use crate::{
-    Buffer, ErrorKind, Message, Result, State,
+    Buffer, Error, ErrorKind, Message, MsgMeta, ReplyKind, Result, State,
     rdma::{RdmaBandwidthLimiter, RdmaSocket},
     sockets::SendRequest,
 };
@@ -133,11 +138,18 @@ fn recovery_buffers(
     )
 }
 
+// Keep the original SEND owner and recovery slot with each message through handoff.
 fn session_messages(buffer: RecoveryBuffer) -> Vec<Message> {
     let mut messages = Vec::new();
     let result: Result<()> = decode_owned_frames(Bytes::from_owner(buffer), |bytes| {
         let message = Message::parse(bytes)?;
         let meta = &message.meta;
+        if is_delivery_method(&meta.method) {
+            if meta.method.as_str() == DELIVER_METHOD && meta.is_req() {
+                messages.push(message);
+            }
+            return Ok(());
+        }
         if meta.rdma_binding() != RdmaBinding::Session {
             return Ok(());
         }
@@ -171,27 +183,71 @@ struct Recovery {
 }
 
 impl Recovery {
-    async fn submit(&self, mut message: Message, admitted: bool) -> Outcome {
-        if !message.meta.is_req() {
-            // Replies carry a peer ID, never a local waiter or a recoverable
-            // deadline. Only take immediately available capacity. Dropping a
-            // pending send before admission cannot publish a second reply.
-            if admitted
-                && self
-                    .session
-                    .respond(
-                        &Weak::new(),
-                        &mut message.meta,
-                        EncodedPayload(message.payload.as_slice()),
-                        &self.state,
-                        None,
-                    )
-                    .now_or_never()
-                    .is_some_and(|result| result.is_ok())
-            {
-                return Outcome::Reply;
+    // Only the first delivery descriptor can be in a business send queue. Its source
+    // belongs to the failed QP. The inner message identifies which side owns the waiter.
+    fn lost_delivery(&self, message: Message, admitted: bool) -> Outcome {
+        let payload = message
+            .payload
+            .contiguous()
+            .expect("contiguous queued SEND");
+        let delivery = match decode_delivery_rpc(message.meta, payload) {
+            Ok(DeliveryRpc::Deliver(delivery)) => delivery,
+            Ok(_) => return Outcome::Skipped,
+            Err(error) => {
+                tracing::warn!(%error, "invalid queued RDMA delivery");
+                return Outcome::Rejected;
             }
+        };
+        if delivery.meta.rdma_binding() != RdmaBinding::Session {
+            return Outcome::Skipped;
+        }
+        if delivery.meta.is_req() {
+            self.state.waiter.fail_on_connection(
+                delivery.meta.msgid,
+                self.session.conn_id,
+                ErrorKind::ConnectionClosed.into(),
+            );
             return Outcome::Rejected;
+        }
+        let error = Err::<(), _>(Error::new(
+            ErrorKind::ConnectionClosed,
+            "RDMA path closed before the large response was posted (request may have executed)"
+                .into(),
+        ));
+        self.reply(
+            &mut delivery.meta.response_to(ReplyKind::FrameworkError),
+            &error,
+            admitted,
+        )
+    }
+
+    fn reply(
+        &self,
+        meta: &mut MsgMeta,
+        payload: impl EncodePayload + Copy,
+        admitted: bool,
+    ) -> Outcome {
+        // Replies carry a peer ID and no local deadline. Use immediately available
+        // capacity. Dropping a pending send before admission cannot publish a second reply.
+        if admitted
+            && self
+                .session
+                .respond(&Weak::new(), meta, payload, &self.state, None)
+                .now_or_never()
+                .is_some_and(|result| result.is_ok())
+        {
+            Outcome::Reply
+        } else {
+            Outcome::Rejected
+        }
+    }
+
+    async fn submit(&self, mut message: Message, admitted: bool) -> Outcome {
+        if message.meta.method.as_str() == DELIVER_METHOD {
+            return self.lost_delivery(message, admitted);
+        }
+        if !message.meta.is_req() {
+            return self.reply(&mut message.meta, &message.payload, admitted);
         }
         let id = message.meta.msgid;
         let conn = self.session.conn_id;
@@ -206,13 +262,17 @@ impl Recovery {
         };
         if let Err(error) = result {
             tracing::debug!(session_id = conn, msgid = id, %error, "failed to move unposted request");
-            waiter.fail_unposted(id, conn, error);
+            waiter.fail_on_connection(id, conn, error);
             return Outcome::Rejected;
         }
         Outcome::Request
     }
 
     async fn route(&self, message: &Message, request: &SendRequest<'_>) -> Result<()> {
+        let payload = message
+            .payload
+            .contiguous()
+            .ok_or(ErrorKind::InvalidArgument)?;
         let deadline = request.deadline().expect("request waiter");
         let waiter = &self.state.waiter;
         let conn = self.session.conn_id;
@@ -265,10 +325,7 @@ impl Recovery {
                     .ok_or(ErrorKind::Timeout)?
                     .check_registration(path.device_index())?;
             }
-            match path
-                .resume_unposted(&mut meta, message.payload.as_slice(), request)
-                .await
-            {
+            match path.resume_unposted(&mut meta, payload, request).await {
                 Err(error) if error.can_move() => continue,
                 result => return result.map_err(crate::sockets::SubmitError::into_error),
             }
@@ -280,12 +337,12 @@ impl Recovery {
 mod tests {
     use super::*;
     use crate::{
-        MsgMeta, PayloadFormat, ReplyKind, rdma::test_utils::RdmaConnection,
-        remote_memory::WriteTarget, task::MemoryRoutes,
+        PayloadFormat, rdma::test_utils::RdmaConnection, remote_memory::WriteTarget,
+        task::MemoryRoutes,
     };
     use ruapc_bufpool::BufferPoolBuilder;
     use ruapc_memory::BufferSet;
-    use ruapc_wire::frame::append_message;
+    use ruapc_wire::{EncodedPayload, frame::append_message};
     use std::time::{Duration, Instant};
 
     #[tokio::test]
@@ -377,7 +434,7 @@ mod tests {
         let mut buffer = pool.allocate(4096).unwrap();
         buffer.set_len(0);
         for (binding, request, method, write_len) in [
-            (RdmaBinding::Path, true, "RdmaService/offer", 0),
+            (RdmaBinding::Path, true, "RdmaService/probe", 0),
             (RdmaBinding::Path, false, "", 0),
             (RdmaBinding::Session, true, "Echo/run", 64),
             (RdmaBinding::Session, false, "", 64),
@@ -406,7 +463,7 @@ mod tests {
         for message in messages {
             assert_eq!(message.meta.msgid, 7);
             assert!(message.meta.rdma_binding() == RdmaBinding::Session);
-            assert_eq!(message.payload.as_slice(), [0xff, 0]);
+            assert_eq!(message.payload.contiguous(), Some([0xff, 0].as_slice()));
         }
     }
 }

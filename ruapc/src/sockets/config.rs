@@ -77,7 +77,7 @@ pub struct SocketPoolConfig {
     pub rdma_manager_watchdog_ms: u32,
     /// Concurrent handler limit shared by generated services and built-in
     /// RPCs. Zero disables the cap. Excess calls are rejected with
-    /// `Overloaded`. Allow room for nested calls and their transport RPCs.
+    /// `Overloaded`. Allow room for nested calls and attachment validation.
     /// Custom [`Router::add_method`](crate::Router::add_method) callbacks
     /// manage their own admission.
     pub max_inflight_requests: usize,

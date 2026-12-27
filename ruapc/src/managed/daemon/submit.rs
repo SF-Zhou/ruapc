@@ -16,15 +16,16 @@ use crate::{
     rdma::{ManagedTraffic, RdmaSocket},
     sockets::{AcquireOptions, SubmitError, SubmitResult, TrySubmit},
 };
+#[cfg(test)]
 use bytes::Bytes;
 use ruapc_bufpool::managed::Region;
 use ruapc_memory::SpaceLayout;
 use ruapc_wire::{
-    EncodedPayload, RdmaBinding,
+    RdmaBinding,
     frame::{append_message, prepend_message},
 };
 
-type Pending<'a> = Drain<'a, (Control, Bytes)>;
+type Pending<'a> = Drain<'a, (Control, crate::Payload)>;
 
 // Keep the first frame inline. A group needs a heap allocation only
 // after a second shared frame has been claimed and bound to a waiter.
@@ -77,7 +78,11 @@ pub(super) struct RequestPlan {
 
 impl RequestPlan {
     pub(super) fn new(request: &Submission, inline: usize, callback: bool) -> Result<Self> {
-        let len = request_len(request.shared.as_ref(), inline)?;
+        let blocks = request
+            .memory
+            .as_ref()
+            .map_or(&[][..], |memory| &memory.body);
+        let len = request_len(request.shared.as_ref(), blocks, inline)?;
         // A full MessagePack call bypasses the fixed descriptor decoder.
         if let Some(memory) = &request.memory
             && (memory.read.len() > crate::MAX_REGIONS || memory.write.len() > crate::MAX_REGIONS)
@@ -139,7 +144,7 @@ pub(super) enum Resume {
 pub(super) struct PendingRequest {
     pub call: Call,
     pub plan: RequestPlan,
-    pub payload: Bytes,
+    pub payload: crate::Payload,
     pub resume: Resume,
 }
 
@@ -321,9 +326,7 @@ impl Prepared {
             } else {
                 let buffer = packed.as_mut().unwrap();
                 let start = buffer.len();
-                if append_message(buffer, &self.meta, EncodedPayload(data)).is_err()
-                    || buffer.len() > limit
-                {
+                if append_message(buffer, &self.meta, data).is_err() || buffer.len() > limit {
                     buffer.set_len(start);
                     break;
                 }
@@ -407,7 +410,7 @@ impl Prepared {
         &self,
         base: &Context,
         peer: &Arc<Peer>,
-        (control, payload): (Control, Bytes),
+        (control, payload): (Control, crate::Payload),
         permit: Permit,
         plan: RequestPlan,
         resume: Resume,
@@ -485,6 +488,7 @@ mod tests {
         request.memory = Some(Box::new(ruapc_wire::ipc::Memory {
             read: vec![region],
             write: vec![region],
+            body: vec![],
             charge: 6000,
         }));
         let memory = plan(&request, 0);
@@ -497,8 +501,17 @@ mod tests {
         );
         request.parent_deadline = Some(request.connect_by);
         assert!(plan(&request, 0).demand(4096, None, 6000).is_none());
-        request.memory.as_mut().unwrap().read = vec![region; crate::MAX_REGIONS + 1];
-        assert!(RequestPlan::new(&request, 0, false).is_err());
+        let limit = crate::MAX_REGIONS;
+        for (reads, writes, valid) in [
+            (limit, limit, true),
+            (limit + 1, limit, false),
+            (limit, limit + 1, false),
+        ] {
+            let spaces = request.memory.as_mut().unwrap();
+            spaces.read.resize(reads, region);
+            spaces.write.resize(writes, region);
+            assert_eq!(RequestPlan::new(&request, 0, false).is_ok(), valid);
+        }
     }
 
     fn peer_with_arenas(tx: Sender, arenas: Arc<ArenaServer>) -> Arc<Peer> {
@@ -563,7 +576,7 @@ mod tests {
                         parent_deadline: None,
                     },
                 }),
-                Bytes::from_static(&[0xc0]),
+                Bytes::from_static(&[0xc0]).into(),
             )
         };
         let mut bad = vec![frame(0), frame(1), frame(0)];
@@ -576,7 +589,10 @@ mod tests {
         }
         assert_eq!(peer.slots.available(), MAX_CALLS);
 
-        let cancel = (Op(Descriptor::Cancel { id: start + 2 }), Bytes::new());
+        let cancel = (
+            Op(Descriptor::Cancel { id: start + 2 }),
+            crate::Payload::empty(),
+        );
         let mut good = vec![frame(2), frame(3), cancel, frame(4)];
         let mut pending = good.drain(..);
         spec.submit(&base, &peer, &mut ids, &mut pending).unwrap();
@@ -639,7 +655,7 @@ mod tests {
                         template: 0,
                         request: request(id, memory),
                     }),
-                    Bytes::new(),
+                    crate::Payload::empty(),
                 )
             };
             let mut ready = vec![frame(id, None)];
@@ -686,7 +702,8 @@ mod tests {
         router.add_method::<(), ()>(
             "Shared/check",
             Box::new(move |ctx, payload| {
-                tx.send((ctx.msg_meta().msgid, payload.to_vec())).unwrap();
+                tx.send((ctx.msg_meta().msgid, payload.into_bytes().to_vec()))
+                    .unwrap();
                 Ok(())
             }),
         );
@@ -740,7 +757,7 @@ mod tests {
                         parent_deadline: None,
                     },
                 }),
-                Bytes::new(),
+                crate::Payload::empty(),
             )
         };
         let mut bad = vec![frame(0, first), frame(0, second)];

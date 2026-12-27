@@ -94,7 +94,7 @@ struct Entry {
     wire_id: u64,
     binding: Binding,
     peer: Arc<Peer>,
-    // Materialize only for reverse calls and large response offers.
+    // Materialize only for reverse calls and large response deliveries.
     route: Option<Arc<Attachments>>,
     phase: Phase,
 }
@@ -107,6 +107,7 @@ impl Entry {
     }
 
     fn finish(self, result: Result<Completion>, batch: Option<&mut ReplyBatch>) {
+        let result = self.binding.finish_response(result);
         let permit = match self.phase {
             Phase::Waiting(pending) => return pending.finish(result),
             Phase::Accepted(permit) => permit,
@@ -275,7 +276,7 @@ impl Completions {
     }
 
     /// Install the request grant before a fast SEND can produce a
-    /// response, callback or large offer on another dispatch worker.
+    /// response, callback or body delivery on another dispatch worker.
     pub(super) fn prepare_shared(
         &self,
         id: u64,
@@ -407,7 +408,7 @@ impl Completions {
         })
     }
 
-    pub(crate) fn fail_unposted(&self, id: u64, conn: u64, error: Error) -> Result<()> {
+    pub(crate) fn fail_on_connection(&self, id: u64, conn: u64, error: Error) -> Result<()> {
         self.try_post(id, conn, None, None, error, Err)
     }
 
@@ -468,6 +469,19 @@ impl Completions {
             .iter()
             .map(|b| b.lock().unwrap().iter().flatten().count())
             .sum()
+    }
+
+    // Diagnostic snapshot after dispatch failed. A raced slot has a result
+    // already and cannot match another response while submission finishes.
+    // A live slot can still be unbound before transport admission.
+    pub(crate) fn response_binding(&self, id: u64) -> Option<Option<u64>> {
+        self.bucket(id)
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .find(|e| e.wire_id == id && !matches!(e.phase, Phase::Raced(_)))
+            .map(|e| e.binding.connection_id())
     }
 
     pub(crate) fn contains(&self, id: u64) -> bool {
@@ -554,6 +568,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unmatched_reply_preserves_the_live_managed_binding_until_the_first_valid_reply() {
+        let (tx, _stream, _socket, _reader) = test_sender();
+        let peer = test_peer(tx);
+        let waiter = Waiter::default();
+        let id = waiter.reserve_ids().unwrap();
+        let table = waiter.completions.get_or_init(Completions::default);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let _submission = table.prepare(id, 7, deadline, &peer).unwrap();
+        let reply = || Message::new(response(id), Payload::empty());
+        waiter.post(id, Some(8), reply());
+        assert_eq!(waiter.response_binding(id), Some(Some(7)));
+        assert!(waiter.pending_on_connection(id, 7));
+
+        waiter.post(id, Some(7), reply());
+        // The slot still exists until submit commits, but its first valid reply won.
+        assert_eq!(waiter.response_binding(id), None);
+        waiter.post(id, Some(8), reply());
+        assert_eq!(waiter.response_binding(id), None);
+    }
+
+    #[tokio::test]
     async fn failed_recovery_completes_a_synchronous_submission_once_across_commit() {
         let (tx, _stream, _socket, mut reader) = test_sender();
         let peer = test_peer(tx);
@@ -569,12 +604,12 @@ mod tests {
             let request = SendRequest::resume(&waiter, 7, id).unwrap();
             assert_eq!(request.deadline(), Some(end));
             assert!(SendRequest::resume(&waiter, 8, id).is_none());
-            waiter.fail_unposted(id, 8, ErrorKind::ConnectionClosed.into());
+            waiter.fail_on_connection(id, 8, ErrorKind::ConnectionClosed.into());
             request.check().unwrap();
             if raced {
                 // Failure before commit retires the binding immediately,
                 // but only the synchronous submitter can publish the result.
-                waiter.fail_unposted(id, 7, ErrorKind::Overloaded.into());
+                waiter.fail_on_connection(id, 7, ErrorKind::Overloaded.into());
                 assert!(SendRequest::resume(&waiter, 7, id).is_none());
                 assert_eq!(request.check().unwrap_err().kind, ErrorKind::Timeout);
                 assert_eq!(reader.read(&mut buf, ring::CAPACITY).unwrap().0, 0);
@@ -587,9 +622,9 @@ mod tests {
                 assert!(!table.device_bound(id, 7));
                 request.check().unwrap();
                 assert!(SendRequest::resume(&waiter, 7, id).is_some());
-                waiter.fail_unposted(id, 7, ErrorKind::Overloaded.into());
+                waiter.fail_on_connection(id, 7, ErrorKind::Overloaded.into());
             }
-            waiter.fail_unposted(id, 7, ErrorKind::ConnectionClosed.into());
+            waiter.fail_on_connection(id, 7, ErrorKind::ConnectionClosed.into());
             waiter.post(id, Some(7), Message::default());
             assert!(SendRequest::resume(&waiter, 7, id).is_none());
             assert_eq!(request.check().unwrap_err().kind, ErrorKind::Timeout);
@@ -610,7 +645,7 @@ mod tests {
         let request = SendRequest::resume(&waiter, 7, id).unwrap();
         waiter.cancel_managed(&peer, Some(id));
         assert_eq!(request.check().unwrap_err().kind, ErrorKind::Timeout);
-        waiter.fail_unposted(id, 7, ErrorKind::Overloaded.into());
+        waiter.fail_on_connection(id, 7, ErrorKind::Overloaded.into());
         assert_eq!(reader.read(&mut buf, ring::CAPACITY).unwrap().0, 0);
         assert_eq!(peer.slots.available(), MAX_CALLS);
         assert_eq!(waiter.pending_count(), 0);
@@ -639,10 +674,10 @@ mod tests {
         assert!(!table.device_bound(wire, 7));
         assert_eq!(current.deadline(), Some(end));
         assert_eq!(stale.check().unwrap_err().kind, ErrorKind::Timeout);
-        waiter.fail_unposted(sdk_id, 7, ErrorKind::Timeout.into());
-        waiter.fail_unposted(wire, 8, ErrorKind::Timeout.into());
+        waiter.fail_on_connection(sdk_id, 7, ErrorKind::Timeout.into());
+        waiter.fail_on_connection(wire, 8, ErrorKind::Timeout.into());
         current.check().unwrap();
-        waiter.fail_unposted(wire, 7, ErrorKind::Overloaded.into());
+        waiter.fail_on_connection(wire, 7, ErrorKind::Overloaded.into());
         assert_eq!(retry.recv().await.unwrap_err().kind, ErrorKind::Overloaded);
         assert!(SendRequest::resume(&waiter, 7, wire).is_none());
         assert_eq!(waiter.pending_count(), 0);
@@ -738,6 +773,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unswept_expired_reply_releases_its_publication_and_fails_its_waiter() {
+        let (tx, _stream, _socket, _reader) = test_sender();
+        let peer = test_peer(tx);
+        let pool = &peer.replies.pool;
+        let waiter = Waiter::default();
+        let owner = route(&peer, waiter.reserve_ids().unwrap());
+        let (id, response_rx) =
+            waiter.alloc_managed(Instant::now(), MemoryRoutes::default(), owner.clone());
+        waiter.bind_connection(id, 1);
+        let buffers = vec![pool.allocate(8192).unwrap(), pool.allocate(4096).unwrap()];
+        let receipt = reply::Receipt::Rx(pool.publish_group(buffers).unwrap());
+        waiter.post_managed(1, response(id), &owner, Ok(receipt));
+        assert_eq!(
+            response_rx.recv().await.unwrap_err().kind,
+            ErrorKind::Timeout
+        );
+        assert!(pool.release_idle());
+        assert_eq!(waiter.pending_count(), 0);
+    }
+
+    #[tokio::test]
     async fn a_failed_publication_cannot_complete_a_direct_control_request() {
         let (tx, _stream, _socket, _reader) = test_sender();
         let peer = test_peer(tx);
@@ -784,7 +840,7 @@ mod tests {
         waiter.post_response(
             id,
             Some(1),
-            Message::new(response(id), Payload::Empty),
+            Message::new(response(id), Payload::empty()),
             Some(&mut batch),
         );
         assert_eq!(batch.count, 1);

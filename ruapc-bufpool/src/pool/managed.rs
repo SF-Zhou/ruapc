@@ -15,7 +15,6 @@ use crate::{
     buddy::{BuddyBlock, LEVEL_SIZES, SIZE_1MIB, SIZE_4MIB, SIZE_16MIB, SIZE_64MIB, size_to_level},
     managed::{ArenaOptions, Growth},
     slab::size_to_class,
-    thread_cache,
 };
 
 pub(super) struct Source {
@@ -122,7 +121,12 @@ impl BufferPool {
     }
 
     fn from_growth(growth: Arc<Mutex<Growth>>, limit: usize, staging: bool) -> Arc<Self> {
-        let mut pool = BufferPoolBuilder::new(Vec::new()).max_memory(limit).build();
+        // A staging buffer warmed on a maintenance thread must be available
+        // to any SDK caller as soon as the worker returns it.
+        let mut pool = BufferPoolBuilder::new(Vec::new())
+            .thread_cache(!staging)
+            .max_memory(limit)
+            .build();
         Arc::get_mut(&mut pool).expect("fresh pool").manager = Some(Source { growth, staging });
         pool
     }
@@ -173,22 +177,7 @@ impl BufferPool {
     #[must_use]
     pub fn try_allocate_managed_spare(self: &Arc<Self>, size: usize) -> Option<Buffer> {
         self.manager.as_ref()?;
-        self.managed_available(size_to_level(size)?, size_to_class(size))
-    }
-
-    fn managed_available(self: &Arc<Self>, level: usize, class: Option<usize>) -> Option<Buffer> {
-        if let Some(class) = class {
-            // Reuse returns from this thread, but a cold thread should not
-            // drain a whole slab into its magazine for a single small RPC.
-            thread_cache::pop_cached(self, class)
-                .map(|chunk| chunk.into_buffer(class, self))
-                .or_else(|| self.try_take_chunk(class))
-        } else {
-            self.inner
-                .lock()
-                .unwrap()
-                .try_allocate_available(level, self)
-        }
+        self.try_allocate_spare(size)
     }
 
     pub(super) fn managed_allocation(
@@ -199,7 +188,7 @@ impl BufferPool {
     ) -> Result<AllocationStep> {
         let level = size_to_level(size).ok_or_else(|| invalid_size_error(size))?;
         let class = size_to_class(size);
-        let available = self.managed_available(level, class);
+        let available = self.available_buffer(level, class);
         if let Some(buffer) = available {
             return Ok(AllocationStep::Ready(buffer));
         }
@@ -418,6 +407,35 @@ mod tests {
         assert!(pools.is_err());
         worker.join().unwrap().unwrap();
         assert_eq!(usage.allocated_memory(), 0);
+    }
+
+    #[test]
+    fn a_warmed_staging_chunk_is_visible_to_other_threads() {
+        let (local, remote) = UnixStream::pair().unwrap();
+        let (_, staging) = BufferPool::managed_with_staging(local, 0, SIZE_1MIB);
+        let server = thread::spawn(move || {
+            ArenaServer::new(vec![])
+                .serve_with_staging(remote, crate::managed::ArenaBudget::new(SIZE_1MIB))
+        });
+        let mut chunks = (0..4)
+            .map(|_| staging.allocate(256 << 10).unwrap())
+            .collect::<Vec<_>>();
+        let warmed = chunks.pop().unwrap();
+        thread::scope(|scope| {
+            let (ready, receive) = std::sync::mpsc::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                drop(warmed);
+                ready.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            receive.recv().unwrap();
+            let spare = staging.try_allocate_spare(256 << 10);
+            release.send(()).unwrap();
+            assert!(spare.is_some());
+        });
+        drop((chunks, staging));
+        server.join().unwrap().unwrap();
     }
 
     #[test]

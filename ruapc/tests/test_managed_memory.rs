@@ -169,6 +169,35 @@ async fn echo_repeatedly(ctx: &Context, client: &Client, seed: u8) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_call_reads_and_writes_two_full_attachment_spaces() {
+    let mut config = config();
+    // Carry the complete named MessagePack read-region list in the RPC metadata.
+    config.rdma.as_mut().unwrap().connection.max_msg_size = 128 << 10;
+    let daemon = Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &config).await;
+    let fixture = Fixture::new(&config, &daemon.client_config()).await;
+    let ctx = &fixture.ctx;
+    let sources: Vec<_> = (0..MAX_REGIONS)
+        .map(|i| filled(ctx, &(i as u32).to_be_bytes()))
+        .collect();
+    let mut targets: Vec<_> = (0..MAX_REGIONS).map(|_| filled(ctx, &[0xff; 4])).collect();
+    let original = identity(&targets);
+    Client {
+        timeout: Duration::from_secs(15),
+        ..Default::default()
+    }
+    .with_read_buffers(&sources)
+    .with_write_buffers_mut(&mut targets)
+    .echo(ctx, &())
+    .await
+    .unwrap();
+    assert_eq!(identity(&targets), original);
+    for (dst, src) in targets.iter().zip(&sources) {
+        assert_eq!(dst.as_slice(), src.as_slice());
+    }
+    fixture.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_vectors_recover_the_original_owned_and_lent_buffers() {
     let config = config();
     let daemon = Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &config).await;

@@ -20,7 +20,7 @@ duplicate wire names at registration.
 method. Server and context creation build the [OpenAPI document](../ruapc-schema/README.md)
 from this directory. Built-in and generated application handlers share
 `max_inflight_requests` and per-method metrics. Allow enough slots for
-nested calls and their [transport RPCs](rdma-capacity.md#large-payload-admission-and-cleanup).
+nested calls and reverse memory RPCs.
 Custom `Router::add_method` callbacks manage their own execution and reporting.
 
 [HTTP listeners](endpoints.md#listener-modes) serve `/openapi.json` and
@@ -102,7 +102,7 @@ a local RDMA pool.
 
 The connection pool uses these methods over the RDMA endpoint's declared
 bootstrap transport (`tcp`, `ws` or `http`).
-Peers must advertise bootstrap protocol version **6**.
+Peers must advertise bootstrap protocol version **9**.
 Bootstrap RPCs use the endpoint's full equivalent-address group. Every address
 must share the acceptor's `State`, opening batches and lease records. See
 [group identity](endpoints.md#identity-and-caller-obligations).
@@ -135,36 +135,6 @@ the [session](rdma-connection.md#logical-sessions) from that path.
 | `RdmaService/retire_path` | Acceptor connection ID (`u64`) | `()` | Close a sibling. An unknown ID has no effect. Zero or the receiving path's own ID is invalid. |
 | `RdmaService/read_regions` | `{ request_id, read_timeout_limited }` | `Vec<RemoteBufferInfo>` | Ask a live borrowing future for source regions registered on this path's NIC. |
 
-### Payload transfer
-
-When a complete serialized frame exceeds the negotiated inline limit,
-including metadata and framing, the transport can transfer its payload by
-READ. Both methods require the QP that owns the transfer.
-
-| Method | Request | Success value | Purpose |
-|---|---|---|---|
-| `RdmaService/offer` | `LargePayloadOffer { transfer_id, payload_len, regions, meta }` | `()` | Start receiving immutable transport-owned source bytes with READ. |
-| `RdmaService/finish` | `FinishPayloadRequest { transfer_id }` | `bool` | Release the source and report whether the payload remains valid. |
-
-These are ordinary framed RPCs. The public RDMA send API reserves their
-names for transport code. Non-RDMA calls return `InvalidArgument`.
-
-1. `offer` preserves the application's read regions and write length in
-   `meta`. A separate `regions` field describes the encoded payload.
-   Success means the receiver started a task. READs and application
-   execution can still be pending.
-2. The receiver sends `finish` after all payload READs succeed. It can also
-   send `finish` without posting a READ if the message is no longer needed.
-   A failed READ closes the QP without confirmation. The sender relies on
-   the peer's assertion that it has finished using the source. Local posted
-   destinations still require completion evidence. Dispatch requires a
-   successful READ, a positive `finish` reply and a live request.
-
-See [framing](../DESIGN.md#message-ownership-and-framing),
-[source ownership](safe-boundaries.md#large-payload-source-ownership), and
-[admission and cleanup](rdma-capacity.md#large-payload-admission-and-cleanup).
-This source-retention protocol does not extend to application attachments.
-
 ### Health probe
 
 Both sides can probe a specific RDMA path. The initiator also probes
@@ -180,3 +150,14 @@ The handler uses `Context::remote_read` to fetch a distinct little-endian
 [`probe_connection`](../ruapc/src/rdma/probe.rs) verifies both nonces
 within one deadline. See [periodic probes](rdma-connection.md#periodic-connection-probes)
 for scheduling, timeout thresholds and reconnection.
+
+## Payload transfer
+
+A large encoded body travels through the path-bound runtime methods
+`RdmaDelivery/deliver` and `RdmaDelivery/validate`, carried in [ordinary RPC frames](../ruapc-wire/README.md#rdma-remote-bodies).
+The dispatch worker routes those frames to the physical QP's transfer table.
+Application RDMA calls to these reserved methods return `InvalidArgument` before submission.
+Payload reception, read completion and refusal use [transport admission](rdma-capacity.md#large-payload-admission-and-cleanup).
+After [source confirmation](safe-boundaries.md#large-payload-source-ownership),
+the runtime dispatches the inner request or callback to its handler, or routes
+the inner response to the original waiter.
