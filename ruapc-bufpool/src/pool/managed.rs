@@ -121,7 +121,12 @@ impl BufferPool {
     }
 
     fn from_growth(growth: Arc<Mutex<Growth>>, limit: usize, staging: bool) -> Arc<Self> {
-        let mut pool = BufferPoolBuilder::new(Vec::new()).max_memory(limit).build();
+        // A staging buffer warmed on a maintenance thread must be available
+        // to any SDK caller as soon as the worker returns it.
+        let mut pool = BufferPoolBuilder::new(Vec::new())
+            .thread_cache(!staging)
+            .max_memory(limit)
+            .build();
         Arc::get_mut(&mut pool).expect("fresh pool").manager = Some(Source { growth, staging });
         pool
     }
@@ -402,6 +407,35 @@ mod tests {
         assert!(pools.is_err());
         worker.join().unwrap().unwrap();
         assert_eq!(usage.allocated_memory(), 0);
+    }
+
+    #[test]
+    fn a_warmed_staging_chunk_is_visible_to_other_threads() {
+        let (local, remote) = UnixStream::pair().unwrap();
+        let (_, staging) = BufferPool::managed_with_staging(local, 0, SIZE_1MIB);
+        let server = thread::spawn(move || {
+            ArenaServer::new(vec![])
+                .serve_with_staging(remote, crate::managed::ArenaBudget::new(SIZE_1MIB))
+        });
+        let mut chunks = (0..4)
+            .map(|_| staging.allocate(256 << 10).unwrap())
+            .collect::<Vec<_>>();
+        let warmed = chunks.pop().unwrap();
+        thread::scope(|scope| {
+            let (ready, receive) = std::sync::mpsc::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                drop(warmed);
+                ready.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            receive.recv().unwrap();
+            let spare = staging.try_allocate_spare(256 << 10);
+            release.send(()).unwrap();
+            assert!(spare.is_some());
+        });
+        drop((chunks, staging));
+        server.join().unwrap().unwrap();
     }
 
     #[test]

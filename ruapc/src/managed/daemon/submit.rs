@@ -78,7 +78,11 @@ pub(super) struct RequestPlan {
 
 impl RequestPlan {
     pub(super) fn new(request: &Submission, inline: usize, callback: bool) -> Result<Self> {
-        let len = request_len(request.shared.as_ref(), inline)?;
+        let blocks = request
+            .memory
+            .as_ref()
+            .map_or(&[][..], |memory| &memory.body);
+        let len = request_len(request.shared.as_ref(), blocks, inline)?;
         // A full MessagePack call bypasses the fixed descriptor decoder.
         if let Some(memory) = &request.memory
             && (memory.read.len() > crate::MAX_REGIONS || memory.write.len() > crate::MAX_REGIONS)
@@ -484,6 +488,7 @@ mod tests {
         request.memory = Some(Box::new(ruapc_wire::ipc::Memory {
             read: vec![region],
             write: vec![region],
+            body: vec![],
             charge: 6000,
         }));
         let memory = plan(&request, 0);

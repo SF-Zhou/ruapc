@@ -1,6 +1,6 @@
 //! Physical RDMA connection, path ranking and RPC bindings.
 
-mod encode;
+pub(super) mod encode;
 mod large;
 mod lifecycle;
 mod payload_control;

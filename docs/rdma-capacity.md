@@ -133,10 +133,12 @@ data placement, pipeline reads, or choose which ranges to transfer can design
 their data path with [read and write attachments](remote-memory.md).
 
 A [managed request](rdma-manager.md#request-submission) can arrive already
-serialized in registered storage. Its large-message reservation covers
-the original buffer size class including reserved headroom, plus any
-registered tail allocation. If that reservation cannot fit, the ordinary
-encoder tries its own chunked allocation under the same budget.
+serialized in registered storage. For a single staged frame, its large-message
+reservation covers the original buffer size class including headroom, plus
+any registered tail. If that reservation cannot fit, the ordinary encoder
+tries its own chunked allocation under the same budget. For a shared block
+vector, the daemon reserves the full 4 MiB capacity of every block, including
+the tail. Insufficient budget fails that submission with `Overloaded`.
 
 Ordinary sends serialize once. A complete frame up to `max_msg_size` uses
 inline SEND from registered storage. For a larger message the encoder writes
@@ -207,9 +209,11 @@ rounded capacity charge until its last view drops. If the READ fails or the task
 recovering the destination, the reservation stays with the QP until
 destruction.
 
-A managed reply up to one body block may READ directly into an available
-registered buffer in the matching SDK state. Larger replies use segmented
-destinations and the bounded IPC ring.
+Managed replies may READ into registered shared buffers owned by the daemon's
+RX pool for the matching SDK state. The transport charges the rounded capacity
+through READ and confirmation. Publication transfers ownership to that pool.
+Pool misses use ordinary segmented destinations. See [managed response
+delivery](rdma-manager.md#response-delivery) for placement and quotas.
 
 Each physical QP admits up to 128 outgoing and 128 incoming transfers. Accepting
 a delivery request into the send queue finishes the submitting send. The receiver

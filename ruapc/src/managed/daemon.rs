@@ -202,9 +202,18 @@ pub async fn serve_with_admin(
     Ok(())
 }
 
+enum CallbackReply {
+    Inline(ReplyHeader, crate::Payload),
+    Shared {
+        id: u64,
+        header: ReplyHeader,
+        blocks: Vec<ruapc_bufpool::managed::Region>,
+    },
+}
+
 struct Callback {
     ctx: Context,
-    reply: oneshot::Sender<Result<(ReplyHeader, crate::Payload)>>,
+    reply: oneshot::Sender<Result<CallbackReply>>,
 }
 
 pub(crate) struct Peer {
@@ -300,6 +309,7 @@ async fn serve_lane(peer: Arc<Peer>, base: Context, stream: Stream, start: u64) 
                 ..
             })
             | Control::Read { id, .. }
+            | Control::RespondBlocks { id, .. }
             | Control::RejectedSubmission { id } = &control
             {
                 ids.accept(*id)?;
@@ -441,7 +451,30 @@ impl Peer {
             }
             Control::Respond { token, header } => {
                 if let Some((_, callback)) = self.callbacks.remove(&token) {
-                    let _ = callback.reply.send(Ok((header, data)));
+                    let _ = callback.reply.send(Ok(CallbackReply::Inline(header, data)));
+                }
+            }
+            Control::RespondBlocks {
+                token,
+                id,
+                header,
+                blocks,
+            } if data.is_empty() => {
+                crate::managed::protocol::request_len(None, &blocks, 0)?;
+                if blocks.is_empty() {
+                    return Err(invalid("missing callback body blocks"));
+                }
+                let delivered = self.callbacks.remove(&token).is_some_and(|(_, callback)| {
+                    callback
+                        .reply
+                        .send(Ok(CallbackReply::Shared { id, header, blocks }))
+                        .is_ok()
+                });
+                if !delivered {
+                    self.tx.notify(Control::Failed {
+                        id,
+                        error: ErrorKind::Timeout.into(),
+                    });
                 }
             }
             Op(Descriptor::CloseRead { id }) => {
@@ -503,7 +536,7 @@ mod tests {
         let (id, rx) = waiter.alloc_managed(end, MemoryRoutes::default(), owner.clone());
         waiter.bind_connection(id, 7);
         let (buffer, dest) = owner
-            .read_destination(SLOT_BYTES, SLOT_BYTES, end)
+            .read_destination(SLOT_BYTES, SLOT_BYTES, end, || true)
             .await
             .unwrap();
         drop(rx);

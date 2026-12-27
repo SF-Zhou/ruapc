@@ -24,7 +24,7 @@ use crate::{
     Context, ErrorKind, Result, State,
     managed::{
         admission::Shared,
-        protocol::{HANDSHAKE, HELLO, MAX_STAGING, ProcessNonce, STAGING_IDLE, configure, invalid},
+        protocol::{HANDSHAKE, HELLO, ProcessNonce, STAGING_IDLE, configure, invalid},
         stream::Credits,
         watchdog::daemon as watchdog,
     },
@@ -100,7 +100,10 @@ fn handshake(
     let monitor = watchdog::offer(&socket, heartbeat)?;
     let mut limit = [0; 8];
     socket.read_exact(&mut limit)?;
-    let limit = u64::from_le_bytes(limit).min(MAX_STAGING as u64) as usize;
+    let limit =
+        usize::try_from(u64::from_le_bytes(limit).min(ruapc_wire::MAX_BODY_BYTES + (64 << 20)))
+            .unwrap_or(usize::MAX)
+            .min(rx_budget.limit());
     let pool = rx::Pool::offer_with_options(
         &socket,
         state.rdma_devices.iter().map(|d| d.registrar()).collect(),
@@ -285,13 +288,13 @@ mod tests {
     async fn ipc17_is_rejected_before_sending_the_growth_descriptor() {
         let ctx = Context::create(&SocketPoolConfig::stream_only()).unwrap();
         let (mut client, daemon) = UnixStream::pair().unwrap();
-        client.write_all(b"RUAIPC17").unwrap();
+        client.write_all(b"RUAIPC18").unwrap();
         client.shutdown(Shutdown::Write).unwrap();
 
         let Err(error) = handshake(
             daemon,
             ctx.state.clone(),
-            ArenaBudget::new(MAX_STAGING),
+            ArenaBudget::new(64 << 20),
             ArenaOptions::default(),
             1,
             None,

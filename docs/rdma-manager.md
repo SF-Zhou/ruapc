@@ -24,7 +24,7 @@ addresses on the selected device.
 | Select a path | Endpoint session | [Traffic classes](rdma-connection.md#managed-traffic-classes) can separate ordinary RPCs, reads and writes while reusing one session. |
 | Accept a SEND | Transport | Posting or queue acceptance ends the retry window. One SEND may carry several RPCs. |
 | Complete a logical call | Daemon and SDK | A matching response or failure resolves one request slot. Replies may arrive out of order. |
-| Return a shared buffer | Allocating pool | A sealed grant must have no live claim. The last SDK view returns an RX buffer. Posted memory stays held through [DMA settlement](safe-boundaries.md#managed-client-ownership). |
+| Return a shared buffer | Allocating pool | A sealed grant must have no live claim. The last SDK view returns its RX buffer or block group. Posted memory stays held through [DMA settlement](safe-boundaries.md#managed-client-ownership). |
 
 Two calls can share a gathered SEND while retaining independent IDs,
 deadlines and cancellation. SEND completion releases the transport's
@@ -37,7 +37,7 @@ Build the server and daemon with `--features rdma` and the
 [RDMA prerequisites](../ruapc-rdma/README.md#requirements-and-discovery). The Linux SDK
 needs only the ordinary `ruapc` dependency, with no device or libibverbs.
 Upgrade the SDK and daemon together. The daemon checks the local protocol
-(`RUAIPC18`) before passing file descriptors or allocating shared buffers.
+(`RUAIPC19`) before passing file descriptors or allocating shared buffers.
 [Application callbacks](#reverse-calls) require a server that sends
 `MsgMeta.parent_msgid` so the daemon can route them to the originating SDK.
 
@@ -531,8 +531,10 @@ and task waker directly. A completed slot rejects late probes and duplicate
 replies.
 
 The SDK bounds the exchange by `connect_timeout + timeout`, capped at the
-parent deadline. This includes waiting to publish to a full ring. The
-daemon separately enforces the connection and response budgets. With more
+parent deadline. It checks this deadline during encoding at block and staging
+growth, under the queue lock when admitting a frame, and before delivering
+a successful reply to the SDK caller. An admitted frame drains in full
+even if the call expires. The daemon separately enforces the connection and response budgets. With more
 than 75 ms left, the SDK records a wakeup in the reserved slot. A lane with
 alarms checks every 25 ms for approaching deadlines. Once at most 75 ms
 remain, the calling task arms a Tokio timer for the absolute deadline.
@@ -551,23 +553,39 @@ another block, it rejects renewal and closes the link.
 ### Request submission
 
 The SDK serializes each request once with the chosen codec. Below 4 KiB
-it sends the bytes on the ring. At 4 KiB it moves the prefix into a shared
-buffer and writes subsequent bytes there directly. A large serializer write
+it sends the bytes on the ring. At 4 KiB it tries to move the prefix into
+an available shared buffer and write subsequent bytes there directly. A large serializer write
 can go straight into shared storage. Incremental growth can copy previously
 written bytes. The ring carries a descriptor with arena ID, offset, logical
 length and grant generation. It can also carry up to 4 KiB of trailing
 bytes when a request just exceeds an allocation class of 256 KiB or larger.
 This avoids rounding a 1 MiB body plus framing to a 4 MiB buffer.
 
-When the encoded body exceeds 4 MiB, the SDK moves the prefix into ordinary
-4 MiB blocks and continues the same serialization there. An extended ring
-frame carries a 64-bit body length, the operation header and the raw blocks
-in order. The daemon reads one block at a time and relays the encoded bytes
-into registered RDMA source buffers. Callback requests and replies use the
-same extended frame. The SDK and daemon can each decode a value across
-block boundaries without gathering the body into one allocation. The full
-4 GiB body size requires a 64-bit SDK and daemon with sufficient ring body
-credit.
+When an encoded request exceeds 4 MiB, the SDK continues the same
+serialization into 4 MiB shared staging blocks. It grants the complete
+ordered vector and sends just the region descriptors on the ring. The daemon
+claims that vector for the selected network path and exposes the registered
+blocks for READ. Application read and write attachments remain independent.
+An unaccepted attempt may claim the vector again; after acceptance the
+transport retains its claim through the remote delivery receipt or QP destruction.
+Cancelling the SDK call seals the grant against new claims.
+
+SDK callback responses use the same delivery RPC. When the network path
+accepts the response, the daemon acknowledges the SDK so it can seal the
+grant. The daemon's claim keeps the blocks alive until the peer returns the
+delivery receipt or the physical QP is destroyed. If staging is cold or busy,
+requests and callback responses use the ring. Large bodies use a bounded
+extended ring frame containing the raw blocks. After a cold miss, one blocking
+worker per SDK state can warm a prefix or a group sized for the completed
+body. This work takes no reference to the request. It shares the staging
+budget and maintenance slot with idle retirement. Overlapping misses proceed
+on the ring and a refused size briefly backs off. Dropping the SDK state
+interrupts a stalled growth exchange. The serializer can switch to this fallback after writing a
+prefix without re-encoding the value. Both sides can decode across block
+boundaries without gathering the entire body into one allocation. The full
+4 GiB body size requires a 64-bit SDK and daemon with sufficient staging
+or ring body credit. If the SDK cannot reserve a ticket for a shared callback
+reply, it immediately reports overload so the daemon can release the callback.
 
 With a ready session, the daemon can group up to 16 adjacent requests
 using the same template and storage mode. Calls with memory extensions
@@ -585,7 +603,8 @@ waits for a batch to fill.
   [gathered into one SEND](rdma-capacity.md#pending-business-sends) up to
   both the QP's SGE limit and the smaller of 64 KiB and the receive buffer.
   Larger requests go through scheduling and can still use the shared
-  buffer directly. Above the inline limit the daemon submits a delivery RPC, with any trailing bytes in a separate registered region.
+  buffer directly. Above the inline limit the daemon submits a delivery RPC
+  with any trailing bytes in a separate registered region.
 
 The daemon reserves each request ID and completion route before SEND or
 queue acceptance. A full SEND queue or a
@@ -595,10 +614,12 @@ response deadline and can reuse an existing connection even after the
 connection budget expires. A fresh submission needs time left in that budget.
 
 If staging allocation fails, the SDK continues encoding into ordinary ring
-storage. Long metadata, a split payload that fits an inline SEND or a tight
-large-message storage budget can require the daemon to copy into its usual
-transport buffers. Both sides charge the complete payload, including any
-inline tail, against request admission.
+storage. For a single staged frame, long metadata, a split payload that fits
+an inline SEND or a tight large-message storage budget can require the daemon
+to copy into its usual transport buffers. A delivery backed by a shared vector
+reserves QP send bytes for the full capacity of every block, including the tail.
+If that reservation fails the daemon returns `Overloaded`. Both sides charge
+the complete payload against request admission.
 
 Use attachments for bulk data. Their contents stay in shared arenas, with
 the NIC accessing the daemon's registration directly. Synchronous arena
@@ -662,13 +683,19 @@ values can still allocate or copy data.
 | Ordinary SEND from 4 KiB to below 64 KiB | Reuse the request grant if the payload fits and a new exclusive claim succeeds. Otherwise use the ring. |
 | Ordinary SEND from 64 KiB | Try grant reuse first, then copy the payload into an available RX buffer. A cold miss uses the ring and can start background registration. |
 | Body delivery from 4 KiB through 4 MiB | READ into the SDK's RX pool after checking the inner metadata, waiter and connection. Publish the single allocation after READ completion and positive validation. |
-| Body delivery above 4 MiB | READ into daemon-owned blocks. After positive source validation, queue the blocks on the SDK ring. The FIFO releases each block as it drains. The final block releases the RDMA receive budget. |
+| Body delivery above 4 MiB | Allocate an ordered group of shared RX destinations before READ. After positive validation, send one generation and the ordered slot/length descriptors in the ring. The SDK decodes directly across the mapped blocks. |
 
-The network chooses inline SEND or body delivery from the complete framed size and
+The network chooses inline SEND or the delivery RPC from the complete framed size and
 negotiated limits. For a body delivery the daemon can register new RX storage on
-a blocking worker within the request deadline. No SDK round trip is needed.
-When the pool cannot serve a live call, the usual transport allocation and
-ring delivery remain available. A failed growth suppresses new registration
+a blocking worker within the request deadline. A complete group of available
+RX buffers can start its READ while a different group waits for registration.
+The daemon rechecks the owning reply or callback parent on its original
+connection after acquiring the growth lock and between blocks. Cancellation
+stops further growth and returns the partial group when the current
+allocation finishes. No SDK round trip is needed.
+If the shared pool misses or exhausts its registration quota while the
+call is live, it returns any partial allocation and falls back to the
+daemon's transport buffers and bounded ring delivery. A failed growth suppresses new registration
 jobs for the same or larger capacity for 50 ms. Warm allocations still work.
 An expired waiter requires only transfer cleanup.
 
@@ -686,8 +713,8 @@ for cancellation, publication races and DMA settlement.
 | READ concurrency and throughput | All clients share the daemon's [NIC limits](rdma-capacity.md#nic-limits) for READs issued by the daemon |
 | CQ capacity and path selection | The daemon's [RDMA settings](rdma-capacity.md) across all clients |
 | Application buffers | One [application pool](#application-memory) per SDK state sized by the client's `buffer_pool_memory`. The application's cgroup controls container memory. |
-| Serialized request staging | Additional, lazy pool. Each state caps it at the smaller of 64 MiB and the client's `buffer_pool_memory`. Across all states the daemon caps it at the smaller of 64 MiB and its own `buffer_pool_memory` |
-| Registered reply storage | Lazy RX pool per SDK state, capped by the smaller of 64 MiB and the client's `buffer_pool_memory`. All RX registrations together have a separate daemon `buffer_pool_memory` budget. |
+| Serialized request staging | Additional, lazy pool. Each SDK state caps staging at its `buffer_pool_memory`; all SDKs share a separate daemon staging budget capped by the daemon's `buffer_pool_memory`. Both caps have a ceiling of 4 GiB + 64 MiB on 64-bit hosts, leaving room for allocation rounding when serving a maximum body |
+| Registered reply storage | Lazy RX pool per SDK state capped by the client's `buffer_pool_memory`, up to 4 GiB + 64 MiB on 64-bit Linux. All SDKs share a separate daemon RX registration budget sized by its `buffer_pool_memory`. |
 | Transport and internal RDMA buffers | A separate daemon pool with the same `buffer_pool_memory` limit |
 | Outstanding work | The SDK limits outgoing requests to 4096 slots per state. The daemon limits work including callbacks to 4096 slots per process and 4096 overall. Each request costs at least one slot. The first 64 MiB costs one slot per started 64 KiB. Each additional 4 MiB costs one slot, rounding up. |
 | IPC rings | Under 4 MiB per client, including 512 bytes of cursor storage per lane. Private slot and template tables are additional |
@@ -765,10 +792,10 @@ breaks the link and triggers the same exit policy as a disconnect.
 Account for the three independent daemon budgets, registration overhead,
 CQ/QP resources, mapping metadata and queued RPC payloads. Application
 and request pools use the SDK's dedicated growth socket. The RX pool
-uses a separate sparse mapping with a 128 MiB data range per SDK state
-to accommodate alignment. The daemon registers only the roots it needs.
-`rx_bytes` measures their capacity. A reply must fit one contiguous
-allocation. For example, 1 MiB plus five codec bytes requires 4 MiB.
+maps a size-sealed sparse file per SDK state. The file's virtual capacity
+tracks the negotiated limit and accommodates root alignment. The daemon
+registers only the roots it needs. `rx_bytes` measures their capacity.
+Multi-block replies fill 4 MiB chunks with an allocation-sized tail.
 Aggregate staging and RX budgets can prevent those pools from growing even
 when an SDK has room.
 
@@ -806,10 +833,21 @@ registry is required. The normal router applies admission, deadlines and
 panic handling. Built-in memory and transport methods stay in the daemon.
 After parent removal, a new callback cannot be routed to that client.
 
+When a reverse request's encoded body exceeds 4 MiB and its parent has a
+live managed route, the daemon can READ directly into that SDK's shared RX
+blocks. It checks the same parent, connection and SDK route again after
+validation and before publishing the complete group. The ordinary callback
+worker charges admission against the full body; the SDK claims the group
+before matching the callback to the parent ticket.
+
 The SDK checks the callback deadline before encoding its response and
 before publishing it to the ring or admitting it to the local queue.
 Waiting for queue credit uses the same deadline. Once accepted, the frame
-drains in full even if the callback expires.
+drains in full even if the callback expires. If the SDK cannot encode the
+response, it can return a small framework error on the callback token. Once
+the SDK submits the response, the daemon handles any rejection before
+network acceptance. A missing IPC acknowledgement never triggers a second
+callback reply.
 
 Inside an SDK callback, `remote_read` grants the daemon exclusive access to
 the local destinations through `Control::Read`. The daemon acknowledges

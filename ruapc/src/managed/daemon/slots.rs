@@ -748,8 +748,8 @@ mod tests {
         let (id, response_rx) =
             waiter.alloc_managed(Instant::now(), MemoryRoutes::default(), owner.clone());
         waiter.bind_connection(id, 1);
-        let buffer = pool.allocate(8192).unwrap();
-        let receipt = reply::Receipt::Rx(pool.publish(buffer).unwrap());
+        let buffers = vec![pool.allocate(8192).unwrap(), pool.allocate(4096).unwrap()];
+        let receipt = reply::Receipt::Rx(pool.publish_group(buffers).unwrap());
         waiter.post_managed(1, response(id), &owner, Ok(receipt));
         assert_eq!(
             response_rx.recv().await.unwrap_err().kind,

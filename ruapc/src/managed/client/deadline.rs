@@ -117,7 +117,15 @@ impl Deadlines {
         end: Instant,
         work: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        let mut work = pin!(work);
+        // A ready reply can win the same poll as expiry on either alarm path.
+        // Its storage drops here when the SDK can no longer deliver it in time.
+        let mut work = pin!(async {
+            let reply = work.await?;
+            if Instant::now() >= end {
+                return Err(ErrorKind::Timeout.into());
+            }
+            Ok(reply)
+        });
         if end > Instant::now() + LEAD {
             let alarm = &self.alarms[slot(ticket.id())];
             let _armed = Armed(alarm);
@@ -224,6 +232,34 @@ mod tests {
             assert_eq!(result.unwrap_err().kind, ErrorKind::Timeout);
             assert!(Instant::now() >= end);
         }
+    }
+
+    #[tokio::test]
+    async fn ready_results_observe_expiry_even_before_the_alarm_is_polled() {
+        let deadlines = Deadlines::default();
+        let calls = Calls::new(ID_ALIGN).unwrap();
+        let ticket = calls.reserve(|_| unreachable!()).unwrap();
+        let owner = Arc::new(());
+        for delay in [Duration::ZERO, 2 * LEAD] {
+            let end = Instant::now() + delay;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut call = pin!(deadlines.run(&ticket, end, async { rx.await.unwrap() }));
+            if !delay.is_zero() {
+                assert!(futures_util::poll!(&mut call).is_pending());
+                assert!(LazyLock::get(&deadlines.alarms).is_some());
+            }
+            tx.send(Ok(owner.clone())).unwrap();
+            tokio::time::sleep_until(end).await;
+            assert_eq!(call.await.unwrap_err().kind, ErrorKind::Timeout);
+            assert_eq!(Arc::strong_count(&owner), 1);
+        }
+        let err = deadlines
+            .run::<()>(&ticket, Instant::now(), async {
+                Err(ErrorKind::ConnectionClosed.into())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ConnectionClosed);
     }
 
     #[tokio::test]

@@ -1,15 +1,20 @@
 mod deadline;
 mod reply;
-pub(super) mod request;
+mod request;
 mod slots;
+mod staging;
 mod templates;
+
+use staging::Staging;
+#[cfg(test)]
+pub(super) use tests::{callback_manager, callback_route};
 
 use super::{
     Grant,
     admission::Admission,
     grant::Reclaimer,
     protocol::*,
-    stream::{Credits, Sender, Stream},
+    stream::{Credits, RingBody, Sender, Stream},
     watchdog::{Monitor, manager_lost},
 };
 use crate::{
@@ -19,7 +24,6 @@ use crate::{
     core::ContextEndpoint,
     remote_memory::{ReadSource, WriteTarget, WriteTargetOwner, transfer::PreparedRead},
 };
-use bytes::Bytes;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use ruapc_bufpool::managed::{ArenaOptions, WriteGrant, recv_stream, ring, rx, send_pidfd};
 use rustix::{
@@ -34,7 +38,7 @@ use std::{
     pin::pin,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -111,11 +115,14 @@ struct Link {
     lane: usize,
     templates: templates::Templates,
     rx: rx::Reader,
-    staging_used: Arc<AtomicBool>,
-    staging: Arc<BufferPool>,
+    staging: Arc<Staging>,
     reclaimer: Reclaimer,
     #[cfg(all(feature = "rdma", feature = "test-support"))]
     shared_replies: std::sync::atomic::AtomicU64,
+    #[cfg(all(feature = "rdma", feature = "test-support"))]
+    shared_callbacks: std::sync::atomic::AtomicU64,
+    #[cfg(all(feature = "rdma", feature = "test-support"))]
+    shared_submissions: std::sync::atomic::AtomicU64,
     tx: Sender,
     calls: slots::Calls,
     deadlines: deadline::Deadlines,
@@ -128,11 +135,15 @@ pub(crate) struct Manager {
     rotation: LaneRotation,
     slots: Admission,
     stop: CancellationToken,
+    growth: UnixStream,
 }
 
 impl Drop for Manager {
     fn drop(&mut self) {
         self.stop.cancel();
+        // An unresponsive manager can keep a blocking allocation inside recv.
+        // Interrupt it independently of the pool mutex and the lane readers.
+        let _ = self.growth.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -372,11 +383,10 @@ impl Manager {
         let watchdog = Monitor::accept(&socket)?;
         let limit = max_memory.min(MAX_STAGING);
         socket.write_all(&(limit as u64).to_le_bytes())?;
-        let rx = rx::Reader::accept_with_options(&socket, options)?;
+        let rx = rx::Reader::accept_with_limit(&socket, options, limit)?;
         let rings = ring::accept_lanes_with_options(&socket, options)?;
         let credits = Credits::default();
         let reclaimer = Reclaimer::new();
-        let staging_used = Arc::new(AtomicBool::new(false));
         let mut links = Vec::with_capacity(rings.len());
         let mut streams = Vec::with_capacity(rings.len());
         for (lane, pair) in rings.into_iter().enumerate() {
@@ -396,10 +406,11 @@ impl Manager {
         // Complete preallocation before Manager::start arms the watchdog
         // and lane readers so any failure is a context creation error.
         let (application, staging) = if config.buffer_pool_preallocate {
-            preallocate_pools(growth, max_memory, limit, options, HANDSHAKE)?
+            preallocate_pools(growth.try_clone()?, max_memory, limit, options, HANDSHAKE)?
         } else {
-            BufferPool::managed_with_options(growth, max_memory, limit, options)
+            BufferPool::managed_with_options(growth.try_clone()?, max_memory, limit, options)
         };
+        let staging = Staging::new(staging);
         let links = links
             .into_iter()
             .enumerate()
@@ -411,11 +422,14 @@ impl Manager {
                     lane,
                     templates: templates::Templates::default(),
                     rx: rx.clone(),
-                    staging_used: staging_used.clone(),
                     staging: staging.clone(),
                     reclaimer: reclaimer.clone(),
                     #[cfg(all(feature = "rdma", feature = "test-support"))]
                     shared_replies: Default::default(),
+                    #[cfg(all(feature = "rdma", feature = "test-support"))]
+                    shared_callbacks: Default::default(),
+                    #[cfg(all(feature = "rdma", feature = "test-support"))]
+                    shared_submissions: Default::default(),
                     tx,
                     calls,
                     deadlines: Default::default(),
@@ -430,6 +444,7 @@ impl Manager {
                 streams: Mutex::new(streams),
                 slots: Admission::default(),
                 stop: CancellationToken::new(),
+                growth,
             },
             application,
         ))
@@ -449,7 +464,7 @@ impl Manager {
                     biased;
                     () = stop.cancelled() => {}
                     () = link.deadlines.sweep() => unreachable!(),
-                    () = link.reclaim_staging(), if link.lane == 0 => unreachable!(),
+                    () = link.staging.reclaim_idle(), if link.lane == 0 => unreachable!(),
                     _ = stream.run(true, |control, data| link.receive(&state, control, data)) => {
                         // EOF cannot establish DMA completion. Losing even
                         // one lane invalidates the entire shared arena set.
@@ -484,7 +499,8 @@ impl Manager {
         write_target: Option<&Arc<WriteTarget>>,
         method: &MethodName,
     ) -> Result<Message> {
-        let connect = Instant::now() + client.connect_timeout;
+        let start = ClockSample::now();
+        let connect = start.instant + client.connect_timeout;
         let end = connect + client.timeout;
         let end = ctx.deadline.map_or(end, |d| d.min(end));
         let link = self.choose(&ctx.endpoint, !attachment.buffers().is_empty());
@@ -514,42 +530,46 @@ impl Manager {
             Vec::new()
         };
         let format = PayloadFormat::from_use_msgpack(client.use_msgpack);
-        let (data, grant) = request::encode(
+        let (len, body) = request::encode(
             req,
             format,
             &link.staging,
             &link.reclaimer,
             link.tx.body_budget(),
+            end,
         )?;
-        let shared = grant.as_ref().map(|grant| grant.regions()[0]);
-        let len = request_len(shared.as_ref(), data.len())?;
         let _slot = self.slots.acquire(request_slots(len))?;
-        if shared.is_some() && !link.staging_used.load(Ordering::Relaxed) {
-            link.staging_used.store(true, Ordering::Relaxed);
-        }
-        const _: () = assert!(crate::MAX_REGIONS == ruapc_wire::ipc::IPC_REGIONS);
         if read.len() > crate::MAX_REGIONS || write.len() > crate::MAX_REGIONS {
             return Err(ErrorKind::InvalidCopyOp.into());
         }
         let charge = attachment.charge_bytes;
         let memory = (!read.is_empty() || !write.is_empty() || charge != 0).then(|| {
             Box::new(ruapc_wire::ipc::Memory {
+                body: Vec::new(),
                 read,
                 write,
                 charge,
             })
         });
-        let request = Submission {
+        let mut request = Submission {
             id,
-            shared,
+            shared: None,
             memory,
-            connect_by: Deadline::new(connect).0,
-            parent_deadline: ctx.deadline.map(|by| Deadline::new(by).0),
+            connect_by: start.deadline(connect).0,
+            parent_deadline: ctx.deadline.map(|by| start.deadline(by).0),
         };
-        let source = attachment.source.map(|source| (source, end));
+        let (data, grant) = body.attach(&mut request);
+        #[cfg(all(feature = "rdma", feature = "test-support"))]
+        let shared_vector = request
+            .memory
+            .as_ref()
+            .is_some_and(|memory| !memory.body.is_empty());
         let exchange = pin!(async {
             let control = if let ContextEndpoint::Endpoint(peer) = &ctx.endpoint
-                && let Some(template) = link.templates.get(&link.tx, peer, method, client).await?
+                && let Some(template) = link
+                    .templates
+                    .get(&link.tx, peer, method, client, end)
+                    .await?
             {
                 Op(Descriptor::Submit { template, request })
             } else {
@@ -567,7 +587,8 @@ impl Manager {
                     method: method.clone(),
                 })
             };
-            link.exchange(&ticket, source, control, data).await
+            link.exchange(&ticket, attachment.source, control, data, end)
+                .await
         });
         // The grant remains live across connection setup and any safe retry.
         // Dropping this future seals it even if Cancel is delayed in the ring.
@@ -576,7 +597,7 @@ impl Manager {
         let from_shared = !matches!(response, reply::Response::Inline(..));
         let (header, body) = match response {
             reply::Response::Inline(header, body) => (header, body),
-            reply::Response::Rx(header, data) => (header, data.into()),
+            reply::Response::Rx(header, data) => (header, data),
             reply::Response::Reused {
                 header,
                 generation,
@@ -587,7 +608,19 @@ impl Manager {
         if from_shared {
             link.shared_replies.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(all(feature = "rdma", feature = "test-support"))]
+        if shared_vector {
+            link.shared_submissions.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(Message::new(header.into_meta(0), body))
+    }
+
+    #[cfg(all(feature = "rdma", feature = "test-support"))]
+    pub(super) fn shared_callbacks(&self) -> u64 {
+        self.links
+            .iter()
+            .map(|link| link.shared_callbacks.load(Ordering::Relaxed))
+            .sum()
     }
 
     #[cfg(all(feature = "rdma", feature = "test-support"))]
@@ -595,6 +628,19 @@ impl Manager {
         self.links
             .iter()
             .map(|link| link.shared_replies.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    #[cfg(all(feature = "rdma", feature = "test-support"))]
+    pub(super) async fn wait_for_staging(&self) {
+        self.links[0].staging.wait_for_maintenance().await;
+    }
+
+    #[cfg(all(feature = "rdma", feature = "test-support"))]
+    pub(super) fn shared_submissions(&self) -> u64 {
+        self.links
+            .iter()
+            .map(|link| link.shared_submissions.load(Ordering::Relaxed))
             .sum()
     }
 
@@ -630,7 +676,8 @@ impl Manager {
                     &ticket,
                     None,
                     request,
-                    request::EncodedBody::Inline(Bytes::new()),
+                    RingBody::Inline(Vec::new()),
+                    deadline,
                 ),
             )
             .await
@@ -652,10 +699,87 @@ impl Manager {
         response: &impl Serialize,
         deadline: Instant,
     ) -> Result<()> {
-        self.links[callback.lane]
-            .tx
-            .send_callback_reply(callback.token, header, response, deadline)
-            .await
+        let link = &self.links[callback.lane];
+        if Instant::now() >= deadline {
+            return Err(ErrorKind::Timeout.into());
+        }
+        let notify_overload = |error: &crate::Error| {
+            if error.kind == ErrorKind::Overloaded && Instant::now() < deadline {
+                link.tx.notify(Control::CallbackOverloaded {
+                    token: callback.token,
+                });
+            }
+        };
+        let grant = match request::encode_callback(
+            response,
+            header.payload_format(),
+            &link.staging,
+            &link.reclaimer,
+            link.tx.body_budget(),
+            deadline,
+        ) {
+            Ok(request::WholeBody::Ring(data)) => {
+                let control = Control::Respond {
+                    token: callback.token,
+                    header,
+                };
+                return link.tx.send_encoded(control, data, deadline).await;
+            }
+            Ok(request::WholeBody::SharedBlocks(grant)) => grant,
+            Err(error) => {
+                if error.kind == ErrorKind::Overloaded {
+                    notify_overload(&error);
+                } else if header.kind() == crate::ReplyKind::Application
+                    && Instant::now() < deadline
+                {
+                    // Encoding stopped before publication. Later errors from the
+                    // daemon's acknowledgement must never trigger a second reply.
+                    let header =
+                        ReplyHeader::new(header.payload_format(), crate::ReplyKind::FrameworkError);
+                    let bytes = payload(
+                        &Err::<(), _>(error.for_failed_reply()),
+                        header.payload_format(),
+                    )?;
+                    Box::pin(link.tx.send(
+                        Control::Respond {
+                            token: callback.token,
+                            header,
+                        },
+                        bytes,
+                        deadline,
+                    ))
+                    .await?;
+                }
+                return Err(error);
+            }
+        };
+        if Instant::now() >= deadline {
+            return Err(ErrorKind::Timeout.into());
+        }
+        let ticket = link.reserve().inspect_err(notify_overload)?;
+        let control = Control::RespondBlocks {
+            token: callback.token,
+            id: ticket.id(),
+            header,
+            blocks: grant.regions().to_vec(),
+        };
+        // Acceptance ends further path retries. An accepted network source still
+        // owns its claim when this function seals and releases its local grant.
+        let by = deadline.into();
+        // Only a multi-block callback needs the exchange future. Keeping it
+        // off the ordinary reply future also keeps each TCP handler task small.
+        let exchange = link.exchange(
+            &ticket,
+            None,
+            control,
+            RingBody::Inline(Vec::new()),
+            deadline,
+        );
+        let response = Box::pin(link.deadlines.run(&ticket, by, exchange)).await?;
+        response.check_read_ack()?;
+        #[cfg(all(feature = "rdma", feature = "test-support"))]
+        link.shared_submissions.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -668,15 +792,16 @@ impl Link {
     async fn exchange(
         &self,
         ticket: &slots::Ticket<'_>,
-        borrow: Option<(&ReadSource<'_>, Instant)>,
+        borrow: Option<&ReadSource<'_>>,
         control: Control,
-        data: request::EncodedBody,
+        data: RingBody,
+        deadline: Instant,
     ) -> Result<reply::Response> {
         let id = ticket.id();
         let (source, driver) = borrow
-            .map(|(source, end)| {
+            .map(|source| {
                 let (tx, rx) = mpsc::channel(PROBE_CAPACITY);
-                (tx, (source, end, rx))
+                (tx, (source, rx))
             })
             .unzip();
         ticket.insert(Pending { source });
@@ -685,10 +810,12 @@ impl Link {
             id,
             published: false,
         };
-        self.tx.send_encoded(control, data).await?;
+        if let Some(frame) = self.tx.try_encoded(control, data, deadline)? {
+            Box::pin(self.tx.finish_queued(frame, deadline)).await?;
+        }
         cancel.published = true;
         let result = match driver {
-            Some((source, end, rx)) => drive_probes(source, end, rx, ticket.response()).await,
+            Some((source, rx)) => drive_probes(source, deadline, rx, ticket.response()).await,
             None => ticket.response().await,
         };
         // Collecting a reply already retired the ID, even for an RPC error.
@@ -727,18 +854,33 @@ impl Link {
                     }),
                 );
             }
+            Op(Descriptor::RxGroup {
+                id,
+                header,
+                generation,
+                parts,
+            }) => {
+                let views = self.rx.take_group(generation, &parts).map_err(invalid)?;
+                self.calls.complete(
+                    id,
+                    Ok(reply::Response::Rx(
+                        header,
+                        crate::Payload::from_segments(views),
+                    )),
+                );
+            }
             Op(Descriptor::RxReply {
                 id,
                 header,
                 generation,
-                offset,
+                slot,
                 len,
             }) => {
                 // Take even a late reply. The last Bytes owner returns its
                 // slot, including when cancellation has withdrawn the ticket.
-                let body = self.rx.take(generation, offset, len).map_err(invalid)?;
+                let body = self.rx.take(generation, slot, len).map_err(invalid)?;
                 self.calls
-                    .complete(id, Ok(reply::Response::Rx(header, body)));
+                    .complete(id, Ok(reply::Response::Rx(header, body.into())));
             }
             Op(Descriptor::Probe { id, token, by }) => {
                 let source = self
@@ -767,7 +909,22 @@ impl Link {
                 token,
                 meta,
                 by,
+                shared,
             } => {
+                let data = if let Some(rx) = shared {
+                    if !data.is_empty() {
+                        return Err(invalid("shared callback contains inline bytes"));
+                    }
+                    let parts = self
+                        .rx
+                        .take_group(rx.generation, &rx.parts)
+                        .map_err(invalid)?;
+                    #[cfg(all(feature = "rdma", feature = "test-support"))]
+                    self.shared_callbacks.fetch_add(1, Ordering::Relaxed);
+                    crate::Payload::from_segments(parts)
+                } else {
+                    data
+                };
                 if let Some(state) = state.upgrade() {
                     let mut ctx = Context::on_connection(
                         state.clone(),
@@ -797,6 +954,7 @@ impl Link {
 mod tests {
     use super::*;
     use crate::ReplyKind;
+    use bytes::Bytes;
 
     #[tokio::test]
     async fn only_the_borrower_confirms_live_probes_and_drop_refuses_the_rest() {
@@ -853,16 +1011,148 @@ mod tests {
             lane: 0,
             templates: Default::default(),
             rx: reader.join().unwrap(),
-            staging_used: Default::default(),
-            staging: BufferPool::new(vec![]),
+            staging: Staging::new(
+                ruapc_bufpool::BufferPoolBuilder::new(vec![])
+                    .max_memory(0)
+                    .build(),
+            ),
             reclaimer: Reclaimer::new(),
             #[cfg(all(feature = "rdma", feature = "test-support"))]
             shared_replies: Default::default(),
+            #[cfg(all(feature = "rdma", feature = "test-support"))]
+            shared_callbacks: Default::default(),
+            #[cfg(all(feature = "rdma", feature = "test-support"))]
+            shared_submissions: Default::default(),
             tx,
             calls: slots::Calls::new(ID_ALIGN).unwrap(),
             deadlines: Default::default(),
         });
         (link, pool)
+    }
+
+    fn test_manager(link: Arc<Link>) -> Manager {
+        Manager {
+            watchdog: None,
+            links: Box::new([link]),
+            streams: Default::default(),
+            rotation: LaneRotation::new(1),
+            slots: Admission::default(),
+            stop: CancellationToken::new(),
+            growth: UnixStream::pair().unwrap().0,
+        }
+    }
+
+    pub(in crate::managed) fn callback_manager(tx: Sender) -> Manager {
+        test_manager(test_link(tx).0)
+    }
+
+    pub(in crate::managed) fn callback_route(token: u64) -> CallbackRoute {
+        CallbackRoute { lane: 0, token }
+    }
+
+    #[tokio::test]
+    async fn callback_encoding_failure_returns_one_bounded_framework_error() {
+        struct Unencodable;
+        impl Serialize for Unencodable {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                _: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("界".repeat(512)))
+            }
+        }
+        let (tx, _stream, _socket, mut reader) = crate::managed::stream::test_sender();
+        let (link, _pool) = test_link(tx);
+        let mgr = test_manager(link);
+        for format in [PayloadFormat::MessagePack, PayloadFormat::Json] {
+            let header = ReplyHeader::new(format, ReplyKind::Application);
+            let by = Instant::now() + Duration::from_secs(5);
+            let error = mgr
+                .respond(
+                    CallbackRoute { lane: 0, token: 79 },
+                    header,
+                    &Unencodable,
+                    by,
+                )
+                .await
+                .unwrap_err();
+            let mut input = bytes::BytesMut::new();
+            reader.read(&mut input, ring::CAPACITY).unwrap();
+            let (control, data) = ruapc_wire::ipc::decode_frame::<Control>(&mut input)
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(control, Control::Respond { token: 79, header } if header == ReplyHeader::new(format, ReplyKind::FrameworkError))
+            );
+            let sent = ruapc_wire::deserialize_payload::<Result<()>>(&data, format)
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(sent.kind, error.kind);
+            assert!(!sent.msg.is_empty() && sent.msg.len() <= 256);
+            assert!(error.msg.starts_with(&sent.msg));
+            assert!(input.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_manager_interrupts_a_stalled_staging_exchange() {
+        use rustix::net::{RecvFlags, recv};
+        let (tx, _stream, _socket, _reader) = crate::managed::stream::test_sender();
+        let (mut link, _pool) = test_link(tx);
+        let (growth, peer) = UnixStream::pair().unwrap();
+        let (_app, pool) =
+            BufferPool::managed_with_staging(growth.try_clone().unwrap(), 0, 4 << 20);
+        let staging = Staging::new(pool);
+        Arc::get_mut(&mut link).unwrap().staging = staging.clone();
+        let mut mgr = test_manager(link);
+        mgr.growth = growth;
+        staging.warm(4 << 20, 1);
+        // Keep the peer connected without sending a registration response.
+        let peer = tokio::task::spawn_blocking(move || {
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            assert_eq!(recv(&peer, &mut [0_u8; 1], RecvFlags::PEEK).unwrap().1, 1);
+            peer
+        })
+        .await
+        .unwrap();
+        drop(mgr);
+        tokio::time::timeout(Duration::from_secs(5), staging.wait_for_maintenance())
+            .await
+            .unwrap();
+        drop(peer);
+    }
+
+    #[tokio::test]
+    async fn full_ticket_table_rejects_a_shared_callback_reply_without_waiting() {
+        use ruapc_bufpool::managed::ArenaServer;
+        let (tx, _stream, _socket, mut reader) = crate::managed::stream::test_sender();
+        let (mut link, _pool) = test_link(tx);
+        let (grow, peer) = UnixStream::pair().unwrap();
+        let arenas = ArenaServer::new(Vec::new());
+        let growth = std::thread::spawn(move || arenas.serve(peer));
+        let staging = BufferPool::managed(grow, 16 << 20);
+        drop(staging.allocate(16 << 20).unwrap());
+        Arc::get_mut(&mut link).unwrap().staging = Staging::new(staging);
+        let mgr = test_manager(link);
+        let tickets: Vec<_> = (0..MAX_CALLS)
+            .map(|_| mgr.links[0].reserve().unwrap())
+            .collect();
+        let route = CallbackRoute { lane: 0, token: 12 };
+        let by = Instant::now() + Duration::from_secs(5);
+        let error = mgr
+            .respond(route, READ_ACK, &"a".repeat(5 << 20), by)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Overloaded);
+        let mut data = bytes::BytesMut::new();
+        reader.read(&mut data, ring::CAPACITY).unwrap();
+        let (control, _) = ruapc_wire::ipc::decode_frame::<Control>(&mut data)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(control, Control::CallbackOverloaded { token: 12 }));
+        drop(tickets);
+        drop(mgr);
+        growth.join().unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -926,7 +1216,7 @@ mod tests {
             let id = ticket.id();
             ticket.insert(Pending { source: None });
             let reply = pool.publish(pool.allocate(8192).unwrap()).unwrap();
-            let (generation, offset, len) = reply.descriptor();
+            let (generation, slot, len) = reply.descriptor();
             reply.commit();
             if cancel_first {
                 assert!(link.calls.cancel(id));
@@ -937,7 +1227,7 @@ mod tests {
                     id,
                     header: ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
                     generation,
-                    offset,
+                    slot,
                     len,
                 }),
                 Bytes::new(),

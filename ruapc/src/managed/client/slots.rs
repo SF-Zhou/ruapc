@@ -396,7 +396,7 @@ mod tests {
                 id,
                 Ok(Response::Rx(
                     ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
-                    Bytes::from_owner(bytes.clone()),
+                    Bytes::from_owner(bytes.clone()).into(),
                 )),
             );
             assert_eq!(Arc::strong_count(&bytes), if cancel { 1 } else { 2 });

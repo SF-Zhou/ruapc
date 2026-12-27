@@ -133,6 +133,15 @@ impl Drop for Daemon {
     }
 }
 
+/// Reverse requests received through an acquired shared RX vector.
+pub fn shared_callbacks(ctx: &crate::Context) -> u64 {
+    ctx.state
+        .manager
+        .as_ref()
+        .expect("managed context")
+        .shared_callbacks()
+}
+
 /// Shared response buffers recovered successfully by this client state.
 pub fn shared_replies(ctx: &crate::Context) -> u64 {
     ctx.state
@@ -140,6 +149,25 @@ pub fn shared_replies(ctx: &crate::Context) -> u64 {
         .as_ref()
         .expect("managed context")
         .shared_replies()
+}
+
+/// Wait for the optional staging warmup started by a preceding SDK call.
+pub async fn wait_for_staging(ctx: &crate::Context) {
+    ctx.state
+        .manager
+        .as_ref()
+        .expect("managed context")
+        .wait_for_staging()
+        .await;
+}
+
+/// Network requests and callback replies accepted with a shared TX body vector.
+pub fn shared_submissions(ctx: &crate::Context) -> u64 {
+    ctx.state
+        .manager
+        .as_ref()
+        .expect("managed context")
+        .shared_submissions()
 }
 
 /// Hold two incoming callback writes before READ dispatch. Each continuation

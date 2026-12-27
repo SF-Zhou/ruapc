@@ -648,23 +648,41 @@ impl RdmaSocket {
             .map_err(|_| Error::kind(ErrorKind::Overloaded))?;
         let registrations = &self.large().destination_registrations;
         #[cfg(target_os = "linux")]
-        if len <= BODY_CHUNK_SIZE
-            && meta.is_rsp()
-            && let Some((route, by)) = state.waiter.managed_route(meta.msgid, rpc_id)
+        if let Some((owner_id, route, by)) =
+            crate::managed::ReplyDestination::route(state, meta, rpc_id, len)
         {
-            let by = deadline.min(by);
-            let shared = route.read_destination(len, capacity, by).await;
-            if !state.waiter.pending_on_connection(meta.msgid, rpc_id) {
+            let deadline = deadline.min(by);
+            let waiter = state.waiter.clone();
+            let original = route.clone();
+            let wanted = move || {
+                waiter
+                    .managed_route(owner_id, rpc_id)
+                    .is_some_and(|(current, _)| Arc::ptr_eq(&current, &original))
+            };
+            let shared = route
+                .read_destination(len, capacity, deadline, wanted.clone())
+                .await;
+            if Instant::now() >= deadline || !wanted() {
                 return Ok(None);
             }
-            if let Some((mut buffer, destination)) = shared {
-                buffer.set_len(len);
+            if let Some((buffers, destination)) = shared {
                 return Ok(Some(PayloadRead {
-                    buffers: vec![buffer],
+                    buffers,
                     permit,
                     managed: Some(destination),
                 }));
             }
+            // A reverse request routed to an SDK still needs its original parent
+            // while allocating ordinary blocks after a shared-pool miss.
+            return PayloadRead::allocate(
+                &self.rdmabuf_pool,
+                registrations,
+                len,
+                permit,
+                deadline,
+                wanted,
+            )
+            .await;
         }
         let waiter = meta.is_rsp().then(|| (state.waiter.clone(), meta.msgid));
         let wanted = move || {
@@ -823,16 +841,18 @@ impl ConfirmedDelivery {
         #[cfg(target_os = "linux")]
         if let Some(destination) = read.managed {
             socket.validate_received_binding(&meta)?;
-            let [buffer]: [Buffer; 1] =
-                read.buffers.try_into().expect("one managed RX destination");
-            drop(read.permit);
-            destination.deliver(
-                &state.waiter,
-                socket.rpc_id(meta.rdma_binding()),
-                meta,
-                buffer,
-            );
-            return Ok(());
+            let conn = socket.rpc_id(meta.rdma_binding());
+            if meta.is_rsp() {
+                drop(read.permit);
+                destination.deliver(&state.waiter, conn, meta, read.buffers);
+                return Ok(());
+            }
+            if let Some(by) = destination.callback_deadline(state, &meta, conn) {
+                drop(read.permit);
+                return destination.deliver_callback(socket, state, meta, by, read.buffers);
+            }
+            // The parent went away. Keep the buffers private and route this
+            // request through the ordinary unknown-method path.
         }
         let payload = Payload::from_reserved_segments(read.buffers, read.permit, Buffer::capacity);
         let message = Message::new(meta, payload);

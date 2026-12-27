@@ -176,7 +176,7 @@ impl Payload {
     }
 
     /// Transfers each segment into owned bytes. Shared and registered segments
-    /// keep their backing storage.
+    /// keep their backing storage. An inline payload copies its bytes out.
     pub fn into_segments(self) -> Vec<Bytes> {
         match self.0 {
             Storage::Segmented(body) => body.parts.collect(),

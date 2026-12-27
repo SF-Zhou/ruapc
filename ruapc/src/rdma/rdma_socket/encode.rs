@@ -160,6 +160,46 @@ struct GrowingMessage<'a> {
 }
 
 impl RdmaSocket {
+    /// IPC has already checked the canonical block geometry and claimed the
+    /// whole vector. Keep the imported mappings as the network READ source.
+    #[cfg(target_os = "linux")]
+    pub(in crate::rdma) fn frame_body_blocks(
+        &self,
+        binding: RdmaBinding,
+        meta: &mut MsgMeta,
+        blocks: Vec<Buffer>,
+        deadline: Option<Instant>,
+    ) -> SubmitResult<Encoded> {
+        let len = blocks.iter().map(Buffer::len).sum::<usize>();
+        if len <= self.max_msg_size {
+            return self.serialize_msg(
+                binding,
+                meta,
+                ruapc_wire::EncodedSegments(&blocks),
+                deadline,
+            );
+        }
+        if len > self.max_body_bytes {
+            return Err(Error::new(
+                ErrorKind::SerializeFailed,
+                "message exceeds negotiated RDMA body limit".into(),
+            )
+            .into());
+        }
+        // Staging allocates a full block for the writer's final partial region.
+        let capacity = blocks
+            .len()
+            .checked_mul(BODY_CHUNK_SIZE)
+            .ok_or(ErrorKind::Overloaded)?;
+        let permit =
+            reserve_bytes(&self.large().send_bytes, capacity).map_err(|error| match error {
+                TryAcquireError::Closed => SubmitError::closed(),
+                TryAcquireError::NoPermits => SubmitError::Terminal(ErrorKind::Overloaded.into()),
+            })?;
+        meta.set_rdma_binding(binding);
+        Ok(Encoded::Remote(RemoteBody { blocks, permit }))
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn frame_shared(
         &self,
@@ -231,7 +271,7 @@ impl RdmaSocket {
         Ok(Encoded::Remote(RemoteBody { blocks, permit }))
     }
 
-    pub(super) fn serialize_msg(
+    pub(in crate::rdma) fn serialize_msg(
         &self,
         binding: RdmaBinding,
         meta: &mut MsgMeta,

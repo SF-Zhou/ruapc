@@ -39,6 +39,8 @@ struct Pending<T, G> {
     grant: Option<G>,
     remaining: usize,
     chunks: Vec<Bytes>,
+    // The decoder provisioned input for the current admitted block.
+    filling: bool,
 }
 
 /// Incrementally decode manager frames, retaining at most one partial
@@ -54,6 +56,20 @@ impl<T, G> Default for BodyDecoder<T, G> {
 }
 
 impl<T: DeserializeOwned + From<Descriptor>, G> BodyDecoder<T, G> {
+    /// Bound a transport read following an incomplete frame. Filling exactly the
+    /// admitted block keeps the next bytes from growing its backing allocation.
+    /// Headers and refused bodies use the transport's ordinary read quota.
+    #[inline]
+    pub fn read_limit(&self, buffered: usize, quota: usize) -> usize {
+        match self.pending.as_ref() {
+            Some(state) if state.grant.is_some() => {
+                let next = state.remaining.min(BODY_CHUNK_SIZE);
+                quota.min(next.saturating_sub(buffered))
+            }
+            _ => quota,
+        }
+    }
+
     /// Extract the next complete operation. An incomplete extended frame can
     /// consume its prefix and full blocks, bounding the contiguous input buffer.
     /// The receiver grants space before retaining any body blocks. A refusal
@@ -80,6 +96,7 @@ impl<T: DeserializeOwned + From<Descriptor>, G> BodyDecoder<T, G> {
                 grant: None,
                 remaining: len,
                 chunks: Vec::new(),
+                filling: false,
             });
         }
         let state = self.pending.as_mut().unwrap();
@@ -113,10 +130,27 @@ impl<T: DeserializeOwned + From<Descriptor>, G> BodyDecoder<T, G> {
         while state.remaining != 0 {
             let next = state.remaining.min(BODY_CHUNK_SIZE);
             if input.len() < next {
-                input.reserve((next - input.len()).min(64 << 10));
+                // Start each block in its own allocation. Input may be a view
+                // into a much larger batch, even when its visible capacity fits.
+                if !state.filling {
+                    let mut block = BytesMut::with_capacity(next);
+                    block.extend_from_slice(input);
+                    *input = block;
+                    state.filling = true;
+                }
                 return Ok(None);
             }
-            state.chunks.push(input.split_to(next).freeze());
+            let block = if state.filling && input.len() == next && input.capacity() == next {
+                std::mem::take(input).freeze()
+            } else {
+                // A caller can supply already coalesced bytes or read beyond
+                // the suggested limit. Keep retained blocks independently owned.
+                let block = Bytes::copy_from_slice(&input[..next]);
+                input.advance(next);
+                block
+            };
+            state.chunks.push(block);
+            state.filling = false;
             state.remaining -= next;
         }
         let state = self.pending.take().unwrap();
@@ -190,6 +224,77 @@ mod tests {
         );
         assert_eq!(calls, 1);
         assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn admitted_body_owns_each_block_and_preserves_the_read_quota() {
+        let head = header();
+        let mut input = BytesMut::with_capacity(3 * BODY_CHUNK_SIZE);
+        let backing = input.as_ptr();
+        input.extend_from_slice(&segmented_header(&head, BODY_CHUNK_SIZE + 3).unwrap());
+        input.extend_from_slice(b"start");
+        let mut decoder = BodyDecoder::<Operation, ()>::default();
+        assert!(
+            decoder
+                .next_frame(&mut input, |_, _| Ok(Some(())))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(input.capacity(), BODY_CHUNK_SIZE);
+        assert_ne!(backing, input.as_ptr());
+        let full = input.as_ptr();
+        const QUOTA: usize = 64 << 10;
+        while input.len() < BODY_CHUNK_SIZE {
+            let n = decoder.read_limit(input.len(), QUOTA);
+            assert_eq!(n, QUOTA.min(BODY_CHUNK_SIZE - input.len()));
+            input.resize(input.len() + n, 0x42);
+        }
+        assert!(
+            decoder
+                .next_frame(&mut input, |_, _| unreachable!())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(decoder.read_limit(0, QUOTA), 3);
+        let tail = input.as_ptr();
+        input.extend_from_slice(b"end");
+        let (_, Body::Segmented(chunks, ())) = decoder
+            .next_frame(&mut input, |_, _| unreachable!())
+            .unwrap()
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(chunks[0].as_ptr(), full);
+        assert_eq!(&chunks[0][..5], b"start");
+        assert_eq!(chunks[1].as_ptr(), tail);
+        assert_eq!(&chunks[1][..], b"end");
+        assert_eq!(input.capacity(), 0);
+        assert_eq!(decoder.read_limit(0, QUOTA), QUOTA);
+    }
+
+    #[test]
+    fn coalesced_input_does_not_pin_neighboring_bytes() {
+        let head = header();
+        let len = BODY_CHUNK_SIZE + 2;
+        let mut input = BytesMut::from(&segmented_header(&head, len).unwrap()[..]);
+        input.resize(input.len() + len, 0xaa);
+        input.extend_from_slice(&head);
+        let backing = input.as_ptr_range();
+        let mut decoder = BodyDecoder::<Operation, ()>::default();
+        let (_, Body::Segmented(chunks, ())) = decoder
+            .next_frame(&mut input, |_, _| Ok(Some(())))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(input.as_ref(), head.as_ref());
+        assert_eq!(chunks.len(), 2);
+        for part in chunks {
+            assert!(!backing.contains(&part.as_ptr()));
+            assert!(part.iter().all(|&byte| byte == 0xaa));
+        }
     }
 
     #[test]

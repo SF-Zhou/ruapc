@@ -22,6 +22,7 @@ const MEMORY: u8 = 4;
 const DEADLINE: u8 = 1;
 const SHARED: u8 = 2;
 const RX_REPLY: u8 = 0x87;
+const RX_GROUP: u8 = 0x89;
 const REGION_BYTES: usize = 32;
 
 /// Stack space for common submissions including one memory region.
@@ -36,13 +37,16 @@ pub struct Memory {
     pub read: Vec<Region>,
     pub write: Vec<Region>,
     pub charge: u64,
+    /// Transport-owned serialized body, independent of both application spaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body: Vec<Region>,
 }
 
-fn extension(read: usize, write: usize) -> CodecResult<usize> {
-    if read > IPC_REGIONS || write > IPC_REGIONS {
+fn extension(read: usize, write: usize, body: usize) -> CodecResult<usize> {
+    if read > IPC_REGIONS || write > IPC_REGIONS || body > IPC_REGIONS {
         return Err(CodecErrorKind::InvalidFrame.into());
     }
-    Ok(16 + (read + write) * REGION_BYTES)
+    Ok(16 + (read + write + body) * REGION_BYTES)
 }
 
 /// The per-call part of both template and fully described calls. All
@@ -79,8 +83,15 @@ pub enum Descriptor {
         id: u64,
         header: ReplyHeader,
         generation: u64,
-        offset: u32,
+        slot: u32,
         len: u32,
+    },
+    /// One atomic publication of ordered RX blocks.
+    RxGroup {
+        id: u64,
+        header: ReplyHeader,
+        generation: u64,
+        parts: Vec<ruapc_bufpool::managed::rx::Part>,
     },
     /// Revoke a pending call.
     Cancel { id: u64 },
@@ -119,8 +130,14 @@ impl Descriptor {
                 let fixed = 32 + usize::from(shared.is_some()) * REGION_BYTES;
                 match memory {
                     None => fixed,
-                    Some(m) => fixed + extension(m.read.len(), m.write.len())?,
+                    Some(m) => fixed + extension(m.read.len(), m.write.len(), m.body.len())?,
                 }
+            }
+            Self::RxGroup { parts, .. } => {
+                if !(2..=IPC_REGIONS).contains(&parts.len()) {
+                    return Err(CodecErrorKind::InvalidArgument.into());
+                }
+                24 + 8 * parts.len()
             }
             Self::SharedReply { .. } | Self::RxReply { .. } | Self::Probe { .. } => 32,
             _ => 16,
@@ -155,8 +172,10 @@ impl Descriptor {
                 let mut options = if deadline.is_some() { DEADLINE } else { 0 };
                 if let Some(m) = memory {
                     options |= MEMORY;
-                    dst.put_u32(m.read.len() as u32);
-                    dst.put_u32(m.write.len() as u32);
+                    dst.put_u16(m.read.len() as u16);
+                    dst.put_u16(m.write.len() as u16);
+                    dst.put_u16(m.body.len() as u16);
+                    dst.put_u16(0);
                     dst.put_u64(m.charge);
                 }
                 if let Some(region) = shared {
@@ -164,7 +183,7 @@ impl Descriptor {
                     put_region(&mut dst, region);
                 }
                 if let Some(m) = memory {
-                    for &region in m.read.iter().chain(&m.write) {
+                    for &region in m.read.iter().chain(&m.write).chain(&m.body) {
                         put_region(&mut dst, region);
                     }
                 }
@@ -186,16 +205,30 @@ impl Descriptor {
                 dst.put_u32(0);
                 (SHARED_REPLY, header.options(), 0)
             }
+            Self::RxGroup {
+                id,
+                header,
+                generation,
+                ref parts,
+            } => {
+                dst.put_u64(id);
+                dst.put_u64(generation);
+                for part in parts {
+                    dst.put_u32(part.slot);
+                    dst.put_u32(part.len);
+                }
+                (RX_GROUP, header.options(), parts.len() as u16)
+            }
             Self::RxReply {
                 id,
                 header,
                 generation,
-                offset,
+                slot,
                 len,
             } => {
                 dst.put_u64(id);
                 dst.put_u64(generation);
-                dst.put_u32(offset);
+                dst.put_u32(slot);
                 dst.put_u32(len);
                 (RX_REPLY, header.options(), 0)
             }
@@ -261,14 +294,21 @@ where
                     return Ok(None);
                 }
                 let mut src = &input[32..40];
-                let read = src.get_u32() as usize;
-                let write = src.get_u32() as usize;
-                size += extension(read, write)?;
-                counts = Some((read, write));
+                let read = src.get_u16() as usize;
+                let write = src.get_u16() as usize;
+                let body = src.get_u16() as usize;
+                if src.get_u16() != 0 {
+                    return Err(CodecErrorKind::InvalidFrame.into());
+                }
+                size += extension(read, write, body)?;
+                counts = Some((read, write, body));
             }
             size
         }
         REPLY if template == 0 => 16,
+        RX_GROUP if (2..=IPC_REGIONS as u16).contains(&template) && payload == 0 => {
+            24 + 8 * usize::from(template)
+        }
         SHARED_REPLY | RX_REPLY if template == 0 && payload == 0 => 32,
         PROBE if template == 0 && options == 0 && payload == 0 => 32,
         CONFIRM if template == 0 && options <= 1 && payload == 0 => 16,
@@ -290,9 +330,9 @@ where
             if options & DEADLINE == 0 && deadline != 0 {
                 return Err(CodecErrorKind::InvalidFrame.into());
             }
-            let spaces = counts.map(|(r, w)| {
+            let spaces = counts.map(|(r, w, b)| {
                 src.advance(8);
-                (r, w, src.get_u64())
+                (r, w, b, src.get_u64())
             });
             Descriptor::Submit {
                 template,
@@ -301,21 +341,33 @@ where
                     connect_by,
                     parent_deadline: (options & DEADLINE != 0).then_some(deadline),
                     shared: (options & SHARED != 0).then(|| get_region(&mut src)),
-                    memory: spaces.map(|(r, w, charge)| {
+                    memory: spaces.map(|(r, w, b, charge)| {
                         Box::new(Memory {
                             read: (0..r).map(|_| get_region(&mut src)).collect(),
                             write: (0..w).map(|_| get_region(&mut src)).collect(),
+                            body: (0..b).map(|_| get_region(&mut src)).collect(),
                             charge,
                         })
                     }),
                 },
             }
         }
+        RX_GROUP => Descriptor::RxGroup {
+            id,
+            header: reply_header()?,
+            generation: src.get_u64(),
+            parts: (0..template)
+                .map(|_| ruapc_bufpool::managed::rx::Part {
+                    slot: src.get_u32(),
+                    len: src.get_u32(),
+                })
+                .collect(),
+        },
         RX_REPLY => Descriptor::RxReply {
             id,
             header: reply_header()?,
             generation: src.get_u64(),
-            offset: src.get_u32(),
+            slot: src.get_u32(),
             len: src.get_u32(),
         },
         REPLY => Descriptor::Reply {
@@ -507,6 +559,7 @@ mod tests {
             unreachable!()
         };
         *memory = Some(Box::new(Memory {
+            body: vec![],
             read: vec![source, target],
             write: vec![target],
             charge: 7,
@@ -525,10 +578,29 @@ mod tests {
                 id: 8,
                 header,
                 generation: 9,
-                offset: 4096,
+                slot: 4096,
                 len: 15,
             },
             32,
+            b"",
+        );
+        roundtrip(
+            Descriptor::RxGroup {
+                id: 9,
+                header,
+                generation: 14,
+                parts: vec![
+                    ruapc_bufpool::managed::rx::Part {
+                        slot: 2,
+                        len: 4 << 20,
+                    },
+                    ruapc_bufpool::managed::rx::Part {
+                        slot: u32::MAX,
+                        len: 15,
+                    },
+                ],
+            },
+            40,
             b"",
         );
         roundtrip(Descriptor::Cancel { id: 12 }, 16, b"");
@@ -545,7 +617,7 @@ mod tests {
     }
 
     #[test]
-    fn a_submission_can_carry_two_full_attachment_spaces_and_inline_data() {
+    fn a_submission_can_carry_full_body_and_attachment_vectors() {
         let regions: Vec<_> = (0..IPC_REGIONS as u64)
             .map(|i| Region {
                 arena: 1,
@@ -560,17 +632,26 @@ mod tests {
         };
         request.memory = Some(Box::new(Memory {
             write: regions.iter().rev().copied().collect(),
+            body: (0..IPC_REGIONS as u64)
+                .map(|arena| Region {
+                    arena: 2 + arena,
+                    offset: 0,
+                    len: crate::BODY_CHUNK_SIZE as u64,
+                    grant: 4,
+                })
+                .collect(),
             read: regions,
             charge: 1 << 32,
         }));
         let mut scratch = vec![0; item.header_len().unwrap()];
-        let head = item.encode(3, &mut scratch).unwrap();
-        let mut input = BytesMut::from(head);
+        let head = item.encode(0, &mut scratch).unwrap();
+        let split = head.len() - 1;
+        let mut input = BytesMut::from(&head[..split]);
         assert!(decode_frame::<Control>(&mut input).unwrap().is_none());
-        input.extend_from_slice(b"rpc");
+        input.extend_from_slice(&head[split..]);
         let (decoded, payload) = decode_frame::<Control>(&mut input).unwrap().unwrap();
         assert_eq!(decoded, Control::Fixed(item));
-        assert_eq!(payload, &b"rpc"[..]);
+        assert!(payload.is_empty());
         assert!(input.is_empty());
     }
 
@@ -588,9 +669,9 @@ mod tests {
         let mut scratch = [0; INLINE_DESCRIPTOR];
         assert!(request.encode(0, &mut scratch[..47]).is_err());
         let head = request.encode(0, &mut scratch).unwrap();
-        for index in [32, 36] {
+        for index in [32, 34, 36, 38] {
             let mut input = BytesMut::from(head);
-            input[index..index + 4].copy_from_slice(&(IPC_REGIONS as u32 + 1).to_be_bytes());
+            input[index..index + 2].copy_from_slice(&(IPC_REGIONS as u16 + 1).to_be_bytes());
             let before = input.clone();
             assert!(decode_frame::<Control>(&mut input).is_err());
             assert_eq!(before, input);

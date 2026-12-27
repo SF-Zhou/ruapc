@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Attachments, Peer, serve_lane, submit::Operation};
 use crate::{
-    Context, Error, ErrorKind, Payload, Result,
+    Context, Error, ErrorKind, Result,
     managed::{
         Permit,
         protocol::{MAX_CALLS, invalid, request_slots},
@@ -131,6 +131,8 @@ pub(super) struct Worker {
     errors: Arc<Semaphore>,
 }
 
+use super::reply::CallbackBody;
+
 enum Work {
     Heartbeat(oneshot::Sender<()>),
     Lane {
@@ -150,7 +152,7 @@ enum Work {
     Callback {
         route: Arc<Attachments>,
         ctx: Context,
-        payload: Payload,
+        payload: CallbackBody,
         slot: Permit,
     },
     Reject {
@@ -191,7 +193,7 @@ impl Worker {
             .map_err(|_| ErrorKind::ConnectionClosed.into())
     }
 
-    pub(super) fn callback(&self, route: Arc<Attachments>, ctx: Context, payload: Payload) {
+    pub(super) fn callback(&self, route: Arc<Attachments>, ctx: Context, payload: CallbackBody) {
         match route.peer.slots.progress(request_slots(payload.len())) {
             Ok(slot) => {
                 let _ = self.enqueue(Work::Callback {

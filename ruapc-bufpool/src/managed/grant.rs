@@ -22,20 +22,20 @@ pub(super) const STRIDE: usize = SLAB_CLASS_SIZES[0];
 /// Only the first member's state word is used by the grant. Other words are
 /// atomic too, since an invalid descriptor can address an unrelated slot.
 #[repr(C)]
-struct Slot {
-    state: AtomicU64,
-    member: AtomicU64,
+pub(super) struct Slot {
+    pub(super) state: AtomicU64,
+    pub(super) member: AtomicU64,
     head_arena: AtomicU64,
-    index: AtomicU16,
-    count: AtomicU16,
-    len: AtomicU32,
+    pub(super) index: AtomicU16,
+    pub(super) count: AtomicU16,
+    pub(super) len: AtomicU32,
 }
 
 pub(super) const fn slots_bytes(size: usize) -> usize {
     size / STRIDE * size_of::<Slot>()
 }
 
-fn slot(memory: &AlignedMemory, offset: u64) -> &Slot {
+pub(super) fn slot(memory: &AlignedMemory, offset: u64) -> &Slot {
     assert!(memory.mapping.as_ref().is_some_and(|m| !m.is_window()));
     assert!(offset < memory.size() as u64 && offset.is_multiple_of(STRIDE as u64));
     // SAFETY: the aligned shared mapping includes a zero-initialized array
@@ -48,12 +48,6 @@ fn slot(memory: &AlignedMemory, offset: u64) -> &Slot {
             .cast::<Slot>()
             .add(offset as usize / STRIDE)
     }
-}
-
-/// RX windows use the same sidecar layout, but publish only a single buffer.
-pub(super) fn rx_slot(memory: &AlignedMemory, offset: u32) -> (&AtomicU64, &AtomicU32) {
-    let slot = slot(memory, u64::from(offset));
-    (&slot.state, &slot.len)
 }
 
 /// Until the growth handshake completes no client allocation can have

@@ -117,6 +117,12 @@ impl ArenaBudget {
         })
     }
 
+    /// Configured aggregate registration capacity, in bytes.
+    #[must_use]
+    pub fn limit(&self) -> usize {
+        self.max
+    }
+
     /// Bytes reserved or installed, including arenas retained by DMA holds.
     #[must_use]
     pub fn allocated_memory(&self) -> usize {

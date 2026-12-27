@@ -109,7 +109,9 @@ impl RdmaSocket {
             binding,
             meta,
             |meta, by| {
-                if let Some(buffer) = forward.claim_payload()? {
+                if let Some(blocks) = forward.claim_blocks()? {
+                    self.frame_body_blocks(binding, meta, blocks, by)
+                } else if let Some(buffer) = forward.claim_payload()? {
                     self.frame_shared(
                         binding,
                         meta,
@@ -131,7 +133,7 @@ impl RdmaSocket {
         .await
     }
 
-    async fn send_encoded(
+    pub(in crate::rdma) async fn send_encoded(
         self: &Arc<Self>,
         binding: RdmaBinding,
         meta: &mut MsgMeta,

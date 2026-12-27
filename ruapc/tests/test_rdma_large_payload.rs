@@ -214,7 +214,9 @@ impl LargePayloadService for LargePayloadServiceImpl {
 
     async fn callback(&self, ctx: &Context, req: &Blob) -> Result<Blob> {
         assert_no_attachments(ctx);
-        client(true).bounce(ctx, req).await
+        // Exercise a different codec for the nested call and the outer reply.
+        let nested_msgpack = ctx.msg_meta().payload_format() == ruapc_wire::PayloadFormat::Json;
+        client(nested_msgpack).bounce(ctx, req).await
     }
 
     async fn hold(&self, ctx: &Context, req: &Blob) -> Result<Blob> {
@@ -473,20 +475,22 @@ async fn large_callback_completes_with_one_application_slot_per_peer() {
 }
 
 #[cfg(target_os = "linux")]
+struct CheckedBounce(Blob);
+
+#[cfg(target_os = "linux")]
+impl LargePayloadCallback for CheckedBounce {
+    async fn bounce(&self, ctx: &Context, req: &Blob) -> Result<Blob> {
+        assert_no_attachments(ctx);
+        assert!(req == &self.0, "callback request differs from original");
+        let mut response = req.clone();
+        response.data.push_str("/callback-complete");
+        Ok(response)
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_multichunk_callback_preserves_request_and_reply() {
-    struct CheckedBounce(Blob);
-
-    impl LargePayloadCallback for CheckedBounce {
-        async fn bounce(&self, ctx: &Context, req: &Blob) -> Result<Blob> {
-            assert_no_attachments(ctx);
-            assert!(req == &self.0, "callback request differs from original");
-            let mut response = req.clone();
-            response.data.push_str("/callback-complete");
-            Ok(response)
-        }
-    }
-
     let network = config();
     let daemon =
         ruapc::managed::test_utils::Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &network).await;
@@ -495,14 +499,73 @@ async fn managed_multichunk_callback_preserves_request_and_reply() {
     Arc::new(CheckedBounce(request.clone())).ruapc_export(&mut callbacks);
     let (_, server, ctx) = setup_with_callbacks(&network, &daemon.client_config(), callbacks).await;
 
+    // Cold staging falls back to the ring and prepares a reusable TX group.
+    // During the nested call the outer grant and callback reply coexist.
+    let warm = blob(12 << 20, 17);
+    assert!(client(true).echo(&ctx, &warm).await.unwrap() == warm);
+    assert_eq!(ruapc::managed::test_utils::shared_submissions(&ctx), 0);
+    ruapc::managed::test_utils::wait_for_staging(&ctx).await;
     // The outer call uses JSON. Its server sends the nested call back over
     // the same managed connection in MessagePack and forwards the marked reply.
     let response = client(false).callback(&ctx, &request).await.unwrap();
+    assert_eq!(
+        ruapc::managed::test_utils::shared_callbacks(&ctx),
+        1,
+        "the confirmed reverse request must enter the SDK through shared RX"
+    );
     request.data.push_str("/callback-complete");
     assert!(
         response == request,
         "outer reply differs from callback reply"
     );
+    // The local ACK for the callback response can race the outer reply.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while ruapc::managed::test_utils::shared_submissions(&ctx) != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both SDK submissions must use shared body vectors");
+    stop(server, ctx).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_multichunk_calls_use_the_ring_when_shared_pools_are_too_small() {
+    use ruapc::managed::test_utils::{
+        Daemon, shared_callbacks, shared_replies, shared_submissions,
+    };
+
+    let mut network = config();
+    network.buffer_pool_memory = 128 << 20;
+    let daemon = Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &network).await;
+    let mut sdk = daemon.client_config();
+    // Leave room for the network READ and force both SDK pools below one 4 MiB block.
+    sdk.buffer_pool_memory = 1 << 20;
+    let request = blob((6 << 20) + 73, 13);
+    let mut callbacks = Router::default();
+    Arc::new(CheckedBounce(request.clone())).ruapc_export(&mut callbacks);
+    let (_, server, ctx) = setup_with_callbacks(&network, &sdk, callbacks).await;
+
+    let mut marked_reply = request.clone();
+    marked_reply.data.push_str("/callback-complete");
+    let inline = blob(128, 23);
+    for msgpack in [true, false] {
+        let rpc = client(msgpack);
+        assert!(
+            rpc.echo(&ctx, &request).await.unwrap() == request,
+            "large echo differs"
+        );
+        assert!(
+            rpc.callback(&ctx, &request).await.unwrap() == marked_reply,
+            "callback reply differs"
+        );
+        assert_eq!(rpc.echo(&ctx, &inline).await.unwrap(), inline);
+    }
+
+    assert_eq!(shared_submissions(&ctx), 0);
+    assert_eq!(shared_replies(&ctx), 0);
+    assert_eq!(shared_callbacks(&ctx), 0);
     stop(server, ctx).await;
 }
 
@@ -520,15 +583,23 @@ async fn oversized_managed_callback_reply_reports_its_network_rejection() {
     network.rdma.as_mut().unwrap().connection.max_body_bytes = 4 << 20;
     let daemon =
         ruapc::managed::test_utils::Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &network).await;
-    let sdk = daemon.client_config();
-    let mut callbacks = Router::default();
-    Arc::new(Oversized).ruapc_export(&mut callbacks);
-    let (_, server, ctx) = setup_with_callbacks(&network, &sdk, callbacks).await;
-    let req = blob(24, 9);
-    let error = client(true).callback(&ctx, &req).await.unwrap_err();
-    assert_eq!(error.kind, ErrorKind::SerializeFailed);
-    assert_eq!(client(true).echo(&ctx, &req).await.unwrap(), req);
-    stop(server, ctx).await;
+    for staging in [1 << 20, 32 << 20] {
+        // Below one block the SDK must use the IPC FIFO. With ample space it
+        // can submit the whole reply as a shared block vector.
+        let mut sdk = daemon.client_config();
+        sdk.buffer_pool_memory = staging;
+        let mut callbacks = Router::default();
+        Arc::new(Oversized).ruapc_export(&mut callbacks);
+        let (_, server, ctx) = setup_with_callbacks(&network, &sdk, callbacks).await;
+        let req = blob(24, 9);
+        for _ in 0..2 {
+            let error = client(true).callback(&ctx, &req).await.unwrap_err();
+            assert_eq!(error.kind, ErrorKind::SerializeFailed);
+            ruapc::managed::test_utils::wait_for_staging(&ctx).await;
+        }
+        assert_eq!(client(true).echo(&ctx, &req).await.unwrap(), req);
+        stop(server, ctx).await;
+    }
 }
 
 #[tokio::test]
@@ -696,22 +767,54 @@ async fn check_patterned_bodies(bytes: u64) {
         .map(|i| attachment(i as u32))
         .collect();
     let mut targets: Vec<_> = (0..sources.len()).map(|_| attachment(u32::MAX)).collect();
-    assert_eq!(
-        client
-            .with_read_buffers(&sources)
-            .with_write_buffers_mut(&mut targets)
-            .upload_pattern(&ctx, &PatternedBody(bytes))
-            .await
-            .unwrap(),
-        bytes
-    );
+    #[cfg(target_os = "linux")]
+    let shared_tx = daemon
+        .as_ref()
+        .map(|_| ruapc::managed::test_utils::shared_submissions(&ctx));
+    // Managed calls cover both a cold ring upload and the complete warm
+    // vector, including all 1024 regions at the maximum body size.
+    #[cfg(target_os = "linux")]
+    let uploads = if shared_tx.is_some() { 2 } else { 1 };
+    #[cfg(not(target_os = "linux"))]
+    let uploads = 1;
+    for _attempt in 0..uploads {
+        assert_eq!(
+            client
+                .with_read_buffers(&sources)
+                .with_write_buffers_mut(&mut targets)
+                .upload_pattern(&ctx, &PatternedBody(bytes))
+                .await
+                .unwrap(),
+            bytes
+        );
+        #[cfg(target_os = "linux")]
+        if let Some(before) = shared_tx {
+            assert_eq!(
+                ruapc::managed::test_utils::shared_submissions(&ctx),
+                before + _attempt
+            );
+            ruapc::managed::test_utils::wait_for_staging(&ctx).await;
+        }
+    }
     for (source, target) in sources.iter().zip(&targets) {
         assert_eq!(source.as_slice(), target.as_slice());
     }
+    #[cfg(target_os = "linux")]
+    let shared_before = daemon
+        .as_ref()
+        .map(|_| ruapc::managed::test_utils::shared_replies(&ctx));
     assert_eq!(
         client.download_pattern(&ctx, &response.0).await.unwrap(),
         response
     );
+    #[cfg(target_os = "linux")]
+    if let Some(before) = shared_before {
+        assert_eq!(
+            ruapc::managed::test_utils::shared_replies(&ctx),
+            before + 1,
+            "the full response must be published from the shared RX group"
+        );
+    }
     if bytes == ruapc_wire::MAX_BODY_BYTES {
         let oversized = client
             .upload_pattern(&ctx, &PatternedBody(bytes + 1))

@@ -330,14 +330,15 @@ authorizes early release of a DMA hold. Borrowed application sources
 continue to follow [read-then-validate](#application-read-source-validation-and-recovery).
 Exporting a key supplies no completion evidence.
 
-- **Serialized requests.** A separate grant owns the shared staging buffer.
-  The SDK holds it for the call and seals it on return or drop. Each send
-  attempt claims the exact region before touching its reserved prefix.
-  Reframing and timeout refresh change only that prefix. A retry before
-  acceptance can claim the original payload again. An accepted SEND moves
+- **Serialized requests.** A separate grant owns the shared staging buffers.
+  The SDK holds it for the call and seals it on return or drop. A send
+  attempt claims the whole grant. For a single staged frame, reframing and
+  timeout refresh change only its reserved prefix. For a block vector, the
+  body stays immutable and the delivery RPC carries the current metadata. A retry
+  before acceptance can claim the original payload again. An accepted SEND moves
   the view to the queue or SQ, where a gathered WR holds every participating
   buffer through completion or successful QP destruction. A copying path
-  can release the view once copying finishes. A body delivery’s READ source uses
+  can release the view once copying finishes. A delivery RPC’s READ source uses
   the [large-payload lifetime](#large-payload-source-ownership). Neither
   consuming a descriptor nor receiving an RPC reply settles outstanding
   DMA. The SDK defers recycling while any claim remains.
@@ -353,8 +354,8 @@ Exporting a key supplies no completion evidence.
   deliver via the ring and warm the pool in the background, returning the
   warmup buffer before releasing the maintenance lock.
   A mismatched waiter, connection or route, or an enqueue failure, revokes
-  an unclaimed publication. The SDK checks the offset, generation and
-  length and takes the publication **before** matching the ticket. This
+  an unclaimed publication. The SDK checks every slot, generation, ordinal
+  and length and takes the publication **before** matching the ticket. This
   lets it release late replies. Only the last view can return an acquired
   allocation, even after disconnect. Idle deregistration requires all
   readers and DMA holds to release their allocations.

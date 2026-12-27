@@ -1,6 +1,6 @@
 //! A definition is queued once per link, before its first submission.
 //! A hash collision can only cause fallback, never route substitution.
-use std::hash::BuildHasher;
+use std::{hash::BuildHasher, time::Instant};
 
 use bytes::Bytes;
 use tokio::sync::OnceCell;
@@ -32,6 +32,7 @@ impl Templates {
         endpoint: &Endpoint,
         method: &MethodName,
         client: &Client,
+        deadline: Instant,
     ) -> Result<Option<u16>> {
         if !Template::fits(endpoint, method) {
             return Ok(None);
@@ -61,6 +62,7 @@ impl Templates {
                             spec: spec.clone(),
                         },
                         Bytes::new(),
+                        deadline,
                     )
                     .await?;
                 Ok::<_, crate::Error>(spec)
@@ -91,6 +93,10 @@ mod tests {
         protocol::{Descriptor, Op, Submission},
         stream::test_sender as pair,
     };
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(30)
+    }
 
     fn controls(reader: &mut ring::Reader) -> Vec<Control> {
         let mut input = BytesMut::new();
@@ -124,7 +130,13 @@ mod tests {
             jobs.spawn(async move {
                 barrier.wait().await;
                 let template = templates
-                    .get(&sender, &endpoint, &crate::__method_name!("echo"), &client)
+                    .get(
+                        &sender,
+                        &endpoint,
+                        &crate::__method_name!("echo"),
+                        &client,
+                        deadline(),
+                    )
                     .await
                     .unwrap()
                     .unwrap();
@@ -141,6 +153,7 @@ mod tests {
                             },
                         }),
                         Bytes::new(),
+                        deadline(),
                     )
                     .await
                     .unwrap();
@@ -176,7 +189,13 @@ mod tests {
         let other: Endpoint = "tcp+rdma://127.0.0.1:80,127.0.0.1:81".parse().unwrap();
         let client = Client::default();
         let original = templates
-            .get(&sender, &endpoint, &crate::__method_name!("echo"), &client)
+            .get(
+                &sender,
+                &endpoint,
+                &crate::__method_name!("echo"),
+                &client,
+                deadline(),
+            )
             .await
             .unwrap()
             .unwrap();
@@ -200,7 +219,7 @@ mod tests {
         ] {
             assert_eq!(
                 templates
-                    .get(&sender, peer, &method.into(), settings)
+                    .get(&sender, peer, &method.into(), settings, deadline())
                     .await
                     .unwrap(),
                 None
@@ -217,7 +236,8 @@ mod tests {
                     &sender,
                     &endpoint,
                     &crate::__method_name!("echo"),
-                    &settings
+                    &settings,
+                    deadline(),
                 )
                 .await
                 .unwrap(),
@@ -241,14 +261,20 @@ mod tests {
         let method = MethodName::from("x".repeat(256));
         assert_eq!(
             templates
-                .get(&sender, &peer(17), &method, &client)
+                .get(&sender, &peer(17), &method, &client, deadline())
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(
             templates
-                .get(&sender, &endpoint, &"x".repeat(257).into(), &client)
+                .get(
+                    &sender,
+                    &endpoint,
+                    &"x".repeat(257).into(),
+                    &client,
+                    deadline()
+                )
                 .await
                 .unwrap(),
             None
@@ -257,7 +283,7 @@ mod tests {
         assert!(controls(&mut reader).is_empty());
         assert!(
             templates
-                .get(&sender, &endpoint, &method, &client)
+                .get(&sender, &endpoint, &method, &client, deadline())
                 .await
                 .unwrap()
                 .is_some()

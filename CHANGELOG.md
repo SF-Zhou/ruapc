@@ -12,13 +12,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   from 64 to 1024 buffers for each of the read and write spaces.
 - **Breaking** On 64-bit hosts, direct and managed RDMA support encoded
   requests, replies and callbacks up to 4 GiB inclusive. Upgrade RDMA peers
-  together for bootstrap v9 and the Linux SDK with `ruapcd` for `RUAIPC18`. Replace
+  together for bootstrap v9 and the Linux SDK with `ruapcd` for `RUAIPC19`. Replace
   `rdma.connection.max_large_msg_size` with `max_body_bytes` and size the
   registered pool for the intended concurrency. See the [RDMA limits](docs/rdma-connection.md#parameter-negotiation-and-validation).
 - Large requests, responses and callbacks use the path-bound RPCs
   `RdmaDelivery/deliver` and `RdmaDelivery/validate`. The delivery receipt
   settles the transfer independently of the business response. Refusal before
-  READ fails the call and leaves the QP usable.
+  READ fails the call and leaves the QP usable. Linux SDKs and daemons can
+  exchange registered block vectors through local descriptors for large bodies
+  within their shared-memory quotas.
 - **Breaking** `Payload` owns its storage privately. Construct it with
   `Payload::empty()`, `From` or `Payload::from_segments`. Use `contiguous()`
   and `segments()` for borrowed access, or `into_bytes()` for owned contiguous bytes.
@@ -35,7 +37,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   at receive time. A large response waiting for READ capacity observes the
   caller's deadline, and cold destination registration runs on a blocking worker.
 - Fail a queued large request promptly when its QP is lost before posting.
-  Exhausted RDMA send byte credits report `Overloaded`.
+  Exhausted RDMA send byte credits and exhausted managed callback reply
+  tickets report `Overloaded`.
 - Recover RDMA coverage without keeping extra QPs after a NIC returns.
   A capacity failure on one route no longer blocks other feasible replacements.
 - Retire a lost RDMA session when the acceptor explicitly rejects its token.
