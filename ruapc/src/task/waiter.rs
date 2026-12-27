@@ -69,8 +69,12 @@ impl Binding {
         })
     }
 
+    pub(crate) fn connection_id(&self) -> Option<u64> {
+        self.conn_id.map(NonZeroU64::get)
+    }
+
     pub(crate) fn matches(&self, conn: Option<u64>) -> bool {
-        self.conn_id.map(NonZeroU64::get) == conn
+        self.connection_id() == conn
     }
 }
 
@@ -304,7 +308,32 @@ impl Waiter {
         {
             entry.pending.finish(entry.binding.finish_response(result));
         } else {
-            tracing::warn!(msgid, ?conn_id, "no matching waiter for response");
+            self.warn_unmatched_response(msgid, conn_id);
+        }
+    }
+
+    /// A live, possibly unbound response slot in either waiter table.
+    pub(crate) fn response_binding(&self, msgid: u64) -> Option<Option<u64>> {
+        let expected = self
+            .id_map
+            .get(&msgid)
+            .map(|entry| entry.binding.connection_id());
+        #[cfg(all(feature = "rdma", target_os = "linux"))]
+        let expected = expected.or_else(|| self.completions.get()?.response_binding(msgid));
+        expected
+    }
+
+    #[cold]
+    fn warn_unmatched_response(&self, msgid: u64, conn_id: Option<u64>) {
+        match self.response_binding(msgid) {
+            Some(expected_conn_id) if expected_conn_id != conn_id => tracing::warn!(
+                msgid,
+                ?conn_id,
+                ?expected_conn_id,
+                "response arrived on the wrong connection"
+            ),
+            None => tracing::warn!(msgid, ?conn_id, "response has no live waiter"),
+            Some(_) => tracing::warn!(msgid, ?conn_id, "response did not match the current waiter"),
         }
     }
 
@@ -372,6 +401,7 @@ impl Waiter {
             .id_map
             .remove_if(&msgid, |_, entry| entry.binding.matches(Some(conn_id)))
         {
+            tracing::debug!(msgid, conn_id, reason = ?error.kind, "failed response waiter");
             entry.pending.finish(Err(error));
         }
     }
@@ -394,6 +424,7 @@ impl Waiter {
                 .id_map
                 .remove_if(&id, |_, entry| scope.matches(&entry.binding))
             {
+                tracing::debug!(msgid = id, conn_id = ?entry.binding.conn_id, reason = ?err.kind, "failed response waiter");
                 entry.pending.finish(Err(err.clone()));
             }
         }
@@ -497,7 +528,9 @@ impl Waiter {
     }
 
     fn remove(&self, msgid: u64) {
-        self.id_map.remove(&msgid);
+        if let Some((_, entry)) = self.id_map.remove(&msgid) {
+            tracing::debug!(msgid, conn_id = ?entry.binding.conn_id, "caller dropped pending response waiter");
+        }
     }
 
     /// Nominal expiry-sweep interval; scheduling can delay a sweep further.

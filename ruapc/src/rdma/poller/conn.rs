@@ -454,19 +454,6 @@ impl ConnState {
         let finished = self.flow.finished_data();
         let now = Instant::now();
 
-        // Liveness diagnostics: a pending send that stays window-blocked
-        // for seconds indicates a flow control stall (peer ACKs missing or
-        // completion accounting gone wrong).
-        let staged = self.staged_len();
-        if staged != 0 && self.flow.stalled(now) {
-            tracing::warn!(
-                "flow stall: qp={} pending={staged} finished={finished} ok={} flow={:?}",
-                self.socket.qp_num(),
-                self.socket.state.is_ok(),
-                self.flow,
-            );
-        }
-
         // Decide whether an ACK is due *before* flushing pending sends so it
         // can piggyback on one of them (saving a standalone WR + CQE + a
         // recv buffer cycle on the peer).
@@ -476,7 +463,7 @@ impl ConnState {
         // the backlog spends freshly freed credits before
         // `update_send_finished` makes them visible to direct senders, so
         // pending traffic cannot be starved by new sends.
-        let flush_result = self.flush_pending(finished, &mut ack);
+        let flush_result = self.flush_pending(finished, &mut ack, now);
         self.socket.state.update_send_finished(finished);
 
         // Send the standalone ACK even when the flush failed (e.g. a
@@ -516,7 +503,7 @@ impl ConnState {
     /// Gather shared buffers directly where the QP supports this. Ordinary
     /// frames coalesce into spare capacity or a scratch buffer, falling
     /// back to a gather list under memory pressure.
-    fn flush_pending(&mut self, finished: u64, ack: &mut Option<u32>) -> Result<()> {
+    fn flush_pending(&mut self, finished: u64, ack: &mut Option<u32>, now: Instant) -> Result<()> {
         if self.socket.payload_controls.ready() {
             self.flush_terminal(finished, ack)?;
         }
@@ -535,8 +522,18 @@ impl ConnState {
             match self.socket.state.try_acquire_at(finished) {
                 // Pending flushes are always posted signaled (see
                 // `post_data`), so the tail flag needs no handling here.
-                SendPermit::Granted { .. } => {}
-                SendPermit::Full => break,
+                SendPermit::Granted { .. } => self.flow.queued_send_admitted(),
+                SendPermit::Full => {
+                    if self.flow.should_warn_blocked_send(now) {
+                        tracing::warn!(
+                            qp = self.socket.qp_num(),
+                            pending = staged.len(),
+                            finished,
+                            "flow stall: pending SEND is still waiting for a credit"
+                        );
+                    }
+                    break;
+                }
                 // The next error pass transfers the untouched suffix.
                 SendPermit::Error => break,
             }

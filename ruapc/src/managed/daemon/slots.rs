@@ -471,6 +471,19 @@ impl Completions {
             .sum()
     }
 
+    // Diagnostic snapshot after dispatch failed. A raced slot has a result
+    // already and cannot match another response while submission finishes.
+    // A live slot can still be unbound before transport admission.
+    pub(crate) fn response_binding(&self, id: u64) -> Option<Option<u64>> {
+        self.bucket(id)
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .find(|e| e.wire_id == id && !matches!(e.phase, Phase::Raced(_)))
+            .map(|e| e.binding.connection_id())
+    }
+
     pub(crate) fn contains(&self, id: u64) -> bool {
         self.bucket(id)
             .lock()
@@ -552,6 +565,27 @@ mod tests {
 
     fn response(msgid: u64) -> MsgMeta {
         MsgMeta::response(msgid, PayloadFormat::MessagePack, ReplyKind::Application)
+    }
+
+    #[tokio::test]
+    async fn unmatched_reply_preserves_the_live_managed_binding_until_the_first_valid_reply() {
+        let (tx, _stream, _socket, _reader) = test_sender();
+        let peer = test_peer(tx);
+        let waiter = Waiter::default();
+        let id = waiter.reserve_ids().unwrap();
+        let table = waiter.completions.get_or_init(Completions::default);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let _submission = table.prepare(id, 7, deadline, &peer).unwrap();
+        let reply = || Message::new(response(id), Payload::empty());
+        waiter.post(id, Some(8), reply());
+        assert_eq!(waiter.response_binding(id), Some(Some(7)));
+        assert!(waiter.pending_on_connection(id, 7));
+
+        waiter.post(id, Some(7), reply());
+        // The slot still exists until submit commits, but its first valid reply won.
+        assert_eq!(waiter.response_binding(id), None);
+        waiter.post(id, Some(8), reply());
+        assert_eq!(waiter.response_binding(id), None);
     }
 
     #[tokio::test]
