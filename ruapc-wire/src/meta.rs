@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::{io::Write, num::NonZeroU64, ops::Deref};
 use thin_vec::ThinVec;
 
+mod plain;
+
 // Inline RPCs and the inner message of a body delivery share this attachment limit.
 mod read_regions {
     use super::{RemoteBufferInfo, ThinVec};
@@ -246,7 +248,15 @@ impl<M: Deref<Target = str>> Metadata<M> {
     }
 }
 
-impl Metadata<&str> {
+impl<'a> Metadata<&'a str> {
+    #[inline]
+    pub(super) fn decode_borrowed(bytes: &'a [u8]) -> CodecResult<Self> {
+        match plain::decode(bytes) {
+            Some(meta) => Ok(meta),
+            None => Self::decode(bytes),
+        }
+    }
+
     #[inline]
     pub(super) fn into_owned_with(self, resolve: impl FnOnce(&str) -> MethodName) -> MsgMeta {
         MsgMeta {
@@ -285,6 +295,21 @@ impl MsgMeta {
 
     /// Encodes named-field MessagePack metadata.
     pub(super) fn encode_to<W: Write>(&self, mut w: W) -> CodecResult<()> {
+        // Match every field so a new metadata field requires choosing its
+        // encoding before this path can be used for it.
+        if let Self {
+            method,
+            flags,
+            msgid,
+            parent_msgid: None,
+            read_regions,
+            write_len: 0,
+            timeout_ms,
+        } = self
+            && read_regions.is_empty()
+        {
+            return plain::encode(method, *flags, *msgid, *timeout_ms, w);
+        }
         rmp_serde::encode::write_named(&mut w, self)?;
         Ok(())
     }

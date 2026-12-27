@@ -39,7 +39,7 @@ pub fn parse_body_with(
     resolve: impl FnOnce(&str) -> MethodName,
 ) -> CodecResult<(MsgMeta, usize)> {
     let offset = metadata_end(body, body.len())?;
-    let meta = Metadata::<&str>::decode(&body[4..offset])?;
+    let meta = Metadata::<&str>::decode_borrowed(&body[4..offset])?;
     Ok((meta.into_owned_with(resolve), offset))
 }
 
@@ -73,7 +73,7 @@ pub fn parse_body_segments_with(
         reader.read_exact(&mut temporary).map_err(read_error)?;
         &temporary
     };
-    let meta = Metadata::<&str>::decode(bytes)?;
+    let meta = Metadata::<&str>::decode_borrowed(bytes)?;
     Ok((meta.into_owned_with(resolve), offset))
 }
 
