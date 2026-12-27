@@ -60,7 +60,7 @@ impl Peer {
                 .await
                 .map(|()| Completion::Inline {
                     header: READ_ACK,
-                    payload: Payload::Empty,
+                    payload: Payload::empty(),
                 }),
         };
         drop(slot);
@@ -771,7 +771,7 @@ mod tests {
             state
                 .handle_recv(
                     &Socket::RDMA(connection.socket.clone()),
-                    Message::new(meta, Payload::Empty),
+                    Message::new(meta, Payload::empty()),
                 )
                 .unwrap();
             let latest = (Instant::now() + wire).min(deadline);

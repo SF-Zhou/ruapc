@@ -784,7 +784,7 @@ mod tests {
         waiter.post_response(
             id,
             Some(1),
-            Message::new(response(id), Payload::Empty),
+            Message::new(response(id), Payload::empty()),
             Some(&mut batch),
         );
         assert_eq!(batch.count, 1);

@@ -488,7 +488,7 @@ mod tests {
         ctx.msg_meta.method = "TestSvc/noop".into();
 
         // dispatch() calls the func synchronously when the method is found.
-        router.dispatch(ctx, Payload::Empty);
+        router.dispatch(ctx, Payload::empty());
     }
 
     #[tokio::test]

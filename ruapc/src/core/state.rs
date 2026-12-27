@@ -507,7 +507,7 @@ mod tests {
         let response = |msgid| {
             Message::new(
                 MsgMeta::response(msgid, PayloadFormat::Json, ReplyKind::Application),
-                Payload::Empty,
+                Payload::empty(),
             )
         };
 

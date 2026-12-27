@@ -86,7 +86,7 @@ pub fn append_message(
             .map_err(|e| CodecError::new(CodecErrorKind::SerializeFailed, e.to_string()))?;
         meta.encode_to(storage.writer())?;
         let payload_offset = storage.len();
-        payload.encode_payload(meta.payload_format(), storage.writer())?;
+        storage.write_payload(payload, meta.payload_format())?;
         storage.finish(start + HEADER_LEN, payload_offset)?;
         let header = encode_header(storage.len() - start - HEADER_LEN)?;
         storage[start..start + HEADER_LEN].copy_from_slice(&header);
@@ -142,6 +142,13 @@ struct StreamFrame<F, E> {
     allowed: usize,
     reserve: F,
     error: Option<E>,
+}
+
+impl<F, E> AsMut<[u8]> for StreamFrame<F, E> {
+    #[inline]
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
 }
 
 impl<F, E> StreamFrame<F, E>
@@ -244,6 +251,15 @@ where
     #[inline]
     fn writer(&mut self) -> impl Write {
         self
+    }
+
+    #[inline]
+    fn write_payload(
+        &mut self,
+        payload: impl crate::EncodePayload,
+        format: crate::PayloadFormat,
+    ) -> CodecResult<()> {
+        crate::encode::write_contiguous(self, payload, format)
     }
 }
 

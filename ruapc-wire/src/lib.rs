@@ -29,11 +29,18 @@
 /// limit. `serde_json` enforces the same depth internally for JSON payloads.
 pub const MAX_DECODE_DEPTH: usize = 128;
 
+/// Size of a full encoded body chunk. The final chunk may be shorter.
+pub const BODY_CHUNK_SIZE: usize = 4 << 20;
+
+/// Inclusive wire limit for the encoded payload of a segmented message.
+/// Metadata and framing have separate limits.
+pub const MAX_BODY_BYTES: u64 = 1 << 32;
+
 mod error;
 pub use error::{CodecError, CodecErrorKind, CodecResult};
 
 mod message;
-pub use message::{parse_body, parse_body_with};
+pub use message::{parse_body, parse_body_segments_with, parse_body_with};
 
 mod meta;
 /// Shared method name, backed by a static literal or an owned string.
@@ -43,10 +50,11 @@ pub use arcstr::literal as __method_name;
 pub use meta::{Metadata, MsgMeta, PayloadFormat, RdmaBinding, ReplyHeader, ReplyKind};
 
 mod payload;
-pub use payload::deserialize_payload;
+pub use payload::{deserialize_payload, deserialize_payload_segments};
 
 mod encode;
-pub use encode::{EncodePayload, EncodedPayload, SendMsg};
+mod msgpack;
+pub use encode::{EncodePayload, EncodedPayload, EncodedSegments, PatchablePayload, SendMsg};
 
 pub mod frame;
 pub mod ipc;

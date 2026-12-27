@@ -25,7 +25,7 @@ fn encode_body(meta: &MsgMeta, payload: &impl Serialize) -> Bytes {
 fn public_message_and_payload_apis_keep_rpc_result_types() {
     let Message { meta, payload } = Message::default();
     assert_eq!(meta, MsgMeta::default());
-    assert!(matches!(payload, Payload::Empty));
+    assert!(payload.is_empty());
 
     let meta = MsgMeta::request("Example/echo".into(), 0, PayloadFormat::Json);
     let message = Message::new(meta.clone(), Payload::from(Bytes::from_static(b"null")));
@@ -71,8 +71,11 @@ fn parsing_and_extracting_normal_payload_keep_the_owned_bytes() {
     let message = parse_message(body.clone()).unwrap();
     drop(body);
 
-    assert_eq!(message.payload.as_ptr(), expected_pointer);
-    assert_eq!(message.payload.as_slice(), encoded_payload);
+    assert_eq!(
+        message.payload.contiguous().unwrap().as_ptr(),
+        expected_pointer
+    );
+    assert_eq!(message.payload.contiguous().unwrap(), encoded_payload);
     let retained: Bytes = message.payload.into();
     assert_eq!(retained.as_ptr(), expected_pointer);
     assert_eq!(retained.as_ref(), encoded_payload);
@@ -82,7 +85,7 @@ fn parsing_and_extracting_normal_payload_keep_the_owned_bytes() {
 fn empty_payloads_keep_null_semantics_for_both_formats() {
     for format in [PayloadFormat::Json, PayloadFormat::MessagePack] {
         let meta = MsgMeta::request(Default::default(), 0, format);
-        for payload in [Payload::Empty, Payload::from(Bytes::new())] {
+        for payload in [Payload::empty(), Payload::from(Bytes::new())] {
             assert_eq!(
                 deserialize_payload::<Option<String>>(&payload, &meta).unwrap(),
                 None
@@ -159,9 +162,11 @@ fn registered_payload_parsing_retains_the_buffer_until_drop() {
     let expected_pointer = buffer[buffer.len() - encoded_payload.len()..].as_ptr();
 
     let message = parse_message(buffer).unwrap();
-    assert!(matches!(&message.payload, Payload::RDMA(_, _)));
-    assert_eq!(message.payload.as_ptr(), expected_pointer);
-    assert_eq!(message.payload.as_slice(), encoded_payload);
+    assert_eq!(
+        message.payload.contiguous().unwrap().as_ptr(),
+        expected_pointer
+    );
+    assert_eq!(message.payload.contiguous().unwrap(), encoded_payload);
     assert_eq!(
         deserialize_payload::<String>(&message.payload, &message.meta).unwrap(),
         "registered payload"

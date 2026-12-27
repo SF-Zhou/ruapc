@@ -9,7 +9,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{FutureExt, Stream, StreamExt, stream};
-use ruapc_wire::{EncodedPayload, RdmaBinding, frame::decode_owned_frames};
+use ruapc_wire::{RdmaBinding, frame::decode_owned_frames};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use super::RdmaSession;
@@ -182,7 +182,7 @@ impl Recovery {
                     .respond(
                         &Weak::new(),
                         &mut message.meta,
-                        EncodedPayload(message.payload.as_slice()),
+                        &message.payload,
                         &self.state,
                         None,
                     )
@@ -213,6 +213,10 @@ impl Recovery {
     }
 
     async fn route(&self, message: &Message, request: &SendRequest<'_>) -> Result<()> {
+        let payload = message
+            .payload
+            .contiguous()
+            .ok_or(ErrorKind::InvalidArgument)?;
         let deadline = request.deadline().expect("request waiter");
         let waiter = &self.state.waiter;
         let conn = self.session.conn_id;
@@ -265,10 +269,7 @@ impl Recovery {
                     .ok_or(ErrorKind::Timeout)?
                     .check_registration(path.device_index())?;
             }
-            match path
-                .resume_unposted(&mut meta, message.payload.as_slice(), request)
-                .await
-            {
+            match path.resume_unposted(&mut meta, payload, request).await {
                 Err(error) if error.can_move() => continue,
                 result => return result.map_err(crate::sockets::SubmitError::into_error),
             }
@@ -285,7 +286,7 @@ mod tests {
     };
     use ruapc_bufpool::BufferPoolBuilder;
     use ruapc_memory::BufferSet;
-    use ruapc_wire::frame::append_message;
+    use ruapc_wire::{EncodedPayload, frame::append_message};
     use std::time::{Duration, Instant};
 
     #[tokio::test]
@@ -406,7 +407,7 @@ mod tests {
         for message in messages {
             assert_eq!(message.meta.msgid, 7);
             assert!(message.meta.rdma_binding() == RdmaBinding::Session);
-            assert_eq!(message.payload.as_slice(), [0xff, 0]);
+            assert_eq!(message.payload.contiguous(), Some([0xff, 0].as_slice()));
         }
     }
 }

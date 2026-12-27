@@ -142,7 +142,11 @@ impl Attachments {
             && let Ok(mut buffers) = self.peer.arenas.claim(&[request])
         {
             let len = payload.len();
-            buffers[0][..len].copy_from_slice(payload);
+            let mut offset = 0;
+            for part in payload.segments() {
+                buffers[0][offset..offset + part.len()].copy_from_slice(part);
+                offset += part.len();
+            }
             return Completion::Shared {
                 header: *header,
                 receipt: Receipt::Reused {
@@ -190,14 +194,17 @@ impl Peer {
     pub(super) fn respond(&self, id: u64, result: crate::Result<Completion>) {
         let (control, body, published) = match result {
             Ok(Completion::Inline { header, payload }) => {
-                if let Some(receipt) = self.replies.copy(&payload) {
+                if let Some(receipt) = payload
+                    .contiguous()
+                    .and_then(|bytes| self.replies.copy(bytes))
+                {
                     receipt.frame(id, header)
                 } else {
                     (Op(Descriptor::Reply { id, header }), payload, None)
                 }
             }
             Ok(Completion::Shared { header, receipt }) => receipt.frame(id, header),
-            Err(error) => (Control::Failed { id, error }, Payload::Empty, None),
+            Err(error) => (Control::Failed { id, error }, Payload::empty(), None),
         };
         match self.tx.send_received(control, body) {
             Ok(()) => {
@@ -221,7 +228,7 @@ impl Receipt {
                     grant,
                     len,
                 }),
-                Payload::Empty,
+                Payload::empty(),
                 None,
             ),
             Self::Rx(p) => {
@@ -234,7 +241,7 @@ impl Receipt {
                         offset,
                         len,
                     }),
-                    Payload::Empty,
+                    Payload::empty(),
                     Some(p),
                 )
             }

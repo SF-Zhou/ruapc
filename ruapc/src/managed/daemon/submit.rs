@@ -695,7 +695,8 @@ mod tests {
         router.add_method::<(), ()>(
             "Shared/check",
             Box::new(move |ctx, payload| {
-                tx.send((ctx.msg_meta().msgid, payload.to_vec())).unwrap();
+                tx.send((ctx.msg_meta().msgid, payload.into_bytes().to_vec()))
+                    .unwrap();
                 Ok(())
             }),
         );

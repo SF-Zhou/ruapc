@@ -133,6 +133,32 @@ Use `RUAPC_CODEC_BENCH_FILTER=regions` to compare region metadata workloads.
 Repeat the process for each sample and keep the same feature configuration when
 comparing versions.
 
+### Large MessagePack strings
+
+The `decode_large_string` example decodes 65 MiB of UTF-8 data with the
+system allocator. The `single` fixture is one 65 MiB string. The `many`
+fixture is an array of 65 distinct 1 MiB strings. To compare peak resident
+memory on Linux, build once and run each sample in a fresh process under
+GNU time.
+
+```bash
+cargo build --release -p ruapc-wire --example decode_large_string
+for sample in 1 2 3; do
+  for fields in single many; do
+    for mode in contiguous segmented; do
+      /usr/bin/time -f "$sample $fields $mode peak RSS %M KiB" \
+        target/release/examples/decode_large_string "$mode" "$fields"
+    done
+  done
+done
+```
+
+Both input modes use one encoded allocation. The segmented decoder sees
+4 MiB slices of it. Each process times only decoding, then checks the order
+and every byte of the owned strings against the live input. Peak RSS covers
+the entire process, including decoder scratch, decoded output and allocator
+overhead.
+
 ## Memory spaces
 
 ```bash

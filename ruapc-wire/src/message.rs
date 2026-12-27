@@ -1,6 +1,10 @@
 //! Metadata decoding from a borrowed message body.
 
-use crate::{CodecError, CodecErrorKind, CodecResult, Metadata, MethodName, MsgMeta};
+use std::io::{self, Read};
+
+use crate::{
+    CodecError, CodecErrorKind, CodecResult, Metadata, MethodName, MsgMeta, payload::SegmentReader,
+};
 
 /// Decodes metadata and returns the start of the payload in `body`.
 ///
@@ -34,16 +38,49 @@ pub fn parse_body_with(
     body: &[u8],
     resolve: impl FnOnce(&str) -> MethodName,
 ) -> CodecResult<(MsgMeta, usize)> {
-    let (bytes, offset) = metadata_bytes(body)?;
+    let offset = metadata_end(body, body.len())?;
+    let meta = Metadata::<&str>::decode(&body[4..offset])?;
+    Ok((meta.into_owned_with(resolve), offset))
+}
+
+/// Parses the metadata prefix across ordered segments. Only metadata that
+/// crosses segment boundaries needs temporary contiguous storage.
+pub fn parse_body_segments_with(
+    segments: &[impl AsRef<[u8]>],
+    resolve: impl FnOnce(&str) -> MethodName,
+) -> CodecResult<(MsgMeta, usize)> {
+    let len = segments.iter().try_fold(0usize, |total, part| {
+        total
+            .checked_add(part.as_ref().len())
+            .ok_or(CodecErrorKind::InvalidArgument)
+    })?;
+    let mut reader = SegmentReader::new(segments);
+    let mut prefix = [0; 4];
+    let count = prefix.len().min(len);
+    let read_error =
+        |e: io::Error| CodecError::new(CodecErrorKind::DeserializeFailed, e.to_string());
+    reader
+        .read_exact(&mut prefix[..count])
+        .map_err(read_error)?;
+    let offset = metadata_end(&prefix[..count], len)?;
+    let meta_len = offset - prefix.len();
+    let available = reader.chunk();
+    let mut temporary;
+    let bytes = if available.len() >= meta_len {
+        &available[..meta_len]
+    } else {
+        temporary = vec![0; meta_len];
+        reader.read_exact(&mut temporary).map_err(read_error)?;
+        &temporary
+    };
     let meta = Metadata::<&str>::decode(bytes)?;
     Ok((meta.into_owned_with(resolve), offset))
 }
 
 #[inline]
-fn metadata_bytes(body: &[u8]) -> CodecResult<(&[u8], usize)> {
+fn metadata_end(prefix: &[u8], len: usize) -> CodecResult<usize> {
     const S: usize = std::mem::size_of::<u32>();
-    let len = body.len();
-    let meta_len = if let Some(bytes) = body.get(..S).and_then(|bytes| bytes.try_into().ok()) {
+    let meta_len = if let Some(bytes) = prefix.get(..S).and_then(|bytes| bytes.try_into().ok()) {
         u32::from_be_bytes(bytes) as usize
     } else {
         return Err(CodecError::new(
@@ -66,8 +103,7 @@ fn metadata_bytes(body: &[u8]) -> CodecResult<(&[u8], usize)> {
         ));
     }
 
-    let offset = S + meta_len;
-    Ok((&body[S..offset], offset))
+    Ok(S + meta_len)
 }
 
 #[cfg(test)]

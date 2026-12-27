@@ -155,8 +155,11 @@ including handler errors. For `ReplyKind::FrameworkError`, it decodes
 and backfills lengths. [`parse_body`](ruapc-wire/src/message.rs) validates
 metadata bounds and returns metadata and a payload offset. The core's
 [`Message`](ruapc/src/msg/message.rs) advances the payload view without
-copying. The core also converts `CodecError` and typed RDMA errors into RPC
-errors and handles destination recovery through `RemoteIoError`.
+copying. A segmented `Payload` owns its blocks in wire order. Typed handlers
+and clients decode MessagePack and JSON across those blocks. Callers can borrow the slices with
+`segments()` or consume the payload with `into_bytes()` to join them. The core converts `CodecError` and
+typed RDMA errors into RPC errors and handles destination recovery through
+`RemoteIoError`.
 
 ### Frame layouts
 

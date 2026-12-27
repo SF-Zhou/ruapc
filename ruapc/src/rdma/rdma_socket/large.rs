@@ -1257,14 +1257,24 @@ mod lifecycle_tests {
             ("RdmaService/finish", "Application/call"),
         ] {
             let held = release.clone();
-            spawn_handler(context(method), method, Payload::Empty, |_, _| async move {
-                let permit = held.acquire().await.unwrap();
-                permit.forget();
-            });
+            spawn_handler(
+                context(method),
+                method,
+                Payload::empty(),
+                |_, _| async move {
+                    let permit = held.acquire().await.unwrap();
+                    permit.forget();
+                },
+            );
             assert_eq!(state.server_inflight.load(Ordering::Relaxed), 1);
-            spawn_handler(context(rejected), rejected, Payload::Empty, |_, _| async {
-                panic!("all handlers must share the same capacity");
-            });
+            spawn_handler(
+                context(rejected),
+                rejected,
+                Payload::empty(),
+                |_, _| async {
+                    panic!("all handlers must share the same capacity");
+                },
+            );
             let response = tokio::time::timeout(Duration::from_secs(2), fixture.pending.recv())
                 .await
                 .unwrap()

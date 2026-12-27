@@ -32,15 +32,47 @@ erasing old bytes or releasing capacity. They validate offsets and require a
 nonempty metadata section whose length fits in a `u32`.
 Discard partially written content after an error.
 
+RuaPC's stream frames and `serialize_to` with a `Buffer` or `BytesMut` use
+`PatchablePayload`.
+For a MessagePack sequence or map whose element count is unknown to Serde
+(including a flattened struct), `encode_patchable` reserves a five-byte
+`array32` or `map32` header. It writes each element through the destination's
+normal size and capacity checks and fills the count when the container ends.
+The count can span a block boundary. Known-length containers use the usual
+named MessagePack encoding. For `collect_str(Display)`, the encoder keeps up
+to 255 UTF-8 bytes on the stack for the short string encodings. Longer
+formatted strings stream into the destination with a five-byte `str32`
+header. Each header counts toward the body limit.
+
+The general `EncodePayload::encode_payload` accepts append-only writers and
+uses the stock codec. On those writers, rmp-serde can buffer an entire
+unknown-length container and Serde can format a complete `collect_str` value
+in memory before writing it. A transport budget covers its own output
+allocations. Flattening an externally tagged tuple or struct variant can
+stage the fields of that variant before the encoder sees them. Custom
+`Serialize` implementations can also allocate independently.
+
 `parse_body` returns owned metadata and a payload offset into the caller's
 storage. `parse_body_with` passes a nonempty method name borrowed from the
 frame to a resolver. Return an existing handle or copy the name with
 `name.into()`. Empty and omitted names skip the resolver.
 
-`deserialize_payload(bytes, format)` treats an empty slice as JSON `null` for
-either codec. MessagePack decoding applies `MAX_DECODE_DEPTH` (128) to
+`deserialize_payload(bytes, format)` decodes one slice.
+`deserialize_payload_segments(segments, format)` reads a value across ordered
+fragments, even when a field spans several fragments. Both require a single
+complete value and reject trailing MessagePack bytes or trailing JSON
+non-whitespace. Both treat an empty payload as JSON `null`.
+MessagePack decoding applies `MAX_DECODE_DEPTH` (128) to
 metadata, payloads, data heads and IPC controls. `serde_json` enforces the
 same nesting limit for JSON payloads.
+
+When decoding a segmented MessagePack string into an owned `String`, the
+reader collects the whole field into a temporary buffer and Serde copies it
+into the output string. The encoded blocks, temporary field and owned output
+can all be live at once. The largest individual field determines how much
+string scratch the reader needs, even when that field spans many 4 MiB blocks.
+The contiguous MessagePack decoder borrows the field from its input while
+constructing the owned string.
 
 Storage hooks and frame callbacks use static dispatch. Their error types
 must implement `From<CodecError>`. A callback error stops decoding and

@@ -855,9 +855,12 @@ mod tests {
         // Exhausting the handler allowance cannot prevent control replies.
         let ctx = Context::server_ctx(&base.state, &socket, request_meta(1));
         let state = ctx.state.clone();
-        crate::spawn_handler(ctx, "Test/saturated", crate::Payload::Empty, |_, _| async {
-            panic!("a new handler ran on a saturated connection")
-        });
+        crate::spawn_handler(
+            ctx,
+            "Test/saturated",
+            crate::Payload::empty(),
+            |_, _| async { panic!("a new handler ran on a saturated connection") },
+        );
         // A handler that started before saturation can still wait.
         let mut running = Box::pin(channel.reserve_response(None));
         assert!(futures_util::poll!(&mut running).is_pending());

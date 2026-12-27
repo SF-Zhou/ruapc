@@ -63,7 +63,7 @@ impl Message {
         mut payload: Payload,
         resolve: impl FnOnce(&str) -> MethodName,
     ) -> Result<Self> {
-        let (meta, offset) = ruapc_wire::parse_body_with(payload.as_slice(), resolve)?;
+        let (meta, offset) = payload.parse_meta(resolve)?;
         payload.advance(offset);
         Ok(Message { meta, payload })
     }

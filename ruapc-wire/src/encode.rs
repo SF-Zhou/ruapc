@@ -35,6 +35,18 @@ pub trait SendMsg {
     /// their contents while retaining capacity and write no header.
     fn prepare(&mut self) -> Result<(), Self::Error>;
 
+    /// Marks the boundary between metadata and payload before any payload
+    /// bytes are written. Segmented storage can use it to account for or
+    /// expose the encoded payload independently of the header.
+    #[inline]
+    fn begin_payload(
+        &mut self,
+        _meta_offset: usize,
+        _payload_offset: usize,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Backfills lengths: `meta_offset` points to the metadata length prefix,
     /// and `payload_offset` marks the first payload byte.
     ///
@@ -48,12 +60,48 @@ pub trait SendMsg {
 
     /// Returns a writer for appending data to the message.
     fn writer(&mut self) -> impl std::io::Write;
+
+    /// Encodes the body after `begin_payload`. Storage that can revisit bytes
+    /// may use [`EncodePayload::encode_patchable`] to stream unknown-length
+    /// MessagePack containers directly into its own allocations.
+    #[inline]
+    fn write_payload(
+        &mut self,
+        payload: impl EncodePayload,
+        format: PayloadFormat,
+    ) -> CodecResult<()> {
+        payload.encode_payload(format, self.writer())
+    }
+}
+
+/// An unpublished payload writer that can fill a reserved four-byte count.
+/// Offsets are measured from the start of this payload, across all its pieces.
+pub trait PatchablePayload: Write {
+    /// Number of payload bytes already appended.
+    fn position(&self) -> usize;
+    /// Returns the already written suffix of the piece containing `offset`,
+    /// starting at that logical byte. An out-of-bounds offset returns `None`.
+    fn chunk_mut_at(&mut self, offset: usize) -> Option<&mut [u8]>;
 }
 
 /// A typed value or the encoded bytes of a value relayed by a transport.
 pub trait EncodePayload {
     /// Writes just the payload, without metadata or lengths.
     fn encode_payload(self, format: PayloadFormat, writer: impl Write) -> CodecResult<()>;
+
+    /// Writes into a destination able to backfill unknown MessagePack lengths.
+    /// Already-encoded payloads can use the ordinary append-only implementation.
+    #[inline]
+    fn encode_patchable(
+        self,
+        format: PayloadFormat,
+        writer: &mut impl PatchablePayload,
+    ) -> CodecResult<()>
+    where
+        Self: Sized,
+    {
+        self.encode_payload(format, writer)
+    }
 }
 
 impl<P: Serialize> EncodePayload for &P {
@@ -63,6 +111,18 @@ impl<P: Serialize> EncodePayload for &P {
             PayloadFormat::MessagePack => rmp_serde::encode::write_named(&mut writer, self)?,
         }
         Ok(())
+    }
+
+    #[inline]
+    fn encode_patchable(
+        self,
+        format: PayloadFormat,
+        writer: &mut impl PatchablePayload,
+    ) -> CodecResult<()> {
+        match format {
+            PayloadFormat::Json => Ok(serde_json::to_writer(writer, self)?),
+            PayloadFormat::MessagePack => Ok(super::msgpack::write(writer, self)?),
+        }
     }
 }
 
@@ -75,6 +135,26 @@ impl EncodePayload for EncodedPayload<'_> {
         writer
             .write_all(self.0)
             .map_err(|e| CodecError::new(CodecErrorKind::SerializeFailed, e.to_string()))
+    }
+}
+
+/// Ordered fragments of one already encoded payload, for verbatim forwarding.
+pub struct EncodedSegments<'a, B>(pub &'a [B]);
+
+impl<B> Copy for EncodedSegments<'_, B> {}
+
+impl<B> Clone for EncodedSegments<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: AsRef<[u8]>> EncodePayload for EncodedSegments<'_, B> {
+    fn encode_payload(self, format: PayloadFormat, mut writer: impl Write) -> CodecResult<()> {
+        for segment in self.0 {
+            EncodedPayload(segment.as_ref()).encode_payload(format, &mut writer)?;
+        }
+        Ok(())
     }
 }
 
@@ -113,7 +193,8 @@ impl MsgMeta {
         self.encode_to(msg.writer())?;
 
         let payload_offset = msg.size();
-        payload.encode_payload(self.payload_format(), msg.writer())?;
+        msg.begin_payload(meta_offset, payload_offset)?;
+        msg.write_payload(payload, self.payload_format())?;
 
         msg.finish(meta_offset, payload_offset)?;
 
@@ -130,6 +211,49 @@ fn finish_metadata(bytes: &mut [u8], meta_offset: usize, payload_offset: usize) 
     let meta_len = u32::try_from(payload_offset - prefix_end)?;
     bytes[meta_offset..prefix_end].copy_from_slice(&meta_len.to_be_bytes());
     Ok(())
+}
+
+// Keep the ordinary storage's append and admission logic. Limit backpatches
+// to the body currently being encoded, even when several frames share storage.
+struct ContiguousWriter<'a, M> {
+    msg: &'a mut M,
+    start: usize,
+}
+
+impl<M: SendMsg> Write for ContiguousWriter<'_, M> {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.msg.writer().write(bytes)
+    }
+
+    #[inline]
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.msg.writer().write_all(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.msg.writer().flush()
+    }
+}
+
+impl<M: SendMsg + AsMut<[u8]>> PatchablePayload for ContiguousWriter<'_, M> {
+    fn position(&self) -> usize {
+        self.msg.size() - self.start
+    }
+
+    fn chunk_mut_at(&mut self, offset: usize) -> Option<&mut [u8]> {
+        self.msg.as_mut()[self.start..].get_mut(offset..)
+    }
+}
+
+#[inline]
+pub(crate) fn write_contiguous<M: SendMsg + AsMut<[u8]>>(
+    msg: &mut M,
+    payload: impl EncodePayload,
+    format: PayloadFormat,
+) -> CodecResult<()> {
+    let start = msg.size();
+    payload.encode_patchable(format, &mut ContiguousWriter { msg, start })
 }
 
 impl SendMsg for Buffer {
@@ -149,6 +273,15 @@ impl SendMsg for Buffer {
     #[inline]
     fn finish(&mut self, meta_offset: usize, payload_offset: usize) -> CodecResult<()> {
         finish_metadata(self, meta_offset, payload_offset)
+    }
+
+    #[inline]
+    fn write_payload(
+        &mut self,
+        payload: impl EncodePayload,
+        format: PayloadFormat,
+    ) -> CodecResult<()> {
+        write_contiguous(self, payload, format)
     }
 
     #[inline]
@@ -195,6 +328,15 @@ impl SendMsg for BytesMut {
     #[inline]
     fn finish(&mut self, meta_offset: usize, payload_offset: usize) -> CodecResult<()> {
         finish_metadata(self, meta_offset, payload_offset)
+    }
+
+    #[inline]
+    fn write_payload(
+        &mut self,
+        payload: impl EncodePayload,
+        format: PayloadFormat,
+    ) -> CodecResult<()> {
+        write_contiguous(self, payload, format)
     }
 
     #[inline]

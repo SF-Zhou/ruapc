@@ -341,7 +341,15 @@ impl Sender {
     // Copy just this frame after admission, only when the ring is full.
     #[cfg(feature = "rdma")]
     pub(super) fn send_received(&self, control: Control, data: crate::Payload) -> Result<()> {
-        if let Some(head) = self.0.try_frame(control, &data)? {
+        let joined;
+        let data = match data.contiguous() {
+            Some(slice) => slice,
+            None => {
+                joined = data.into_bytes();
+                &joined
+            }
+        };
+        if let Some(head) = self.0.try_frame(control, data)? {
             let permit = self
                 .0
                 .credit
@@ -350,7 +358,7 @@ impl Sender {
                 .map_err(|_| ErrorKind::Overloaded)?;
             self.0.publish(Some(Frame {
                 head,
-                data: Bytes::copy_from_slice(&data),
+                data: Bytes::copy_from_slice(data),
                 _permit: permit,
             }))?;
         }
@@ -378,7 +386,10 @@ impl Sender {
                 let Ok(head) = reply.encode(payload.len(), &mut scratch) else {
                     break;
                 };
-                if !batch.try_write(head, payload) {
+                let Some(bytes) = payload.contiguous() else {
+                    break;
+                };
+                if !batch.try_write(head, bytes) {
                     break;
                 }
                 sent += 1;
@@ -770,7 +781,7 @@ mod tests {
                 (
                     id,
                     ReplyHeader::new(PayloadFormat::Json, ReplyKind::Application),
-                    Payload::Empty,
+                    Payload::empty(),
                 )
             })
             .collect();
