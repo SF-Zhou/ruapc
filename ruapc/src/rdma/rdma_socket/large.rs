@@ -548,7 +548,7 @@ impl RdmaSocket {
         began: Instant,
     ) -> Result<Option<ConfirmedDelivery>> {
         let deadline = if delivery.meta.is_req() {
-            began + Duration::from_millis(u64::from(delivery.meta.timeout_ms))
+            crate::Context::received_deadline(&delivery.meta, began)
         } else if let Some(by) = state.waiter.deadline_on_connection(
             delivery.meta.msgid,
             self.rpc_id(delivery.meta.rdma_binding()),
@@ -597,10 +597,9 @@ impl RdmaSocket {
         let verified = completed
             .validate(self.validate_delivery_read(delivery.delivery_id))
             .await;
-        let remaining = remaining_ms(deadline);
         let expired = if delivery.meta.is_req() {
-            delivery.meta.timeout_ms = remaining;
-            remaining == 0
+            delivery.meta.timeout_ms = remaining_ms(deadline);
+            delivery.meta.timeout_ms == 0
         } else {
             !state.waiter.pending_on_connection(
                 delivery.meta.msgid,
@@ -627,6 +626,7 @@ impl RdmaSocket {
         Ok(Some(ConfirmedDelivery {
             meta: delivery.meta,
             read,
+            deadline,
         }))
     }
 
@@ -832,11 +832,16 @@ impl PayloadRead {
 struct ConfirmedDelivery {
     meta: MsgMeta,
     read: PayloadRead,
+    deadline: Instant,
 }
 
 impl ConfirmedDelivery {
     fn dispatch(self, socket: &Arc<RdmaSocket>, state: &Arc<State>) -> Result<()> {
-        let Self { meta, read } = self;
+        let Self {
+            meta,
+            read,
+            deadline,
+        } = self;
         #[cfg(target_os = "linux")]
         if let Some(destination) = read.managed {
             socket.validate_received_binding(&meta)?;
@@ -846,7 +851,7 @@ impl ConfirmedDelivery {
                 destination.deliver(&state.waiter, conn, meta, read.buffers);
                 return Ok(());
             }
-            if let Some(by) = destination.callback_deadline(state, &meta, conn) {
+            if let Some(by) = destination.callback_deadline(state, &meta, conn, deadline) {
                 drop(read.permit);
                 return destination.deliver_callback(socket, state, meta, by, read.buffers);
             }
@@ -855,7 +860,7 @@ impl ConfirmedDelivery {
         }
         let payload = Payload::from_reserved_segments(read.buffers, read.permit, Buffer::capacity);
         let message = Message::new(meta, payload);
-        state.handle_recv(&Socket::RDMA(socket.clone()), message)
+        state.handle_confirmed(&Socket::RDMA(socket.clone()), message, deadline)
     }
 }
 
@@ -2031,6 +2036,46 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
+    async fn confirmed_request_keeps_its_deadline_across_dispatch() {
+        let fixture = Fixture::new();
+        let path = &fixture.socket;
+        let mut router = Router::default();
+        let (report, mut received) = tokio::sync::mpsc::unbounded_channel();
+        router.add_method::<(), ()>(
+            "Large/check",
+            Box::new(move |ctx, _| {
+                report
+                    .send((ctx.deadline(), ctx.is_expired(), ctx.msg_meta().timeout_ms))
+                    .unwrap();
+                Ok(())
+            }),
+        );
+        let (state, _stop) = State::create(router, &SocketPoolConfig::stream_only()).unwrap();
+        // The remaining whole milliseconds reported at confirmation were positive.
+        // Dispatch was delayed long enough for the actual deadline to pass.
+        let deadline = Instant::now() - Duration::from_millis(1);
+        let mut meta = MsgMeta::request("Large/check".into(), 7, PayloadFormat::MessagePack)
+            .with_timeout_ms(300);
+        meta.set_rdma_binding(RdmaBinding::Session);
+        let buffer = path.rdmabuf_pool.allocate(64 << 10).unwrap();
+        let read = PayloadRead {
+            permit: reserve_bytes(&path.large().recv_bytes, buffer.capacity()).unwrap(),
+            buffers: vec![buffer],
+            #[cfg(target_os = "linux")]
+            managed: None,
+        };
+        ConfirmedDelivery {
+            meta,
+            read,
+            deadline,
+        }
+        .dispatch(path, &state)
+        .unwrap();
+        assert_eq!(received.try_recv().unwrap(), (Some(deadline), true, 300));
+        assert_eq!(path.large().recv_bytes.available_permits(), BYTE_BUDGET);
+    }
+
+    #[tokio::test]
     async fn confirmed_response_after_its_local_deadline_returns_timeout_and_capacity() {
         let fixture = Fixture::new();
         let path = &fixture.socket;
@@ -2049,9 +2094,13 @@ mod lifecycle_tests {
         };
         // No await (or expiry sweep) between registering the waiter and
         // delivering the settled READ with a positive transfer validation.
-        ConfirmedDelivery { meta, read }
-            .dispatch(path, state)
-            .unwrap();
+        ConfirmedDelivery {
+            meta,
+            read,
+            deadline: Instant::now(),
+        }
+        .dispatch(path, state)
+        .unwrap();
         assert_eq!(waiting.recv().await.unwrap_err().kind, ErrorKind::Timeout);
         assert_eq!(budget.available_permits(), BYTE_BUDGET);
         assert!(path.state.is_ok());

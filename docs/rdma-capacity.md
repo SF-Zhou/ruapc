@@ -236,7 +236,10 @@ The [source ownership protocol](safe-boundaries.md#large-payload-source-ownershi
 defines when buffer reuse and message dispatch are permitted.
 
 The receiver uses the incoming request budget or the local response waiter's
-absolute deadline through allocation and READ admission. Direct receive
+absolute deadline through allocation and READ admission. After validation, a
+request keeps that absolute deadline through dispatch. Its `timeout_ms` reports
+the whole milliseconds remaining at confirmation. A managed callback also
+uses its parent's deadline when it expires sooner. Direct receive
 buffers come from existing pool storage when available. On a cold miss, a
 blocking worker handles registration and checks cancellation between blocks.
 Each QP admits up to 128 queued or running destination registration jobs.

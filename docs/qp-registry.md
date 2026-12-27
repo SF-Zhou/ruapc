@@ -118,6 +118,8 @@ replacements.
 
 Only Tokio tasks parse RPC frames. The poller hands off a batch at 256
 receive buffers and flushes any remainder at the end of each CQ drain.
+The handoff timestamp starts each request’s relative timeout, so time spent
+waiting for a dispatch worker consumes the caller’s budget.
 The pool shares `rdma.polling.dispatch_workers` workers (default 32) across
 pollers. Each has an unbounded Tokio channel.
 

@@ -259,22 +259,31 @@ impl Context {
         }
     }
 
-    /// Creates a server-side context with an established socket connection.
-    ///
-    /// Derives the request deadline from the client-provided `timeout_ms`
-    /// budget, anchored at arrival time.
-    #[must_use]
+    #[cfg(test)]
     pub(crate) fn server_ctx(
         state: &Arc<State>,
         socket: impl std::borrow::Borrow<Socket>,
         msg_meta: MsgMeta,
     ) -> Self {
-        let deadline = Some(
-            std::time::Instant::now()
-                + std::time::Duration::from_millis(u64::from(msg_meta.timeout_ms)),
-        );
-        let endpoint = ContextEndpoint::received(socket.borrow(), &msg_meta);
-        Self::on_connection(state.clone(), endpoint, msg_meta, deadline)
+        let deadline = Self::received_deadline(&msg_meta, std::time::Instant::now());
+        Self::server_ctx_until(state, socket.borrow(), msg_meta, deadline)
+    }
+
+    pub(crate) fn received_deadline(
+        meta: &MsgMeta,
+        received_at: std::time::Instant,
+    ) -> std::time::Instant {
+        received_at + std::time::Duration::from_millis(u64::from(meta.timeout_ms))
+    }
+
+    pub(crate) fn server_ctx_until(
+        state: &Arc<State>,
+        socket: &Socket,
+        msg_meta: MsgMeta,
+        deadline: std::time::Instant,
+    ) -> Self {
+        let endpoint = ContextEndpoint::received(socket, &msg_meta);
+        Self::on_connection(state.clone(), endpoint, msg_meta, Some(deadline))
     }
 
     pub(crate) fn on_connection(

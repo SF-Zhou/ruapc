@@ -231,9 +231,10 @@ impl Destination {
         state: &State,
         meta: &MsgMeta,
         conn: u64,
+        deadline: Instant,
     ) -> Option<Instant> {
         let (owner, by) = state.waiter.managed_route(meta.parent_msgid?.get(), conn)?;
-        Arc::ptr_eq(&owner, &self.0).then_some(by)
+        Arc::ptr_eq(&owner, &self.0).then_some(deadline.min(by))
     }
 
     pub(crate) fn deliver_callback(
@@ -244,8 +245,7 @@ impl Destination {
         by: Instant,
         buffers: Vec<Buffer>,
     ) -> crate::Result<()> {
-        let mut ctx = Context::server_ctx(state, Socket::RDMA(socket.clone()), meta);
-        ctx.deadline = Some(ctx.deadline.map_or(by, |d| d.min(by)));
+        let ctx = Context::server_ctx_until(state, &Socket::RDMA(socket.clone()), meta, by);
         let bytes = buffers.iter().map(|b| b.len()).sum();
         let publication = self
             .0

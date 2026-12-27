@@ -487,10 +487,11 @@ impl PollLoop {
 
         loop {
             let progressed = self.drain_completions(&cq, &mut wcs, &mut batch)?;
-            // Dispatch before maintenance: parsing on the workers overlaps it.
-            self.dispatcher.flush(&mut batch);
-
+            // The same timestamp anchors RPC budgets before queueing and
+            // schedules this drain's maintenance.
             let now = Instant::now();
+            self.dispatcher.flush(&mut batch, now);
+
             if self.inbox.shutdown.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -580,7 +581,7 @@ impl PollLoop {
             self.dispatch(wc, batch);
         }
         if batch.len() >= MAX_DISPATCH_BATCH {
-            self.dispatcher.flush(batch);
+            self.dispatcher.flush(batch, Instant::now());
         }
         Ok(count)
     }

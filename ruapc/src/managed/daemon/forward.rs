@@ -819,7 +819,13 @@ mod tests {
             .unwrap()
             .commit(peer.slots.acquire(1).unwrap());
 
-        for timeout_ms in [0, 60_000, 10_000] {
+        let confirmed = deadline - Duration::from_secs(5);
+        for (timeout_ms, read_deadline) in [
+            (0, None),
+            (60_000, None),
+            (10_000, None),
+            (59_000, Some(confirmed)),
+        ] {
             let mut meta = MsgMeta::request(
                 "Reverse/test".into(),
                 u64::from(timeout_ms) + 1,
@@ -829,12 +835,30 @@ mod tests {
             meta.parent_msgid = NonZeroU64::new(parent);
             let wire = Duration::from_millis(u64::from(timeout_ms));
             let earliest = (Instant::now() + wire).min(deadline);
-            state
-                .handle_recv(
-                    &Socket::RDMA(connection.socket.clone()),
-                    Message::new(meta, Payload::empty()),
-                )
-                .unwrap();
+            if let Some(read_deadline) = read_deadline {
+                // The shared body was validated earlier. Its absolute deadline
+                // is earlier than both the parent and a freshly started wire budget.
+                let conn = connection.socket.session.conn_id;
+                let (route, _) = state.waiter.managed_route(parent, conn).unwrap();
+                let bytes = 2 * ruapc_wire::BODY_CHUNK_SIZE;
+                let (buffers, destination) = route
+                    .read_destination(bytes, bytes, read_deadline, || true)
+                    .await
+                    .unwrap();
+                let by = destination
+                    .callback_deadline(state, &meta, conn, read_deadline)
+                    .unwrap();
+                destination
+                    .deliver_callback(&connection.socket, state, meta, by, buffers)
+                    .unwrap();
+            } else {
+                state
+                    .handle_recv(
+                        &Socket::RDMA(connection.socket.clone()),
+                        Message::new(meta, Payload::empty()),
+                    )
+                    .unwrap();
+            }
             let latest = (Instant::now() + wire).min(deadline);
             let mut buf = bytes::BytesMut::new();
             if timeout_ms == 0 {
@@ -866,7 +890,11 @@ mod tests {
             // The daemon's token governs nested RPCs. The SDK gets the
             // same absolute limit, including any time already spent in IPC.
             let actual = peer.callbacks.get(&token).unwrap().ctx.deadline().unwrap();
-            assert!((earliest..=latest).contains(&actual));
+            if let Some(confirmed) = read_deadline {
+                assert_eq!(actual, confirmed);
+            } else {
+                assert!((earliest..=latest).contains(&actual));
+            }
             assert!(by.instant() <= actual);
         }
         state.waiter.cancel_managed(&peer, None);
