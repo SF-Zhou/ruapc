@@ -185,7 +185,7 @@ mod tests {
             qp: RdmaQueuePairConfig::default(),
             recv_queue_len: 8,
             max_msg_size: 262_144,
-            max_large_msg_size: 0,
+            max_body_bytes: 0,
             traffic_class: 0,
         };
         let demand = Demand::connection(&config);

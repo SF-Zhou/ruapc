@@ -150,7 +150,7 @@ impl RdmaSocketPool {
             },
             recv_queue_len: negotiated.recv_queue_len,
             max_msg_size: negotiated.max_msg_size,
-            max_large_msg_size: negotiated.max_large_msg_size,
+            max_body_bytes: negotiated.max_body_bytes,
             traffic_class,
         })
     }
@@ -194,7 +194,7 @@ impl RdmaSocketPool {
                 .min(self.config.connection.qp.max_recv_wr)
                 .min(info.device_attr.max_qp_wr as u32),
             max_msg_size: self.config.connection.max_msg_size,
-            max_large_msg_size: self.config.connection.max_large_msg_size,
+            max_body_bytes: self.config.connection.max_body_bytes,
             traffic_class: self.config.connection.traffic_class,
         }
     }
@@ -402,8 +402,10 @@ impl RdmaSocketPool {
                 failure: Some(failure),
                 session,
                 max_msg_size: config.max_msg_size as usize,
-                max_large_msg_size: config.max_large_msg_size as usize,
-                max_inflight_large_bytes: self.config.connection.max_inflight_large_bytes as usize,
+                max_body_bytes: usize::try_from(config.max_body_bytes)?,
+                max_inflight_large_bytes: usize::try_from(
+                    self.config.connection.max_inflight_large_bytes,
+                )?,
                 send_window,
                 path,
                 read_timeout,
@@ -432,12 +434,19 @@ impl RdmaSocketPool {
                     .map_err(|err| at_stage(&receive_stage(posted), err.into()))
             })
             .collect::<Result<Vec<_>>>()?;
+        let terminal_buffer = (config.max_body_bytes != 0)
+            .then(|| {
+                self.buffer_pool
+                    .allocate(ruapc_wire::frame::MAX_DELIVERY_TERMINAL_LEN)
+            })
+            .transpose()?;
         // Membership must be installed before the poller can observe a
         // completion. Routing still requires publication or activation.
         RdmaSession::attach(&socket)?;
         poller
             .register(
                 RegisterConn {
+                    terminal_buffer,
                     socket: socket.clone(),
                     state: state.clone(),
                     pending_receiver: rx,

@@ -143,14 +143,14 @@ pub struct RdmaConnectionLimits {
     /// Maximum complete inline frame size accepted by the endpoint.
     /// Must be at least 16 KiB and less than 64 MiB.
     pub max_msg_size: u32,
-    /// Maximum complete serialized message accepted through RDMA READ.
+    /// Largest encoded payload accepted through RDMA READ, in bytes.
     /// Missing or zero means that only inline messages are supported.
-    /// Otherwise it must cover `max_msg_size` and be less than 64 MiB.
+    /// Positive limits must cover `max_msg_size` and may reach 4 GiB.
     #[serde(default, skip_serializing_if = "is_zero")]
-    pub max_large_msg_size: u32,
+    pub max_body_bytes: u64,
 }
 
-fn is_zero(value: &u32) -> bool {
+fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
@@ -172,7 +172,7 @@ impl RdmaConnectionLimits {
                 .min(max_send_wr)
                 .min(max_recv_wr),
             max_msg_size: self.max_msg_size.min(peer.max_msg_size),
-            max_large_msg_size: self.max_large_msg_size.min(peer.max_large_msg_size),
+            max_body_bytes: self.max_body_bytes.min(peer.max_body_bytes),
         };
         negotiated.validate()?;
         Ok(negotiated)
@@ -199,7 +199,7 @@ impl RdmaConnectionLimits {
             ));
         }
         if !(RdmaConnectionTuningConfig::MIN_MAX_MSG_SIZE
-            ..=RdmaConnectionTuningConfig::MAX_LARGE_MSG_SIZE)
+            ..=RdmaConnectionTuningConfig::MAX_INLINE_FRAME_SIZE)
             .contains(&self.max_msg_size)
         {
             return Err(Error::new(
@@ -211,16 +211,7 @@ impl RdmaConnectionLimits {
                 ),
             ));
         }
-        if self.max_large_msg_size != 0
-            && !(self.max_msg_size..=RdmaConnectionTuningConfig::MAX_LARGE_MSG_SIZE)
-                .contains(&self.max_large_msg_size)
-        {
-            return Err(Error::new(
-                ErrorKind::InvalidArgument,
-                "RDMA max_large_msg_size must be zero or at least max_msg_size and less than 64 MiB".into(),
-            ));
-        }
-        Ok(())
+        RdmaConnectionTuningConfig::validate_body_limit(self.max_body_bytes, self.max_msg_size)
     }
 }
 
@@ -230,7 +221,7 @@ pub(crate) struct RdmaConnectionConfig {
     pub qp: RdmaQueuePairConfig,
     pub recv_queue_len: u32,
     pub max_msg_size: u32,
-    pub max_large_msg_size: u32,
+    pub max_body_bytes: u64,
     /// GRH traffic class selected by the connection initiator.
     pub traffic_class: u8,
 }
@@ -242,7 +233,7 @@ impl From<RdmaConnectionConfig> for RdmaConnectionLimits {
             max_recv_wr: config.qp.max_recv_wr,
             recv_queue_len: config.recv_queue_len,
             max_msg_size: config.max_msg_size,
-            max_large_msg_size: config.max_large_msg_size,
+            max_body_bytes: config.max_body_bytes,
         }
     }
 }
@@ -356,7 +347,7 @@ impl PrepareConnectionResponse {
             max_recv_wr: request.limits.max_send_wr,
             recv_queue_len: request.limits.recv_queue_len,
             max_msg_size: request.limits.max_msg_size,
-            max_large_msg_size: request.limits.max_large_msg_size,
+            max_body_bytes: request.limits.max_body_bytes,
         };
         if self.limits != expected {
             return Err(Error::new(
@@ -421,7 +412,7 @@ mod tests {
                 max_recv_wr: 4,
                 recv_queue_len: 4,
                 max_msg_size: 64 * 1024,
-                max_large_msg_size: RdmaConnectionTuningConfig::MAX_LARGE_MSG_SIZE,
+                max_body_bytes: ruapc_wire::MAX_BODY_BYTES,
             },
             traffic_class: 0,
         };
@@ -700,11 +691,11 @@ mod tests {
                 ..response.limits
             },
             RdmaConnectionLimits {
-                max_large_msg_size: 32 * 1024 * 1024,
+                max_body_bytes: 32 * 1024 * 1024,
                 ..response.limits
             },
             RdmaConnectionLimits {
-                max_large_msg_size: 0,
+                max_body_bytes: 0,
                 ..response.limits
             },
         ] {
@@ -723,14 +714,14 @@ mod tests {
             max_recv_wr: 24,
             recv_queue_len: 20,
             max_msg_size: 256 * 1024,
-            max_large_msg_size: RdmaConnectionTuningConfig::MAX_LARGE_MSG_SIZE,
+            max_body_bytes: ruapc_wire::MAX_BODY_BYTES,
         };
         let acceptor = RdmaConnectionLimits {
             max_send_wr: 4,
             max_recv_wr: 80,
             recv_queue_len: 8,
             max_msg_size: 64 * 1024,
-            max_large_msg_size: 16 * 1024 * 1024,
+            max_body_bytes: 16 * 1024 * 1024,
         };
 
         let initiator_resolved = initiator.negotiate(acceptor).unwrap();
@@ -744,8 +735,8 @@ mod tests {
         assert_eq!(acceptor_resolved.recv_queue_len, 4);
         assert_eq!(initiator_resolved.max_msg_size, 64 * 1024);
         assert_eq!(acceptor_resolved.max_msg_size, 64 * 1024);
-        assert_eq!(initiator_resolved.max_large_msg_size, 16 * 1024 * 1024);
-        assert_eq!(acceptor_resolved.max_large_msg_size, 16 * 1024 * 1024);
+        assert_eq!(initiator_resolved.max_body_bytes, 16 * 1024 * 1024);
+        assert_eq!(acceptor_resolved.max_body_bytes, 16 * 1024 * 1024);
     }
 
     #[test]
@@ -755,14 +746,14 @@ mod tests {
             max_recv_wr: 96,
             recv_queue_len: 20,
             max_msg_size: 256 * 1024,
-            max_large_msg_size: RdmaConnectionTuningConfig::MAX_LARGE_MSG_SIZE,
+            max_body_bytes: ruapc_wire::MAX_BODY_BYTES,
         };
         let acceptor = RdmaConnectionLimits {
             max_send_wr: 80,
             max_recv_wr: 24,
             recv_queue_len: 20,
             max_msg_size: 64 * 1024,
-            max_large_msg_size: RdmaConnectionTuningConfig::MAX_LARGE_MSG_SIZE,
+            max_body_bytes: ruapc_wire::MAX_BODY_BYTES,
         };
 
         let initiator_resolved = initiator.negotiate(acceptor).unwrap();
@@ -783,7 +774,7 @@ mod tests {
             max_recv_wr: 64,
             recv_queue_len: 8,
             max_msg_size: 256 * 1024,
-            max_large_msg_size: RdmaConnectionTuningConfig::MAX_LARGE_MSG_SIZE,
+            max_body_bytes: ruapc_wire::MAX_BODY_BYTES,
         };
 
         for peer in [
@@ -816,35 +807,39 @@ mod tests {
             max_recv_wr: 64,
             recv_queue_len: 8,
             max_msg_size: 64 * 1024,
-            max_large_msg_size: 0,
+            max_body_bytes: 0,
         };
         let encoded = rmp_serde::to_vec_named(&disabled).unwrap();
         let fields: serde_json::Value = rmp_serde::from_slice(&encoded).unwrap();
-        assert!(fields.get("max_large_msg_size").is_none());
+        assert!(fields.get("max_body_bytes").is_none());
         let decoded: RdmaConnectionLimits = rmp_serde::from_slice(&encoded).unwrap();
-        assert_eq!(decoded.max_large_msg_size, 0);
+        assert_eq!(decoded.max_body_bytes, 0);
 
         let enabled = RdmaConnectionLimits {
-            max_large_msg_size: RdmaConnectionTuningConfig::MAX_LARGE_MSG_SIZE,
+            max_body_bytes: ruapc_wire::MAX_BODY_BYTES,
             ..disabled
         };
+        let encoded = rmp_serde::to_vec_named(&enabled).unwrap();
+        let decoded: RdmaConnectionLimits = rmp_serde::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.max_body_bytes, 1 << 32);
+        assert_eq!(decoded.negotiate(enabled).unwrap().max_body_bytes, 1 << 32);
         for (initiator, acceptor) in [(disabled, enabled), (enabled, disabled)] {
             let resolved = initiator.negotiate(acceptor).unwrap();
-            assert_eq!(resolved.max_large_msg_size, 0);
-            assert_eq!(acceptor.negotiate(resolved).unwrap().max_large_msg_size, 0);
+            assert_eq!(resolved.max_body_bytes, 0);
+            assert_eq!(acceptor.negotiate(resolved).unwrap().max_body_bytes, 0);
         }
     }
 
     #[test]
-    fn large_message_limits_must_fit_the_frame_and_cover_inline_messages() {
+    fn body_limits_cover_inline_messages_and_include_four_gibibytes() {
         let limits = prepared_connection().0.limits;
-        for max_large_msg_size in [
-            limits.max_msg_size - 1,
-            RdmaConnectionTuningConfig::MAX_LARGE_MSG_SIZE + 1,
+        for max_body_bytes in [
+            u64::from(limits.max_msg_size) - 1,
+            ruapc_wire::MAX_BODY_BYTES + 1,
         ] {
             assert!(
                 RdmaConnectionLimits {
-                    max_large_msg_size,
+                    max_body_bytes,
                     ..limits
                 }
                 .validate()
@@ -852,7 +847,7 @@ mod tests {
             );
         }
         RdmaConnectionLimits {
-            max_large_msg_size: 0,
+            max_body_bytes: 0,
             ..limits
         }
         .validate()
@@ -862,12 +857,12 @@ mod tests {
     #[test]
     fn inline_only_limits_enforce_the_shared_complete_frame_boundary() {
         let mut limits = RdmaConnectionLimits {
-            max_large_msg_size: 0,
+            max_body_bytes: 0,
             ..prepared_connection().0.limits
         };
         for limit in [
             RdmaConnectionTuningConfig::MIN_MAX_MSG_SIZE,
-            RdmaConnectionTuningConfig::MAX_LARGE_MSG_SIZE,
+            RdmaConnectionTuningConfig::MAX_INLINE_FRAME_SIZE,
         ] {
             limits.max_msg_size = limit;
             limits.validate().unwrap();
@@ -875,7 +870,7 @@ mod tests {
         }
         for limit in [
             RdmaConnectionTuningConfig::MIN_MAX_MSG_SIZE - 1,
-            RdmaConnectionTuningConfig::MAX_LARGE_MSG_SIZE + 1,
+            RdmaConnectionTuningConfig::MAX_INLINE_FRAME_SIZE + 1,
             u32::MAX,
         ] {
             limits.max_msg_size = limit;

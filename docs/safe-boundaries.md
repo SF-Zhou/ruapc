@@ -100,46 +100,33 @@ Forgetting a call while it holds the buffers leaves the slots empty.
 
 ## Large-payload source ownership
 
-Large RDMA requests and responses use transport-owned serialized sources
-and the built-in `RdmaService/offer` and `RdmaService/finish` RPCs. The sender
-installs the immutable source in its transfer table in the same synchronous
-step that accepts the offer into the send queue. Only failures before that
-step permit retry. After acceptance, cancellation, expiry and connection
-failure cannot return the source or trigger a retry.
+A large request or response travels inside a physical-path
+`RdmaDelivery/deliver` RPC. The outer ID belongs to the QP's delivery table.
+The embedded message keeps its application ID, binding, parent and application
+attachments. Publishing the delivery request and installing its immutable
+body blocks in the source table happen in one synchronous transaction. The
+original application waiter stays live and can complete before the delivery
+receipt arrives. Only failures before publication permit a submission retry.
 
-A separate task supervises the offer acknowledgement. A missing or failed
-acknowledgement or a stopped supervisor closes the connection and leaves
-unconfirmed sources in the table. The task holds only a weak socket
-reference, so it cannot delay provider QP destruction.
+The receiver checks the inner metadata, advertised length, layout, deadline
+and available receive capacity. It selects its local destinations before
+posting the READ. Once the entire owned READ plan settles, it calls
+`RdmaDelivery/validate` on the same QP. The owner answers once, checking the
+original deadline and, for a request, its connection-bound application waiter.
+A positive validation permits dispatch while the deadline is still live. The
+receiver returns a delivery receipt after handing the message to its router,
+waiter or managed SDK route. An expired or invalidated body is discarded.
+The receipt settles the outer operation independently of the handler result.
 
-The receiving connection validates the advertised length, region bounds and
-allocation budget before posting an owned READ plan. It calls `finish` only
-after every READ has completed successfully, or after deciding to post none
-for an unwanted request or response. The source accepts `finish` on the same
-physical QP that carried the offer. It releases the corresponding source and
-replies whether the message remains valid. Request validity checks the
-original waiter's binding and deadline. An application request can be bound
-to the session even though its offer and finish use a specific QP. The receiver
-dispatches only after a positive reply and another request-deadline check.
-
-The public RDMA send API reserves both methods for the transport. Their
-handlers require a physical RDMA binding and share RPC framing, routing,
-response correlation, discovery and the `max_inflight_requests` cap with
-other methods. Transfer IDs are connection-scoped and never wrap. Replay
-tracking lasts for the connection's lifetime. See
-[admission and cleanup](rdma-capacity.md#large-payload-admission-and-cleanup)
-for capacity requirements during nested calls.
-
-Cancelling a receive task, abandoning a posted READ or failing confirmation
-moves the connection to ERR. A cleanup timeout closes the connection.
-The socket's `QpTransport` destroys the provider QP before dropping the
-table or refunding credits for unpolled READs. Session removal alone
-releases neither resource.
-
-A successful offer response acknowledges only the start of a receive task.
-A `finish` RPC is the peer's assertion that its READs have settled. It carries
-no local CQ-issued completion token. Giving peers registration keys requires
-trust in their adherence to this protocol.
+An explicit refusal before any READ can release the source immediately. A
+refused response fails the original waiter's local call. Each first delivery
+is recorded even on refusal so that a duplicate cannot start another READ.
+Following a READ, the owner retains its blocks and byte reservation until
+the delivery receipt or successful provider QP destruction. A validation
+reply, local SEND completion, business response or business timeout alone
+cannot release that ownership. An uncertain READ or a lost receipt can
+retire the QP. Posted destinations stay in the owned READ plan until
+settlement. See [admission and cleanup](rdma-capacity.md#large-payload-admission-and-cleanup).
 
 <a id="application-read-source-limitation"></a>
 
@@ -293,10 +280,11 @@ remote DMA is still in flight. A failed transfer can therefore read bytes
 from reused storage. Recovered destinations carry no guarantee of valid
 results on failure.
 
-The [large-payload protocol](#large-payload-source-ownership) retains separate
-serialized sources until finish or successful QP destruction. It does not
-extend that source-retention contract to application read attachments or
-`remote_write` sources.
+For [large transport payloads](#large-payload-source-ownership), the sender
+retains the serialized sources until the receiver returns a delivery receipt,
+explicitly refuses the transfer before READ, or the local QP is successfully
+destroyed. Application read attachments and `remote_write` follow the
+borrowing contracts above.
 
 ## Managed client ownership
 
@@ -349,7 +337,7 @@ Exporting a key supplies no completion evidence.
   acceptance can claim the original payload again. An accepted SEND moves
   the view to the queue or SQ, where a gathered WR holds every participating
   buffer through completion or successful QP destruction. A copying path
-  can release the view once copying finishes. An offered READ source uses
+  can release the view once copying finishes. A body delivery’s READ source uses
   the [large-payload lifetime](#large-payload-source-ownership). Neither
   consuming a descriptor nor receiving an RPC reply settles outstanding
   DMA. The SDK defers recycling while any claim remains.
@@ -359,8 +347,8 @@ Exporting a key supplies no completion evidence.
   recovers the grant before exposing bytes.
 - **Daemon RX storage.** Each SDK state maps [RX data](../ruapc-bufpool/README.md#manager-owned-replies)
   read-only. The daemon checks the waiter and connection before selecting
-  that pool. An offered response can use an owned READ plan. Publishing it
-  requires successful completion and positive `finish` confirmation. A SEND
+  that pool. A large response can use an owned READ plan. Publishing it
+  requires READ completion and positive source validation. A SEND
   can copy its payload to an available allocation. On a miss the daemon can
   deliver via the ring and warm the pool in the background, returning the
   warmup buffer before releasing the maintenance lock.

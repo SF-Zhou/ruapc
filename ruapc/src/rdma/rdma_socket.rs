@@ -3,6 +3,7 @@
 mod encode;
 mod large;
 mod lifecycle;
+mod payload_control;
 mod read;
 mod send;
 mod transport;
@@ -35,7 +36,7 @@ pub(crate) struct RdmaSocketConfig {
     pub(crate) failure: Option<oneshot::Sender<bool>>,
     pub(crate) session: Arc<RdmaSession>,
     pub(crate) max_msg_size: usize,
-    pub(crate) max_large_msg_size: usize,
+    pub(crate) max_body_bytes: usize,
     pub(crate) max_inflight_large_bytes: usize,
     pub(crate) send_window: u32,
     pub(crate) path: RdmaPathInfo,
@@ -57,10 +58,11 @@ pub struct RdmaSocket {
     /// Window-blocked framed sends, flushed by the poll thread once
     /// credits free up.
     pub(crate) pending_sender: Sender<Buffer>,
+    pub(super) payload_controls: payload_control::PayloadControlQueue,
     /// Negotiated maximum serialized message size (= the peer's receive
     /// buffer size).
     pub(crate) max_msg_size: usize,
-    max_large_msg_size: usize,
+    max_body_bytes: usize,
     /// Peer registration domain negotiated during bootstrap, scoped to the session.
     pub(crate) remote_domain: u64,
     /// The (local NIC, remote NIC) pair this connection runs on.
@@ -107,8 +109,9 @@ impl RdmaSocket {
             state: Arc::new(RdmaState::with_load(config.send_window, load)),
             progress: config.progress,
             pending_sender,
+            payload_controls: Default::default(),
             max_msg_size: config.max_msg_size,
-            max_large_msg_size: config.max_large_msg_size,
+            max_body_bytes: config.max_body_bytes,
             ingress: Arc::new(RdmaIngress {
                 path: path.clone(),
                 session: config.session.clone(),
@@ -216,9 +219,7 @@ impl RdmaSocket {
             "RdmaService/activate_path"
             | "RdmaService/retire_path"
             | "RdmaService/read_regions"
-            | "RdmaService/probe"
-            | "RdmaService/offer"
-            | "RdmaService/finish" => binding == RdmaBinding::Path,
+            | "RdmaService/probe" => binding == RdmaBinding::Path,
             _ => binding == RdmaBinding::Session,
         };
         if allowed {
@@ -233,12 +234,7 @@ impl RdmaSocket {
 
     pub(crate) fn validate_received_binding(&self, meta: &MsgMeta) -> Result<()> {
         let binding = meta.rdma_binding();
-        // Staged acceptors exchange only inline physical controls. An offer
-        // can contain a session message and be dispatched after activation.
-        if self.accept_lease_id().is_some()
-            && (binding == RdmaBinding::Session
-                || (meta.is_req() && meta.method == "RdmaService/offer"))
-        {
+        if self.accept_lease_id().is_some() && binding == RdmaBinding::Session {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
                 "session RPC or large payload on an unactivated RDMA path".into(),

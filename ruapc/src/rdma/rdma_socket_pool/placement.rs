@@ -393,7 +393,7 @@ fn test_connection_config() -> RdmaConnectionConfig {
         qp: Default::default(),
         recv_queue_len: 8,
         max_msg_size: 64 * 1024,
-        max_large_msg_size: 64 * 1024 * 1024 - 1,
+        max_body_bytes: ruapc_wire::MAX_BODY_BYTES,
         traffic_class: 0,
     }
 }

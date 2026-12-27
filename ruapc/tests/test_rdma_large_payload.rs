@@ -11,7 +11,9 @@ use ruapc::{
     Server, SocketPoolConfig, Transport,
 };
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, SeqAccess, Visitor};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::sync::Notify;
 
 const INLINE_LIMIT: u32 = 16 * 1024;
@@ -34,6 +36,85 @@ struct Digest {
 struct Download {
     len: usize,
     seed: u8,
+}
+
+/// A MessagePack array of patterned strings. Generate and verify one element
+/// at a time so the test itself never holds a second full-sized value.
+#[derive(Debug, JsonSchema, PartialEq, Eq)]
+struct PatternedBody(#[schemars(with = "Vec<String>")] u64);
+
+impl PatternedBody {
+    // All samples use array16 and str32, including the final string.
+    const ARRAY_HEADER: u64 = 3;
+    const STRING_HEADER: usize = 5;
+    const ELEMENT: usize = ruapc_wire::BODY_CHUNK_SIZE;
+
+    fn text(index: usize, len: usize) -> String {
+        let pattern = format!("RuaPC-{index:04x}/");
+        let mut text = pattern.repeat(len.div_ceil(pattern.len()));
+        text.truncate(len);
+        text
+    }
+}
+
+impl Serialize for PatternedBody {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut remaining = self.0 - Self::ARRAY_HEADER;
+        let count = remaining.div_ceil(Self::ELEMENT as u64) as usize;
+        assert!((16..=u16::MAX as usize).contains(&count));
+        let mut seq = serializer.serialize_seq(Some(count))?;
+        for index in 0..count {
+            let bytes = remaining.min(Self::ELEMENT as u64) as usize;
+            let len = bytes - Self::STRING_HEADER;
+            assert!(len > u16::MAX as usize);
+            seq.serialize_element(&Self::text(index, len))?;
+            remaining -= bytes as u64;
+        }
+        seq.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PatternedBody {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        struct CheckStrings;
+        impl<'de> Visitor<'de> for CheckStrings {
+            type Value = PatternedBody;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an ordered array of patterned strings")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let count = seq
+                    .size_hint()
+                    .ok_or_else(|| A::Error::custom("missing array length"))?;
+                let mut bytes = PatternedBody::ARRAY_HEADER;
+                for index in 0..count {
+                    let text = seq
+                        .next_element::<String>()?
+                        .ok_or_else(|| A::Error::custom("missing string"))?;
+                    let len = text.len();
+                    if !(u16::MAX as usize + 1
+                        ..=PatternedBody::ELEMENT - PatternedBody::STRING_HEADER)
+                        .contains(&len)
+                        || (index + 1 < count
+                            && len != PatternedBody::ELEMENT - PatternedBody::STRING_HEADER)
+                        || text != PatternedBody::text(index, len)
+                    {
+                        return Err(A::Error::custom(format!(
+                            "incorrect body at string {index}"
+                        )));
+                    }
+                    bytes += (len + PatternedBody::STRING_HEADER) as u64;
+                }
+                Ok(PatternedBody(bytes))
+            }
+        }
+        de.deserialize_seq(CheckStrings)
+    }
 }
 
 fn blob(len: usize, seed: u8) -> Blob {
@@ -75,6 +156,8 @@ trait LargePayloadService {
     async fn exchange_attached(&self, ctx: &Context, req: &Blob) -> ResultBufferReply<Blob>;
     async fn callback(&self, ctx: &Context, req: &Blob) -> Result<Blob>;
     async fn hold(&self, ctx: &Context, req: &Blob) -> Result<Blob>;
+    async fn upload_pattern(&self, ctx: &Context, req: &PatternedBody) -> Result<u64>;
+    async fn download_pattern(&self, ctx: &Context, encoded_bytes: &u64) -> Result<PatternedBody>;
 }
 
 #[derive(Default)]
@@ -86,6 +169,19 @@ struct LargePayloadServiceImpl {
 }
 
 impl LargePayloadService for LargePayloadServiceImpl {
+    async fn upload_pattern(&self, ctx: &Context, req: &PatternedBody) -> Result<u64> {
+        // The delivery request carries the body regions and the inner message's read attachments.
+        // Echo the attachments independently so losing either list is visible.
+        assert_eq!(ctx.remote_read_space()?.region_count(), ruapc::MAX_REGIONS);
+        let attachments = ctx.remote_read_all().await?;
+        ctx.remote_write_all(&attachments).await?;
+        Ok(req.0)
+    }
+
+    async fn download_pattern(&self, _: &Context, encoded_bytes: &u64) -> Result<PatternedBody> {
+        Ok(PatternedBody(*encoded_bytes))
+    }
+
     async fn upload(&self, ctx: &Context, req: &Blob) -> Result<Digest> {
         assert_no_attachments(ctx);
         Ok(digest(req.data.as_bytes()))
@@ -169,14 +265,29 @@ fn client(use_msgpack: bool) -> Client {
 }
 
 async fn setup(config: &SocketPoolConfig) -> (Arc<LargePayloadServiceImpl>, Server, Context) {
+    setup_with_client(config, config).await
+}
+
+async fn setup_with_client(
+    server_config: &SocketPoolConfig,
+    client_config: &SocketPoolConfig,
+) -> (Arc<LargePayloadServiceImpl>, Server, Context) {
+    let mut callbacks = Router::default();
+    Arc::new(LargePayloadCallbackImpl).ruapc_export(&mut callbacks);
+    setup_with_callbacks(server_config, client_config, callbacks).await
+}
+
+async fn setup_with_callbacks(
+    server_config: &SocketPoolConfig,
+    client_config: &SocketPoolConfig,
+    callbacks: Router,
+) -> (Arc<LargePayloadServiceImpl>, Server, Context) {
     let service = Arc::new(LargePayloadServiceImpl::default());
     let mut router = Router::default();
     service.clone().ruapc_export(&mut router);
-    let server = Server::create(router, config).unwrap();
+    let server = Server::create(router, server_config).unwrap();
     let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let mut router = Router::default();
-    Arc::new(LargePayloadCallbackImpl).ruapc_export(&mut router);
-    let ctx = Context::create_with_router(router, config)
+    let ctx = Context::create_with_router(callbacks, client_config)
         .unwrap()
         .with_endpoint(Endpoint::rdma(Transport::TCP, [addr]).unwrap());
     (service, server, ctx)
@@ -188,6 +299,56 @@ async fn stop(server: Server, ctx: Context) {
     tokio::time::timeout(Duration::from_secs(5), server.join())
         .await
         .expect("RDMA server must stop promptly after large transfers");
+}
+
+async fn reserved_calls_preserve_qp(network: &SocketPoolConfig, sdk: &SocketPoolConfig) {
+    use ruapc::RawCall;
+    use ruapc_wire::frame::{DELIVER_METHOD, VALIDATE_METHOD};
+
+    let (_, server, ctx) = setup_with_client(network, sdk).await;
+    let client = client(true);
+    let echo = blob(64, 7);
+    assert_eq!(client.echo(&ctx, &echo).await.unwrap(), echo);
+    let before = server.state().rdma_path_report().await.unwrap().paths;
+    assert_eq!(before.len(), 1);
+    let source = ctx.state.buffer_pool.allocate(64).unwrap();
+    for method in [DELIVER_METHOD, VALIDATE_METHOD] {
+        // Managed clients can use the cached template for the ordinary call.
+        // Adding a memory attachment always sends the request through a worker.
+        let error = client
+            .ruapc_raw_call::<(), (), ruapc::Error>(&ctx, &(), None, method)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        let error = client
+            .with_read_buffer(&source)
+            .ruapc_raw_call::<(), (), ruapc::Error>(&ctx, &(), None, method)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+    }
+    assert_eq!(client.echo(&ctx, &echo).await.unwrap(), echo);
+    let after = server.state().rdma_path_report().await.unwrap().paths;
+    assert_eq!(after.len(), 1);
+    assert!(after[0].healthy);
+    assert_eq!(after[0].session_id, before[0].session_id);
+    assert_eq!(after[0].qp_num, before[0].qp_num);
+    stop(server, ctx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reserved_delivery_methods_fail_locally_and_keep_the_qp_usable() {
+    let mut network = config();
+    let peers = &mut network.rdma.as_mut().unwrap().peers;
+    peers.connections_per_peer = 1;
+    peers.connections_per_remote_nic = 0;
+    reserved_calls_preserve_qp(&network, &network).await;
+    #[cfg(target_os = "linux")]
+    {
+        let daemon =
+            ruapc::managed::test_utils::Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &network).await;
+        reserved_calls_preserve_qp(&network, &daemon.client_config()).await;
+    }
 }
 
 async fn request_response_and_echo(use_msgpack: bool) {
@@ -288,9 +449,9 @@ async fn json_large_payload_preserves_read_and_write_attachments() {
 }
 
 #[tokio::test]
-async fn large_callback_completes_with_capacity_for_transport_rpcs() {
+async fn large_callback_completes_with_one_application_slot_per_peer() {
     let mut config = config();
-    config.max_inflight_requests = 4;
+    config.max_inflight_requests = 1;
     // Isolate payload progress from background bootstrap handlers competing
     // for the same capacity on machines with multiple RDMA NICs.
     config
@@ -302,12 +463,71 @@ async fn large_callback_completes_with_capacity_for_transport_rpcs() {
     let (_, server, ctx) = setup(&config).await;
     let request = blob(ATTACHMENT_SIZE, 37);
 
-    // Reserve capacity for the waiting application handler and the payload
-    // RPCs that complete its large callback.
+    // The original handler waits for a reverse RPC while every body frame
+    // and completion still makes progress on the same physical path.
     assert_eq!(
         client(true).callback(&ctx, &request).await.unwrap(),
         request
     );
+    stop(server, ctx).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_multichunk_callback_preserves_request_and_reply() {
+    struct CheckedBounce(Blob);
+
+    impl LargePayloadCallback for CheckedBounce {
+        async fn bounce(&self, ctx: &Context, req: &Blob) -> Result<Blob> {
+            assert_no_attachments(ctx);
+            assert!(req == &self.0, "callback request differs from original");
+            let mut response = req.clone();
+            response.data.push_str("/callback-complete");
+            Ok(response)
+        }
+    }
+
+    let network = config();
+    let daemon =
+        ruapc::managed::test_utils::Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &network).await;
+    let mut request = blob(6 << 20, 91);
+    let mut callbacks = Router::default();
+    Arc::new(CheckedBounce(request.clone())).ruapc_export(&mut callbacks);
+    let (_, server, ctx) = setup_with_callbacks(&network, &daemon.client_config(), callbacks).await;
+
+    // The outer call uses JSON. Its server sends the nested call back over
+    // the same managed connection in MessagePack and forwards the marked reply.
+    let response = client(false).callback(&ctx, &request).await.unwrap();
+    request.data.push_str("/callback-complete");
+    assert!(
+        response == request,
+        "outer reply differs from callback reply"
+    );
+    stop(server, ctx).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_managed_callback_reply_reports_its_network_rejection() {
+    struct Oversized;
+    impl LargePayloadCallback for Oversized {
+        async fn bounce(&self, _: &Context, _: &Blob) -> Result<Blob> {
+            Ok(blob(5 << 20, 3))
+        }
+    }
+
+    let mut network = config();
+    network.rdma.as_mut().unwrap().connection.max_body_bytes = 4 << 20;
+    let daemon =
+        ruapc::managed::test_utils::Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &network).await;
+    let sdk = daemon.client_config();
+    let mut callbacks = Router::default();
+    Arc::new(Oversized).ruapc_export(&mut callbacks);
+    let (_, server, ctx) = setup_with_callbacks(&network, &sdk, callbacks).await;
+    let req = blob(24, 9);
+    let error = client(true).callback(&ctx, &req).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::SerializeFailed);
+    assert_eq!(client(true).echo(&ctx, &req).await.unwrap(), req);
     stop(server, ctx).await;
 }
 
@@ -384,16 +604,142 @@ async fn concurrent_large_calls_and_inline_traffic_share_a_small_send_window() {
 
 #[tokio::test]
 async fn negotiated_large_limit_rejects_oversize_before_transport_acceptance() {
-    let mut config = config();
-    config.rdma.as_mut().unwrap().connection.max_large_msg_size = 128 * 1024;
-    let (_, server, ctx) = setup(&config).await;
+    let mut server_config = config();
+    let mut accepted = blob(96 * 1024, 5);
+    let limit = rmp_serde::to_vec_named(&accepted).unwrap().len() as u64;
+    server_config
+        .rdma
+        .as_mut()
+        .unwrap()
+        .connection
+        .max_body_bytes = limit;
+    let (_, server, ctx) = setup_with_client(&server_config, &config()).await;
     let client = client(true);
-    let accepted = blob(96 * 1024, 5);
-    assert_eq!(client.echo(&ctx, &accepted).await.unwrap(), accepted);
-    let error = client.upload(&ctx, &blob(256 * 1024, 6)).await.unwrap_err();
+    assert_eq!(
+        client.upload(&ctx, &accepted).await.unwrap(),
+        digest(accepted.data.as_bytes())
+    );
+    // The same value fits as a request. Its Result envelope makes the
+    // response too large, so the server must deliver a framework error.
+    let error = client.echo(&ctx, &accepted).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::SerializeFailed);
-    assert_eq!(client.echo(&ctx, &accepted).await.unwrap(), accepted);
+    accepted.data.push('x');
+    let error = client.upload(&ctx, &accepted).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::SerializeFailed);
+    let small = blob(100, 5);
+    assert_eq!(client.echo(&ctx, &small).await.unwrap(), small);
     stop(server, ctx).await;
+}
+
+#[tokio::test]
+async fn response_send_budget_refusal_reaches_the_caller() {
+    let mut network = config();
+    let limits = &mut network.rdma.as_mut().unwrap().connection;
+    limits.max_body_bytes = 512 << 10;
+    limits.max_inflight_large_bytes = limits.max_body_bytes;
+    let (_, server, ctx) = setup_with_client(&network, &config()).await;
+    // This encoded reply fits the body limit, but its registered block uses
+    // the 1 MiB size class. The sender refuses before publishing the delivery RPC.
+    let response = Download {
+        len: 257 << 10,
+        seed: 3,
+    };
+    let error = client(true).download(&ctx, &response).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Overloaded);
+    stop(server, ctx).await;
+}
+
+async fn check_patterned_bodies(bytes: u64) {
+    let mut network = config();
+    network.buffer_pool_memory = network
+        .buffer_pool_memory
+        .max(usize::try_from(bytes).unwrap() + (256 << 20));
+    let rdma = network.rdma.as_mut().unwrap();
+    rdma.connection.max_msg_size = 256 << 10;
+    rdma.connection.max_body_bytes = bytes;
+    rdma.remote_memory.read_timeout_ms = 120_000;
+    #[cfg(target_os = "linux")]
+    let daemon = if std::env::var("RUAPC_TEST_LARGE_MANAGED").as_deref() == Ok("1") {
+        Some(
+            ruapc::managed::test_utils::Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &network).await,
+        )
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let client_config = SocketPoolConfig {
+        rdma_manager_sock: daemon.as_ref().map(|daemon| daemon.sock.clone()),
+        ..network.clone()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let client_config = network.clone();
+    let (_, server, ctx) = setup_with_client(&network, &client_config).await;
+    let client = Client {
+        connect_timeout: Duration::from_secs(120),
+        timeout: Duration::from_secs(180),
+        ..client(true)
+    };
+    // Generated replies serialize the Result envelope along with the value.
+    let envelope = (rmp_serde::to_vec_named(&Ok::<(), ruapc::Error>(()))
+        .unwrap()
+        .len()
+        - rmp_serde::to_vec_named(&()).unwrap().len()) as u64;
+    let response = PatternedBody(bytes - envelope);
+    let attachment = |value: u32| {
+        let bytes = value.to_be_bytes();
+        let mut b = ctx.state.buffer_pool.allocate(bytes.len()).unwrap();
+        b.set_len(bytes.len());
+        b.copy_from_slice(&bytes);
+        b
+    };
+    let sources: Vec<_> = (0..ruapc::MAX_REGIONS)
+        .map(|i| attachment(i as u32))
+        .collect();
+    let mut targets: Vec<_> = (0..sources.len()).map(|_| attachment(u32::MAX)).collect();
+    assert_eq!(
+        client
+            .with_read_buffers(&sources)
+            .with_write_buffers_mut(&mut targets)
+            .upload_pattern(&ctx, &PatternedBody(bytes))
+            .await
+            .unwrap(),
+        bytes
+    );
+    for (source, target) in sources.iter().zip(&targets) {
+        assert_eq!(source.as_slice(), target.as_slice());
+    }
+    assert_eq!(
+        client.download_pattern(&ctx, &response.0).await.unwrap(),
+        response
+    );
+    if bytes == ruapc_wire::MAX_BODY_BYTES {
+        let oversized = client
+            .upload_pattern(&ctx, &PatternedBody(bytes + 1))
+            .await
+            .unwrap_err();
+        assert_eq!(oversized.kind, ErrorKind::SerializeFailed);
+        let oversized = client
+            .download_pattern(&ctx, &(response.0 + 1))
+            .await
+            .unwrap_err();
+        assert_eq!(oversized.kind, ErrorKind::SerializeFailed);
+    }
+    stop(server, ctx).await;
+}
+
+#[tokio::test]
+async fn typed_bodies_over_64_mib_work_in_both_directions() {
+    check_patterned_bodies(65 << 20).await;
+}
+
+// Run with --ignored --exact; the server and client each need over 4 GiB
+// of registered memory. Set RUAPC_TEST_LARGE_MANAGED=1 to exercise the same
+// bodies through a child ruapcd.
+#[cfg(target_pointer_width = "64")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires 4 GiB of registered payload storage at each endpoint"]
+async fn exact_four_gibibyte_typed_body_boundary() {
+    check_patterned_bodies(ruapc_wire::MAX_BODY_BYTES).await;
 }
 
 #[tokio::test]
@@ -404,7 +750,7 @@ async fn disabled_large_payload_support_keeps_inline_messages_usable() {
         .as_mut()
         .unwrap()
         .connection
-        .max_large_msg_size = 0;
+        .max_body_bytes = 0;
     let mut router = Router::default();
     Arc::new(LargePayloadServiceImpl::default()).ruapc_export(&mut router);
     let server = Server::create(router, &server_config).unwrap();

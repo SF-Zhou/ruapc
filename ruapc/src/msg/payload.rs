@@ -72,7 +72,7 @@ impl Payload {
 
     /// Bind an admitted receive reservation to its completed blocks. Each block
     /// returns its own charge after its last byte view drops.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(feature = "rdma", target_os = "linux"))]
     pub(crate) fn from_reserved_segments<B: AsRef<[u8]> + Send + 'static>(
         blocks: Vec<B>,
         mut reservation: tokio::sync::OwnedSemaphorePermit,

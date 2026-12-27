@@ -25,6 +25,18 @@ const MAX_AGG_BYTES: usize = 64 * 1024;
 /// require another pool buffer for reposting; pool pressure can shrink the ring.
 const SMALL_MSG_COPY_MAX: usize = 1024;
 
+// The posted buffer capacity may round up to the next pool size class.
+fn checked_recv_len(byte_len: u32, negotiated: usize) -> Result<usize> {
+    let len = byte_len as usize;
+    if len > negotiated {
+        return Err(Error::new(
+            ErrorKind::RdmaRecvFailed,
+            format!("RDMA SEND length {len} exceeds the negotiated limit {negotiated}"),
+        ));
+    }
+    Ok(len)
+}
+
 /// Owns the open-connection accounting and failure notification. There is one
 /// guard per registered poller connection, so normal removal and poller failure
 /// settle the same lifecycle exactly once. The guard owns the State reference
@@ -99,6 +111,9 @@ pub(super) struct ConnState {
     /// messages return their buffer here so the repost skips the shared
     /// pool.
     recv_buf_cache: Vec<Buffer>,
+    terminal_buffer: Option<Buffer>,
+    // The provider returns this buffer with the signaled SEND completion.
+    terminal_sequence: Option<u64>,
     /// Replacement receive buffers for this drain's receive completions,
     /// posted as one chain by maintenance before it publishes ACKs. The peer
     /// can only use these slots after such an ACK, so batching cannot cause
@@ -138,6 +153,8 @@ impl ConnState {
             recv_buf_size: reg.recv_buf_size,
             msg_aggregation: reg.msg_aggregation,
             recv_buf_cache: Vec::new(),
+            terminal_buffer: reg.terminal_buffer,
+            terminal_sequence: None,
             pending_reposts: Vec::new(),
             read_credits_due: 0,
             recv_deficit: 0,
@@ -225,6 +242,8 @@ impl ConnState {
             return Ok(());
         }
 
+        let len = checked_recv_len(wc.byte_len, self.recv_buf_size)?;
+
         // Immediate data (ACK credit counters) can arrive standalone or
         // piggybacked on a data send.
         if let Some(ack) = wc.imm() {
@@ -232,7 +251,7 @@ impl ConnState {
         }
 
         if let Some(mut buf) = buffer {
-            buf.set_len(wc.byte_len as usize);
+            buf.set_len(len);
             if buf.is_empty() {
                 // Standalone ACK: the buffer is untouched, recycle it.
                 self.flow.received_ack();
@@ -379,6 +398,11 @@ impl ConnState {
         }
 
         if wc.succ() {
+            if self.terminal_sequence == Some(wc.wr_id.sequence()) {
+                self.terminal_buffer = buffer.and_then(WrBuffers::into_single);
+                self.terminal_sequence = None;
+                debug_assert!(self.terminal_buffer.is_some());
+            }
             Ok(())
         } else {
             Err(Error::new(
@@ -398,6 +422,11 @@ impl ConnState {
         self.pending
             .as_ref()
             .map_or(0, |pending| pending.staged.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn terminal_buffer_for_test(&self) -> Option<&Buffer> {
+        self.terminal_buffer.as_ref()
     }
 
     #[cfg(test)]
@@ -488,6 +517,9 @@ impl ConnState {
     /// frames coalesce into spare capacity or a scratch buffer, falling
     /// back to a gather list under memory pressure.
     fn flush_pending(&mut self, finished: u64, ack: &mut Option<u32>) -> Result<()> {
+        if self.socket.payload_controls.ready() {
+            self.flush_terminal(finished, ack)?;
+        }
         let agg_cap = self.recv_buf_size.min(MAX_AGG_BYTES);
         while let Some(pending) = &mut self.pending {
             if pending.staged.is_empty() {
@@ -585,6 +617,25 @@ impl ConnState {
         Ok(())
     }
 
+    // Take the next returned hardware credit before the application FIFO or
+    // direct senders can take it, even on a one-credit QP.
+    #[cold]
+    fn flush_terminal(&mut self, finished: u64, ack: &mut Option<u32>) -> Result<()> {
+        if self.terminal_buffer.is_some()
+            && matches!(
+                self.socket.state.try_acquire_at(finished),
+                SendPermit::Granted { .. }
+            )
+        {
+            let mut buffer = self.terminal_buffer.take().unwrap();
+            self.socket
+                .payload_controls
+                .pack(&mut buffer, self.recv_buf_size)?;
+            self.terminal_sequence = Some(self.post_data(buffer, ack)?);
+        }
+        Ok(())
+    }
+
     /// Posts a pending data send (one WR = one credit), piggybacking the
     /// due ACK as immediate data when present.
     ///
@@ -596,7 +647,7 @@ impl ConnState {
     /// simultaneously, neither side can send, neither receives (so no
     /// ACK-threshold ACKs are posted), and the connection deadlocks until
     /// the 5s keepalive ACK completion finally sweeps the SQ.
-    fn post_data(&mut self, buf: Buffer, ack: &mut Option<u32>) -> Result<()> {
+    fn post_data(&mut self, buf: Buffer, ack: &mut Option<u32>) -> Result<u64> {
         let result = match ack.take() {
             Some(imm) => {
                 let posted = self
@@ -614,7 +665,7 @@ impl ConnState {
                 .send_signaled(buf, ibv_send_flags::IBV_SEND_SIGNALED),
         };
         result
-            .map(|sequence| self.socket.progress.sent(&self.socket, sequence))
+            .inspect(|&sequence| self.socket.progress.sent(&self.socket, sequence))
             .map_err(|e| {
                 tracing::error!("failed to send pending buffer: {e}");
                 self.socket.set_error();
@@ -721,6 +772,14 @@ mod tests {
     use crate::test_utils::{DebugValue, TestRecorder};
     use crate::{Context, SocketPoolConfig};
     use std::time::Duration;
+
+    #[test]
+    fn completion_length_obeys_the_negotiated_limit_before_rounding() {
+        let limit = (16 << 10) + 1;
+        assert_eq!(checked_recv_len(0, limit).unwrap(), 0);
+        assert_eq!(checked_recv_len(limit as u32, limit).unwrap(), limit);
+        assert!(checked_recv_len(limit as u32 + 1, limit).is_err());
+    }
 
     #[tokio::test]
     async fn registered_connection_drop_fails_its_waiters() {

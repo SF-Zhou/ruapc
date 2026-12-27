@@ -84,9 +84,9 @@ channel and wake pipe. Zero disables spinning.
 
 While flushing, the poller refills an empty business FIFO so remaining SEND
 credits can serve ingress messages in the same pass. Queued messages retain
-priority over direct senders. Payload-transfer RPCs use the same queue. Queue
-bounds and deadline admission are in
-[pending business sends](rdma-capacity.md#pending-business-sends).
+priority over direct senders. The initial body delivery request uses the
+[business queue](rdma-capacity.md#pending-business-sends). Validation requests,
+validation replies and delivery receipts use a [separate priority queue](rdma-capacity.md#large-payload-admission-and-cleanup).
 
 ### NUMA placement on Linux
 

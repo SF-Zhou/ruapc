@@ -1,14 +1,18 @@
 //! Each send attempt serializes once, directly into registered storage.
 //!
 //! Inline messages grow one contiguous buffer up to the inline limit. Past it,
-//! the message is large: later bytes go to appended chunks instead of being
-//! copied into ever larger allocations, and each chunk becomes one region of
-//! the large-payload offer.
+//! only the encoded payload is exported. Its full 4 MiB segments go directly
+//! into registered storage. An incomplete tail is bounded by one segment and
+//! takes its final pool size class once serialization finishes.
 
-use std::{io::Write, sync::Arc};
+use std::{
+    io::{Read, Write},
+    sync::Arc,
+    time::Instant,
+};
 
 use ruapc_wire::{
-    RdmaBinding,
+    BODY_CHUNK_SIZE, RdmaBinding,
     frame::{HEADER_LEN, encode_header},
 };
 #[cfg(test)]
@@ -27,38 +31,64 @@ use crate::{
     sockets::{SubmitError, SubmitResult},
 };
 
-/// Smallest and largest chunk appended for small writes to a large message.
-/// Chunk sizes follow the encoded length, so a message at the 64 MiB limit
-/// needs at most about 20 offer regions. One larger write gets a single
-/// chunk of its own size.
-const MIN_CHUNK: usize = 64 * 1024;
-const MAX_CHUNK: usize = 4 * 1024 * 1024;
-
-pub(super) struct Encoded {
-    /// Correlation domain chosen by the transport and encoded in the header.
-    pub(super) binding: RdmaBinding,
-    /// Frame header, metadata and the payload's beginning.
-    pub(super) buffer: Buffer,
-    /// Payload continuation of a large message, in order. Always empty for
-    /// messages within the inline limit.
-    pub(super) chunks: Vec<Buffer>,
-    pub(super) payload_offset: usize,
-    pub(super) permit: Option<OwnedSemaphorePermit>,
+/// Tokio accepts a u32 per acquisition, while a body and its byte budget can
+/// reach 4 GiB. Failure drops all parts of this non-blocking reservation.
+pub(super) fn reserve_bytes(
+    budget: &Arc<Semaphore>,
+    bytes: usize,
+) -> std::result::Result<OwnedSemaphorePermit, TryAcquireError> {
+    let first = bytes.min(u32::MAX as usize);
+    let mut permit = budget.clone().try_acquire_many_owned(first as u32)?;
+    let mut rest = bytes - first;
+    while rest != 0 {
+        let part = rest.min(u32::MAX as usize);
+        permit.merge(budget.clone().try_acquire_many_owned(part as u32)?);
+        rest -= part;
+    }
+    Ok(permit)
 }
 
-impl Encoded {
-    /// Complete framed length across every chunk.
-    pub(super) fn len(&self) -> usize {
-        self.buffer.len() + self.chunks.iter().map(Buffer::len).sum::<usize>()
+/// All preceding blocks are full. The final block uses the ordinary pool
+/// size class for its actual length.
+pub(super) fn body_capacity(len: usize) -> std::io::Result<usize> {
+    let tail = len % BODY_CHUNK_SIZE;
+    if tail == 0 {
+        return Ok(len);
     }
+    (len - tail)
+        .checked_add(BufferPool::allocation_capacity(tail)?)
+        .ok_or_else(|| std::io::Error::other("RDMA body capacity overflow"))
+}
 
+pub(in crate::rdma) enum Encoded {
+    Inline(InlineFrame),
+    Remote(RemoteBody),
+}
+
+pub(in crate::rdma) struct InlineFrame {
+    pub(super) buffer: Buffer,
+    payload_offset: usize,
+}
+
+/// Registered views contain payload bytes only. The byte reservation covers
+/// the backing allocations, including unused space in imported SDK grants.
+#[derive(Debug)]
+pub(in crate::rdma) struct RemoteBody {
+    pub(super) blocks: Vec<Buffer>,
+    pub(super) permit: OwnedSemaphorePermit,
+}
+
+impl RemoteBody {
+    pub(super) fn len(&self) -> usize {
+        self.blocks.iter().map(Buffer::len).sum()
+    }
+}
+
+impl InlineFrame {
     /// Refresh the remaining budget after queue admission without invoking
     /// user serialization again. Only timeout_ms changes, and its encoding
     /// can only shrink as the remaining request budget decreases.
     pub(super) fn refresh_timeout(&mut self, meta: &MsgMeta) -> Result<()> {
-        // Only inline sends refresh in place; a chunked message is transferred
-        // by the offer RPC, which carries its metadata separately.
-        debug_assert!(self.chunks.is_empty());
         #[cfg(target_os = "linux")]
         if self.buffer.is_imported() {
             // Leave the payload at its original offset for a possible retry.
@@ -107,14 +137,23 @@ impl Encoded {
 
 struct GrowingMessage<'a> {
     encoded: Encoded,
+    binding: RdmaBinding,
     pool: &'a Arc<BufferPool>,
     budget: &'a Arc<Semaphore>,
     route: Option<&'a RdmaSocket>,
     // A codec can erase the I/O error or run more user code before returning.
-    // Capture a withdrawal at storage admission, before handing control back.
-    withdrawal: Option<SubmitError>,
+    // Preserve the admission outcome, including whether a retry is allowed.
+    admission_error: Option<SubmitError>,
+    // Serde implementations can ignore an element error and call end().
+    failure: Option<String>,
     inline_limit: usize,
-    limit: usize,
+    // Control frames must fit inline even when normal payloads use rendezvous.
+    body_limit: usize,
+    deadline: Option<Instant>,
+    /// Serialized suffix until its final size class is known. Full blocks
+    /// are appended directly to the remote body.
+    tail: Vec<u8>,
+    metadata: bool,
     /// Bytes the fast path may append to the current chunk without growth,
     /// budget or limit checks. Recomputed by the slow path.
     room: usize,
@@ -128,6 +167,7 @@ impl RdmaSocket {
         meta: &mut MsgMeta,
         mut buffer: Buffer,
         tail: &[u8],
+        deadline: Option<Instant>,
     ) -> SubmitResult<Encoded> {
         meta.set_rdma_binding(binding);
         let copy = |meta: &mut MsgMeta, storage: &[u8]| {
@@ -135,61 +175,60 @@ impl RdmaSocket {
                 binding,
                 meta,
                 [EncodedPayload(&storage[HEADROOM..]), EncodedPayload(tail)],
+                deadline,
             )
         };
-        let Some(skip) = prepend_message(meta, &mut buffer, HEADROOM)? else {
-            // A long method name or attachment list can exceed the reservation.
+        let body_len = (buffer.len() - HEADROOM)
+            .checked_add(tail.len())
+            .ok_or(ErrorKind::SerializeFailed)?;
+        if body_len > BODY_CHUNK_SIZE {
             return copy(meta, &buffer);
-        };
-        let len = buffer.len() - skip + tail.len();
-        let mut chunks = Vec::new();
-        let permit = if len <= self.max_msg_size {
-            if !tail.is_empty() {
-                // This QP's inline limit exceeds the SDK split point.
+        }
+        if body_len <= self.max_msg_size {
+            let Some(skip) = prepend_message(meta, &mut buffer, HEADROOM)? else {
+                // A long method name or attachment list can exceed the reservation.
                 return copy(meta, &buffer);
-            }
-            None
-        } else {
-            if len > self.max_large_msg_size {
-                return Err(Error::new(
-                    ErrorKind::SerializeFailed,
-                    "message exceeds negotiated RDMA message limit".into(),
-                )
-                .into());
-            }
-            // Charge the allocation class, including the unused prefix. A
-            // normal chunked encoding may still fit a tight connection budget.
-            let mut bytes = BufferPool::allocation_capacity(buffer.len())?;
-            if !tail.is_empty() {
-                bytes += BufferPool::allocation_capacity(tail.len())?;
-            }
-            let permit = match self
-                .large()
-                .send_bytes
-                .clone()
-                .try_acquire_many_owned(bytes as u32)
-            {
-                Ok(permit) => permit,
-                Err(TryAcquireError::Closed) => return Err(SubmitError::closed()),
-                Err(TryAcquireError::NoPermits) => return copy(meta, &buffer),
             };
-            if !tail.is_empty() {
-                let mut chunk = self.rdmabuf_pool.allocate(tail.len())?;
-                chunk.set_len(tail.len());
-                chunk.copy_from_slice(tail);
-                chunks.push(chunk);
-                buffer[skip..skip + HEADER_LEN].copy_from_slice(&encode_header(len - HEADER_LEN)?);
+            if buffer.len() - skip + tail.len() <= self.max_msg_size {
+                if !tail.is_empty() {
+                    // This QP's inline limit exceeds the SDK split point.
+                    return copy(meta, &buffer);
+                }
+                buffer.trim_imported_prefix(skip)?;
+                return Ok(Encoded::Inline(InlineFrame {
+                    buffer,
+                    payload_offset: HEADROOM - skip,
+                }));
             }
-            Some(permit)
+        }
+        if body_len > self.max_body_bytes {
+            return Err(Error::new(
+                ErrorKind::SerializeFailed,
+                "message exceeds negotiated RDMA message limit".into(),
+            )
+            .into());
+        }
+        // Charge the allocation class, including the unused prefix. A
+        // normal chunked encoding may still fit a tight connection budget.
+        let mut bytes = BufferPool::allocation_capacity(buffer.len())?;
+        if !tail.is_empty() {
+            bytes += BufferPool::allocation_capacity(tail.len())?;
+        }
+        let permit = match reserve_bytes(&self.large().send_bytes, bytes) {
+            Ok(permit) => permit,
+            Err(TryAcquireError::Closed) => return Err(SubmitError::closed()),
+            Err(TryAcquireError::NoPermits) => return copy(meta, &buffer),
         };
-        buffer.trim_imported_prefix(skip)?;
-        Ok(Encoded {
-            binding,
-            buffer,
-            chunks,
-            payload_offset: HEADROOM - skip,
-            permit,
-        })
+        buffer.trim_imported_prefix(HEADROOM)?;
+        let mut blocks = Vec::with_capacity(if tail.is_empty() { 1 } else { 2 });
+        blocks.push(buffer);
+        if !tail.is_empty() {
+            let mut chunk = self.rdmabuf_pool.allocate(tail.len())?;
+            chunk.set_len(tail.len());
+            chunk.copy_from_slice(tail);
+            blocks.push(chunk);
+        }
+        Ok(Encoded::Remote(RemoteBody { blocks, permit }))
     }
 
     pub(super) fn serialize_msg(
@@ -197,27 +236,28 @@ impl RdmaSocket {
         binding: RdmaBinding,
         meta: &mut MsgMeta,
         payload: impl ruapc_wire::EncodePayload + Copy,
+        deadline: Option<Instant>,
     ) -> SubmitResult<Encoded> {
         meta.set_rdma_binding(binding);
         let mut message = GrowingMessage {
-            encoded: Encoded {
-                binding,
+            binding,
+            encoded: Encoded::Inline(InlineFrame {
                 buffer: self.rdmabuf_pool.allocate(4096.min(self.max_msg_size))?,
-                chunks: Vec::new(),
                 payload_offset: 0,
-                permit: None,
-            },
+            }),
             pool: &self.rdmabuf_pool,
             budget: &self.large().send_bytes,
             route: Some(self),
-            withdrawal: None,
+            admission_error: None,
+            failure: None,
             inline_limit: self.max_msg_size,
-            limit: self.max_msg_size.max(self.max_large_msg_size),
+            body_limit: self.max_body_bytes,
+            deadline,
+            tail: Vec::new(),
+            metadata: false,
             room: 0,
         };
-        if let Err(error) = meta.serialize_to(payload, &mut message) {
-            return Err(message.withdrawal.unwrap_or(SubmitError::Terminal(error)));
-        }
+        message.encode(meta, payload)?;
         Ok(message.encoded)
     }
 }
@@ -232,9 +272,24 @@ impl Write for GrowingMessage<'_> {
     fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         if bytes.len() <= self.room {
             self.room -= bytes.len();
-            return self.current().extend_from_slice(bytes);
+            return match &mut self.encoded {
+                Encoded::Inline(frame) => frame.buffer.extend_from_slice(bytes),
+                Encoded::Remote(_) => {
+                    self.tail.extend_from_slice(bytes);
+                    Ok(())
+                }
+            };
         }
-        self.write_slow(bytes)
+        if let Some(failure) = &self.failure {
+            return Err(std::io::Error::other(failure.clone()));
+        }
+        self.write_slow(bytes).inspect_err(|error| {
+            self.room = 0;
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                self.admission_error = Some(SubmitError::Terminal(ErrorKind::Timeout.into()));
+            }
+            self.failure = Some(error.to_string());
+        })
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -242,120 +297,175 @@ impl Write for GrowingMessage<'_> {
     }
 }
 
-impl GrowingMessage<'_> {
-    fn current(&mut self) -> &mut Buffer {
-        self.encoded
-            .chunks
-            .last_mut()
-            .unwrap_or(&mut self.encoded.buffer)
+fn check_deadline(deadline: Option<Instant>) -> std::io::Result<()> {
+    if deadline.is_some_and(|by| Instant::now() >= by) {
+        return Err(std::io::ErrorKind::TimedOut.into());
     }
+    Ok(())
+}
 
-    fn refresh_room(&mut self) {
-        let len = self.encoded.len();
-        let bound = if self.encoded.permit.is_some() {
-            self.limit
-        } else {
-            self.inline_limit.min(self.limit)
-        };
-        let current = self.current();
-        self.room = (current.capacity() - current.len()).min(bound.saturating_sub(len));
+impl GrowingMessage<'_> {
+    fn encode(
+        &mut self,
+        meta: &MsgMeta,
+        payload: impl ruapc_wire::EncodePayload,
+    ) -> SubmitResult<()> {
+        meta.serialize_to(payload, self).map_err(|error| {
+            if let Some(failure) = self.admission_error.take() {
+                return failure;
+            }
+            let error = self.failure.take().map_or(error, |reason| {
+                Error::new(ErrorKind::SerializeFailed, reason)
+            });
+            SubmitError::Terminal(error)
+        })
     }
 
     fn reserve_budget(&mut self, bytes: usize) -> std::io::Result<OwnedSemaphorePermit> {
         if let Some(path) = self.route
-            && let Err(failure) = path.check_route(self.encoded.binding)
+            && let Err(failure) = path.check_route(self.binding)
         {
-            self.withdrawal = Some(failure);
+            self.admission_error = Some(failure);
             return Err(std::io::Error::other(
                 "RDMA path withdrawn during serialization",
             ));
         }
-        self.budget
-            .clone()
-            .try_acquire_many_owned(u32::try_from(bytes).map_err(std::io::Error::other)?)
-            .map_err(|error| {
-                std::io::Error::other(match error {
-                    TryAcquireError::Closed => {
-                        self.withdrawal = Some(SubmitError::closed());
-                        "RDMA connection closed during serialization"
-                    }
-                    TryAcquireError::NoPermits => "RDMA large-message send byte budget exhausted",
-                })
+        reserve_bytes(self.budget, bytes).map_err(|error| {
+            std::io::Error::other(match error {
+                TryAcquireError::Closed => {
+                    self.admission_error = Some(SubmitError::closed());
+                    "RDMA connection closed during serialization"
+                }
+                TryAcquireError::NoPermits => {
+                    self.admission_error =
+                        Some(SubmitError::Terminal(ErrorKind::Overloaded.into()));
+                    "RDMA large-message send byte budget exhausted"
+                }
             })
+        })
     }
 
     // Keep growth and byte-budget admission out of the small-message writer.
     // Every failure leaves the encoded bytes, chunks and budget unchanged.
     #[cold]
     fn write_slow(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        let len = self.encoded.len();
-        let end = len
-            .checked_add(bytes.len())
-            .filter(|end| *end <= self.limit)
-            .ok_or_else(|| {
-                std::io::Error::other("message exceeds negotiated RDMA message limit")
-            })?;
-        if self.encoded.permit.is_none() && end <= self.inline_limit {
-            // Inline messages stay one contiguous SEND buffer.
-            let capacity = self.encoded.buffer.capacity();
-            if end > capacity {
-                let size = end.max(capacity.saturating_mul(4)).min(self.inline_limit);
-                let mut replacement = self.pool.allocate(size).map_err(std::io::Error::other)?;
-                replacement.set_len(0);
-                replacement.extend_from_slice(&self.encoded.buffer)?;
-                self.encoded.buffer = replacement;
+        if let Encoded::Inline(frame) = &mut self.encoded {
+            let end = frame
+                .buffer
+                .len()
+                .checked_add(bytes.len())
+                .ok_or_else(|| std::io::Error::other("RDMA frame length overflow"))?;
+            if end <= self.inline_limit {
+                let capacity = frame.buffer.capacity();
+                if end > capacity {
+                    check_deadline(self.deadline)?;
+                    let size = end.max(capacity.saturating_mul(4)).min(self.inline_limit);
+                    let mut replacement = self.pool.allocate(size)?;
+                    replacement.set_len(0);
+                    replacement.extend_from_slice(&frame.buffer)?;
+                    frame.buffer = replacement;
+                }
+                frame.buffer.extend_from_slice(bytes)?;
+                self.room = self.inline_limit.min(frame.buffer.capacity()) - end;
+                return Ok(());
             }
-            self.encoded.buffer.extend_from_slice(bytes)?;
-            self.refresh_room();
-            return Ok(());
+            if self.metadata {
+                return Err(std::io::Error::other(
+                    "RDMA metadata exceeds the inline limit",
+                ));
+            }
         }
-        // Large message. Its first crossing charges the existing buffer; all
-        // storage is then held until the source settles.
-        let mut permit = match self.encoded.permit.is_none() {
-            true => Some(self.reserve_budget(self.encoded.buffer.capacity())?),
-            false => None,
+
+        check_deadline(self.deadline)?;
+        let limit = self.body_limit;
+        let (full, pending, held) = match &self.encoded {
+            Encoded::Inline(frame) => (0, frame.buffer.len() - frame.payload_offset, 0),
+            Encoded::Remote(body) => (
+                body.blocks.len() * BODY_CHUNK_SIZE,
+                self.tail.len(),
+                body.permit.num_permits(),
+            ),
         };
-        let current = self.current();
-        let mut space = current.capacity() - current.len();
-        let mut capacity = len + space;
-        let mut added = Vec::new();
-        while space < bytes.len() {
-            // A single large write gets one chunk covering it: fewer regions
-            // and READ WRs, and still no copy of earlier bytes.
-            let size = capacity
-                .clamp(MIN_CHUNK, MAX_CHUNK)
-                .max(bytes.len() - space)
-                .min(self.limit - capacity.min(self.limit))
-                .max(1);
-            let chunk_permit = self.reserve_budget(BufferPool::allocation_capacity(size)?)?;
-            let mut chunk = self.pool.allocate(size).map_err(std::io::Error::other)?;
-            chunk.set_len(0);
-            space += chunk.capacity();
-            capacity += chunk.capacity();
-            match &mut permit {
-                Some(held) => held.merge(chunk_permit),
-                slot @ None => *slot = Some(chunk_permit),
+        let len = full
+            .checked_add(pending)
+            .and_then(|n| n.checked_add(bytes.len()))
+            .filter(|n| *n <= limit)
+            .ok_or_else(|| std::io::Error::other("message exceeds negotiated RDMA body limit"))?;
+        let capacity = body_capacity(len)?;
+        let permit = self.reserve_budget(capacity - held)?;
+        let prefix = match &self.encoded {
+            Encoded::Inline(frame) => &frame.buffer[frame.payload_offset..],
+            Encoded::Remote(_) => self.tail.as_slice(),
+        };
+        let new_blocks = (len - full) / BODY_CHUNK_SIZE;
+        let tail_len = len % BODY_CHUNK_SIZE;
+        let tail_capacity = capacity - (full + new_blocks * BODY_CHUNK_SIZE);
+        let mut blocks = Vec::with_capacity(new_blocks);
+        if new_blocks != 0 {
+            let mut source = prefix.chain(bytes);
+            for _ in 0..new_blocks {
+                check_deadline(self.deadline)?;
+                let mut buffer = self.pool.allocate(BODY_CHUNK_SIZE)?;
+                buffer.set_len(BODY_CHUNK_SIZE);
+                source.read_exact(&mut buffer)?;
+                blocks.push(buffer);
             }
-            added.push(chunk);
+            let (prefix, suffix) = source.into_inner();
+            let remaining = prefix.len();
+            // A previous partial block is always consumed by the first full
+            // block. Only an inline buffer larger than one block can leave
+            // prefix bytes here. Release excess scratch before resizing.
+            self.tail.clear();
+            if self.tail.capacity() > tail_capacity {
+                self.tail = Vec::new();
+            }
+            self.tail.reserve_exact(tail_capacity);
+            if let Encoded::Inline(frame) = &self.encoded {
+                self.tail
+                    .extend_from_slice(&frame.buffer[frame.buffer.len() - remaining..]);
+            }
+            self.tail.extend_from_slice(suffix);
+        } else {
+            self.tail.reserve_exact(tail_capacity - self.tail.len());
+            if let Encoded::Inline(frame) = &self.encoded {
+                self.tail
+                    .extend_from_slice(&frame.buffer[frame.payload_offset..]);
+            }
+            self.tail.extend_from_slice(bytes);
         }
-        match (&mut self.encoded.permit, permit) {
-            (Some(held), Some(permit)) => held.merge(permit),
-            (slot @ None, permit) => *slot = permit,
-            (Some(_), None) => {}
+        match &mut self.encoded {
+            Encoded::Inline(_) => self.encoded = Encoded::Remote(RemoteBody { blocks, permit }),
+            Encoded::Remote(body) => {
+                body.blocks.extend(blocks);
+                body.permit.merge(permit);
+            }
         }
-        let mut rest = bytes;
-        let current = self.current();
-        let take = (current.capacity() - current.len()).min(rest.len());
-        current.extend_from_slice(&rest[..take])?;
-        rest = &rest[take..];
-        for mut chunk in added {
-            let take = chunk.capacity().min(rest.len());
-            chunk.extend_from_slice(&rest[..take])?;
-            rest = &rest[take..];
-            self.encoded.chunks.push(chunk);
+        // Keep the final byte of each full block on the slow path so that
+        // it is sealed before another write begins.
+        self.room = (capacity - len)
+            .min(limit - len)
+            .min((BODY_CHUNK_SIZE - 1).saturating_sub(tail_len));
+        Ok(())
+    }
+
+    fn seal(&mut self) -> Result<()> {
+        match &mut self.encoded {
+            Encoded::Inline(frame) => {
+                let header = encode_header(frame.buffer.len() - HEADER_LEN)?;
+                frame.buffer[..HEADER_LEN].copy_from_slice(&header);
+            }
+            Encoded::Remote(body) => {
+                check_deadline(self.deadline).map_err(|_| ErrorKind::Timeout)?;
+                if !self.tail.is_empty() {
+                    let mut last = self.pool.allocate(self.tail.len())?;
+                    check_deadline(self.deadline).map_err(|_| ErrorKind::Timeout)?;
+                    last.set_len(self.tail.len());
+                    last.copy_from_slice(&self.tail);
+                    body.blocks.push(last);
+                    self.tail.clear();
+                }
+            }
         }
-        debug_assert!(rest.is_empty());
-        self.refresh_room();
         Ok(())
     }
 }
@@ -364,34 +474,93 @@ impl SendMsg for GrowingMessage<'_> {
     type Error = Error;
 
     fn size(&self) -> usize {
-        self.encoded.len()
+        match &self.encoded {
+            Encoded::Inline(frame) => frame.buffer.len(),
+            Encoded::Remote(body) => body.len() + self.tail.len(),
+        }
     }
 
     fn prepare(&mut self) -> Result<()> {
-        self.encoded.buffer.set_len(0);
-        self.encoded.chunks.clear();
-        self.encoded.permit = None;
-        self.withdrawal = None;
+        match &mut self.encoded {
+            Encoded::Inline(frame) => {
+                frame.buffer.set_len(0);
+                frame.payload_offset = 0;
+            }
+            Encoded::Remote(body) => {
+                let mut buffer = match body.blocks.pop() {
+                    Some(block) => block,
+                    None => self.pool.allocate(HEADER_LEN)?,
+                };
+                buffer.set_len(0);
+                self.encoded = Encoded::Inline(InlineFrame {
+                    buffer,
+                    payload_offset: 0,
+                });
+            }
+        }
+        self.admission_error = None;
+        self.failure = None;
+        self.tail.clear();
         self.room = 0;
+        self.metadata = true;
         self.write_all(&[0; HEADER_LEN])?;
         Ok(())
     }
 
-    fn finish(&mut self, meta_offset: usize, payload_offset: usize) -> Result<()> {
-        // Metadata, and therefore its backfilled length, must lie in the
-        // first chunk; it is far smaller than the inline limit in practice.
-        if meta_offset != HEADER_LEN || payload_offset > self.encoded.buffer.len() {
+    fn begin_payload(&mut self, meta_offset: usize, payload_offset: usize) -> Result<()> {
+        if meta_offset != HEADER_LEN {
             return Err(ErrorKind::InvalidArgument.into());
         }
-        self.encoded.buffer.finish(meta_offset, payload_offset)?;
-        let header = encode_header(self.encoded.len() - HEADER_LEN)?;
-        self.encoded.buffer[..HEADER_LEN].copy_from_slice(&header);
-        self.encoded.payload_offset = payload_offset;
+        let Encoded::Inline(frame) = &mut self.encoded else {
+            return Err(ErrorKind::InvalidArgument.into());
+        };
+        frame.buffer.finish(meta_offset, payload_offset)?;
+        frame.payload_offset = payload_offset;
+        self.metadata = false;
         Ok(())
+    }
+
+    fn finish(&mut self, _meta_offset: usize, _payload_offset: usize) -> Result<()> {
+        if let Some(failure) = self.failure.take() {
+            return Err(Error::new(ErrorKind::SerializeFailed, failure));
+        }
+        self.seal()
     }
 
     fn writer(&mut self) -> impl Write {
         self
+    }
+
+    fn write_payload(
+        &mut self,
+        payload: impl ruapc_wire::EncodePayload,
+        format: ruapc_wire::PayloadFormat,
+    ) -> ruapc_wire::CodecResult<()> {
+        payload.encode_patchable(format, self)
+    }
+}
+
+impl ruapc_wire::PatchablePayload for GrowingMessage<'_> {
+    fn position(&self) -> usize {
+        match &self.encoded {
+            Encoded::Inline(frame) => frame.buffer.len() - frame.payload_offset,
+            Encoded::Remote(body) => body.blocks.len() * BODY_CHUNK_SIZE + self.tail.len(),
+        }
+    }
+
+    fn chunk_mut_at(&mut self, offset: usize) -> Option<&mut [u8]> {
+        match &mut self.encoded {
+            Encoded::Inline(frame) => frame.buffer[frame.payload_offset..].get_mut(offset..),
+            Encoded::Remote(body) => {
+                let block = offset / BODY_CHUNK_SIZE;
+                let rest = offset % BODY_CHUNK_SIZE;
+                if block == body.blocks.len() {
+                    self.tail.get_mut(rest..)
+                } else {
+                    body.blocks.get_mut(block)?.get_mut(rest..)
+                }
+            }
+        }
     }
 }
 
@@ -441,53 +610,67 @@ mod tests {
                 let view = claim();
                 let addr = view.as_ptr().wrapping_add(HEADROOM);
                 let encoded = socket
-                    .frame_shared(RdmaBinding::Session, &mut meta, view, &bytes[first..])
+                    .frame_shared(RdmaBinding::Session, &mut meta, view, &bytes[first..], None)
                     .unwrap();
-                assert_eq!(
-                    concatenated(&encoded),
-                    frame::encode(&meta, &value).unwrap().as_ref()
-                );
-                if encoded.buffer.is_imported() {
-                    assert_eq!(
-                        encoded.buffer.as_ptr().wrapping_add(encoded.payload_offset),
-                        addr
-                    );
+                let (first, offset) = match &encoded {
+                    Encoded::Inline(frame) => {
+                        assert_eq!(
+                            frame.buffer.as_ref(),
+                            frame::encode(&meta, &value).unwrap().as_ref()
+                        );
+                        (&frame.buffer, frame.payload_offset)
+                    }
+                    Encoded::Remote(body) => {
+                        assert_eq!(concatenated(body), bytes);
+                        (&body.blocks[0], 0)
+                    }
+                };
+                if first.is_imported() {
+                    assert_eq!(first.as_ptr().wrapping_add(offset), addr);
                 }
                 encoded
             };
             meta.timeout_ms = u32::MAX;
             let mut encoded = attempt(meta.clone());
-            assert!(encoded.buffer.is_imported());
+            assert!(first_block(&encoded).is_imported());
             if size == 8192 {
-                let addr = encoded.buffer.as_ptr().wrapping_add(encoded.payload_offset);
+                let frame = inline(&mut encoded);
+                let addr = frame.buffer.as_ptr().wrapping_add(frame.payload_offset);
                 meta.timeout_ms = 1;
-                encoded.refresh_timeout(&meta).unwrap();
+                frame.refresh_timeout(&meta).unwrap();
                 assert_eq!(
-                    encoded.buffer.as_ptr().wrapping_add(encoded.payload_offset),
+                    frame.buffer.as_ptr().wrapping_add(frame.payload_offset),
                     addr
                 );
                 assert_eq!(
-                    &*encoded.buffer,
+                    frame.buffer.as_ref(),
                     frame::encode(&meta, &value).unwrap().as_ref()
                 );
             } else {
-                let cost = BufferPool::allocation_capacity(HEADROOM + first).unwrap()
-                    + encoded.chunks.iter().map(Buffer::capacity).sum::<usize>();
+                let tail_capacity = remote(&encoded).blocks[1..]
+                    .iter()
+                    .map(Buffer::capacity)
+                    .sum::<usize>();
+                let cost =
+                    BufferPool::allocation_capacity(HEADROOM + first).unwrap() + tail_capacity;
                 assert_eq!(available - budget.available_permits(), cost);
             }
             drop(encoded);
             assert_eq!(budget.available_permits(), available);
             meta.msgid = u64::MAX;
-            assert!(attempt(meta.clone()).buffer.is_imported());
+            assert!(first_block(&attempt(meta.clone())).is_imported());
             let mut long = meta.clone();
             long.method = "m".repeat(HEADROOM + 1).into();
-            assert!(!attempt(long).buffer.is_imported());
+            // A definitely remote body needs none of the grant's headroom.
+            assert_eq!(
+                first_block(&attempt(long)).is_imported(),
+                bytes.len() > socket.max_msg_size
+            );
             if size == 65533 {
-                // The original 16 KiB plus 64 KiB chunked path still fits.
-                let held = budget
-                    .try_acquire_many((available - (128 << 10)) as u32)
-                    .unwrap();
-                assert!(!attempt(meta.clone()).buffer.is_imported());
+                // The compact, body-only copy fits even when the imported
+                // allocation's unused headroom rounds it up another class.
+                let held = reserve_bytes(budget, available - (128 << 10)).unwrap();
+                assert!(!first_block(&attempt(meta.clone())).is_imported());
                 drop(held);
             }
             assert!(grant.try_recover().is_some());
@@ -508,9 +691,7 @@ mod tests {
         let connection = RdmaConnection::establish().await;
         let socket = &connection.socket;
         let budget = &socket.large().send_bytes;
-        let permits = budget
-            .try_acquire_many(budget.available_permits().try_into().unwrap())
-            .unwrap();
+        let permits = reserve_bytes(budget, budget.available_permits()).unwrap();
         let mut meta = MsgMeta::response(0, PayloadFormat::MessagePack, ReplyKind::Application);
         struct DrainAfterWrite<'a>(&'a RdmaSocket, &'a str);
 
@@ -533,14 +714,15 @@ mod tests {
                 RdmaBinding::Session,
                 &mut meta,
                 &DrainAfterWrite(socket, &large),
+                None,
             )
             .err()
             .unwrap();
         assert!(matches!(failure, SubmitError::Terminal(_)));
-        assert_eq!(failure.into_error().kind, ErrorKind::SerializeFailed);
+        assert_eq!(failure.into_error().kind, ErrorKind::Overloaded);
         assert_eq!(
             socket
-                .serialize_msg(RdmaBinding::Session, &mut meta, &large)
+                .serialize_msg(RdmaBinding::Session, &mut meta, &large, None)
                 .err()
                 .unwrap()
                 .into_error()
@@ -549,7 +731,7 @@ mod tests {
         );
         assert_eq!(
             socket
-                .serialize_msg(RdmaBinding::Session, &mut meta, &Reject)
+                .serialize_msg(RdmaBinding::Session, &mut meta, &Reject, None)
                 .err()
                 .unwrap()
                 .into_error()
@@ -558,27 +740,45 @@ mod tests {
         );
         assert_eq!(
             socket
-                .serialize_msg(RdmaBinding::Path, &mut meta, &large)
+                .serialize_msg(RdmaBinding::Path, &mut meta, &large, None)
                 .err()
                 .unwrap()
                 .into_error()
                 .kind,
-            ErrorKind::SerializeFailed
+            ErrorKind::Overloaded
         );
         drop(permits);
         connection.shutdown().await;
     }
 
-    fn concatenated(encoded: &Encoded) -> Vec<u8> {
-        let mut bytes = encoded.buffer.to_vec();
-        for chunk in &encoded.chunks {
-            bytes.extend_from_slice(chunk);
-        }
-        bytes
+    fn remote(encoded: &Encoded) -> &RemoteBody {
+        let Encoded::Remote(body) = encoded else {
+            panic!("expected a remote body")
+        };
+        body
     }
 
-    fn held_capacity(encoded: &Encoded) -> usize {
-        encoded.buffer.capacity() + encoded.chunks.iter().map(Buffer::capacity).sum::<usize>()
+    fn inline(encoded: &mut Encoded) -> &mut InlineFrame {
+        let Encoded::Inline(frame) = encoded else {
+            panic!("expected an inline frame")
+        };
+        frame
+    }
+
+    #[cfg(target_os = "linux")]
+    fn first_block(encoded: &Encoded) -> &Buffer {
+        match encoded {
+            Encoded::Inline(frame) => &frame.buffer,
+            Encoded::Remote(body) => &body.blocks[0],
+        }
+    }
+
+    fn concatenated(body: &RemoteBody) -> Vec<u8> {
+        body.blocks.iter().flat_map(|b| b.iter().copied()).collect()
+    }
+
+    fn held_capacity(body: &RemoteBody) -> usize {
+        body.blocks.iter().map(Buffer::capacity).sum()
     }
 
     fn pool() -> Arc<BufferPool> {
@@ -594,19 +794,21 @@ mod tests {
         let mut buffer = pool.allocate(64).unwrap();
         buffer.set_len(0);
         GrowingMessage {
-            encoded: Encoded {
-                binding: RdmaBinding::Session,
+            binding: RdmaBinding::Session,
+            encoded: Encoded::Inline(InlineFrame {
                 buffer,
-                chunks: Vec::new(),
                 payload_offset: 0,
-                permit: None,
-            },
+            }),
             pool,
             budget,
             route: None,
-            withdrawal: None,
+            admission_error: None,
+            failure: None,
             inline_limit,
-            limit,
+            body_limit: limit,
+            deadline: None,
+            tail: Vec::new(),
+            metadata: false,
             room: 0,
         }
     }
@@ -631,13 +833,13 @@ mod tests {
     }
 
     #[test]
-    fn finish_rejects_invalid_metadata_without_mutating_encoded_state() {
+    fn begin_payload_rejects_invalid_metadata_without_mutating_encoded_state() {
         let pool = pool();
         let budget = Arc::new(Semaphore::new(128 * 1024));
         for bytes in [&[][..], &[42; 16][..]] {
             let mut message = message(&pool, &budget, INLINE, 256 * 1024);
             message.write_all(bytes).unwrap();
-            message.encoded.payload_offset = 11;
+            inline(&mut message.encoded).payload_offset = 11;
 
             for (meta_offset, payload_offset) in [
                 (4, 7),
@@ -650,16 +852,43 @@ mod tests {
             ] {
                 assert_eq!(
                     message
-                        .finish(meta_offset, payload_offset)
+                        .begin_payload(meta_offset, payload_offset)
                         .unwrap_err()
                         .kind,
                     ErrorKind::InvalidArgument,
                     "offsets ({meta_offset}, {payload_offset}) in {} bytes",
                     bytes.len(),
                 );
-                assert_eq!(&message.encoded.buffer[..], bytes);
-                assert_eq!(message.encoded.payload_offset, 11);
+                assert_eq!(&inline(&mut message.encoded).buffer[..], bytes);
+                assert_eq!(inline(&mut message.encoded).payload_offset, 11);
             }
+        }
+    }
+
+    #[test]
+    fn ignoring_a_serde_element_error_cannot_submit_a_partial_body() {
+        struct IgnoreError(String);
+
+        impl Serialize for IgnoreError {
+            fn serialize<S: Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(Some(1))?;
+                let _ = seq.serialize_element(&self.0);
+                seq.end()
+            }
+        }
+
+        let pool = pool();
+        let budget = Arc::new(Semaphore::new(64 << 10));
+        let value = IgnoreError("x".repeat((64 << 10) + 1));
+        for format in [PayloadFormat::MessagePack, PayloadFormat::Json] {
+            let meta = MsgMeta::request("test/ignore".into(), 1, format);
+            let mut message = message(&pool, &budget, INLINE, 64 << 10);
+            let error = message.encode(&meta, &value).unwrap_err().into_error();
+            assert_eq!(error.kind, ErrorKind::SerializeFailed);
+            assert!(error.msg.contains("body limit"));
         }
     }
 
@@ -686,33 +915,59 @@ mod tests {
             meta.serialize_to(&value, &mut message).unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-            let encoded = &message.encoded;
-            // The first buffer stopped at the inline limit; nothing was copied
-            // into larger allocations.
-            assert_eq!(encoded.buffer.len(), 16 * 1024);
-            assert!(!encoded.chunks.is_empty());
-            let bytes = concatenated(encoded);
-            assert_eq!(bytes.len(), encoded.len());
-            assert_eq!(
-                u32::from_be_bytes(bytes[4..HEADER_LEN].try_into().unwrap()) as usize,
-                bytes.len() - HEADER_LEN
-            );
-            assert_eq!(bytes, frame::encode(&meta, &chunks).unwrap().as_ref());
-            let meta_len =
-                u32::from_be_bytes(bytes[HEADER_LEN..HEADER_LEN + 4].try_into().unwrap()) as usize;
-            assert_eq!(encoded.payload_offset, HEADER_LEN + 4 + meta_len);
-            let decoded = Message::parse(Bytes::copy_from_slice(&bytes[HEADER_LEN..])).unwrap();
-            assert_eq!(decoded.meta, meta);
-            assert_eq!(
-                decoded.payload.deserialize::<Vec<String>>(&meta).unwrap(),
-                chunks
-            );
-            let held = held_capacity(encoded);
-            assert_eq!(encoded.permit.as_ref().unwrap().num_permits(), held);
+            let body = remote(&message.encoded);
+            let framed = frame::encode(&meta, &chunks).unwrap();
+            let expected = Message::parse(framed.slice(HEADER_LEN..)).unwrap();
+            let bytes = concatenated(body);
+            assert_eq!(bytes.as_slice(), expected.payload.contiguous().unwrap());
+            assert_eq!(bytes.len(), body.len());
+            let held = held_capacity(body);
+            assert_eq!(body.permit.num_permits(), held);
             assert_eq!(budget.available_permits() + held, 512 * 1024);
             drop(message);
             assert_eq!(budget.available_permits(), 512 * 1024);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_single_write_stops_between_blocks_when_registration_exhausts_its_deadline() {
+        use ruapc_bufpool::managed::ArenaServer;
+        use std::{os::unix::net::UnixStream, time::Duration};
+
+        let (local, peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let peer = tokio::net::UnixStream::from_std(peer).unwrap();
+        let (started, deadline) = tokio::sync::oneshot::channel();
+        let writing = tokio::task::spawn_blocking(move || {
+            let ordinary = pool();
+            let cold = BufferPool::managed(local, 16 << 20);
+            let len = 2 * BODY_CHUNK_SIZE;
+            let budget = Arc::new(Semaphore::new(len));
+            let bytes = vec![0; len];
+            let mut writer = message(&ordinary, &budget, 16 << 10, len);
+            writer.pool = &cold;
+            let by = Instant::now() + Duration::from_millis(500);
+            writer.deadline = Some(by);
+            started.send(by).unwrap();
+            let result = writer.write_all(&bytes);
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            assert!(matches!(writer.encoded, Encoded::Inline(_)));
+            assert_eq!(budget.available_permits(), len);
+        });
+        let by = deadline.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), peer.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        // Hold the first cold registration past the deadline. The same
+        // write call must abort before allocating the second 4 MiB block.
+        tokio::time::sleep_until(by.into()).await;
+        let peer = peer.into_std().unwrap();
+        peer.set_nonblocking(false).unwrap();
+        let serving = tokio::task::spawn_blocking(move || ArenaServer::new(vec![]).serve(peer));
+        writing.await.unwrap();
+        serving.await.unwrap().unwrap();
     }
 
     #[test]
@@ -721,43 +976,133 @@ mod tests {
         let budget = Arc::new(Semaphore::new(128 * 1024));
         let mut message = message(&pool, &budget, INLINE, 256 * 1024);
         message.write_all(&[17; INLINE]).unwrap();
-        assert_eq!(message.encoded.buffer.len(), INLINE);
-        assert!(message.encoded.permit.is_none());
+        assert_eq!(inline(&mut message.encoded).buffer.len(), INLINE);
         assert_eq!(budget.available_permits(), 128 * 1024);
 
         message.write_all(&[18]).unwrap();
-        assert_eq!(message.encoded.buffer.len(), INLINE);
-        assert_eq!(message.encoded.chunks.len(), 1);
-        assert_eq!(&message.encoded.chunks[0][..], &[18]);
-        assert_eq!(
-            message.encoded.permit.as_ref().unwrap().num_permits(),
-            held_capacity(&message.encoded)
-        );
-        // Later bytes take the fast path into the new chunk.
+        assert!(matches!(message.encoded, Encoded::Remote(_)));
         message.write_all(&[19; 100]).unwrap();
-        assert_eq!(message.encoded.chunks.len(), 1);
-        assert_eq!(message.encoded.len(), INLINE + 101);
+        message.seal().unwrap();
+        let body = remote(&message.encoded);
+        assert_eq!(body.len(), INLINE + 101);
+        assert_eq!(body.blocks[0][INLINE], 18);
+        assert_eq!(body.permit.num_permits(), held_capacity(body));
     }
 
     #[test]
-    fn one_write_larger_than_max_chunk_gets_a_single_chunk() {
+    fn preparing_a_new_frame_releases_the_previous_remote_body_budget() {
         let pool = pool();
-        // One 5 MiB serializer write, above MAX_CHUNK (4 MiB), under a 6 MiB
-        // negotiated limit. It must land in exactly one chunk instead of being
-        // split, and the allocation is rounded up to the pool size class.
+        let budget = Arc::new(Semaphore::new(8 << 20));
+        let mut message = message(&pool, &budget, INLINE, 8 << 20);
+        let meta = MsgMeta::request("test/reset".into(), 1, PayloadFormat::MessagePack);
+        for len in [INLINE + 1, BODY_CHUNK_SIZE] {
+            message
+                .encode(&meta, ruapc_wire::EncodedPayload(&vec![17; len]))
+                .unwrap();
+            assert!(budget.available_permits() < 8 << 20);
+            message.prepare().unwrap();
+            assert_eq!(inline(&mut message.encoded).buffer.len(), HEADER_LEN);
+            assert_eq!(budget.available_permits(), 8 << 20);
+        }
+    }
+
+    #[test]
+    fn flattened_map_count_can_span_registered_blocks() {
+        #[derive(Serialize, serde::Deserialize, Debug, PartialEq)]
+        struct Flat {
+            #[serde(flatten)]
+            fields: std::collections::BTreeMap<String, u32>,
+        }
+        // One array marker and five string-header bytes put the map32 header
+        // three bytes before the end of the first block.
+        let value = (
+            "x".repeat(BODY_CHUNK_SIZE - 9),
+            Flat {
+                fields: std::collections::BTreeMap::from([("a".into(), 27)]),
+            },
+        );
+        let pool = pool();
+        let budget = Arc::new(Semaphore::new(8 << 20));
+        let mut writer = message(&pool, &budget, INLINE, 8 << 20);
+        let meta = MsgMeta::request("test/flat".into(), 1, PayloadFormat::MessagePack);
+        writer.encode(&meta, &value).unwrap();
+        let parts = &remote(&writer.encoded).blocks;
+        assert_eq!(parts[0].len(), BODY_CHUNK_SIZE);
+        assert_eq!(
+            ruapc_wire::deserialize_payload_segments::<(String, Flat)>(
+                parts,
+                meta.payload_format()
+            )
+            .unwrap(),
+            value
+        );
+    }
+
+    #[test]
+    fn one_large_write_produces_full_chunks_and_a_rounded_tail() {
+        let pool = pool();
         let budget = Arc::new(Semaphore::new(32 * 1024 * 1024));
         let mut message = message(&pool, &budget, INLINE, 6 * 1024 * 1024);
         let payload = vec![0x5a; 5 * 1024 * 1024];
         message.write_all(&payload).unwrap();
-        let encoded = &message.encoded;
-        assert_eq!(encoded.chunks.len(), 1);
-        assert!(encoded.chunks[0].capacity() > MAX_CHUNK);
-        assert_eq!(concatenated(encoded), payload);
-        let held = held_capacity(encoded);
-        assert_eq!(encoded.permit.as_ref().unwrap().num_permits(), held);
+        message.seal().unwrap();
+        let body = remote(&message.encoded);
+        assert_eq!(body.blocks.len(), 2);
+        assert_eq!(body.blocks[0].len(), BODY_CHUNK_SIZE);
+        assert_eq!(body.blocks[1].len(), 1 << 20);
+        assert_eq!(body.blocks[1].capacity(), 1 << 20);
+        assert_eq!(concatenated(body), payload);
+        let held = held_capacity(body);
+        assert_eq!(body.permit.num_permits(), held);
         assert_eq!(budget.available_permits() + held, 32 * 1024 * 1024);
         drop(message);
         assert_eq!(budget.available_permits(), 32 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_full_block_resets_tail_capacity_and_preserves_any_inline_suffix() {
+        let pool = pool();
+        let budget = Arc::new(Semaphore::new(16 << 20));
+        let first = vec![0x42; 3 << 20];
+        let second = vec![0x67; (1 << 20) + 512];
+        for inline in [INLINE, BODY_CHUNK_SIZE + 511] {
+            let mut message = message(&pool, &budget, inline, 8 << 20);
+            message.write_all(&first).unwrap();
+            if inline == INLINE {
+                assert_eq!(message.tail.capacity(), BODY_CHUNK_SIZE);
+                message.write_all(&second).unwrap();
+            } else {
+                message.write_all(&second[..second.len() - 1]).unwrap();
+                message.write_all(&second[second.len() - 1..]).unwrap();
+            }
+            assert_eq!(message.tail, vec![0x67; 512]);
+            assert_eq!(
+                message.tail.capacity(),
+                BufferPool::allocation_capacity(512).unwrap()
+            );
+            message.seal().unwrap();
+            let block = &remote(&message.encoded).blocks[0];
+            assert_eq!(&block[..first.len()], first.as_slice());
+            assert_eq!(&block[first.len()..], &second[..1 << 20]);
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn four_gib_body_charges_every_byte_and_rolls_back_a_failed_reservation() {
+        let len = ruapc_wire::MAX_BODY_BYTES as usize;
+        assert_eq!(len.div_ceil(BODY_CHUNK_SIZE), 1024);
+        assert_eq!(body_capacity(len).unwrap(), len);
+        let budget = Arc::new(Semaphore::new(len));
+        let one = budget.try_acquire().unwrap();
+        assert!(reserve_bytes(&budget, len).is_err());
+        assert_eq!(budget.available_permits(), len - 1);
+        drop(one);
+        let all = reserve_bytes(&budget, len).unwrap();
+        assert_eq!(all.num_permits(), len);
+        assert_eq!(budget.available_permits(), 0);
+        drop(all);
+        assert_eq!(budget.available_permits(), len);
     }
 
     #[test]
@@ -766,18 +1111,18 @@ mod tests {
         let budget = Arc::new(Semaphore::new(4 * 1024 * 1024));
         let mut message = message(&pool, &budget, INLINE, 4 * 1024 * 1024);
         message.write_all(&[1; INLINE]).unwrap();
-        // Each later write crosses the current chunk and must merge its byte
-        // permit into the reservation the message already holds.
+        // The rounded capacity of the unfinished last block grows with it.
         for _ in 0..3 {
             message.write_all(&[2; 64 * 1024]).unwrap();
         }
-        let encoded = &message.encoded;
-        assert_eq!(encoded.len(), INLINE + 3 * 64 * 1024);
-        assert!(!encoded.chunks.is_empty());
-        let held = held_capacity(encoded);
-        assert_eq!(encoded.permit.as_ref().unwrap().num_permits(), held);
+        message.seal().unwrap();
+        let body = remote(&message.encoded);
+        assert_eq!(body.len(), INLINE + 3 * 64 * 1024);
+        assert_eq!(body.blocks.len(), 1);
+        let held = held_capacity(body);
+        assert_eq!(body.permit.num_permits(), held);
         assert_eq!(budget.available_permits() + held, 4 * 1024 * 1024);
-        assert_eq!(concatenated(encoded).len(), INLINE + 3 * 64 * 1024);
+        assert_eq!(concatenated(body).len(), INLINE + 3 * 64 * 1024);
         drop(message);
         assert_eq!(budget.available_permits(), 4 * 1024 * 1024);
     }
@@ -788,9 +1133,10 @@ mod tests {
         let budget = Arc::new(Semaphore::new(128 * 1024));
         let mut message = message(&pool, &budget, INLINE, 64 * 1024);
         message.write_all(&[73; 64 * 1024]).unwrap();
-        let held = message.encoded.permit.as_ref().unwrap().num_permits();
+        let held = remote(&message.encoded).permit.num_permits();
         assert!(message.write_all(&[74]).is_err());
-        assert_eq!(concatenated(&message.encoded), vec![73; 64 * 1024]);
+        message.seal().unwrap();
+        assert_eq!(concatenated(remote(&message.encoded)), vec![73; 64 * 1024]);
         assert_eq!(budget.available_permits(), 128 * 1024 - held);
         drop(message);
         assert_eq!(budget.available_permits(), 128 * 1024);
@@ -803,28 +1149,27 @@ mod tests {
         let mut message = message(&pool, &budget, INLINE, INLINE);
         message.write_all(&[29; INLINE]).unwrap();
         assert!(message.write_all(&[30]).is_err());
-        assert_eq!(&message.encoded.buffer[..], &[29; INLINE]);
-        assert!(message.encoded.permit.is_none());
+        assert_eq!(&inline(&mut message.encoded).buffer[..], &[29; INLINE]);
         assert_eq!(budget.available_permits(), 128 * 1024);
     }
 
     #[test]
     fn failed_chunk_reservation_preserves_existing_bytes_and_budget() {
         let pool = pool();
-        // Exactly the first buffer plus one minimum chunk.
-        let budget = Arc::new(Semaphore::new(INLINE + MIN_CHUNK));
+        let budget = Arc::new(Semaphore::new(64 << 10));
         let mut message = message(&pool, &budget, INLINE, 256 * 1024);
         message.write_all(&[43; INLINE]).unwrap();
         message.write_all(&[44]).unwrap();
         assert_eq!(budget.available_permits(), 0);
-        assert!(message.write_all(&[45; MIN_CHUNK]).is_err());
+        assert!(message.write_all(&[45; 64 << 10]).is_err());
+        message.seal().unwrap();
         let mut expected = vec![43; INLINE];
         expected.push(44);
-        assert_eq!(concatenated(&message.encoded), expected);
-        assert_eq!(message.encoded.chunks.len(), 1);
+        assert_eq!(concatenated(remote(&message.encoded)), expected);
+        assert_eq!(remote(&message.encoded).blocks.len(), 1);
         assert_eq!(budget.available_permits(), 0);
         drop(message);
-        assert_eq!(budget.available_permits(), INLINE + MIN_CHUNK);
+        assert_eq!(budget.available_permits(), 64 << 10);
     }
 
     #[test]
@@ -834,8 +1179,7 @@ mod tests {
         let mut message = message(&pool, &budget, INLINE, 256 * 1024);
         message.write_all(&[11; INLINE]).unwrap();
         assert!(message.write_all(&[12]).is_err());
-        assert_eq!(message.encoded.buffer.len(), INLINE);
-        assert!(message.encoded.permit.is_none());
+        assert_eq!(inline(&mut message.encoded).buffer.len(), INLINE);
         assert_eq!(budget.available_permits(), INLINE);
     }
 
@@ -858,18 +1202,15 @@ mod tests {
             )
             .with_timeout_ms(u32::MAX);
             meta.serialize_to(&value, &mut message).unwrap();
-            let original_payload =
-                message.encoded.buffer[message.encoded.payload_offset..].to_vec();
+            let frame = inline(&mut message.encoded);
+            let original_payload = frame.buffer[frame.payload_offset..].to_vec();
 
             for timeout in [u32::MAX - 1, 65536, 65535, 256, 255, 128, 127, 1, 0] {
                 meta.timeout_ms = timeout;
-                message.encoded.refresh_timeout(&meta).unwrap();
+                frame.refresh_timeout(&meta).unwrap();
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
-                let buffer = &message.encoded.buffer;
-                assert_eq!(
-                    &buffer[message.encoded.payload_offset..],
-                    original_payload.as_slice()
-                );
+                let buffer = &frame.buffer;
+                assert_eq!(&buffer[frame.payload_offset..], original_payload.as_slice());
                 assert_eq!(
                     u32::from_be_bytes(buffer[4..HEADER_LEN].try_into().unwrap()) as usize,
                     buffer.len() - HEADER_LEN
@@ -882,7 +1223,7 @@ mod tests {
                 let meta_len =
                     u32::from_be_bytes(buffer[HEADER_LEN..HEADER_LEN + 4].try_into().unwrap())
                         as usize;
-                assert_eq!(message.encoded.payload_offset, HEADER_LEN + 4 + meta_len);
+                assert_eq!(frame.payload_offset, HEADER_LEN + 4 + meta_len);
                 let decoded =
                     Message::parse(Bytes::copy_from_slice(&buffer[HEADER_LEN..])).unwrap();
                 assert_eq!(decoded.meta, meta);
@@ -891,7 +1232,6 @@ mod tests {
                     chunks
                 );
             }
-            assert!(message.encoded.permit.is_none());
             assert_eq!(budget.available_permits(), 128 * 1024);
         }
     }
@@ -904,14 +1244,15 @@ mod tests {
         let mut meta =
             MsgMeta::request(Default::default(), 0, PayloadFormat::MessagePack).with_timeout_ms(1);
         meta.serialize_to(&"payload", &mut message).unwrap();
-        let original = message.encoded.buffer.to_vec();
-        let payload_offset = message.encoded.payload_offset;
+        let frame = inline(&mut message.encoded);
+        let original = frame.buffer.to_vec();
+        let payload_offset = frame.payload_offset;
         meta.timeout_ms = u32::MAX;
         assert_eq!(
-            message.encoded.refresh_timeout(&meta).unwrap_err().kind,
+            frame.refresh_timeout(&meta).unwrap_err().kind,
             ErrorKind::SerializeFailed
         );
-        assert_eq!(&message.encoded.buffer[..], original.as_slice());
-        assert_eq!(message.encoded.payload_offset, payload_offset);
+        assert_eq!(&frame.buffer[..], original.as_slice());
+        assert_eq!(frame.payload_offset, payload_offset);
     }
 }

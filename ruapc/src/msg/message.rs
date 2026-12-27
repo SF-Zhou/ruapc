@@ -59,6 +59,16 @@ impl Message {
         Self::parse_with(payload.into(), |name| name.into())
     }
 
+    /// Delivery controls must fit in one inline RPC frame.
+    #[cfg(feature = "rdma")]
+    pub(crate) fn into_delivery_rpc(self) -> Result<ruapc_wire::frame::DeliveryRpc> {
+        let payload = self
+            .payload
+            .contiguous()
+            .ok_or(crate::ErrorKind::RdmaRecvFailed)?;
+        Ok(ruapc_wire::frame::decode_delivery_rpc(self.meta, payload)?)
+    }
+
     pub(crate) fn parse_with(
         mut payload: Payload,
         resolve: impl FnOnce(&str) -> MethodName,

@@ -1,38 +1,55 @@
-//! Connection-scoped rendezvous transfers using ordinary framed RPCs.
-//! Sources remain owned until a peer finish RPC or provider QP destruction.
+//! Physical-QP delivery service for serialized RPC requests and responses.
+//! A validated READ allows dispatch. Only the delivery receipt, a pre-READ
+//! rejection or provider QP destruction releases the sender's owned body.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex, Weak},
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
 use bytes::Bytes;
-use ruapc_memory::SpaceLayout;
-use ruapc_wire::frame::{HEADER_LEN, MAX_MSG_SIZE};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+#[cfg(test)]
+use ruapc_wire::frame::encode_delivery_terminal;
+use ruapc_wire::{
+    BODY_CHUNK_SIZE,
+    frame::{DeliveryRequest, DeliveryRpc, PayloadReject, bind_delivery, prepare_delivery},
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
-use super::{RdmaSocket, encode::Encoded};
-#[cfg(feature = "metrics")]
-use crate::metrics::MetricTransport;
+use super::{
+    RdmaSocket,
+    encode::{RemoteBody, body_capacity, reserve_bytes},
+};
 use crate::{
-    Buffer, BufferPool, Error, ErrorKind, Message, MsgMeta, PayloadFormat, Result, Socket, State,
-    client::decode_response,
-    rdma::rdma_service::{FinishPayloadRequest, LargePayloadOffer},
+    Buffer, Error, ErrorKind, Message, MsgMeta, Payload, Result, Socket, State,
     sockets::{SendRequest, SubmitError, SubmitResult, reserve_send},
 };
 
 // Cleanup is independent of the business deadline. A peer that disappears
 // forces connection retirement, never a TTL-based release of DMA sources.
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TRANSFERS: usize = 128;
-const FINISHED_CACHE: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourcePhase {
+    Published,
+    Validated { valid: bool },
+}
+
+#[derive(Clone, Copy)]
+enum Receipt {
+    Rejected,
+    Discarded,
+    Delivered,
+}
 
 #[derive(Debug)]
 struct Source {
-    /// Every chunk the offer's regions point into.
-    _buffers: Vec<Buffer>,
-    _permit: OwnedSemaphorePermit,
+    phase: SourcePhase,
+    /// Every chunk the delivery request's regions point into.
+    _body: RemoteBody,
     request_id: Option<(u64, u64)>,
     deadline: Option<Instant>,
     cleanup_at: Instant,
@@ -42,11 +59,10 @@ struct Source {
 struct Sources {
     next: u64,
     active: HashMap<u64, Source>,
-    finished: VecDeque<(u64, bool)>,
 }
 
 /// Compressed, permanent replay rejection. Concurrent dispatch can observe
-/// offers out of order, so a single high-water mark would reject valid offers.
+/// deliveries out of order, so a single high-water mark would reject valid deliveries.
 /// Sequential traffic collapses into one interval; excessive disorder closes
 /// the connection rather than growing memory without bound.
 #[derive(Debug, Default)]
@@ -61,7 +77,7 @@ impl Seen {
         }
         let left = self.ranges.range(..=id).next_back().map(|(&a, &b)| (a, b));
         if left.is_some_and(|(_, end)| id <= end) {
-            return Err(protocol_error("replayed large-payload offer"));
+            return Err(protocol_error("replayed large-payload delivery"));
         }
         let right = self.ranges.range(id..).next().map(|(&a, &b)| (a, b));
         let mut start = id;
@@ -80,27 +96,56 @@ impl Seen {
         }
         self.ranges.insert(start, end);
         if self.ranges.len() > MAX_TRANSFERS {
-            return Err(protocol_error("too many out-of-order large-payload offers"));
+            return Err(protocol_error(
+                "too many out-of-order large-payload deliveries",
+            ));
         }
         Ok(())
     }
 }
 
+#[derive(Debug)]
+enum ValidationError {
+    Revoked,
+    Control(Error),
+}
+
+impl From<Error> for ValidationError {
+    fn from(error: Error) -> Self {
+        Self::Control(error)
+    }
+}
+
+#[derive(Debug)]
+enum ReceivePhase {
+    Reading,
+    Validating(oneshot::Sender<bool>),
+    Validated,
+}
+
 #[derive(Debug, Default)]
 struct Receivers {
     seen: Seen,
-    active: HashSet<u64>,
+    // A validation can only settle a transfer after its READ has completed.
+    active: HashMap<u64, ReceivePhase>,
 }
+
+#[cfg(test)]
+type HeldValidation = oneshot::Sender<(oneshot::Sender<bool>, bool)>;
 
 #[derive(Debug)]
 pub(super) struct LargeTransfers {
     pub(super) send_bytes: Arc<Semaphore>,
     recv_bytes: Arc<Semaphore>,
+    // Held by the worker until it exits, including jobs queued after cancellation.
+    descriptor_registrations: Arc<Semaphore>,
+    destination_registrations: Arc<Semaphore>,
     sources: Mutex<Sources>,
     receivers: Mutex<Receivers>,
-    // A finish can retire its source before the offer ACK arrives. Bound
-    // ACK supervision separately so completed transfers cannot bypass it.
-    offers: Arc<Semaphore>,
+    #[cfg(test)]
+    hold_validation: Mutex<Option<HeldValidation>>,
+    #[cfg(test)]
+    pub(super) hold_partial_read: Mutex<Option<oneshot::Sender<oneshot::Sender<()>>>>,
     // A failed READ may still own its destination in the QP. These byte
     // reservations are retired after provider destruction along with sources.
     failed_receives: Mutex<Vec<OwnedSemaphorePermit>>,
@@ -111,9 +156,14 @@ impl LargeTransfers {
         Self {
             send_bytes: Arc::new(Semaphore::new(byte_limit)),
             recv_bytes: Arc::new(Semaphore::new(byte_limit)),
+            descriptor_registrations: Arc::new(Semaphore::new(MAX_TRANSFERS)),
+            destination_registrations: Arc::new(Semaphore::new(MAX_TRANSFERS)),
             sources: Mutex::default(),
             receivers: Mutex::default(),
-            offers: Arc::new(Semaphore::new(MAX_TRANSFERS)),
+            #[cfg(test)]
+            hold_validation: Mutex::default(),
+            #[cfg(test)]
+            hold_partial_read: Mutex::default(),
             failed_receives: Mutex::default(),
         }
     }
@@ -121,37 +171,50 @@ impl LargeTransfers {
     pub(super) fn close(&self) {
         self.send_bytes.close();
         self.recv_bytes.close();
+        self.descriptor_registrations.close();
+        self.destination_registrations.close();
         self.receivers.lock().unwrap().active.clear();
-        self.offers.close();
         // Sources stay immutable and owned until the QP is destroyed.
     }
 
-    fn finish(&self, id: u64, state: &State, healthy: bool) -> bool {
+    /// Validation is a fresh proof after the peer's READ. The buffers stay
+    /// owned while the peer routes (or discards) the inner message.
+    fn validate_source(&self, id: u64, state: &State, healthy: bool) -> Result<bool> {
         let mut sources = self.sources.lock().unwrap();
-        if let Some(source) = sources.active.remove(&id) {
-            let valid = healthy
-                && source
-                    .deadline
-                    .is_none_or(|deadline| Instant::now() < deadline)
-                && source.request_id.is_none_or(|(msgid, binding)| {
-                    state.waiter.pending_on_connection(msgid, binding)
-                });
-            // This path is called only by a finish RPC received on the
-            // source's QP, after the peer has settled every READ. Even a
-            // rejected/expired transfer can now release its source.
-            drop(source);
-            sources.finished.push_back((id, valid));
-            if sources.finished.len() > FINISHED_CACHE {
-                sources.finished.pop_front();
-            }
-            valid
-        } else {
-            sources
-                .finished
-                .iter()
-                .find(|(old, _)| *old == id)
-                .is_some_and(|(_, valid)| *valid)
+        let source = sources
+            .active
+            .get_mut(&id)
+            .ok_or_else(|| protocol_error("unknown delivery source"))?;
+        if source.phase != SourcePhase::Published {
+            return Err(protocol_error("duplicate delivery validation"));
         }
+        let valid = healthy
+            && source
+                .deadline
+                .is_none_or(|deadline| Instant::now() < deadline)
+            && source
+                .request_id
+                .is_none_or(|(msgid, binding)| state.waiter.pending_on_connection(msgid, binding));
+        source.phase = SourcePhase::Validated { valid };
+        Ok(valid)
+    }
+
+    /// Wrong-stage receipts cannot free memory. A refusal guarantees no READ
+    /// was posted. Either final receipt follows the complete READ and validation.
+    fn settle_source(&self, id: u64, receipt: Receipt) -> Result<Source> {
+        let mut sources = self.sources.lock().unwrap();
+        let std::collections::hash_map::Entry::Occupied(source) = sources.active.entry(id) else {
+            return Err(protocol_error("unknown delivery source"));
+        };
+        if !matches!(
+            (source.get().phase, receipt),
+            (SourcePhase::Published, Receipt::Rejected)
+                | (SourcePhase::Validated { .. }, Receipt::Discarded)
+                | (SourcePhase::Validated { valid: true }, Receipt::Delivered)
+        ) {
+            return Err(protocol_error("unexpected delivery receipt"));
+        }
+        Ok(source.remove())
     }
 }
 
@@ -159,36 +222,31 @@ fn protocol_error(message: &str) -> Error {
     Error::new(ErrorKind::RdmaRecvFailed, message.into())
 }
 
+fn cleanup_timeout(read_timeout: Option<Duration>, wire_time: Duration) -> Duration {
+    read_timeout
+        .unwrap_or_default()
+        .max(wire_time)
+        .saturating_add(CONTROL_TIMEOUT)
+}
+
 impl RdmaSocket {
-    pub(super) async fn send_large(
+    pub(super) async fn deliver(
         self: &Arc<Self>,
         meta: &mut MsgMeta,
-        encoded: Encoded,
+        body: RemoteBody,
         request: &SendRequest<'_>,
-        state: &Arc<State>,
         business_deadline: Option<Instant>,
         reservations: &mut crate::rdma::SendReservations,
     ) -> SubmitResult<()> {
-        let payload_len = encoded.len() - encoded.payload_offset;
-        let binding = encoded.binding;
+        let payload_len = body.len();
+        let binding = meta.rdma_binding();
         self.reserve_send_bandwidth(payload_len as u64, business_deadline, binding, reservations)
             .await?;
         self.check_route(binding)?;
-        let permit =
-            self.large()
-                .offers
-                .clone()
-                .try_acquire_owned()
-                .map_err(|error| match error {
-                    TryAcquireError::Closed => SubmitError::closed(),
-                    TryAcquireError::NoPermits => {
-                        SubmitError::Terminal(ErrorKind::Overloaded.into())
-                    }
-                })?;
-        // Reserve a queue slot before publishing the source. After this await,
-        // ownership installation and transport acceptance are one synchronous
-        // transaction; cancelling send cannot leave a half-published offer.
-        let cleanup_deadline = Instant::now() + TRANSFER_TIMEOUT;
+        // Reserve a queue slot before preparing the delivery. Ownership installation
+        // and publication below are a single synchronous transaction.
+        let transfer_timeout = self.transfer_timeout(payload_len as u64);
+        let cleanup_deadline = Instant::now() + transfer_timeout;
         let queue_deadline =
             business_deadline.map_or(cleanup_deadline, |deadline| deadline.min(cleanup_deadline));
         let slot = reserve_send(&self.pending_sender, Some(queue_deadline), || {
@@ -199,26 +257,33 @@ impl RdmaSocket {
             return Err(SubmitError::closed());
         }
         request.refresh(meta)?;
-        // One region per chunk: the first starts after the metadata, which
-        // the offer carries separately.
-        let mut regions = Vec::with_capacity(1 + encoded.chunks.len());
-        let mut first = encoded.buffer.remote_buffer_info(self.device_index())?;
-        first.addr = first
-            .addr
-            .checked_add(encoded.payload_offset as u64)
-            .ok_or_else(|| SubmitError::Unaccepted(protocol_error("payload address overflow")))?;
-        first.len = (encoded.buffer.len() - encoded.payload_offset) as u64;
-        if first.len != 0 {
-            regions.push(first);
+        let mut regions = Vec::with_capacity(body.blocks.len());
+        for block in &body.blocks {
+            regions.push(block.remote_buffer_info(self.device_index())?);
         }
-        for chunk in &encoded.chunks {
-            regions.push(chunk.remote_buffer_info(self.device_index())?);
+        // Cold pool growth may block in the registrar. Keep it and all
+        // variable-size work outside the source table shared with the CQ sweep.
+        let old_timeout = meta.timeout_ms;
+        let mut frame = prepare_delivery(meta, payload_len as u64, &regions, self.max_msg_size)?;
+        let mut descriptor = match self.rdmabuf_pool.try_allocate_spare(frame.len()) {
+            Some(descriptor) => descriptor,
+            None => {
+                self.allocate_descriptor(frame.len(), binding, queue_deadline)
+                    .await?
+            }
+        };
+        request.refresh(meta)?;
+        if meta.timeout_ms != old_timeout {
+            // A refreshed request budget can only shrink its wire encoding.
+            frame = prepare_delivery(meta, payload_len as u64, &regions, self.max_msg_size)?;
         }
-        let (msgid, response) = state.waiter.alloc_owned_until(cleanup_deadline);
-        state.waiter.bind_connection(msgid, self.conn_id);
+        descriptor.set_len(frame.len());
+        descriptor.copy_from_slice(&frame);
         {
+            let _submission = self.begin_submission(binding)?;
             let mut sources = self.large().sources.lock().unwrap();
             self.check_route(binding)?;
+            request.check_before_send(business_deadline)?;
             if sources.active.len() >= MAX_TRANSFERS {
                 return Err(ErrorKind::Overloaded.into());
             }
@@ -226,131 +291,193 @@ impl RdmaSocket {
                 .next
                 .checked_add(1)
                 .ok_or_else(|| SubmitError::Unaccepted(protocol_error("transfer IDs exhausted")))?;
-            let offer = LargePayloadOffer {
-                transfer_id: id,
-                payload_len: payload_len as u64,
-                regions,
-                meta: meta.clone(),
-            };
-            let mut offer_meta = MsgMeta::request(
-                crate::__method_name!("RdmaService/offer"),
-                msgid,
-                PayloadFormat::MessagePack,
-            )
-            .with_timeout_ms(remaining_ms(cleanup_deadline));
-            // Offers must fit inline. Never recursively rendezvous a descriptor.
-            let descriptor =
-                self.serialize_msg(ruapc_wire::RdmaBinding::Path, &mut offer_meta, &offer)?;
-            if descriptor.len() > self.max_msg_size {
-                return Err(Error::new(
-                    ErrorKind::SerializeFailed,
-                    "RDMA large-payload descriptor exceeds receive buffer".into(),
-                )
-                .into());
-            }
-            request.check()?;
-            let _submission = self.begin_submission(binding)?;
-            if !self.state.is_ok() {
-                return Err(SubmitError::closed());
-            }
+            bind_delivery(&mut descriptor, id)?;
             sources.next = id;
             sources.active.insert(
                 id,
                 Source {
-                    _buffers: std::iter::once(encoded.buffer)
-                        .chain(encoded.chunks)
-                        .collect(),
-                    _permit: encoded
-                        .permit
-                        .expect("large serialization reserves its source bytes"),
+                    phase: SourcePhase::Published,
+                    _body: body,
                     request_id: meta.is_req().then_some((meta.msgid, self.rpc_id(binding))),
                     deadline: business_deadline,
-                    cleanup_at: Instant::now() + TRANSFER_TIMEOUT,
+                    cleanup_at: Instant::now() + transfer_timeout,
                 },
             );
-            slot.send(descriptor.buffer);
+            slot.send(descriptor);
         }
         self.wake_poller();
-        // Acceptance is irrevocable. Supervise the ACK independently so an
-        // already delivered response cannot keep its business handler alive.
-        // Failure (including shutdown before the task starts) closes the
-        // connection, while its source table keeps the advertised bytes.
-        let guard = OfferAck {
-            socket: Arc::downgrade(self),
-            _permit: permit,
-            acknowledged: false,
-        };
-        #[cfg(feature = "metrics")]
-        let metrics = state
-            .metrics
-            .client_method("RdmaService/offer")
-            .start_at(MetricTransport::Rdma, Instant::now());
-        state
-            .socket_pool
-            .task_supervisor_handle()
-            .try_spawn(async move {
-                let mut guard = guard;
-                let acknowledged = decode_response::<(), Error>(
-                    response.recv().await,
-                    #[cfg(feature = "metrics")]
-                    metrics,
-                );
-                match acknowledged {
-                    Ok(()) => guard.acknowledged = true,
-                    Err(error) => {
-                        tracing::warn!(%error, "RDMA payload offer RPC failed after acceptance")
-                    }
-                }
-            });
         Ok(())
     }
 
-    /// The RPC handler selects the receiving RDMA connection.
-    pub(crate) fn start_large_receive(
+    // Only the cold descriptor allocation goes to the blocking pool. The
+    // caller retains the unpublished body, its byte credits and queue slot.
+    #[cold]
+    async fn allocate_descriptor(
+        &self,
+        size: usize,
+        binding: ruapc_wire::RdmaBinding,
+        by: Instant,
+    ) -> SubmitResult<Buffer> {
+        let permit = self
+            .large()
+            .descriptor_registrations
+            .clone()
+            .try_acquire_owned()
+            .map_err(|error| match error {
+                tokio::sync::TryAcquireError::NoPermits => {
+                    SubmitError::Terminal(ErrorKind::Overloaded.into())
+                }
+                tokio::sync::TryAcquireError::Closed => SubmitError::closed(),
+            })?;
+        let (tx, rx) = oneshot::channel();
+        let pool = Arc::downgrade(&self.rdmabuf_pool);
+        tokio::task::spawn_blocking(move || {
+            let _registration = permit;
+            if !tx.is_closed()
+                && let Some(pool) = pool.upgrade()
+            {
+                let result = if Instant::now() < by {
+                    pool.allocate(size).map_err(Into::into)
+                } else {
+                    Err(ErrorKind::Timeout.into())
+                };
+                let _ = tx.send(result);
+            }
+        });
+        tokio::select! {
+            biased;
+            failure = self.send_closed(binding) => Err(failure),
+            () = tokio::time::sleep_until(by.into()) => Err(ErrorKind::Timeout.into()),
+            result = rx => result.map_err(|_| ErrorKind::RdmaSendFailed)?,
+        }
+    }
+
+    pub(crate) fn handle_delivery_rpc(
         self: &Arc<Self>,
-        offer: LargePayloadOffer,
+        control: DeliveryRpc,
         state: &Arc<State>,
         began: Instant,
     ) -> Result<()> {
-        let result = self.start_large_receive_inner(offer, state, began);
+        let result = self.handle_delivery_inner(control, state, began);
         if result.is_err() {
-            // A rejected offer must not leave replay tracking or remote READ
-            // sources indefinitely live, even if its peer ignores RPC errors.
             self.set_error();
         }
         result
     }
 
-    fn start_large_receive_inner(
+    fn handle_delivery_inner(
         self: &Arc<Self>,
-        offer: LargePayloadOffer,
+        control: DeliveryRpc,
         state: &Arc<State>,
         began: Instant,
     ) -> Result<()> {
         self.check_large_connection()?;
-        self.validate_offer(&offer)?;
-        let mut receivers = self.large().receivers.lock().unwrap();
-        if receivers.active.len() >= MAX_TRANSFERS {
-            return Err(ErrorKind::Overloaded.into());
+        match control {
+            DeliveryRpc::Deliver(delivery) => self.start_delivery(delivery, state, began),
+            DeliveryRpc::Validate { delivery_id } => {
+                let valid = self
+                    .large()
+                    .validate_source(delivery_id, state, self.state.is_ok())?;
+                self.queue_delivery_terminal(&DeliveryRpc::Validated { delivery_id, valid })
+            }
+            DeliveryRpc::Validated { delivery_id, valid } => {
+                let validation = {
+                    let mut receivers = self.large().receivers.lock().unwrap();
+                    let phase = receivers
+                        .active
+                        .get_mut(&delivery_id)
+                        .ok_or_else(|| protocol_error("unknown delivery validation"))?;
+                    match std::mem::replace(phase, ReceivePhase::Validated) {
+                        ReceivePhase::Validating(tx) => tx,
+                        previous => {
+                            *phase = previous;
+                            return Err(protocol_error("unexpected delivery validation reply"));
+                        }
+                    }
+                };
+                #[cfg(test)]
+                if let Some(gate) = self.large().hold_validation.lock().unwrap().take() {
+                    return gate
+                        .send((validation, valid))
+                        .map_err(|_| protocol_error("validation gate dropped"));
+                }
+                validation
+                    .send(valid)
+                    .map_err(|_| protocol_error("payload receiver abandoned its validation"))
+            }
+            DeliveryRpc::Delivered { delivery_id } => {
+                self.large()
+                    .settle_source(delivery_id, Receipt::Delivered)?;
+                Ok(())
+            }
+            DeliveryRpc::Discarded { delivery_id } => {
+                let source = self
+                    .large()
+                    .settle_source(delivery_id, Receipt::Discarded)?;
+                if let Some((id, binding)) = source.request_id {
+                    state
+                        .waiter
+                        .fail_on_connection(id, binding, ErrorKind::Timeout.into());
+                }
+                Ok(())
+            }
+            DeliveryRpc::Rejected {
+                delivery_id,
+                reason,
+            } => {
+                let request = self
+                    .large()
+                    .settle_source(delivery_id, Receipt::Rejected)?
+                    .request_id;
+                if let Some((id, binding)) = request {
+                    state
+                        .waiter
+                        .fail_on_connection(id, binding, reject_error(reason));
+                }
+                Ok(())
+            }
         }
-        receivers.seen.insert(offer.transfer_id)?;
-        receivers.active.insert(offer.transfer_id);
+    }
+
+    fn start_delivery(
+        self: &Arc<Self>,
+        delivery: DeliveryRequest,
+        state: &Arc<State>,
+        began: Instant,
+    ) -> Result<()> {
+        // The wire decoder checked the body geometry and inner metadata.
+        // The activated QP supplies the negotiated length and binding.
+        if delivery.payload_len > self.max_body_bytes as u64 {
+            return Err(protocol_error("delivery exceeds the negotiated body limit"));
+        }
+        self.validate_received_binding(&delivery.meta)?;
+        let mut receivers = self.large().receivers.lock().unwrap();
+        // Record an incoming delivery even when refusing it. A replay after rejection
+        // must never start a READ against a source the peer has retired.
+        receivers.seen.insert(delivery.delivery_id)?;
+        if receivers.active.len() >= MAX_TRANSFERS {
+            drop(receivers);
+            return self.reject_delivery(&delivery, state, PayloadReject::Overloaded);
+        }
+        receivers
+            .active
+            .insert(delivery.delivery_id, ReceivePhase::Reading);
         drop(receivers);
         let guard = ReceiveGuard {
             socket: self.clone(),
-            id: offer.transfer_id,
+            id: delivery.delivery_id,
             settled: false,
         };
         let state = state.clone();
         let supervisor = state.socket_pool.task_supervisor_handle();
-        // Release RPC handler admission promptly. READ/confirmation work has
-        // its own transfer-count, byte and cleanup budgets.
+        let transfer_timeout = self.transfer_timeout(delivery.payload_len);
+        // READ and confirmation use transfer admission, outside application handlers.
         supervisor
             .try_spawn(async move {
                 let mut guard = guard;
                 let result = tokio::time::timeout(
-                    TRANSFER_TIMEOUT,
-                    guard.socket.receive_large(offer, &state, began),
+                    transfer_timeout,
+                    guard.socket.receive_delivery(delivery, &state, began),
                 )
                 .await;
                 match result {
@@ -363,13 +490,36 @@ impl RdmaSocket {
         Ok(())
     }
 
-    pub(crate) fn finish_large(&self, id: u64, state: &State) -> Result<bool> {
-        self.check_large_connection()?;
-        Ok(self.large().finish(id, state, self.state.is_ok()))
+    fn reject_delivery(
+        &self,
+        delivery: &DeliveryRequest,
+        state: &State,
+        reason: PayloadReject,
+    ) -> Result<()> {
+        if delivery.meta.is_rsp() {
+            state.waiter.fail_on_connection(
+                delivery.meta.msgid,
+                self.rpc_id(delivery.meta.rdma_binding()),
+                reject_error(reason),
+            );
+        }
+        self.queue_delivery_terminal(&DeliveryRpc::Rejected {
+            delivery_id: delivery.delivery_id,
+            reason,
+        })
     }
 
-    fn check_large_connection(&self) -> Result<()> {
-        if self.max_large_msg_size == 0 {
+    // Reserve a separate control round trip after the estimated payload work.
+    // Each peer applies its own READ watchdog and latest local link speed.
+    fn transfer_timeout(&self, bytes: u64) -> Duration {
+        cleanup_timeout(self.read_timeout, self.bandwidth_limiter.link_time(bytes))
+    }
+
+    pub(in crate::rdma) fn check_large_connection(&self) -> Result<()> {
+        if self.accept_lease_id().is_some() {
+            return Err(protocol_error("large payload on an unactivated RDMA path"));
+        }
+        if self.max_body_bytes == 0 {
             return Err(protocol_error("large payloads were not negotiated"));
         }
         if !self.state.is_ok() {
@@ -378,183 +528,186 @@ impl RdmaSocket {
         Ok(())
     }
 
-    fn validate_offer(&self, offer: &LargePayloadOffer) -> Result<()> {
-        if offer.meta.is_req() == offer.meta.is_rsp() {
-            return Err(protocol_error("invalid large-payload message flags"));
-        }
-        self.validate_received_binding(&offer.meta)?;
-        let meta_len = rmp_serde::to_vec_named(&offer.meta)?.len() as u64;
-        if offer.payload_len == 0
-            || offer
-                .payload_len
-                .checked_add(meta_len)
-                .and_then(|len| len.checked_add((HEADER_LEN + 4) as u64))
-                .is_none_or(|len| {
-                    len > self.max_large_msg_size as u64 || len >= MAX_MSG_SIZE as u64
-                })
-        {
-            return Err(protocol_error(
-                "large payload exceeds negotiated message limit",
-            ));
-        }
-        let layout = SpaceLayout::from_lens(offer.regions.iter().map(|region| region.len))?;
-        if layout.total() != offer.payload_len
-            || offer
-                .regions
-                .iter()
-                .any(|region| region.len == 0 || region.addr.checked_add(region.len).is_none())
-        {
-            return Err(protocol_error("invalid large-payload region layout"));
+    async fn receive_delivery(
+        self: &Arc<Self>,
+        delivery: DeliveryRequest,
+        state: &Arc<State>,
+        began: Instant,
+    ) -> Result<()> {
+        let delivery_id = delivery.delivery_id;
+        if let Some(delivery) = self.read_confirmed(delivery, state, began).await? {
+            delivery.dispatch(self, state)?;
+            self.queue_delivery_terminal(&DeliveryRpc::Delivered { delivery_id })?;
         }
         Ok(())
     }
 
-    async fn receive_large(
+    async fn read_confirmed(
         self: &Arc<Self>,
-        mut offer: LargePayloadOffer,
+        mut delivery: DeliveryRequest,
         state: &Arc<State>,
         began: Instant,
-    ) -> Result<()> {
-        let deadline = offer
-            .meta
-            .is_req()
-            .then(|| began + Duration::from_millis(u64::from(offer.meta.timeout_ms)));
-        let unwanted = deadline.is_some_and(|deadline| deadline <= Instant::now())
-            || (offer.meta.is_rsp()
-                && !state.waiter.pending_on_connection(
-                    offer.meta.msgid,
-                    self.rpc_id(offer.meta.rdma_binding()),
-                ));
-        if unwanted {
-            self.confirm_payload(offer.transfer_id, state).await?;
-            return Ok(());
-        }
-        let len = usize::try_from(offer.payload_len)?;
-        let capacity = BufferPool::allocation_capacity(len)?;
-        let permit = self
-            .large()
-            .recv_bytes
-            .clone()
-            .try_acquire_many_owned(u32::try_from(capacity)?)
-            .map_err(|_| Error::kind(ErrorKind::Overloaded))?;
-        // The offer has already passed binding, layout and size checks.
-        // Never choose a local application's memory from a request ID alone.
-        #[cfg(target_os = "linux")]
-        let (shared, destination) = if offer.meta.is_rsp()
-            && let Some((route, by)) = state
-                .waiter
-                .managed_route(offer.meta.msgid, self.rpc_id(offer.meta.rdma_binding()))
-        {
-            let shared = route.read_destination(len, capacity, by).await;
-            if !state
-                .waiter
-                .pending_on_connection(offer.meta.msgid, self.rpc_id(offer.meta.rdma_binding()))
-            {
-                drop(shared);
-                self.confirm_payload(offer.transfer_id, state).await?;
-                return Ok(());
-            }
-            shared.unzip()
+    ) -> Result<Option<ConfirmedDelivery>> {
+        let deadline = if delivery.meta.is_req() {
+            began + Duration::from_millis(u64::from(delivery.meta.timeout_ms))
+        } else if let Some(by) = state.waiter.deadline_on_connection(
+            delivery.meta.msgid,
+            self.rpc_id(delivery.meta.rdma_binding()),
+        ) {
+            by
         } else {
-            (None, None)
+            self.reject_delivery(&delivery, state, PayloadReject::Expired)?;
+            return Ok(None);
         };
-        #[cfg(not(target_os = "linux"))]
-        let shared = None;
-        let mut buffer = match shared {
-            Some(buffer) => buffer,
-            None => self.rdmabuf_pool.allocate(len)?,
+        let allocation = tokio::select! {
+            result = self.prepare_payload_read(&delivery, state, deadline) => result,
+            () = self.read_credits().closed() => return Err(ErrorKind::ConnectionClosed.into()),
         };
-        buffer.set_len(len);
-        let mut destination_budget = DestinationBudget {
+        let mut read = match allocation {
+            Ok(Some(read)) => read,
+            Ok(None) => {
+                self.reject_delivery(&delivery, state, PayloadReject::Expired)?;
+                return Ok(None);
+            }
+            Err(error) if error.kind == ErrorKind::Overloaded => {
+                self.reject_delivery(&delivery, state, PayloadReject::Overloaded)?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut budget = DestinationBudget {
             socket: self.clone(),
-            permit: Some(permit),
+            permit: Some(read.permit),
         };
-        let buffer = self.read_payload(&offer.regions, buffer, deadline).await?;
-        // Successful owned READ completion has returned the buffer. Its budget
-        // can now follow the received payload instead of the QP's failure holds.
-        let received = ReceivedPayload {
-            buffer,
-            _permit: destination_budget
-                .permit
-                .take()
-                .expect("destination byte reservation"),
+        let completed = match self
+            .read_payload(&delivery.regions, read.buffers, Some(deadline))
+            .await
+        {
+            Ok(completed) => completed,
+            Err(super::read::PayloadReadFailure::Unposted(reason)) => {
+                // The posting cursor returned the complete destination before any DMA.
+                drop(budget.permit.take());
+                self.reject_delivery(&delivery, state, reason)?;
+                return Ok(None);
+            }
+            Err(super::read::PayloadReadFailure::Failed(error)) => return Err(error),
         };
-        let confirmed = self.confirm_payload(offer.transfer_id, state).await?;
-        if !confirmed {
-            return Ok(());
+        // All READs settled. The buffers now hold their own budget through
+        // confirmation and delivery. An interrupted READ leaves it on the QP.
+        read.permit = budget.permit.take().expect("destination byte reservation");
+        let verified = completed
+            .validate(self.validate_delivery_read(delivery.delivery_id))
+            .await;
+        let remaining = remaining_ms(deadline);
+        let expired = if delivery.meta.is_req() {
+            delivery.meta.timeout_ms = remaining;
+            remaining == 0
+        } else {
+            !state.waiter.pending_on_connection(
+                delivery.meta.msgid,
+                self.rpc_id(delivery.meta.rdma_binding()),
+            )
+        };
+        read.buffers = match verified {
+            Ok(buffers) if !expired => buffers,
+            Err((ValidationError::Control(error), _)) => return Err(error),
+            Ok(_) | Err((ValidationError::Revoked, _)) => {
+                if delivery.meta.is_rsp() {
+                    state.waiter.fail_on_connection(
+                        delivery.meta.msgid,
+                        self.rpc_id(delivery.meta.rdma_binding()),
+                        ErrorKind::Timeout.into(),
+                    );
+                }
+                self.queue_delivery_terminal(&DeliveryRpc::Discarded {
+                    delivery_id: delivery.delivery_id,
+                })?;
+                return Ok(None);
+            }
+        };
+        Ok(Some(ConfirmedDelivery {
+            meta: delivery.meta,
+            read,
+        }))
+    }
+
+    async fn prepare_payload_read(
+        &self,
+        delivery: &DeliveryRequest,
+        state: &State,
+        deadline: Instant,
+    ) -> Result<Option<PayloadRead>> {
+        let meta = &delivery.meta;
+        let rpc_id = self.rpc_id(meta.rdma_binding());
+        if deadline <= Instant::now() {
+            return Ok(None);
         }
-        if let Some(deadline) = deadline {
-            offer.meta.timeout_ms = remaining_ms(deadline);
-            if offer.meta.timeout_ms == 0 {
-                return Ok(());
+        let len = usize::try_from(delivery.payload_len)?;
+        let capacity = body_capacity(len)?;
+        let permit = reserve_bytes(&self.large().recv_bytes, capacity)
+            .map_err(|_| Error::kind(ErrorKind::Overloaded))?;
+        let registrations = &self.large().destination_registrations;
+        #[cfg(target_os = "linux")]
+        if len <= BODY_CHUNK_SIZE
+            && meta.is_rsp()
+            && let Some((route, by)) = state.waiter.managed_route(meta.msgid, rpc_id)
+        {
+            let by = deadline.min(by);
+            let shared = route.read_destination(len, capacity, by).await;
+            if !state.waiter.pending_on_connection(meta.msgid, rpc_id) {
+                return Ok(None);
+            }
+            if let Some((mut buffer, destination)) = shared {
+                buffer.set_len(len);
+                return Ok(Some(PayloadRead {
+                    buffers: vec![buffer],
+                    permit,
+                    managed: Some(destination),
+                }));
             }
         }
-        #[cfg(target_os = "linux")]
-        if let Some(destination) = destination {
-            self.validate_received_binding(&offer.meta)?;
-            // The owned READ settled and finish was confirmed. Release the
-            // transport budget and transfer the buffer into the SDK's RX pool.
-            let ReceivedPayload {
-                buffer,
-                _permit: permit,
-            } = received;
-            drop(permit);
-            destination.deliver(
-                &state.waiter,
-                self.rpc_id(offer.meta.rdma_binding()),
-                offer.meta,
-                buffer,
-            );
-            return Ok(());
-        }
-        let payload = Bytes::from_owner(received);
-        state.handle_recv(
-            &Socket::RDMA(self.clone()),
-            Message::new(offer.meta, payload.into()),
+        let waiter = meta.is_rsp().then(|| (state.waiter.clone(), meta.msgid));
+        let wanted = move || {
+            waiter
+                .as_ref()
+                .is_none_or(|(waiter, id)| waiter.pending_on_connection(*id, rpc_id))
+        };
+        PayloadRead::allocate(
+            &self.rdmabuf_pool,
+            registrations,
+            len,
+            permit,
+            deadline,
+            wanted,
         )
+        .await
     }
 
-    async fn confirm_payload(self: &Arc<Self>, id: u64, state: &Arc<State>) -> Result<bool> {
-        // Every submitted READ has completed (or none was posted). Cleanup has
-        // its own budget even if the business request expired while reading.
-        #[cfg(feature = "metrics")]
-        let metrics = state
-            .metrics
-            .client_method("RdmaService/finish")
-            .start_at(MetricTransport::Rdma, Instant::now());
-        decode_response(
-            self.finish_rpc(id, state).await,
-            #[cfg(feature = "metrics")]
-            metrics,
-        )
-    }
-
-    // Bypass only the public send authorization check, using the same framed
-    // serializer, queue admission, response waiter and result codec as RPCs.
-    async fn finish_rpc(&self, id: u64, state: &Arc<State>) -> Result<Message> {
-        self.check_large_connection()?;
-        let (msgid, receiver) = state.waiter.alloc(TRANSFER_TIMEOUT);
-        let mut meta = MsgMeta::request(
-            crate::__method_name!("RdmaService/finish"),
-            msgid,
-            PayloadFormat::MessagePack,
-        )
-        .with_timeout_ms(TRANSFER_TIMEOUT.as_millis() as u32);
-        let request = SendRequest::bind(&mut meta, &state.waiter, self.conn_id)?;
-        let encoded = self
-            .serialize_msg(
-                ruapc_wire::RdmaBinding::Path,
-                &mut meta,
-                &FinishPayloadRequest { transfer_id: id },
-            )
-            .map_err(SubmitError::into_error)?;
-        if encoded.len() > self.max_msg_size {
-            return Err(protocol_error("payload finish RPC exceeds receive buffer"));
+    async fn validate_delivery_read(
+        &self,
+        delivery_id: u64,
+    ) -> std::result::Result<(), ValidationError> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut receivers = self.large().receivers.lock().unwrap();
+            let phase = receivers
+                .active
+                .get_mut(&delivery_id)
+                .ok_or_else(|| Error::kind(ErrorKind::ConnectionClosed))?;
+            if !matches!(phase, ReceivePhase::Reading) {
+                return Err(protocol_error("duplicate delivery validation request").into());
+            }
+            *phase = ReceivePhase::Validating(tx);
         }
-        self.send_buffer(&mut meta, encoded, &request, request.deadline())
+        self.queue_delivery_terminal(&DeliveryRpc::Validate { delivery_id })?;
+        if rx
             .await
-            .map_err(SubmitError::into_error)?;
-        receiver.recv().await
+            .map_err(|_| Error::kind(ErrorKind::ConnectionClosed))?
+        {
+            Ok(())
+        } else {
+            Err(ValidationError::Revoked)
+        }
     }
 
     pub(crate) fn sweep_large_transfers(&self, now: Instant) {
@@ -581,26 +734,110 @@ fn remaining_ms(deadline: Instant) -> u32 {
     .unwrap_or(u32::MAX)
 }
 
-struct OfferAck {
-    // ACK supervision must not delay provider QP destruction.
-    socket: Weak<RdmaSocket>,
-    _permit: OwnedSemaphorePermit,
-    acknowledged: bool,
-}
-
-impl Drop for OfferAck {
-    fn drop(&mut self) {
-        if !self.acknowledged
-            && let Some(socket) = self.socket.upgrade()
-        {
-            socket.set_error();
-        }
+fn reject_error(reason: PayloadReject) -> Error {
+    match reason {
+        PayloadReject::Overloaded => ErrorKind::Overloaded.into(),
+        PayloadReject::Expired => ErrorKind::Timeout.into(),
     }
 }
 
-struct ReceivedPayload {
-    buffer: Buffer,
-    _permit: OwnedSemaphorePermit,
+struct PayloadRead {
+    buffers: Vec<Buffer>,
+    permit: OwnedSemaphorePermit,
+    #[cfg(target_os = "linux")]
+    managed: Option<crate::managed::ReplyDestination>,
+}
+
+impl PayloadRead {
+    async fn allocate(
+        pool: &Arc<crate::BufferPool>,
+        registrations: &Arc<Semaphore>,
+        len: usize,
+        permit: OwnedSemaphorePermit,
+        deadline: Instant,
+        wanted: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Option<Self>> {
+        let wanted = move || Instant::now() < deadline && wanted();
+        let mut read = Self {
+            buffers: Vec::with_capacity(len.div_ceil(BODY_CHUNK_SIZE)),
+            permit,
+            #[cfg(target_os = "linux")]
+            managed: None,
+        };
+        let mut sizes = (0..len)
+            .step_by(BODY_CHUNK_SIZE)
+            .map(move |start| (len - start).min(BODY_CHUNK_SIZE));
+        while let Some(size) = sizes.next() {
+            if !wanted() {
+                return Ok(None);
+            }
+            if let Some(mut b) = pool.try_allocate_spare(size) {
+                b.set_len(size);
+                read.buffers.push(b);
+                continue;
+            }
+            // A timed-out receive releases its active transfer slot before a
+            // queued or blocked worker exits. Bound such jobs separately.
+            let registration = registrations
+                .clone()
+                .try_acquire_owned()
+                .map_err(|e| match e {
+                    tokio::sync::TryAcquireError::NoPermits => ErrorKind::Overloaded,
+                    tokio::sync::TryAcquireError::Closed => ErrorKind::ConnectionClosed,
+                })?;
+            let pool = pool.clone();
+            let cancelled = tokio_util::sync::CancellationToken::new();
+            let _cancel_on_drop = cancelled.clone().drop_guard();
+            let job = tokio::task::spawn_blocking(move || {
+                let _registration = registration;
+                for n in std::iter::once(size).chain(sizes) {
+                    if cancelled.is_cancelled() || !wanted() {
+                        return Ok(None);
+                    }
+                    let mut block = pool
+                        .allocate(n)
+                        .map_err(|e| Error::new(ErrorKind::Overloaded, e.to_string()))?;
+                    block.set_len(n);
+                    read.buffers.push(block);
+                }
+                Ok(wanted().then_some(read))
+            });
+            return match tokio::time::timeout_at(deadline.into(), job).await {
+                Ok(Ok(filled)) => filled,
+                Ok(Err(error)) => Err(Error::new(ErrorKind::ConnectionClosed, error.to_string())),
+                Err(_) => Ok(None),
+            };
+        }
+        Ok(Some(read))
+    }
+}
+
+struct ConfirmedDelivery {
+    meta: MsgMeta,
+    read: PayloadRead,
+}
+
+impl ConfirmedDelivery {
+    fn dispatch(self, socket: &Arc<RdmaSocket>, state: &Arc<State>) -> Result<()> {
+        let Self { meta, read } = self;
+        #[cfg(target_os = "linux")]
+        if let Some(destination) = read.managed {
+            socket.validate_received_binding(&meta)?;
+            let [buffer]: [Buffer; 1] =
+                read.buffers.try_into().expect("one managed RX destination");
+            drop(read.permit);
+            destination.deliver(
+                &state.waiter,
+                socket.rpc_id(meta.rdma_binding()),
+                meta,
+                buffer,
+            );
+            return Ok(());
+        }
+        let payload = Payload::from_reserved_segments(read.buffers, read.permit, Buffer::capacity);
+        let message = Message::new(meta, payload);
+        state.handle_recv(&Socket::RDMA(socket.clone()), message)
+    }
 }
 
 struct DestinationBudget {
@@ -619,11 +856,6 @@ impl Drop for DestinationBudget {
                 .unwrap()
                 .push(permit);
         }
-    }
-}
-impl AsRef<[u8]> for ReceivedPayload {
-    fn as_ref(&self) -> &[u8] {
-        &self.buffer
     }
 }
 
@@ -690,11 +922,14 @@ mod tests {
                 .insert(
                     id,
                     Source {
-                        _buffers: vec![buffer],
-                        _permit: permit,
+                        phase: SourcePhase::Published,
+                        _body: RemoteBody {
+                            blocks: vec![buffer],
+                            permit
+                        },
                         request_id: request_id.map(|id| (id, CONNECTION_ID)),
                         deadline,
-                        cleanup_at: Instant::now() + TRANSFER_TIMEOUT,
+                        cleanup_at: Instant::now() + CONTROL_TIMEOUT,
                     },
                 )
                 .is_none()
@@ -702,7 +937,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn valid_source_finishes_once_and_repeated_confirmation_is_idempotent() {
+    async fn validation_holds_the_source_until_the_matching_receipt() {
         let ctx = context();
         let large = LargeTransfers::new(BYTE_LIMIT);
         let (msgid, receiver) = ctx.state.waiter.alloc(Duration::from_secs(30));
@@ -715,17 +950,18 @@ mod tests {
             Some(Instant::now() + Duration::from_secs(30)),
         );
         assert_eq!(large.send_bytes.available_permits(), 0);
-        assert!(large.finish(SOURCE_ID, &ctx.state, true));
+        assert!(large.settle_source(SOURCE_ID, Receipt::Delivered).is_err());
+        assert!(large.validate_source(SOURCE_ID, &ctx.state, true).unwrap());
+        assert_eq!(large.send_bytes.available_permits(), 0);
+        assert!(large.validate_source(SOURCE_ID, &ctx.state, true).is_err());
+        assert!(large.settle_source(SOURCE_ID, Receipt::Rejected).is_err());
+        large.settle_source(SOURCE_ID, Receipt::Delivered).unwrap();
+        assert!(large.settle_source(SOURCE_ID, Receipt::Delivered).is_err());
         assert_eq!(large.send_bytes.available_permits(), BYTE_LIMIT);
         assert!(large.sources.lock().unwrap().active.is_empty());
-
-        // Once the original READ was confirmed, the result is independent of the
-        // later business waiter lifetime. A retransmitted finish cannot release
-        // memory or return its budget twice.
         drop(receiver);
-        assert!(large.finish(SOURCE_ID, &ctx.state, true));
+        assert!(large.validate_source(SOURCE_ID, &ctx.state, true).is_err());
         assert_eq!(large.send_bytes.available_permits(), BYTE_LIMIT);
-        assert_eq!(large.sources.lock().unwrap().finished.len(), 1);
     }
 
     #[tokio::test]
@@ -740,12 +976,17 @@ mod tests {
         assert!(!ctx.state.waiter.pending_on_connection(msgid, CONNECTION_ID));
         assert_eq!(large.send_bytes.available_permits(), 0);
         assert_eq!(
-            &large.sources.lock().unwrap().active[&SOURCE_ID]._buffers[0][..],
+            &large.sources.lock().unwrap().active[&SOURCE_ID]
+                ._body
+                .blocks[0][..],
             b"source"
         );
-        assert!(!large.finish(SOURCE_ID, &ctx.state, true));
+        assert!(!large.validate_source(SOURCE_ID, &ctx.state, true).unwrap());
+        assert_eq!(large.send_bytes.available_permits(), 0);
+        assert!(large.settle_source(SOURCE_ID, Receipt::Delivered).is_err());
+        large.settle_source(SOURCE_ID, Receipt::Discarded).unwrap();
         assert_eq!(large.send_bytes.available_permits(), BYTE_LIMIT);
-        assert!(!large.finish(SOURCE_ID, &ctx.state, true));
+        assert!(large.validate_source(SOURCE_ID, &ctx.state, true).is_err());
         assert_eq!(large.send_bytes.available_permits(), BYTE_LIMIT);
     }
 
@@ -772,7 +1013,10 @@ mod tests {
             // for the source buffer, even before the periodic waiter sweep runs.
             assert_eq!(large.send_bytes.available_permits(), 0);
             assert_eq!(large.sources.lock().unwrap().active.len(), 1);
-            assert!(!large.finish(SOURCE_ID, &ctx.state, true));
+            assert!(!large.validate_source(SOURCE_ID, &ctx.state, true).unwrap());
+            assert_eq!(large.send_bytes.available_permits(), 0);
+            assert!(large.settle_source(SOURCE_ID, Receipt::Delivered).is_err());
+            large.settle_source(SOURCE_ID, Receipt::Discarded).unwrap();
             assert_eq!(large.send_bytes.available_permits(), BYTE_LIMIT);
             drop(receiver);
         }
@@ -786,7 +1030,14 @@ mod tests {
             let (msgid, receiver) = ctx.state.waiter.alloc(Duration::from_secs(30));
             ctx.state.waiter.bind_connection(msgid, connection_id);
             install_source(&large, &ctx.state, SOURCE_ID, Some(msgid), None);
-            assert!(!large.finish(SOURCE_ID, &ctx.state, healthy));
+            assert!(
+                !large
+                    .validate_source(SOURCE_ID, &ctx.state, healthy)
+                    .unwrap()
+            );
+            assert_eq!(large.send_bytes.available_permits(), 0);
+            assert!(large.settle_source(SOURCE_ID, Receipt::Delivered).is_err());
+            large.settle_source(SOURCE_ID, Receipt::Discarded).unwrap();
             assert_eq!(large.send_bytes.available_permits(), BYTE_LIMIT);
             assert!(ctx.state.waiter.pending_on_connection(msgid, connection_id));
             drop(receiver);
@@ -799,9 +1050,14 @@ mod tests {
         let ctx = context();
         let large = LargeTransfers::new(BYTE_LIMIT);
         install_source(&large, &ctx.state, SOURCE_ID, None, None);
-        assert!(!large.finish(SOURCE_ID + 1, &ctx.state, true));
+        assert!(
+            large
+                .validate_source(SOURCE_ID + 1, &ctx.state, true)
+                .is_err()
+        );
         assert_eq!(large.send_bytes.available_permits(), 0);
-        assert!(large.finish(SOURCE_ID, &ctx.state, true));
+        assert!(large.validate_source(SOURCE_ID, &ctx.state, true).unwrap());
+        large.settle_source(SOURCE_ID, Receipt::Delivered).unwrap();
         assert_eq!(large.send_bytes.available_permits(), BYTE_LIMIT);
     }
 
@@ -811,8 +1067,18 @@ mod tests {
         let large = LargeTransfers::new(BYTE_LIMIT);
         let send_budget = large.send_bytes.clone();
         install_source(&large, &ctx.state, SOURCE_ID, None, None);
-        large.receivers.lock().unwrap().active.insert(11);
-        large.receivers.lock().unwrap().active.insert(12);
+        large
+            .receivers
+            .lock()
+            .unwrap()
+            .active
+            .insert(11, ReceivePhase::Reading);
+        large
+            .receivers
+            .lock()
+            .unwrap()
+            .active
+            .insert(12, ReceivePhase::Reading);
 
         large.close();
         large.close();
@@ -821,29 +1087,15 @@ mod tests {
         assert!(large.receivers.lock().unwrap().active.is_empty());
         assert_eq!(send_budget.available_permits(), 0);
         assert_eq!(
-            &large.sources.lock().unwrap().active[&SOURCE_ID]._buffers[0][..],
+            &large.sources.lock().unwrap().active[&SOURCE_ID]
+                ._body
+                .blocks[0][..],
             b"source"
         );
 
         // The socket drops this owner only after destroying its provider QP.
         drop(large);
         assert_eq!(send_budget.available_permits(), BYTE_LIMIT);
-    }
-
-    #[tokio::test]
-    async fn finished_confirmation_cache_is_bounded_without_releasing_unrelated_sources() {
-        let ctx = context();
-        let large = LargeTransfers::new(BYTE_LIMIT);
-        for id in 1..=FINISHED_CACHE as u64 + 1 {
-            install_source(&large, &ctx.state, id, None, None);
-            assert!(large.finish(id, &ctx.state, true));
-        }
-        assert_eq!(large.sources.lock().unwrap().finished.len(), FINISHED_CACHE);
-        install_source(&large, &ctx.state, 999, None, None);
-        assert!(!large.finish(1, &ctx.state, true));
-        assert!(large.finish(2, &ctx.state, true));
-        assert_eq!(large.send_bytes.available_permits(), 0);
-        assert_eq!(large.sources.lock().unwrap().active.len(), 1);
     }
 
     #[test]
@@ -892,33 +1144,149 @@ mod tests {
         assert!(ordered.insert(1).is_err());
     }
 
+    #[test]
+    fn cleanup_allows_read_time_and_a_separate_control_round_trip() {
+        let read = Duration::from_secs(90);
+        let link = Duration::from_secs(40);
+        assert_eq!(cleanup_timeout(None, Duration::ZERO), CONTROL_TIMEOUT);
+        assert_eq!(cleanup_timeout(None, link), link + CONTROL_TIMEOUT);
+        assert_eq!(cleanup_timeout(Some(read), link), read + CONTROL_TIMEOUT);
+    }
+
     #[tokio::test]
-    async fn received_payload_keeps_its_budget_until_all_payload_views_are_dropped() {
-        let ctx = context();
-        let large = LargeTransfers::new(BYTE_LIMIT);
-        let mut buffer = ctx.state.buffer_pool.allocate(BYTE_LIMIT).unwrap();
-        buffer.set_len(7);
-        buffer.copy_from_slice(b"payload");
-        let permit = large
-            .recv_bytes
-            .clone()
-            .try_acquire_many_owned(BYTE_LIMIT as u32)
+    async fn cancelled_cold_allocation_holds_its_budget_until_the_worker_stops() {
+        let caller = std::thread::current().id();
+        let pool = crate::BufferPool::new(vec![]);
+        let budget = Arc::new(Semaphore::new(1));
+        let registrations = Arc::new(Semaphore::new(1));
+        let (entered, cold) = oneshot::channel();
+        let (resume, gate) = std::sync::mpsc::channel();
+        let first = Mutex::new(Some((entered, gate)));
+        let by = Instant::now() + Duration::from_secs(10);
+        let mut allocating = Box::pin(PayloadRead::allocate(
+            &pool,
+            &registrations,
+            2 * BODY_CHUNK_SIZE,
+            budget.clone().try_acquire_owned().unwrap(),
+            by,
+            move || {
+                if std::thread::current().id() != caller
+                    && let Some((entered, gate)) = first.lock().unwrap().take()
+                {
+                    entered.send(()).unwrap();
+                    gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                true
+            },
+        ));
+        tokio::select! {
+            _ = &mut allocating => panic!("a cold allocation must leave the runtime worker"),
+            ready = cold => ready.unwrap(),
+        }
+        drop(allocating);
+        assert_eq!(budget.available_permits(), 0);
+        resume.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while budget.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // One allocation can already be inside the provider during cancellation.
+        // Its returned block should now be obtainable on this same runtime thread.
+        let warm = PayloadRead::allocate(
+            &pool,
+            &registrations,
+            BODY_CHUNK_SIZE,
+            budget.clone().try_acquire_owned().unwrap(),
+            by,
+            move || std::thread::current().id() == caller,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(warm.buffers[0].len(), BODY_CHUNK_SIZE);
+    }
+
+    #[test]
+    fn timed_out_cold_receives_keep_registration_slots_until_their_workers_exit() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
             .unwrap();
-        let bytes = Bytes::from_owner(ReceivedPayload {
-            buffer,
-            _permit: permit,
+        runtime.block_on(async {
+            let (release, gate) = std::sync::mpsc::channel();
+            let (started, running) = oneshot::channel();
+            let busy = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+            running.await.unwrap();
+            let pool = crate::BufferPool::new(vec![]);
+            let jobs = Arc::new(Semaphore::new(2));
+            let bytes = Arc::new(Semaphore::new(3 * BODY_CHUNK_SIZE));
+            let allocate = |deadline| {
+                PayloadRead::allocate(
+                    &pool,
+                    &jobs,
+                    BODY_CHUNK_SIZE,
+                    reserve_bytes(&bytes, BODY_CHUNK_SIZE).unwrap(),
+                    deadline,
+                    || true,
+                )
+            };
+
+            for held in 1..=2 {
+                let by = Instant::now() + Duration::from_millis(100);
+                let mut attempt = std::pin::pin!(allocate(by));
+                assert!(futures_util::poll!(&mut attempt).is_pending());
+                assert!(attempt.await.unwrap().is_none());
+                assert_eq!(jobs.available_permits(), 2 - held);
+                assert_eq!(bytes.available_permits(), (3 - held) * BODY_CHUNK_SIZE);
+            }
+            let by = Instant::now() + Duration::from_secs(5);
+            assert!(matches!(allocate(by).await, Err(e) if e.kind == ErrorKind::Overloaded));
+            // A warm block needs no worker, even with both job slots occupied.
+            drop(pool.allocate(BODY_CHUNK_SIZE).unwrap());
+            assert!(allocate(by).await.unwrap().is_some());
+
+            release.send(()).unwrap();
+            busy.await.unwrap();
+            let all_bytes = u32::try_from(3 * BODY_CHUNK_SIZE).unwrap();
+            tokio::time::timeout_at(by.into(), async {
+                let _jobs = jobs.acquire_many(2).await.unwrap();
+                let _bytes = bytes.acquire_many(all_bytes).await.unwrap();
+            })
+            .await
+            .unwrap();
         });
-        let cloned = bytes.clone();
+    }
+
+    #[tokio::test]
+    async fn confirmed_blocks_return_their_rounded_capacity_after_the_last_view() {
+        let ctx = context();
+        let capacity = BODY_CHUNK_SIZE + BYTE_LIMIT;
+        let large = LargeTransfers::new(capacity);
+        let full = ctx.state.buffer_pool.allocate(BODY_CHUNK_SIZE).unwrap();
+        let mut tail = ctx.state.buffer_pool.allocate(7).unwrap();
+        tail.set_len(7);
+        tail.copy_from_slice(b"payload");
+        let permit = reserve_bytes(&large.recv_bytes, capacity).unwrap();
+        let mut payload =
+            Payload::from_reserved_segments(vec![full, tail], permit, Buffer::capacity);
+        assert_eq!(large.recv_bytes.available_permits(), 0);
+        payload.advance(BODY_CHUNK_SIZE);
+        assert_eq!(large.recv_bytes.available_permits(), BODY_CHUNK_SIZE);
+        let bytes = payload.into_bytes();
         let slice = bytes.slice(1..4);
-        assert_eq!(slice.as_ref(), b"ayl");
-        assert_eq!(large.recv_bytes.available_permits(), 0);
         drop(bytes);
-        drop(cloned);
         large.close();
-        assert_eq!(large.recv_bytes.available_permits(), 0);
-        assert_eq!(slice.as_ref(), b"ayl");
+        assert_eq!(large.recv_bytes.available_permits(), BODY_CHUNK_SIZE);
+        assert_eq!(&slice[..], b"ayl");
         drop(slice);
-        assert_eq!(large.recv_bytes.available_permits(), BYTE_LIMIT);
+        assert_eq!(large.recv_bytes.available_permits(), capacity);
     }
 }
 
@@ -931,12 +1299,16 @@ mod lifecycle_tests {
     //! normal transport-acceptance boundary; their descriptors remain in the
     //! owned pending queue instead of being posted on the unconnected QP.
 
-    use ruapc_wire::{RdmaBinding, frame::decode_frames};
+    use ruapc_wire::{
+        RdmaBinding,
+        frame::{decode_delivery_rpc, decode_owned_frames},
+        parse_body,
+    };
 
     use super::*;
     use crate::{
-        Client, Context, Endpoint, Payload, PayloadFormat, RawCall, Receiver, ReplyKind, Router,
-        Server, SocketPoolConfig, Transport,
+        Client, Context, Endpoint, Payload, PayloadFormat, Receiver, ReplyKind, Router, Server,
+        SocketPoolConfig, Transport,
         rdma::{
             DevicePollers, PollerConfig, RdmaBandwidthLimiter, RdmaConnectionConfig, RdmaNicInfo,
             RdmaPathInfo, RdmaQueuePairConfig, RdmaSocketConfig, SendPermit,
@@ -946,105 +1318,269 @@ mod lifecycle_tests {
     };
     use ruapc_rdma::{CompletionQueue, QueuePair};
     use std::sync::atomic::Ordering;
-    use tokio::sync::Notify;
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    struct EchoBody(String);
 
     #[crate::service]
-    trait AckOrderingService {
-        async fn large(&self, ctx: &Context, request: &()) -> Result<String>;
-        async fn small(&self, ctx: &Context, request: &()) -> Result<()>;
+    trait BodyService {
+        async fn echo(&self, ctx: &Context, value: &EchoBody) -> Result<String>;
     }
 
-    impl AckOrderingService for () {
-        async fn large(&self, _ctx: &Context, _: &()) -> Result<String> {
-            Ok("x".repeat(64 * 1024))
-        }
-
-        async fn small(&self, _ctx: &Context, _: &()) -> Result<()> {
-            Ok(())
+    struct CapturePath(tokio::sync::mpsc::UnboundedSender<Arc<RdmaSocket>>);
+    impl BodyService for CapturePath {
+        async fn echo(&self, ctx: &Context, value: &EchoBody) -> Result<String> {
+            self.0.send(ctx.rdma_ingress().unwrap()).unwrap();
+            Ok(value.0.clone())
         }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn completed_large_reply_releases_handler_before_offer_ack() {
+    async fn full_application_slots_and_rejected_bodies_leave_the_path_usable() {
         let mut config = small_rdma_config();
-        config.max_inflight_requests = 2;
-        config
-            .rdma
-            .as_mut()
-            .unwrap()
-            .peers
-            .connections_per_remote_nic = 0;
+        config.max_inflight_requests = 1;
         let mut router = Router::default();
-        AckOrderingService::ruapc_export(Arc::new(()), &mut router);
+        let (paths, mut received_paths) = tokio::sync::mpsc::unbounded_channel();
+        BodyService::ruapc_export(Arc::new(CapturePath(paths)), &mut router);
         let server = Server::create(router, &config).unwrap();
         let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let allow_ack = Arc::new(Notify::new());
-        let ack_gate = allow_ack.clone();
-        let mut router = Router::default();
-        router.wrap_method("RdmaService/offer", move |_original| {
-            Box::new(move |mut ctx, payload| {
-                let offer = payload.deserialize(ctx.msg_meta())?;
-                let Some(socket) = ctx.rdma_control_path() else {
-                    unreachable!();
-                };
-                // Preserve the real handler's ordering, but hold its unit ACK
-                // until the test has completed READ/finish and the next call.
-                socket.start_large_receive(offer, &ctx.state, Instant::now())?;
-                let gate = ack_gate.clone();
-                tokio::spawn(async move {
-                    gate.notified().await;
-                    ctx.send_rsp::<(), Error>(Ok(())).await;
-                });
-                Ok(())
-            })
-        });
-        let context = Context::create_with_router(router, &config)
+        let endpoint = Endpoint::rdma(Transport::TCP, [address]).unwrap();
+        let ctx = Context::create(&config)
             .unwrap()
-            .with_endpoint(Endpoint::rdma(Transport::TCP, [address]).unwrap());
+            .with_endpoint(endpoint.clone());
+        let Socket::RDMA(client_path) = ctx
+            .state
+            .socket_pool
+            .acquire(&endpoint, &ctx.state)
+            .await
+            .unwrap()
+        else {
+            panic!("expected RDMA");
+        };
         let client = Client {
             max_retries: 0,
             ..Default::default()
         };
-        let reply = tokio::time::timeout(Duration::from_secs(5), client.large(&context, &()))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(reply, "x".repeat(64 * 1024));
-        // The finish response can arrive before its handler drops its admission
-        // guard. All server handlers must settle while the offer ACK is held.
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while server.state().server_inflight.load(Ordering::Relaxed) != 0 {
+        let small = EchoBody("ping".into());
+        let large = EchoBody("x".repeat(64 << 10));
+        assert_eq!(client.echo(&ctx, &small).await.unwrap(), small.0);
+        let server_path = received_paths.recv().await.unwrap();
+
+        // The client must receive the reply and validate the request even
+        // while another handler occupies its only application slot.
+        let (release, held) = oneshot::channel::<()>();
+        spawn_handler(
+            ctx.clone(),
+            "Test/hold",
+            Payload::empty(),
+            move |_, _| async move {
+                let _ = held.await;
+            },
+        );
+        assert_eq!(ctx.state.server_inflight.load(Ordering::Relaxed), 1);
+        // Intercept the actual validation after the complete response READ.
+        // The application waiter must still be pending until the verdict arrives.
+        let (gate, held) = oneshot::channel();
+        *client_path.large().hold_validation.lock().unwrap() = Some(gate);
+        let reply = client.echo(&ctx, &large);
+        tokio::pin!(reply);
+        let (validation, valid) = tokio::select! {
+            result = &mut reply => panic!("response dispatched before validation: {:?}", result.map(drop)),
+            gate = tokio::time::timeout(Duration::from_secs(5), held) => gate.unwrap().unwrap(),
+        };
+        assert!(valid);
+        assert!(futures_util::poll!(&mut reply).is_pending());
+        validation.send(valid).unwrap();
+        assert_eq!(reply.await.unwrap(), large.0);
+
+        assert!(Arc::ptr_eq(
+            &server_path,
+            &received_paths.recv().await.unwrap()
+        ));
+
+        // Cancel M after all response READs have settled but before the local
+        // validation reply is consumed. D must discard the delivery and free
+        // the server's response body without disturbing the same physical QP.
+        let (gate, decided) = oneshot::channel();
+        *client_path.large().hold_validation.lock().unwrap() = Some(gate);
+        let mut cancelled = Box::pin(client.echo(&ctx, &large));
+        let (validation, valid) = tokio::select! {
+            result = &mut cancelled => panic!("unexpected early reply: {:?}", result.map(drop)),
+            gate = tokio::time::timeout(Duration::from_secs(5), decided) => gate.unwrap().unwrap(),
+        };
+        assert!(valid);
+        assert!(
+            !server_path
+                .large()
+                .sources
+                .lock()
+                .unwrap()
+                .active
+                .is_empty()
+        );
+        drop(cancelled);
+        validation.send(valid).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !server_path
+                .large()
+                .sources
+                .lock()
+                .unwrap()
+                .active
+                .is_empty()
+            {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("completed replies must release handler capacity before offer ACK");
-        client.small(&context, &()).await.unwrap();
-        allow_ack.notify_one();
-        context.state.socket_pool.stop();
-        context.state.socket_pool.join().await;
+        .expect("discarded response must release its delivery source");
+        assert!(server_path.state.is_ok());
+        assert!(Arc::ptr_eq(
+            &server_path,
+            &received_paths.recv().await.unwrap()
+        ));
+
+        // Reject the request on the server before any READ. The client must
+        // see the exact call's error, and the handler must not run.
+        let take_budget = |s: &Arc<RdmaSocket>| {
+            let bytes = &s.large().recv_bytes;
+            reserve_bytes(bytes, bytes.available_permits()).unwrap()
+        };
+        let budget = take_budget(&server_path);
+        assert_eq!(
+            client.echo(&ctx, &large).await.unwrap_err().kind,
+            ErrorKind::Overloaded
+        );
+        assert!(received_paths.try_recv().is_err());
+        drop(budget);
+
+        // Reject just the response on the client. The server already ran
+        // the handler and releases the response buffers after the rejection.
+        let budget = take_budget(&client_path);
+        assert_eq!(
+            client.echo(&ctx, &large).await.unwrap_err().kind,
+            ErrorKind::Overloaded
+        );
+        assert!(Arc::ptr_eq(
+            &server_path,
+            &received_paths.recv().await.unwrap()
+        ));
+        drop(budget);
+        assert_eq!(client.echo(&ctx, &large).await.unwrap(), large.0);
+        assert!(Arc::ptr_eq(
+            &server_path,
+            &received_paths.recv().await.unwrap()
+        ));
+        assert!(client_path.state.is_ok());
+        release.send(()).unwrap();
+        drop(client_path);
+        drop(server_path);
+        ctx.state.socket_pool.stop();
+        ctx.state.socket_pool.join().await;
         server.stop();
         server.join().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_request_during_a_partly_posted_body_read_keeps_its_sources() {
+        let (paths, mut dispatched) = tokio::sync::mpsc::unbounded_channel();
+        let mut router = Router::default();
+        BodyService::ruapc_export(Arc::new(CapturePath(paths)), &mut router);
+        let connection = crate::rdma::test_utils::RdmaConnection::with_router(router).await;
+        let source = &connection.socket;
+        let ctx = Context::server_ctx(
+            &connection.context.state,
+            Socket::RDMA(source.clone()),
+            MsgMeta::default().with_timeout_ms(30_000),
+        );
+        let client = Client {
+            timeout: Duration::from_secs(30),
+            max_retries: 0,
+            ..Default::default()
+        };
+        let small = EchoBody("ping".into());
+        assert_eq!(client.echo(&ctx, &small).await.unwrap(), small.0);
+        let reader = dispatched.recv().await.unwrap();
+
+        let send_budget = source.large().send_bytes.available_permits();
+        let recv_budget = reader.large().recv_bytes.available_permits();
+        let sq = &reader.read_credits().sq;
+        let held = sq
+            .try_acquire_many((sq.available_permits() - 1) as u32)
+            .unwrap();
+        let (gate, posted) = oneshot::channel();
+        *reader.large().hold_partial_read.lock().unwrap() = Some(gate);
+        let (gate, validation) = oneshot::channel();
+        *reader.large().hold_validation.lock().unwrap() = Some(gate);
+        let body = EchoBody("x".repeat(BODY_CHUNK_SIZE + 1));
+        let mut call = Box::pin(client.echo(&ctx, &body));
+        let by = tokio::time::Instant::now() + Duration::from_secs(10);
+        let resume = tokio::select! {
+            result = &mut call => panic!("business call finished before its READ: {:?}", result.map(drop)),
+            gate = tokio::time::timeout_at(by, posted) => gate.unwrap().unwrap(),
+        };
+        // At least one real WR was accepted, and another WR in this batch
+        // cannot post until we resume it. Cancellation must only revoke M.
+        drop(call);
+        {
+            let sources = source.large().sources.lock().unwrap();
+            assert_eq!(sources.active.len(), 1);
+            let body = sources.active.values().next().unwrap();
+            let (id, binding) = body.request_id.unwrap();
+            assert!(!ctx.state.waiter.pending_on_connection(id, binding));
+            assert_eq!(body.phase, SourcePhase::Published);
+            assert_eq!(body._body.blocks.len(), 2);
+            assert_eq!(
+                send_budget - source.large().send_bytes.available_permits(),
+                body._body.permit.num_permits()
+            );
+        }
+        assert!(reader.large().recv_bytes.available_permits() < recv_budget);
+        assert!(dispatched.try_recv().is_err());
+
+        drop(held);
+        resume.send(()).unwrap();
+        let (deliver_verdict, valid) = tokio::time::timeout_at(by, validation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!valid);
+        assert!(source.large().send_bytes.available_permits() < send_budget);
+        deliver_verdict.send(valid).unwrap();
+        tokio::time::timeout_at(by, async {
+            while source.large().send_bytes.available_permits() != send_budget
+                || reader.large().recv_bytes.available_permits() != recv_budget
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Discarded must settle both budgets");
+        assert!(source.state.is_ok() && reader.state.is_ok());
+        assert!(dispatched.try_recv().is_err());
+        assert_eq!(client.echo(&ctx, &small).await.unwrap(), small.0);
+        assert!(Arc::ptr_eq(&reader, &dispatched.recv().await.unwrap()));
+        drop(reader);
+        drop(ctx);
+        connection.shutdown().await;
     }
 
     const INLINE_BYTES: usize = 16 * 1024;
     const LARGE_BYTES: usize = 1024 * 1024;
     const BYTE_BUDGET: usize = 4 * 1024 * 1024;
 
-    fn decode_offer(descriptor: Buffer) -> (MsgMeta, LargePayloadOffer) {
-        let mut decoded = None;
-        decode_frames(&Bytes::from_owner(descriptor), |body| -> Result<()> {
-            let message = Message::parse(body)?;
-            assert_eq!(message.meta.method, "RdmaService/offer");
-            assert!(message.meta.is_req());
-            assert_eq!(message.meta.rdma_binding(), RdmaBinding::Path);
-            assert_eq!(message.meta.payload_format(), PayloadFormat::MessagePack);
-            let offer = message.payload.deserialize(&message.meta)?;
-            assert!(decoded.replace((message.meta, offer)).is_none());
+    fn decode_delivery(descriptor: Buffer) -> DeliveryRequest {
+        let mut delivery = None;
+        decode_owned_frames(Bytes::from_owner(descriptor), |bytes| -> Result<()> {
+            let (meta, payload) = parse_body(&bytes)?;
+            let DeliveryRpc::Deliver(body) = decode_delivery_rpc(meta, &bytes[payload..])? else {
+                panic!("expected a delivery request");
+            };
+            assert!(delivery.replace(body).is_none());
             Ok(())
         })
         .unwrap();
-        decoded.unwrap()
+        delivery.unwrap()
     }
 
     struct Fixture {
@@ -1058,10 +1594,12 @@ mod lifecycle_tests {
 
     impl Fixture {
         fn new() -> Self {
-            Self::with_handler_limit(SocketPoolConfig::default().max_inflight_requests)
+            Self::with_pool(|pool| pool)
         }
 
-        fn with_handler_limit(max_inflight_requests: usize) -> Self {
+        fn with_pool(
+            select: impl FnOnce(Arc<crate::BufferPool>) -> Arc<crate::BufferPool>,
+        ) -> Self {
             let devices = make_rdma_devices();
             let device = &devices[0];
             let pool = ruapc_bufpool::BufferPoolBuilder::new(
@@ -1078,7 +1616,7 @@ mod lifecycle_tests {
                 },
                 recv_queue_len: 2,
                 max_msg_size: INLINE_BYTES as u32,
-                max_large_msg_size: LARGE_BYTES as u32,
+                max_body_bytes: LARGE_BYTES as u64,
                 traffic_class: 0,
             };
             let pollers = DevicePollers::default();
@@ -1118,7 +1656,7 @@ mod lifecycle_tests {
             let (pending_sender, pending) = tokio::sync::mpsc::channel(4);
             let socket = RdmaSocket::new(
                 reservation.bind(qp),
-                pool,
+                select(pool),
                 pending_sender,
                 RdmaSocketConfig {
                     remote_domain: 1,
@@ -1127,7 +1665,7 @@ mod lifecycle_tests {
                     failure: None,
                     session: crate::rdma::RdmaSession::isolated(),
                     max_msg_size: INLINE_BYTES,
-                    max_large_msg_size: LARGE_BYTES,
+                    max_body_bytes: LARGE_BYTES,
                     max_inflight_large_bytes: BYTE_BUDGET,
                     send_window: 1,
                     path: RdmaPathInfo {
@@ -1154,7 +1692,6 @@ mod lifecycle_tests {
                 Router::default(),
                 &SocketPoolConfig {
                     rdma: None,
-                    max_inflight_requests,
                     ..Default::default()
                 },
             )
@@ -1169,7 +1706,7 @@ mod lifecycle_tests {
             }
         }
 
-        async fn publish_request(&mut self, msgid: u64) -> (LargePayloadOffer, usize) {
+        async fn publish_request(&mut self, msgid: u64) -> (DeliveryRequest, usize) {
             let mut meta =
                 MsgMeta::request("Lifecycle/large".into(), msgid, PayloadFormat::MessagePack)
                     .with_timeout_ms(30_000);
@@ -1178,43 +1715,27 @@ mod lifecycle_tests {
                 .send(&mut meta, &payload, &self.state)
                 .await
                 .unwrap();
-            let descriptor = self.pending.try_recv().expect("accepted offer is queued");
-            let (offer_meta, offer) = decode_offer(descriptor);
-            assert_ne!(offer_meta.msgid, msgid, "offer ACK has its own RPC waiter");
-            assert_eq!(offer.meta.msgid, msgid);
-            assert_eq!(offer.meta.rdma_binding(), RdmaBinding::Session);
-            assert_eq!(offer.meta.payload_format(), PayloadFormat::MessagePack);
-            self.receive_offer_ack(offer_meta.response_to(ReplyKind::Application), Ok(()));
-            self.wait_for_offer_acks().await;
+            let descriptor = self
+                .pending
+                .try_recv()
+                .expect("accepted delivery is queued");
+            let delivery = decode_delivery(descriptor);
+            assert_eq!(delivery.meta.msgid, msgid);
+            assert_eq!(delivery.meta.rdma_binding(), RdmaBinding::Session);
+            assert_eq!(delivery.meta.payload_format(), PayloadFormat::MessagePack);
             assert!(
                 self.state
                     .waiter
                     .pending_on_connection(msgid, self.socket.session.conn_id)
             );
-            let capacity = self.socket.large().sources.lock().unwrap().active[&offer.transfer_id]
-                ._buffers
+            let capacity = self.socket.large().sources.lock().unwrap().active
+                [&delivery.delivery_id]
+                ._body
+                .blocks
                 .iter()
                 .map(Buffer::capacity)
                 .sum::<usize>();
-            (offer, capacity)
-        }
-
-        fn receive_offer_ack(&self, meta: MsgMeta, result: Result<()>) {
-            let body = Bytes::from(rmp_serde::to_vec_named(&result).unwrap());
-            let reply = Message::new(meta, body.into());
-            self.state
-                .handle_recv(&Socket::RDMA(self.socket.clone()), reply)
-                .unwrap();
-        }
-
-        async fn wait_for_offer_acks(&self) {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while self.socket.large().offers.available_permits() != MAX_TRANSFERS {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("offer ACK supervision must settle");
+            (delivery, capacity)
         }
 
         fn block_inline_queue(&self) {
@@ -1232,174 +1753,258 @@ mod lifecycle_tests {
         }
     }
 
-    #[tokio::test]
-    async fn payload_handlers_share_the_application_capacity() {
-        let mut fixture = Fixture::with_handler_limit(1);
-        let state = fixture.state.clone();
-        // Keep rejection replies queued instead of posting on the unconnected QP.
-        assert!(matches!(
-            fixture.socket.state.try_acquire(),
-            SendPermit::Granted { .. }
-        ));
-        let release = Arc::new(Semaphore::new(0));
-        let context = |method: &'static str| {
-            Context::server_ctx(
-                &state,
-                Socket::RDMA(fixture.socket.clone()),
-                MsgMeta::request(method.into(), 0, PayloadFormat::MessagePack)
-                    .with_timeout_ms(30_000),
-            )
-        };
-        for (method, rejected) in [
-            ("Application/call", "RdmaService/offer"),
-            ("Application/call", "RdmaService/finish"),
-            ("RdmaService/offer", "Application/call"),
-            ("RdmaService/finish", "Application/call"),
-        ] {
-            let held = release.clone();
-            spawn_handler(
-                context(method),
-                method,
-                Payload::empty(),
-                |_, _| async move {
-                    let permit = held.acquire().await.unwrap();
-                    permit.forget();
-                },
-            );
-            assert_eq!(state.server_inflight.load(Ordering::Relaxed), 1);
-            spawn_handler(
-                context(rejected),
-                rejected,
-                Payload::empty(),
-                |_, _| async {
-                    panic!("all handlers must share the same capacity");
-                },
-            );
-            let response = tokio::time::timeout(Duration::from_secs(2), fixture.pending.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            decode_frames(&Bytes::from_owner(response), |body| -> Result<()> {
-                let message = Message::parse(body)?;
-                let result: Result<()> = message.payload.deserialize(&message.meta)?;
-                assert_eq!(result.unwrap_err().kind, ErrorKind::Overloaded);
-                Ok(())
-            })
+    #[test]
+    fn cancelled_cold_deliveries_bound_queued_work_until_the_blocking_worker_runs() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
             .unwrap();
-            assert_eq!(state.server_inflight.load(Ordering::Relaxed), 1);
-            release.add_permits(1);
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while state.server_inflight.load(Ordering::Relaxed) != 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-        }
-        drop(fixture);
-        state.socket_pool.join().await;
-    }
-
-    #[tokio::test]
-    async fn public_socket_send_and_raw_calls_cannot_forge_payload_rpcs() {
-        let mut fixture = Fixture::new();
-        let state = fixture.state.clone();
-        let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
-        let (offer, capacity) = fixture.publish_request(msgid).await;
-        let budget = fixture.socket.large().send_bytes.clone();
-        let socket = Socket::RDMA(fixture.socket.clone());
-        let context = Context::server_ctx(
-            &state,
-            socket.clone(),
-            MsgMeta::default().with_timeout_ms(30_000),
-        );
-        let client = Client {
-            max_retries: 0,
-            ..Default::default()
-        };
-        for (method, request) in [
-            ("RdmaService/offer", serde_json::to_value(&offer).unwrap()),
-            (
-                "RdmaService/finish",
-                serde_json::to_value(FinishPayloadRequest {
-                    transfer_id: offer.transfer_id,
-                })
-                .unwrap(),
-            ),
-        ] {
-            let mut meta = MsgMeta::request(method.into(), u64::MAX, PayloadFormat::MessagePack)
-                .with_timeout_ms(30_000);
-            meta.set_rdma_binding(ruapc_wire::RdmaBinding::Path);
-            let error = socket.send(&mut meta, &request, &state).await.unwrap_err();
-            assert_eq!(error.kind, ErrorKind::InvalidArgument);
-            let error = client
-                .ruapc_raw_call::<_, serde_json::Value, Error>(&context, &request, None, method)
+        runtime.block_on(async {
+            let fixture = Fixture::new();
+            let path = &fixture.socket;
+            let quota = &path.large().descriptor_registrations;
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let (started, running) = oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            running.await.unwrap();
+            let by = Instant::now() + Duration::from_secs(30);
+            for _ in 0..MAX_TRANSFERS {
+                let mut allocating =
+                    Box::pin(path.allocate_descriptor(32, RdmaBinding::Session, by));
+                assert!(futures_util::poll!(&mut allocating).is_pending());
+                drop(allocating);
+            }
+            assert_eq!(quota.available_permits(), 0);
+            let error = path
+                .allocate_descriptor(32, RdmaBinding::Session, by)
                 .await
                 .unwrap_err();
-            assert_eq!(error.kind, ErrorKind::InvalidArgument);
-            assert!(fixture.pending.is_empty());
-            assert_eq!(state.waiter.pending_count(), 1);
-            assert_eq!(
-                fixture.socket.large().sources.lock().unwrap().active.len(),
-                1
-            );
-            assert_eq!(budget.available_permits(), BYTE_BUDGET - capacity);
-            assert!(
-                fixture
-                    .socket
-                    .large()
-                    .receivers
-                    .lock()
-                    .unwrap()
-                    .active
-                    .is_empty()
-            );
-            assert!(fixture.socket.state.is_ok());
-        }
-        assert_eq!(
-            fixture.socket.state.try_acquire(),
-            SendPermit::Granted { window_tail: true },
-            "rejected payload RPCs must not consume a SEND credit"
-        );
+            assert_eq!(error.into_error().kind, ErrorKind::Overloaded);
 
+            drop(release);
+            worker.await.unwrap();
+            let recovered = tokio::time::timeout(
+                Duration::from_secs(5),
+                quota.acquire_many(MAX_TRANSFERS as u32),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            drop(recovered);
+            assert!(
+                path.allocate_descriptor(32, RdmaBinding::Session, by)
+                    .await
+                    .is_ok()
+            );
+            assert!(path.state.is_ok());
+            let state = fixture.state.clone();
+            drop(fixture);
+            state.socket_pool.join().await;
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocked_descriptor_registration_leaves_source_sweeps_available() {
+        use ruapc_bufpool::managed::ArenaServer;
+        use std::os::unix::net::UnixStream;
+
+        let (local, peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let peer = tokio::net::UnixStream::from_std(peer).unwrap();
+        let mut payload_pool = None;
+        let mut fixture = Fixture::with_pool(|pool| {
+            payload_pool = Some(pool);
+            crate::BufferPool::managed(local, 16 << 20)
+        });
+        let path = fixture.socket.clone();
+        let state = fixture.state.clone();
+        let size = 64 << 10;
+        let mut body = payload_pool.unwrap().allocate(size).unwrap();
+        body.set_len(size);
+        let encoded = RemoteBody {
+            blocks: vec![body],
+            permit: reserve_bytes(&path.large().send_bytes, size).unwrap(),
+        };
+        let (id, response) = fixture.state.waiter.alloc(Duration::from_secs(2));
+        let mut sending = tokio::spawn(async move {
+            let mut meta =
+                MsgMeta::request("Lifecycle/large".into(), id, PayloadFormat::MessagePack);
+            let request =
+                SendRequest::bind(&mut meta, &state.waiter, path.session.conn_id).unwrap();
+            path.deliver(
+                &mut meta,
+                encoded,
+                &request,
+                request.deadline(),
+                &mut Default::default(),
+            )
+            .await
+        });
+        // The source was prepared separately. This growth request can only
+        // come from the delivery descriptor. Hold it pending at the registrar.
+        tokio::time::timeout(Duration::from_secs(5), peer.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        let can_sweep = fixture.socket.large().sources.try_lock().is_ok();
+        // Expiry releases the unpublished body and queue slot while the
+        // blocking worker is still in registration.
+        let deadline_result = tokio::time::timeout(Duration::from_secs(5), &mut sending).await;
+        let slots_while_blocked = fixture
+            .socket
+            .large()
+            .descriptor_registrations
+            .available_permits();
+        let peer = peer.into_std().unwrap();
+        peer.set_nonblocking(false).unwrap();
+        let serving = tokio::task::spawn_blocking(move || ArenaServer::new(vec![]).serve(peer));
+        assert_eq!(
+            deadline_result
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .into_error()
+                .kind,
+            ErrorKind::Timeout
+        );
+        assert!(
+            can_sweep,
+            "a cold descriptor must not block the shared CQ sweep"
+        );
+        assert_eq!(slots_while_blocked, MAX_TRANSFERS - 1);
+        assert_eq!(fixture.socket.large().sources.lock().unwrap().next, 0);
+        assert!(fixture.pending.try_recv().is_err());
+        assert_eq!(
+            fixture.socket.large().send_bytes.available_permits(),
+            BYTE_BUDGET
+        );
+        assert_eq!(fixture.socket.pending_sender.capacity(), 4);
         drop(response);
-        drop(context);
-        drop(socket);
+        let state = fixture.state.clone();
         drop(fixture);
-        assert_eq!(budget.available_permits(), BYTE_BUDGET);
+        serving.await.unwrap().unwrap();
         state.socket_pool.join().await;
     }
 
     #[tokio::test]
-    async fn another_connection_cannot_finish_a_published_source() {
+    async fn valid_delivery_cannot_exceed_this_qps_negotiated_limit() {
+        let fixture = Fixture::new();
+        let path = &fixture.socket;
+        let mut body = path.rdmabuf_pool.allocate(LARGE_BYTES + 1).unwrap();
+        body.set_len(LARGE_BYTES + 1);
+        let meta = MsgMeta::request("BodyService/echo".into(), 42, PayloadFormat::MessagePack);
+        let regions = vec![body.remote_buffer_info(path.device_index()).unwrap()];
+        let payload_len = body.len() as u64;
+        prepare_delivery(&meta, payload_len, &regions, INLINE_BYTES).unwrap();
+        let delivery = DeliveryRpc::Deliver(DeliveryRequest {
+            delivery_id: 1,
+            meta,
+            payload_len,
+            regions,
+        });
+        assert!(
+            path.handle_delivery_rpc(delivery, &fixture.state, Instant::now())
+                .unwrap_err()
+                .msg
+                .contains("negotiated body limit")
+        );
+        assert!(path.large().receivers.lock().unwrap().active.is_empty());
+        let state = fixture.state.clone();
+        drop(fixture);
+        state.socket_pool.join().await;
+    }
+
+    #[tokio::test]
+    async fn validation_reply_is_bound_to_a_completed_read_and_its_physical_connection() {
+        let fixture = Fixture::new();
+        let id = 7;
+        fixture
+            .socket
+            .large()
+            .receivers
+            .lock()
+            .unwrap()
+            .active
+            .insert(id, ReceivePhase::Reading);
+        let validation = DeliveryRpc::Validated {
+            delivery_id: id,
+            valid: true,
+        };
+        // An early validation can never authorize a later READ.
+        assert!(
+            fixture
+                .socket
+                .handle_delivery_inner(validation.clone(), &fixture.state, Instant::now())
+                .is_err()
+        );
+        let mut waiting = Box::pin(fixture.socket.validate_delivery_read(id));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        fixture
+            .socket
+            .handle_delivery_rpc(validation, &fixture.state, Instant::now())
+            .unwrap();
+        waiting.await.unwrap();
+        let state = fixture.state.clone();
+        drop(fixture);
+        state.socket_pool.join().await;
+    }
+
+    #[tokio::test]
+    async fn delivery_receipt_is_qp_scoped_and_can_follow_the_business_reply() {
         let mut fixture = Fixture::new();
         let other = Fixture::new();
         let state = fixture.state.clone();
         let other_state = other.state.clone();
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
-        let (offer, capacity) = fixture.publish_request(msgid).await;
+        let (delivery, capacity) = fixture.publish_request(msgid).await;
         let budget = fixture.socket.large().send_bytes.clone();
 
+        let done = DeliveryRpc::Validate {
+            delivery_id: delivery.delivery_id,
+        };
         assert!(
-            !other
+            other
                 .socket
-                .finish_large(offer.transfer_id, &state)
-                .unwrap()
+                .handle_delivery_rpc(done.clone(), &other_state, Instant::now())
+                .is_err()
         );
         assert_eq!(
             fixture.socket.large().sources.lock().unwrap().active.len(),
             1
         );
         assert_eq!(budget.available_permits(), BYTE_BUDGET - capacity);
-        assert!(
-            fixture
-                .socket
-                .finish_large(offer.transfer_id, &state)
-                .unwrap()
+        fixture
+            .socket
+            .handle_delivery_rpc(done, &state, Instant::now())
+            .unwrap();
+        // Ordinary dispatch resolves M without waiting for the receipt for D.
+        let reply = Message::new(
+            delivery.meta.response_to(ReplyKind::Application),
+            Payload::empty(),
         );
+        state
+            .handle_recv(&Socket::RDMA(fixture.socket.clone()), reply)
+            .unwrap();
+        assert_eq!(response.recv().await.unwrap().meta.msgid, msgid);
+        assert!(!state.waiter.contains_message_id(msgid));
+        assert_eq!(budget.available_permits(), BYTE_BUDGET - capacity);
+        fixture
+            .socket
+            .handle_delivery_rpc(
+                DeliveryRpc::Delivered {
+                    delivery_id: delivery.delivery_id,
+                },
+                &state,
+                Instant::now(),
+            )
+            .unwrap();
         assert_eq!(budget.available_permits(), BYTE_BUDGET);
 
-        drop(response);
         drop(fixture);
         drop(other);
         state.socket_pool.join().await;
@@ -1407,232 +2012,96 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
-    async fn rejected_offer_ack_is_not_a_retryable_send_failure() {
+    async fn confirmed_response_after_its_local_deadline_returns_timeout_and_capacity() {
+        let fixture = Fixture::new();
+        let path = &fixture.socket;
+        let state = &fixture.state;
+        let (id, waiting) = state.waiter.alloc(Duration::ZERO);
+        state.waiter.bind_connection(id, path.session.conn_id);
+        let mut meta = MsgMeta::response(id, PayloadFormat::MessagePack, ReplyKind::Application);
+        meta.set_rdma_binding(RdmaBinding::Session);
+        let buffer = path.rdmabuf_pool.allocate(64 << 10).unwrap();
+        let budget = &path.large().recv_bytes;
+        let read = PayloadRead {
+            permit: reserve_bytes(budget, buffer.capacity()).unwrap(),
+            buffers: vec![buffer],
+            #[cfg(target_os = "linux")]
+            managed: None,
+        };
+        // No await (or expiry sweep) between registering the waiter and
+        // delivering the settled READ with a positive transfer validation.
+        ConfirmedDelivery { meta, read }
+            .dispatch(path, state)
+            .unwrap();
+        assert_eq!(waiting.recv().await.unwrap_err().kind, ErrorKind::Timeout);
+        assert_eq!(budget.available_permits(), BYTE_BUDGET);
+        assert!(path.state.is_ok());
+        let state = state.clone();
+        drop(fixture);
+        state.socket_pool.join().await;
+    }
+
+    #[tokio::test]
+    async fn response_waiting_for_first_read_credit_obeys_its_bound_deadline() {
         let mut fixture = Fixture::new();
         let state = fixture.state.clone();
-        let budget = fixture.socket.large().send_bytes.clone();
-        let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
-        let mut meta = MsgMeta::request("Lifecycle/large".into(), msgid, PayloadFormat::Json)
-            .with_timeout_ms(30_000);
-        let payload = "x".repeat(64 * 1024);
-        Socket::RDMA(fixture.socket.clone())
-            .send(&mut meta, &payload, &state)
-            .await
-            .expect("send completes at acceptance without waiting for the ACK");
-        let (offer_meta, offer) = decode_offer(fixture.pending.try_recv().unwrap());
-        assert_eq!(offer.meta.msgid, msgid);
-        assert_eq!(offer.meta.rdma_binding(), RdmaBinding::Session);
-        assert_eq!(offer.meta.payload_format(), PayloadFormat::Json);
-        assert_eq!(
-            offer.payload_len,
-            serde_json::to_vec(&payload).unwrap().len() as u64
+        let (id, waiting) = state.waiter.alloc(Duration::from_millis(600));
+        let (mut delivery, _) = fixture.publish_request(id).await;
+        delivery.meta = delivery.meta.response_to(ReplyKind::Application);
+        let path = &fixture.socket;
+        let blocked = path.read_credits().hold_device_capacity();
+        let budget = path.large().recv_bytes.available_permits();
+        assert!(path.read_timeout.is_none());
+        let mut reading = Box::pin(path.read_confirmed(delivery, &state, Instant::now()));
+        assert!(futures_util::poll!(&mut reading).is_pending());
+        assert!(path.large().recv_bytes.available_permits() < budget);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), reading)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
         );
-        let retained = budget.available_permits();
-        assert!(retained < BYTE_BUDGET);
+        assert_eq!(waiting.recv().await.unwrap_err().kind, ErrorKind::Timeout);
+        assert_eq!(path.large().recv_bytes.available_permits(), budget);
+        assert!(path.state.is_ok());
+        drop(blocked);
+        drop(fixture);
+        state.socket_pool.join().await;
+    }
 
-        // The same ID on the business session cannot acknowledge a physical offer.
-        let ack = offer_meta.response_to(ReplyKind::Application);
-        let mut wrong_binding = ack.clone();
-        wrong_binding.set_rdma_binding(RdmaBinding::Session);
-        fixture.receive_offer_ack(wrong_binding, Ok(()));
+    #[tokio::test]
+    async fn rejected_delivery_releases_its_source_and_fails_only_the_bound_call() {
+        let mut fixture = Fixture::new();
+        let state = fixture.state.clone();
+        let (first, dropped) = state.waiter.alloc(Duration::from_secs(30));
+        let (second, live) = state.waiter.alloc(Duration::from_secs(30));
+        let (a, _) = fixture.publish_request(first).await;
+        let (b, charge) = fixture.publish_request(second).await;
+        fixture
+            .socket
+            .handle_delivery_rpc(
+                DeliveryRpc::Rejected {
+                    delivery_id: a.delivery_id,
+                    reason: PayloadReject::Overloaded,
+                },
+                &state,
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            dropped.recv().await.unwrap_err().kind,
+            ErrorKind::Overloaded
+        );
         assert!(
             state
                 .waiter
-                .pending_on_connection(offer_meta.msgid, fixture.socket.conn_id)
-        );
-        fixture.receive_offer_ack(ack, Err(ErrorKind::Overloaded.into()));
-
-        fixture.wait_for_offer_acks().await;
-        assert!(!fixture.socket.state.is_ok());
-        assert!(
-            fixture
-                .socket
-                .large()
-                .sources
-                .lock()
-                .unwrap()
-                .active
-                .contains_key(&offer.transfer_id)
-        );
-        assert_eq!(budget.available_permits(), retained);
-        assert!(fixture.pending.is_empty());
-
-        drop(response);
-        drop(fixture);
-        assert_eq!(budget.available_permits(), BYTE_BUDGET);
-        state.socket_pool.join().await;
-    }
-
-    #[tokio::test]
-    async fn cancelling_ack_supervision_retains_source_until_qp_destruction() {
-        let mut fixture = Fixture::new();
-        let state = fixture.state.clone();
-        let budget = fixture.socket.large().send_bytes.clone();
-        let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
-        let mut meta =
-            MsgMeta::request("Lifecycle/large".into(), msgid, PayloadFormat::MessagePack)
-                .with_timeout_ms(30_000);
-        let payload = "x".repeat(64 * 1024);
-        fixture
-            .socket
-            .send(&mut meta, &payload, &state)
-            .await
-            .unwrap();
-        let (offer_meta, offer) = decode_offer(fixture.pending.try_recv().unwrap());
-        let retained = budget.available_permits();
-        assert!(retained < BYTE_BUDGET);
-        drop(response);
-        assert!(state.waiter.contains_message_id(offer_meta.msgid));
-        state.socket_pool.stop();
-        state.socket_pool.join().await;
-        assert!(!state.waiter.contains_message_id(offer_meta.msgid));
-        assert!(!fixture.socket.state.is_ok());
-        assert_eq!(
-            fixture.socket.large().offers.available_permits(),
-            MAX_TRANSFERS
-        );
-        assert!(
-            fixture
-                .socket
-                .large()
-                .sources
-                .lock()
-                .unwrap()
-                .active
-                .contains_key(&offer.transfer_id)
-        );
-        assert_eq!(budget.available_permits(), retained);
-        drop(fixture);
-        assert_eq!(budget.available_permits(), BYTE_BUDGET);
-        state.socket_pool.join().await;
-    }
-
-    #[tokio::test]
-    async fn missing_offer_ack_does_not_extend_the_business_deadline() {
-        let mut fixture = Fixture::new();
-        let state = fixture.state.clone();
-        let budget = fixture.socket.large().send_bytes.clone();
-        let mut meta = MsgMeta::request("Lifecycle/large".into(), 0, PayloadFormat::MessagePack)
-            .with_timeout_ms(100);
-        let payload = "x".repeat(64 * 1024);
-        // Registration and serialization are setup, outside the business budget.
-        // Parallel hardware tests can make a first pool registration expensive.
-        let encoded = fixture
-            .socket
-            .serialize_msg(ruapc_wire::RdmaBinding::Path, &mut meta, &payload)
-            .unwrap();
-        let (msgid, response) = state.waiter.alloc(Duration::from_millis(100));
-        meta.msgid = msgid;
-        let request = SendRequest::bind(&mut meta, &state.waiter, fixture.socket.conn_id).unwrap();
-        fixture
-            .socket
-            .send_large(
-                &mut meta,
-                encoded,
-                &request,
-                &state,
-                request.deadline(),
-                &mut crate::rdma::SendReservations::default(),
-            )
-            .await
-            .expect("an accepted request cannot report a retryable send failure");
-        let (offer_meta, offer) = decode_offer(fixture.pending.try_recv().unwrap());
-        let retained = budget.available_permits();
-        assert!(retained < BYTE_BUDGET);
-
-        let error = tokio::time::timeout(Duration::from_secs(1), response.recv())
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Timeout);
-        assert!(state.waiter.contains_message_id(offer_meta.msgid));
-        assert!(fixture.socket.state.is_ok());
-        assert!(
-            fixture
-                .socket
-                .large()
-                .sources
-                .lock()
-                .unwrap()
-                .active
-                .contains_key(&offer.transfer_id)
-        );
-        assert_eq!(budget.available_permits(), retained);
-
-        drop(fixture);
-        assert_eq!(budget.available_permits(), BYTE_BUDGET);
-        state.socket_pool.join().await;
-    }
-
-    #[tokio::test]
-    async fn finished_sources_do_not_bypass_pending_offer_limit() {
-        let mut fixture = Fixture::new();
-        let state = fixture.state.clone();
-        let payload = "x".repeat(64 * 1024);
-        let mut meta = MsgMeta::response(0, PayloadFormat::MessagePack, ReplyKind::Application);
-        for _ in 0..MAX_TRANSFERS {
-            fixture
-                .socket
-                .send(&mut meta, &payload, &state)
-                .await
-                .unwrap();
-            let (_, offer) = decode_offer(fixture.pending.try_recv().unwrap());
-            assert!(
-                fixture
-                    .socket
-                    .finish_large(offer.transfer_id, &state)
-                    .unwrap()
-            );
-        }
-        assert!(
-            fixture
-                .socket
-                .large()
-                .sources
-                .lock()
-                .unwrap()
-                .active
-                .is_empty()
+                .pending_on_connection(second, fixture.socket.session.conn_id)
         );
         assert_eq!(
             fixture.socket.large().send_bytes.available_permits(),
-            BYTE_BUDGET
+            BYTE_BUDGET - charge
         );
-        assert_eq!(fixture.socket.large().offers.available_permits(), 0);
-        let error = fixture
-            .socket
-            .send(&mut meta, &payload, &state)
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Overloaded);
-        assert!(fixture.pending.is_empty());
-        assert_eq!(state.waiter.pending_count(), MAX_TRANSFERS);
-        assert!(fixture.socket.state.is_ok());
-
-        // Missing ACKs still close the connection even after all sources finish.
-        state.waiter.expire(Instant::now() + TRANSFER_TIMEOUT);
-        fixture.wait_for_offer_acks().await;
-        assert!(!fixture.socket.state.is_ok());
-        assert_eq!(state.waiter.pending_count(), 0);
-        drop(fixture);
-        state.socket_pool.join().await;
-    }
-
-    #[tokio::test]
-    async fn rejected_ack_supervision_closes_after_acceptance_and_retains_source() {
-        let mut fixture = Fixture::new();
-        let state = fixture.state.clone();
-        state.socket_pool.stop();
-        state.socket_pool.join().await;
-        let mut meta = MsgMeta::response(0, PayloadFormat::MessagePack, ReplyKind::Application);
-        fixture
-            .socket
-            .send(&mut meta, &"x".repeat(64 * 1024), &state)
-            .await
-            .expect("accepted bytes cannot become a retryable send failure");
-        let (offer_meta, offer) = decode_offer(fixture.pending.try_recv().unwrap());
-        assert!(!fixture.socket.state.is_ok());
-        assert!(!state.waiter.contains_message_id(offer_meta.msgid));
         assert!(
             fixture
                 .socket
@@ -1641,12 +2110,12 @@ mod lifecycle_tests {
                 .lock()
                 .unwrap()
                 .active
-                .contains_key(&offer.transfer_id)
+                .contains_key(&b.delivery_id)
         );
-        let budget = fixture.socket.large().send_bytes.clone();
-        assert!(budget.available_permits() < BYTE_BUDGET);
+        assert!(fixture.socket.state.is_ok());
+        drop(live);
         drop(fixture);
-        assert_eq!(budget.available_permits(), BYTE_BUDGET);
+        state.socket_pool.join().await;
     }
 
     #[tokio::test]
@@ -1659,7 +2128,19 @@ mod lifecycle_tests {
         let (cancelled_id, cancelled) = state.waiter.alloc(Duration::from_secs(30));
         let (_, first_capacity) = fixture.publish_request(cancelled_id).await;
         let (expired_id, expired) = state.waiter.alloc(Duration::from_secs(30));
-        let (_, second_capacity) = fixture.publish_request(expired_id).await;
+        let (second, second_capacity) = fixture.publish_request(expired_id).await;
+        // The second source is already validated. Losing its delivery receipt
+        // must keep it pinned even after the original waiter and QP fail.
+        fixture
+            .socket
+            .handle_delivery_rpc(
+                DeliveryRpc::Validate {
+                    delivery_id: second.delivery_id,
+                },
+                &state,
+                Instant::now(),
+            )
+            .unwrap();
         let retained = BYTE_BUDGET - first_capacity - second_capacity;
         assert_eq!(budget.available_permits(), retained);
 
@@ -1701,7 +2182,7 @@ mod lifecycle_tests {
         let (_, capacity) = fixture.publish_request(msgid).await;
         let budget = fixture.socket.large().send_bytes.clone();
         let cq = fixture.cq.clone();
-        let transfer_id = 71;
+        let delivery_id = 71;
         fixture
             .socket
             .large()
@@ -1709,11 +2190,11 @@ mod lifecycle_tests {
             .lock()
             .unwrap()
             .active
-            .insert(transfer_id);
+            .insert(delivery_id, ReceivePhase::Reading);
 
         drop(ReceiveGuard {
             socket: fixture.socket.clone(),
-            id: transfer_id,
+            id: delivery_id,
             settled: false,
         });
         assert!(!fixture.socket.state.is_ok());
@@ -1742,24 +2223,28 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
-    async fn a_replayed_offer_cannot_start_a_second_receiver() {
+    async fn a_replayed_delivery_cannot_start_a_second_receiver() {
         let mut fixture = Fixture::new();
         let state = fixture.state.clone();
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
-        let (mut offer, capacity) = fixture.publish_request(msgid).await;
+        let (mut delivery, capacity) = fixture.publish_request(msgid).await;
         let budget = fixture.socket.large().send_bytes.clone();
         // The spawned receiver will skip READ because no waiter wants this
         // response. This allows receive admission on an unconnected QP.
-        offer.meta = offer.meta.response_to(ReplyKind::Application);
-        offer.meta.msgid = u64::MAX;
+        delivery.meta = delivery.meta.response_to(ReplyKind::Application);
+        delivery.meta.msgid = u64::MAX;
         fixture
             .socket
-            .start_large_receive(offer.clone(), &state, Instant::now())
+            .handle_delivery_rpc(
+                DeliveryRpc::Deliver(delivery.clone()),
+                &state,
+                Instant::now(),
+            )
             .unwrap();
         let owners = Arc::strong_count(&fixture.socket);
         let error = fixture
             .socket
-            .start_large_receive(offer, &state, Instant::now())
+            .handle_delivery_rpc(DeliveryRpc::Deliver(delivery), &state, Instant::now())
             .unwrap_err();
         assert!(error.msg.contains("replayed"), "{error}");
         assert_eq!(Arc::strong_count(&fixture.socket), owners);
@@ -1802,11 +2287,61 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
-    async fn excessive_offer_disorder_closes_connection_and_bounds_replay_tracking() {
+    async fn full_receive_table_rejects_before_read_and_permanently_remembers_the_delivery() {
+        let mut fixture = Fixture::new();
+        let state = fixture.state.clone();
+        let path = fixture.socket.clone();
+        let (id, waiter) = state.waiter.alloc(Duration::from_secs(30));
+        let (delivery, _) = fixture.publish_request(id).await;
+        {
+            let mut receivers = path.large().receivers.lock().unwrap();
+            for prior in 1..=MAX_TRANSFERS as u64 {
+                let id = delivery.delivery_id + prior;
+                receivers.seen.insert(id).unwrap();
+                receivers.active.insert(id, ReceivePhase::Reading);
+            }
+        }
+        let delivery_id = delivery.delivery_id;
+        let control = DeliveryRpc::Deliver(delivery);
+        path.handle_delivery_rpc(control.clone(), &state, Instant::now())
+            .unwrap();
+        assert!(path.state.is_ok());
+        assert!(path.payload_controls.ready());
+        assert_eq!(path.large().recv_bytes.available_permits(), BYTE_BUDGET);
+        {
+            let active = path.large().receivers.lock().unwrap();
+            assert_eq!(active.active.len(), MAX_TRANSFERS);
+            assert!(!active.active.contains_key(&delivery_id));
+        }
+        let mut frame = path.rdmabuf_pool.allocate(INLINE_BYTES).unwrap();
+        path.payload_controls
+            .pack(&mut frame, INLINE_BYTES)
+            .unwrap();
+        let expected = encode_delivery_terminal(&DeliveryRpc::Rejected {
+            delivery_id,
+            reason: PayloadReject::Overloaded,
+        })
+        .unwrap();
+        assert_eq!(frame.as_slice(), expected.as_ref());
+        assert!(!path.payload_controls.ready());
+        let error = path
+            .handle_delivery_rpc(control, &state, Instant::now())
+            .unwrap_err();
+        assert!(error.msg.contains("replayed"));
+        assert!(!path.payload_controls.ready());
+        assert!(!path.state.is_ok());
+        drop(waiter);
+        drop(path);
+        drop(fixture);
+        state.socket_pool.join().await;
+    }
+
+    #[tokio::test]
+    async fn excessive_delivery_disorder_closes_connection_and_bounds_replay_tracking() {
         let mut fixture = Fixture::new();
         let state = fixture.state.clone();
         let (msgid, response) = state.waiter.alloc(Duration::from_secs(30));
-        let (mut offer, capacity) = fixture.publish_request(msgid).await;
+        let (mut delivery, capacity) = fixture.publish_request(msgid).await;
         let budget = fixture.socket.large().send_bytes.clone();
         {
             let mut receivers = fixture.socket.large().receivers.lock().unwrap();
@@ -1814,10 +2349,14 @@ mod lifecycle_tests {
                 receivers.seen.insert(id).unwrap();
             }
         }
-        offer.transfer_id = (2 * MAX_TRANSFERS + 1) as u64;
+        delivery.delivery_id = (2 * MAX_TRANSFERS + 1) as u64;
         let error = fixture
             .socket
-            .start_large_receive(offer.clone(), &state, Instant::now())
+            .handle_delivery_rpc(
+                DeliveryRpc::Deliver(delivery.clone()),
+                &state,
+                Instant::now(),
+            )
             .unwrap_err();
         assert!(error.msg.contains("too many out-of-order"), "{error}");
         assert!(!fixture.socket.state.is_ok());
@@ -1842,12 +2381,16 @@ mod lifecycle_tests {
             .len();
         assert_eq!(ranges, MAX_TRANSFERS + 1);
 
-        // A peer ignoring the RPC rejection cannot keep growing the interval map.
+        // A peer ignoring the protocol error cannot keep growing the interval map.
         for _ in 0..4 {
-            offer.transfer_id += 2;
+            delivery.delivery_id += 2;
             let error = fixture
                 .socket
-                .start_large_receive(offer.clone(), &state, Instant::now())
+                .handle_delivery_rpc(
+                    DeliveryRpc::Deliver(delivery.clone()),
+                    &state,
+                    Instant::now(),
+                )
                 .unwrap_err();
             assert_eq!(error.kind, ErrorKind::ConnectionClosed);
             assert_eq!(
@@ -1912,7 +2455,7 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
-    async fn exhausted_transfer_ids_reject_before_acceptance_without_wrapping() {
+    async fn exhausted_delivery_ids_reject_before_acceptance_without_wrapping() {
         let fixture = Fixture::new();
         let state = fixture.state.clone();
         let budget = fixture.socket.large().send_bytes.clone();
@@ -2133,6 +2676,74 @@ mod lifecycle_tests {
         assert!(fixture.socket.state.is_ok());
 
         drop(response);
+        drop(fixture);
+        state.socket_pool.join().await;
+    }
+
+    #[tokio::test]
+    async fn request_and_response_deadlines_apply_during_encoding_and_at_inline_post() {
+        struct Late<'a> {
+            by: Instant,
+            text: &'a str,
+            wrote: std::cell::Cell<Option<bool>>,
+        }
+
+        impl serde::Serialize for Late<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                s: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                std::thread::sleep(self.by.saturating_duration_since(Instant::now()));
+                let result = s.serialize_str(self.text);
+                self.wrote.set(Some(result.is_ok()));
+                result
+            }
+        }
+
+        let fixture = Fixture::new();
+        let state = &fixture.state;
+        let text = "x".repeat(INLINE_BYTES * 2);
+        for (is_response, is_large) in [(false, true), (true, true), (true, false)] {
+            let by = Instant::now() + Duration::from_millis(100);
+            let (id, _waiting) = state.waiter.alloc_until(by, Default::default());
+            let mut meta = if is_response {
+                MsgMeta::response(id, PayloadFormat::MessagePack, ReplyKind::Application)
+            } else {
+                MsgMeta::request("Lifecycle/large".into(), id, PayloadFormat::MessagePack)
+            };
+            let value = Late {
+                by,
+                text: if is_large { &text } else { "reply" },
+                wrote: Default::default(),
+            };
+            let err = fixture
+                .socket
+                .send_on_path(
+                    RdmaBinding::Session,
+                    &mut meta,
+                    &value,
+                    state,
+                    is_response.then_some(by),
+                    &mut Default::default(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.into_error().kind, ErrorKind::Timeout);
+            // A large write stops inside Serde. A small value can finish
+            // encoding but its direct submission must still reject it.
+            assert_eq!(value.wrote.get(), Some(!is_large));
+            assert!(fixture.pending.is_empty());
+            assert_eq!(
+                fixture.socket.large().send_bytes.available_permits(),
+                BYTE_BUDGET
+            );
+        }
+        assert!(fixture.socket.state.is_ok());
+        assert_eq!(
+            fixture.socket.state.try_acquire(),
+            SendPermit::Granted { window_tail: true }
+        );
+        let state = state.clone();
         drop(fixture);
         state.socket_pool.join().await;
     }

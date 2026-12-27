@@ -51,9 +51,8 @@ pub struct State {
     pub(crate) metrics: Metrics,
     /// Admission slots held across all methods. Unused when the cap is zero.
     pub(crate) server_inflight: AtomicUsize,
-    /// Shared server-side request cap for all methods (0 = unlimited).
-    /// Excess requests, including built-in payload-transfer RPCs,
-    /// are rejected with [`ErrorKind::Overloaded`](crate::ErrorKind).
+    /// Concurrent handler limit shared by generated and built-in services (0 = unlimited).
+    /// Excess requests receive [`ErrorKind::Overloaded`](crate::ErrorKind).
     pub(crate) max_inflight_requests: usize,
 }
 
@@ -199,6 +198,8 @@ impl State {
     ) -> Result<()> {
         // One lookup supplies both the owned name and the synchronous dispatch
         // target. Neither the context nor the method table retains the frame.
+        #[cfg(feature = "rdma")]
+        let frame_len = ruapc_wire::frame::HEADER_LEN + body.len();
         let mut method = None;
         let msg = Message::parse_with(body.into(), |name| {
             if let Some((key, handler)) = self.router.resolve(name) {
@@ -208,6 +209,18 @@ impl State {
                 name.into()
             }
         })?;
+        // Intercept the two physical-path RPCs only on an inline network frame.
+        // Their IDs belong to the QP's delivery table, never the business waiter.
+        #[cfg(feature = "rdma")]
+        if let Socket::RDMA(path) = socket
+            && ruapc_wire::frame::is_delivery_method(&msg.meta.method)
+        {
+            if frame_len > path.max_msg_size {
+                return Err(ErrorKind::RdmaRecvFailed.into());
+            }
+            let began = std::time::Instant::now();
+            return path.handle_delivery_rpc(msg.into_delivery_rpc()?, self, began);
+        }
         self.handle_resolved(
             socket,
             msg,

@@ -12,7 +12,7 @@ mod worker;
 
 pub(crate) use forward::{Attachments, Forward};
 use handshake::{lane_count, serve_client};
-pub(crate) use reply::Receipt;
+pub(crate) use reply::{Destination as ReplyDestination, Receipt};
 pub(crate) use slots::{Completion, Completions, ReplyBatch};
 use submit::{Operation, PendingRequest, Prepared, RequestPlan, Resume};
 use worker::{Worker, Workers};

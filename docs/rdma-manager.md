@@ -585,8 +585,7 @@ waits for a batch to fill.
   [gathered into one SEND](rdma-capacity.md#pending-business-sends) up to
   both the QP's SGE limit and the smaller of 64 KiB and the receive buffer.
   Larger requests go through scheduling and can still use the shared
-  buffer directly. Beyond the SEND limit the daemon offers the body for
-  READ, with any trailing bytes in a separate registered region.
+  buffer directly. Above the inline limit the daemon submits a delivery RPC, with any trailing bytes in a separate registered region.
 
 The daemon reserves each request ID and completion route before SEND or
 queue acceptance. A full SEND queue or a
@@ -615,7 +614,7 @@ The daemon follows the direct client's SEND window and signaling rules.
 This path creates no per-call forwarding task or response channel. Shared
 requests install their grant identities before SEND. Inline requests
 materialize the callback and large-reply state on first use, so even an
-unexpected offer can still use a shared destination.
+unexpected body delivery can still use a shared destination.
 
 All daemon lanes share one table of 4096 buckets. Each has four inline
 slots. A collision filling the bucket sends the call through the worker,
@@ -662,11 +661,11 @@ values can still allocate or copy data.
 | Ordinary SEND below 4 KiB | Inline ring payload |
 | Ordinary SEND from 4 KiB to below 64 KiB | Reuse the request grant if the payload fits and a new exclusive claim succeeds. Otherwise use the ring. |
 | Ordinary SEND from 64 KiB | Try grant reuse first, then copy the payload into an available RX buffer. A cold miss uses the ring and can start background registration. |
-| Large-payload offer from 4 KiB through 4 MiB | READ into the SDK's RX pool after checking the offer, waiter and connection. Publish only after READ completion and positive `finish` confirmation. |
-| Large-payload offer above 4 MiB | READ into daemon-owned blocks. After a positive `finish`, queue the blocks on the SDK ring. The FIFO releases each block as it drains. The final block releases the RDMA receive budget. |
+| Body delivery from 4 KiB through 4 MiB | READ into the SDK's RX pool after checking the inner metadata, waiter and connection. Publish the single allocation after READ completion and positive validation. |
+| Body delivery above 4 MiB | READ into daemon-owned blocks. After positive source validation, queue the blocks on the SDK ring. The FIFO releases each block as it drains. The final block releases the RDMA receive budget. |
 
-The network chooses SEND or offer from the complete framed size and
-negotiated limits. For an offer the daemon can register new RX storage on
+The network chooses inline SEND or body delivery from the complete framed size and
+negotiated limits. For a body delivery the daemon can register new RX storage on
 a blocking worker within the request deadline. No SDK round trip is needed.
 When the pool cannot serve a live call, the usual transport allocation and
 ring delivery remain available. A failed growth suppresses new registration

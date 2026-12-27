@@ -217,10 +217,10 @@ impl DispatchScratch {
     }
 
     fn dispatch_item(&mut self, (state, socket, frames): DispatchItem) {
-        let result = decode_owned_frames(frames, |bytes| {
+        let result = decode_owned_frames(frames, |body| {
             state.handle_frame_in_batch(
                 &socket,
-                bytes,
+                body,
                 #[cfg(target_os = "linux")]
                 Some(&mut self.replies),
             )
@@ -236,9 +236,9 @@ impl DispatchScratch {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_owned_frames;
     use crate::{Error, ErrorKind};
     use bytes::Bytes;
+    use ruapc_wire::frame::decode_owned_frames;
 
     #[tokio::test]
     async fn dispatch_prefers_idle_workers_then_the_shortest_queue_from_home() {

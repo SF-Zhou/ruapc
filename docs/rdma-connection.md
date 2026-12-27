@@ -73,8 +73,8 @@ signals in order.
 Ties rotate. A verified idle path with the lowest possible rank can win
 without examining the remaining members.
 
-For the time estimate, the sender counts bytes held by large payload
-offers. The reader estimates bytes in active READ plans while its READ
+For the time estimate, the sender counts bytes held by outstanding
+body deliveries. The reader estimates bytes in active READ plans while its READ
 queue is occupied. The slower of the local rate and the remote port
 speed advertised at bootstrap sets the conversion from bytes to time.
 If shaping is off, the local physical speed supplies the local rate.
@@ -173,11 +173,17 @@ direct write destinations. The advertised write length stays the same.
 Managed requests holding a per-device scheduling reservation need a sibling
 on that device. The re-encoded frame must fit the new QP's inline limit.
 If handoff fails, only that request's waiter receives the error. Physical
-controls including large-payload offers stay path-bound.
+controls including body delivery RPCs stay path-bound. A delivery that carries a request still
+in the failed software queue fails its original waiter with `ConnectionClosed`
+even when a sibling remains active.
 
 An ordinary inline reply in the failed QP's software queues can also
-move. The task forwards the encoded result without invoking the handler
-again. Queued replies carry the peer's message ID and no local deadline,
+move. The task forwards its encoded result without invoking the handler
+again. If a queued delivery carries a large session response, the source
+buffers stay on the failed QP. The recovery task sends a small
+`ConnectionClosed` framework error with the original message ID on a
+surviving QP, reporting that the response could not be posted.
+Queued replies carry the peer's message ID and no local deadline,
 so recovery takes only immediately available submission capacity. The
 peer's original waiter and deadline still govern delivery. A reply can
 be lost if no active sibling can accept it immediately.
@@ -190,7 +196,8 @@ Paths are relative to the repository root.
 
 | Module | Responsibility |
 |---|---|
-| `ruapc/src/rdma/rdma_service.rs` | Connection bootstrap, payload-transfer and health-probe RPCs and types, protocol version, connectable-device advertisements. |
+| `ruapc/src/rdma/rdma_service.rs` | Connection bootstrap, session maintenance and health-probe RPCs, protocol version, connectable-device advertisements. |
+| `ruapc/src/rdma/rdma_socket/large.rs` | Path-bound body delivery, READ, source validation and dispatch of the original message. |
 | `ruapc/src/rdma/rdma_socket.rs` | Physical path identity, load ranking and RPC bindings. |
 | `ruapc/src/rdma/rdma_socket/lifecycle.rs` | Submission gates, drain synchronization and failure notification. |
 | `ruapc/src/rdma/rdma_socket/transport.rs` | QP ownership, READ settlement and large-transfer retention. |
@@ -226,7 +233,7 @@ Paths are relative to the repository root.
 
 ## Establishment and activation
 
-Discovery must return bootstrap protocol version **6**. The controller
+Discovery must return bootstrap protocol version **9**. The controller
 negotiates queue and message limits separately for each candidate.
 A successful prepare means that the acceptor brought its QP to RTS,
 posted receives, registered the QP with a poller and granted a lease.
@@ -273,7 +280,7 @@ sequenceDiagram
 Every new path starts in `Prepared`. The initiator enables physical sends
 for verification. The acceptor checks the lease on receive and allows
 inline physical controls while the path is prepared. It rejects session
-traffic and large-payload offers during that period. The
+traffic and body delivery RPCs during that period. The
 [`activate_path` RPC](builtin-services.md#session-maintenance) uses the
 candidate's own DATA SEND window in each direction. The acceptor activates
 the path when handling the request. On the initiator, only a successful
@@ -716,20 +723,20 @@ send = min(L.max_send_wr, R.max_recv_wr)
 recv = min(L.max_recv_wr, R.max_send_wr)
 ring = min(L.recv_queue_len, R.recv_queue_len, send, recv)
 message = min(L.max_msg_size, R.max_msg_size)
-large_message = min(L.max_large_msg_size, R.max_large_msg_size)
+body_bytes = min(L.max_body_bytes, R.max_body_bytes)
 ```
 
 `PrepareConnectionRequest.limits` carries these resolved values. The acceptor
 negotiates again against current capabilities and returns its actual limits.
 The initiator requires reversed send/receive limits and identical ring,
-inline-message and large-message limits. If a capability change alters
+inline-frame and encoded-body limits. If a capability change alters
 these negotiated values, the initiator rolls back setup.
 
 | Field | Validation and meaning |
 |---|---|
 | `recv_queue_len` | At least 2 and no greater than either negotiated WR direction. The derived SEND window is defined in [capacity](rdma-capacity.md#completion-credit-budget). |
 | `max_msg_size` | Complete inline frame limit and requested receive-buffer size before [pool rounding](rdma-capacity.md#completion-credit-budget). Defaults to 256 KiB. Must be at least 16 KiB and less than 64 MiB. |
-| `max_large_msg_size` | Complete serialized frame limit, including metadata. Defaults to 64 MiB minus one byte. Zero disables large payloads. Otherwise it must cover `max_msg_size` and be less than 64 MiB. |
+| `max_body_bytes` | Inclusive limit on encoded payload bytes. A positive value must cover `max_msg_size` and can reach 4 GiB (4,294,967,296 bytes). Defaults to 4 GiB on 64-bit hosts and 64 MiB on 32-bit hosts. Zero enables inline frames only. |
 | `qp_num`, `psn` | Both fit in 24 bits. QPN must be nonzero. PSN is randomized per QP and may be zero. |
 | `registration_domain` | Nonzero identifier of the endpoint's registration domain in the peer process. Reusing attachment keys requires the same remote domain and port. |
 | `bandwidth_bps` | Optional physical port speed in bits/s, sampled at bootstrap for [route selection](#routing-within-a-session). |
@@ -740,8 +747,14 @@ these negotiated values, the initiator rolls back setup.
 | `traffic_class` | Chosen by the initiator and reused by the acceptor. |
 | `attempt_id`, `accepted_connection_id` | Both IDs must be nonzero and the reply must match the attempt. Together they identify an accepted connection. |
 
-`max_large_msg_size` is omitted from MessagePack when zero and defaults to
-zero when absent. Each peer sets its own
+Upgrade both peers together for the version 9 delivery RPCs. Replace the version 6
+configuration key `max_large_msg_size` with `max_body_bytes`. The new limit
+counts only encoded payload bytes. The inline limit still counts the full
+frame, including metadata and any transfer descriptors. An advertisement
+omits `max_body_bytes` when zero. A missing field or an explicit zero on
+either peer selects inline-only transfer in both directions.
+
+Each peer sets its own
 [`max_inflight_large_bytes` budget](rdma-capacity.md#large-payload-admission-and-cleanup),
 SGE limits, inline SEND capacity, P_Key index, selective signaling,
 transport ACK timeout, retry count and CQ settings. The defaults

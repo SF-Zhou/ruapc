@@ -315,7 +315,7 @@ impl Work {
                 let result = Box::pin(route.reverse(&ctx, payload)).await;
                 drop(slot);
                 if let Err(error) = result {
-                    route.peer.worker.reject(ctx, error);
+                    route.peer.worker.reject(ctx, error.for_failed_reply());
                 }
             }
             Self::Reject {

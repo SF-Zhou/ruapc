@@ -111,6 +111,18 @@ impl<'a> SendRequest<'a> {
         self.remaining().map(|_| ())
     }
 
+    /// Requests use the live waiter's deadline; a response inherits its
+    /// server context's deadline without looking up a local waiter.
+    #[cfg(feature = "rdma")]
+    pub(crate) fn check_before_send(&self, deadline: Option<Instant>) -> Result<()> {
+        if self.remaining()?.is_none()
+            && let Some(by) = deadline
+        {
+            Self::remaining_until(by)?;
+        }
+        Ok(())
+    }
+
     /// Account for queue admission time before encoding the wire metadata.
     pub(crate) fn refresh(&self, meta: &mut MsgMeta) -> Result<()> {
         if let Some(remaining) = self.remaining()? {

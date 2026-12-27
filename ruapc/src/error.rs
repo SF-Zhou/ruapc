@@ -145,6 +145,21 @@ impl Error {
             msg: String::default(),
         }
     }
+
+    /// Keep a reply submission failure small enough to travel inline even
+    /// when a serializer or provider supplied a large diagnostic string.
+    #[cfg(feature = "rdma")]
+    pub(crate) fn for_failed_reply(&self) -> Self {
+        let bounded = |s: &str| s[..s.floor_char_boundary(256)].to_owned();
+        let kind = match &self.kind {
+            ErrorKind::Unknown(s) => ErrorKind::Unknown(bounded(s)),
+            ErrorKind::RdmaError(ruapc_rdma::ErrorKind::Unknown(s)) => {
+                ErrorKind::RdmaError(ruapc_rdma::ErrorKind::Unknown(bounded(s)))
+            }
+            kind => kind.clone(),
+        };
+        Self::new(kind, bounded(&self.msg))
+    }
 }
 
 impl std::error::Error for Error {}

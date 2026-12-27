@@ -85,7 +85,8 @@ depend on the keepalive timer.
 Each connection has 1024 ingress slots and a 1024-entry poller FIFO.
 The combined limit is **2048 queue entries**, including reserved ingress
 slots. Each occupied entry holds one buffer. A packed manager buffer can
-contain multiple RPCs. Payload-transfer requests and replies share the queues.
+contain multiple RPCs. A body delivery request uses these queues. Its validation and terminal
+controls have [separate admission](#large-payload-admission-and-cleanup).
 
 Only the poller refills the FIFO, after the previous batch's synchronous
 post returns. Producers blocked on a full queue wait within the request
@@ -126,20 +127,41 @@ retain their byte budget independently of queue slots. DMA ownership follows
 
 ## Large-payload admission and cleanup
 
+Automatic body delivery lets ordinary typed RPCs carry serialized requests
+and responses beyond the inline limit. Applications that need to control
+data placement, pipeline reads, or choose which ranges to transfer can design
+their data path with [read and write attachments](remote-memory.md).
+
 A [managed request](rdma-manager.md#request-submission) can arrive already
 serialized in registered storage. Its large-message reservation covers
 the original buffer size class including reserved headroom, plus any
 registered tail allocation. If that reservation cannot fit, the ordinary
 encoder tries its own chunked allocation under the same budget.
 
-Ordinary sends serialize directly into registered storage. The
-[negotiated limits](rdma-connection.md#parameter-negotiation-and-validation)
-count the entire frame, including metadata and 12 bytes of framing.
-Frames up to `max_msg_size` use one contiguous buffer. For larger frames
-the encoder keeps that buffer and appends chunks as needed. A
-[payload offer](builtin-services.md#payload-transfer) describes the payload
-portion of the first buffer and any chunks. The receiver uses normal READ
-permits and bandwidth admission without enlarging its receive ring.
+Ordinary sends serialize once. A complete frame up to `max_msg_size` uses
+inline SEND from registered storage. For a larger message the encoder writes
+full 4 MiB body chunks into registered buffers and stages the partial tail
+in up to 4 MiB of heap storage. It reserves the tail's rounded capacity
+before growth and copies the final tail into its registered size class.
+The writer checks the RPC deadline during growth and between registered
+blocks, including when a single Serde write spans many blocks. User
+serialization and a body block's synchronous pool registration can each
+run until they return. Cold delivery-descriptor registration runs on a
+blocking worker. Each QP admits up to 128 queued or running descriptor
+registrations. Further cold deliveries return `Overloaded` until a worker exits.
+Cancellation releases the caller's unpublished body and send queue slot
+immediately. The worker keeps its registration slot until it exits.
+The negotiated `max_body_bytes`
+counts the payload bytes, excluding metadata, framing and the transfer
+description. The [delivery descriptor](../ruapc-wire/README.md#rdma-remote-bodies)
+must itself fit in an inline frame. A small negotiated `max_msg_size` can
+therefore limit how many body or application regions fit in one delivery request. An
+oversized descriptor fails before transport acceptance. A handler whose response
+cannot be submitted attempts one small framework error within the original
+deadline. The caller can receive the encoding or admission error even though
+the handler has already executed. The receiver uses its
+normal READ permits and bandwidth admission. Only inline frames occupy
+its receive ring.
 
 If the QP closes during encoding, a session response can retry on a surviving
 QP before transport acceptance. Retries on the same local port reuse the
@@ -147,49 +169,85 @@ payload bandwidth reservation and charge any increase in encoded size.
 
 `rdma.connection.max_inflight_large_bytes` sets two independent local budgets
 per QP, one for outgoing sources and one for incoming destinations. Each
-defaults to 128 MiB, enough for one maximum-size message. The setting must
-be positive and cover `max_large_msg_size`. Budget for the allocation
-capacity of the first buffer and all chunks. Small writes normally grow in
-64 KiB to 4 MiB chunks. A single larger write can require a 16 MiB or
-64 MiB allocation after rounding.
+defaults to 4 GiB + 64 MiB on 64-bit hosts and 128 MiB on 32-bit hosts.
+The value must be positive, cover `max_body_bytes` and fit in the platform's
+semaphore. Admission charges the actual capacity of each registered buffer,
+including unused space from allocation rounding. Concurrent transfers share
+each direction's budget.
 
-After a successful READ the received payload holds its reservation until
-the last view drops. If the READ fails or the task is cancelled before
+The budget charges storage on use. A state's underlying transport pool
+has a separate `SocketPoolConfig::buffer_pool_memory` limit of 256 MiB
+by default.
+To transfer a 4 GiB body, give both endpoints more than 4 GiB of registered
+pool capacity, accounting for the receive rings, allocation rounding,
+live application buffers and concurrent calls. In managed mode the daemon
+owns the network QPs and their registered pool.
+
+Size process memory for the decoded application values and codec scratch
+in addition to these transport budgets. For example, decoding a single
+65 MiB MessagePack string from 4 MiB blocks can hold the encoded body, a
+65 MiB or larger temporary allocation and the owned 65 MiB string at the
+same time. Concurrent decodes can each reach this peak.
+See the [codec memory probe](benchmark.md#large-messagepack-string) to
+measure the effect with the allocator and build you deploy.
+
+On a host with enough registered memory for both endpoints, run the
+opt-in boundary test with
+`cargo test -p ruapc --features rdma --test test_rdma_large_payload exact_four_gibibyte_typed_body_boundary -- --ignored --exact`.
+It verifies every byte of a 4 GiB request and a 4 GiB response, and checks
+that requests and responses one encoded byte over the limit return
+`SerializeFailed` to the caller. The request also carries 1024 application
+read buffers and 1024 write buffers. The server copies between the two
+spaces and the client checks each returned buffer. Set
+`RUAPC_TEST_LARGE_MANAGED=1` to run the same test with a child `ruapcd` as
+the client transport.
+
+After READ completion and confirmation, each directly delivered block holds its
+rounded capacity charge until its last view drops. If the READ fails or the task is cancelled before
 recovering the destination, the reservation stays with the QP until
 destruction.
 
-A [managed reply](rdma-manager.md#response-delivery) can place the READ
-directly in the daemon's RX pool for that SDK state. It pays the same
-rounded transport charge through READ completion and finish confirmation.
-At publication the RX pool retains the allocation independently until
-the last SDK view drops. Failed READs follow the same quarantine rule.
+A managed reply up to one body block may READ directly into an available
+registered buffer in the matching SDK state. Larger replies use segmented
+destinations and the bounded IPC ring.
 
-Each connection admits at most 128 outgoing transfers, 128 incoming
-transfers and 128 pending offer acknowledgements. An outgoing send returns
-at queue acceptance. A supervised task handles its offer reply without
-holding handler capacity. Its acknowledgement permit remains held even
-if `finish` has already released the source. An offer handler acknowledges
-the transfer as soon as it starts a supervised receive task. The task
-still counts against the incoming transfer limit.
+Each physical QP admits up to 128 outgoing and 128 incoming transfers. Accepting
+a delivery request into the send queue finishes the submitting send. The receiver
+supervises READ, validation and the delivery reply under its transfer slot. Ordinary handler
+admission applies when the confirmed application message is dispatched.
 
-`RdmaService/offer` and `finish` share the `max_inflight_requests` cap with
-application handlers. Allow room for nested and reverse calls and their
-payload transfers while the original handlers wait. At capacity, the
-router rejects the control RPC with `Overloaded`. Failure of either control
-RPC closes the QP. The transport has already accepted the business call,
-so the client does not retry it.
+Validation requests, validation replies and delivery receipts bypass the application send queue and handler cap. Each QP
+negotiating remote bodies preallocates a registered terminal SEND buffer. Its
+separate bounded queue holds up to 512 notices. The poller packs notices into
+that buffer and gives them first use of a returned DATA credit before ordinary
+backlog and direct senders. The buffer becomes usable again after its signaled
+SEND completion. This preserves the full idle window for regular calls,
+including on QPs negotiating a single DATA credit.
 
-Transfer and byte limits reserve no handler capacity. All payload RPCs
-and replies use the normal send queue and DATA credits.
+A valid first delivery request may be refused while no READ has been posted. The refusal
+settles that transfer on both peers and the QP can accept later calls.
+Connection-scoped, nonwrapping IDs and bounded interval tracking reject
+replays. Unknown, duplicate or out-of-sequence terminal controls fail the QP.
+The [source ownership protocol](safe-boundaries.md#large-payload-source-ownership)
+defines when buffer reuse and message dispatch are permitted.
 
-The receiver tracks transfer IDs as intervals for the connection's lifetime.
-It closes the connection if more than 128 disjoint intervals accumulate.
-The source caches up to 256 results for duplicate `finish` requests.
+The receiver uses the incoming request budget or the local response waiter's
+absolute deadline through allocation and READ admission. Direct receive
+buffers come from existing pool storage when available. On a cold miss, a
+blocking worker handles registration and checks cancellation between blocks.
+Each QP admits up to 128 queued or running destination registration jobs.
+A cold receive beyond that limit returns `Overloaded` before posting a READ.
+A timed-out receive's worker keeps its job slot and the byte reservation
+with its buffers until it exits.
 
-An independent 30-second transfer cleanup deadline bounds retained offers and
-READ/confirmation tasks, including when the business request has expired.
-READs also remain subject to `rdma.remote_memory.read_timeout_ms`. Exceeding a
-transfer deadline or failing a receiving transfer closes the connection.
+Each peer sets a cleanup deadline for a delivery and its READ/validation task.
+It allows the longer of the configured `rdma.remote_memory.read_timeout_ms`
+and the body's transmission time at the local physical link speed, plus
+30 seconds for control traffic. A disabled READ watchdog or unknown link speed
+contributes zero to the estimate. The cleanup deadline also applies after the
+business request expires. READs themselves keep their original watchdog and
+request deadline. Exceeding the cleanup deadline or failing a receiving
+transfer closes the connection.
 Source release and dispatch validity follow the
 [large-payload ownership protocol](safe-boundaries.md#large-payload-source-ownership).
 
