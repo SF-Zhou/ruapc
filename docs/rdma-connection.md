@@ -645,6 +645,19 @@ this check. A slow handler alone never lowers the path's preference. This
 is a sampling heuristic. Overlapping requests can replace the sampled ID,
 and queued or gathered sends do not publish one.
 
+With both checks enabled, the initiator also samples the oldest outstanding
+[body delivery](rdma-capacity.md#large-payload-admission-and-cleanup) on
+each active QP during the same pass. A missing receipt can leave the source
+charged to that QP even after its descriptor SEND completes and the
+application waiter disappears. New traffic may then prefer other paths.
+Seeing the same delivery ID twice prompts a bootstrap membership query with
+the same 5–15 ms initial delay. The watcher rechecks the delivery before
+and after the query. A receipt clears that reason to act on a late reply.
+Presence ends the check for this delivery. Later loss may still need other
+transport activity, periodic probes or the delivery cleanup deadline to
+surface. A slow transfer alone neither demotes the path nor changes the
+[source release rules](safe-boundaries.md#large-payload-source-ownership).
+
 The poller waits for progress on each stalled clock before starting
 recovery. A new READ cannot clear a stall by increasing the time allowance.
 Detection itself posts no extra WR to a potentially full SQ. Restoration
