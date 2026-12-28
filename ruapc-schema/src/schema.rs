@@ -5,7 +5,10 @@ use openapiv3::{
     Components, MediaType, OpenAPI, Operation, Paths, ReferenceOr, RequestBody, Response,
     Responses, StatusCode,
 };
-use schemars::{JsonSchema, Schema, SchemaGenerator};
+use schemars::{
+    JsonSchema, Schema, SchemaGenerator,
+    transform::{AddNullable, ReplaceConstValue, Transform},
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Mutex};
 
@@ -122,10 +125,16 @@ impl SchemaRegistry {
 }
 
 fn json_content(schema: &Schema) -> serde_json::Result<IndexMap<String, MediaType>> {
+    // Inline schemas bypass take_definitions(true). Convert nullable types
+    // and the resulting null constants without applying ReplacePrefixItems,
+    // which would give tuples an array of items unsupported by OpenAPI 3.0.
+    let mut schema = schema.clone();
+    AddNullable::default().transform(&mut schema);
+    ReplaceConstValue::default().transform(&mut schema);
     Ok(IndexMap::from([(
         "application/json".into(),
         MediaType {
-            schema: Some(serde_json::from_value(serde_json::to_value(schema)?)?),
+            schema: Some(serde_json::from_value(schema.to_value())?),
             ..Default::default()
         },
     )]))

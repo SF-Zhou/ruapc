@@ -14,7 +14,7 @@ use crate::CallStatus;
 #[cfg(feature = "rdma")]
 use crate::rdma::RdmaService;
 use crate::{
-    Context, MethodName, Payload,
+    Client, Context, MethodName, Payload,
     error::{Error, ErrorKind, Result},
     remote_memory::MemoryService,
 };
@@ -30,16 +30,52 @@ pub(crate) struct Method {
     func: Func,
 }
 
+#[crate::service]
+trait SchemaService {
+    async fn openapi(&self, ctx: &Context, _: &()) -> Result<String>;
+}
+
+impl SchemaService for () {
+    async fn openapi(&self, ctx: &Context, _: &()) -> Result<String> {
+        // State creation includes later method registrations and the HTTP base path.
+        Ok(serde_json::to_string(&ctx.state.router.openapi)?)
+    }
+}
+
+/// Fetches the peer's OpenAPI document as JSON through `SchemaService/openapi`.
+///
+/// This is a typed RPC using the client's codec, deadlines and retry policy.
+/// It works on a TCP-only listener. Older peers without the built-in method
+/// return [`ErrorKind::InvalidArgument`].
+///
+/// ```no_run
+/// # use ruapc::{Client, Context, Result, SocketPoolConfig};
+/// # async fn example() -> Result<()> {
+/// let ctx = Context::create(&SocketPoolConfig::stream_only())?
+///     .with_endpoint("tcp://127.0.0.1:8000".parse()?);
+/// let json = ruapc::fetch_openapi(&Client::default(), &ctx).await?;
+/// let doc: serde_json::Value = serde_json::from_str(&json)?;
+/// for path in doc["paths"].as_object().unwrap().keys() {
+///     println!("{path}");
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub async fn fetch_openapi(client: &Client, ctx: &Context) -> Result<String> {
+    client.openapi(ctx, &()).await
+}
+
 /// Service registry, request dispatch and method schemas.
 ///
 /// Define services with [`#[service]`](crate::service) and call their generated
 /// `ruapc_export` before passing the router to [`Server::create`](crate::Server::create)
 /// or [`Context::create_with_router`]. The default router includes
-/// remote-memory services, plus RDMA bootstrap, session maintenance and
+/// schema discovery and remote memory, plus RDMA bootstrap, session maintenance and
 /// health probes when that feature is enabled.
 ///
 /// All registered methods appear in [`method_names`](Self::method_names),
 /// [`method_schemas`](Self::method_schemas) and the generated OpenAPI document.
+/// Any RPC peer can retrieve the complete document with [`fetch_openapi`].
 /// Unary HTTP matches names without percent-decoding the path. Handlers
 /// enforce their own transport and context requirements.
 ///
@@ -69,6 +105,7 @@ impl Default for Router {
         MemoryService::ruapc_export(dummy.clone(), &mut this);
         #[cfg(feature = "rdma")]
         RdmaService::ruapc_export(dummy.clone(), &mut this);
+        SchemaService::ruapc_export(dummy, &mut this);
         this
     }
 }
@@ -289,6 +326,7 @@ mod tests {
             "MemoryService/read_inline",
             "MemoryService/read_into_target",
             "MemoryService/validate_read_source",
+            "SchemaService/openapi",
         ];
         #[cfg(feature = "rdma")]
         expected.extend([

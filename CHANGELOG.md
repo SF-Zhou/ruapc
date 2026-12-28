@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `ruapc::fetch_openapi` retrieves a peer's OpenAPI document over RPC,
+  including TCP-only connections.
 - `ruapc::call_json` calls a method by name over TCP, WebSocket or HTTP/2.
   It preserves the JSON result envelope and distinguishes remote framework
   errors from application errors.
@@ -15,6 +17,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- **Breaking** Every default router now registers
+  [`SchemaService/openapi`](docs/builtin-services.md#schema-discovery).
+  Rename any application method using that wire name before upgrading.
+  RPC peers can read the full document, including client callback schemas,
+  even when HTTP is disabled.
 - Network and IPC payloads share a contiguous byte view. A pool-backed
   `Payload::into_bytes()` now retains its buffer until the last view drops.
 - **Breaking** `ruapc_wire::frame::encode_with_reservation` now accepts
@@ -50,6 +57,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Project inline unit and nullable types into OpenAPI 3.0 so `()` requests
+  describe JSON `null` and `Option<T>` schemas can be converted at startup.
 - Enforce the negotiated RDMA SEND size and the 1024 read-attachment limit
   at receive time. A large response waiting for READ capacity observes the
   caller's deadline, and cold destination registration runs on a blocking worker.

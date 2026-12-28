@@ -58,6 +58,10 @@ for transient failures before transport acceptance (default 2). Use
 `--max-retries 0` to observe failures on the first attempt. The pool can
 still try equivalent addresses within that attempt.
 
+The built-in [schema service](../docs/builtin-services.md#schema-discovery)
+exposes the complete OpenAPI document to RPC peers, even with
+`--listen-mode tcp`. Use `ruapc::fetch_openapi` from a Rust client.
+
 ## HTTP and OpenAPI
 
 When the listener includes `http`, ordinary HTTP callers can invoke registered

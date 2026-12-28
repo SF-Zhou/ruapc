@@ -165,6 +165,12 @@ before traffic or disable instrumentation with `default-features = false`.
 
 ## Call a method by name
 
+To discover available methods, call `ruapc::fetch_openapi(client, ctx).await?`.
+It returns the peer's OpenAPI document as a JSON string, even over TCP alone.
+The built-in [schema service](https://github.com/SF-Zhou/ruapc/blob/main/docs/builtin-services.md#schema-discovery)
+exposes the complete document to RPC peers, including callers over reverse
+connections.
+
 Use `ruapc::call_json` with a known wire name and a single JSON value when
 you do not have the service trait. It works over TCP, WebSocket and HTTP/2.
 The client keeps its timeout and retry settings. This call always uses JSON
