@@ -51,9 +51,11 @@ Keep placement decisions in
 
 ## Recovery under load
 
-Exercise direct clients and `ruapcd` with continuous small RPCs and concurrent
-`remote_read` and `remote_write` calls. Start with `Client::max_retries = 0`
-so a second client attempt cannot hide a failed request.
+The [two-host recovery test](../ruapc-demo/README.md#two-host-rdma-recovery)
+exercises direct clients and `ruapcd` with mixed RPCs, zero client retries
+and a per-call execution audit. It covers single and full path loss,
+in-process server restarts and short process pauses. Physical link loss,
+multi-peer isolation and constrained capacity need separate experiments.
 
 | Scenario | What to verify |
 |---|---|
