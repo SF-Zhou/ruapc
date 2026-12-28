@@ -54,6 +54,10 @@ pub fn encode<P: Serialize>(meta: &MsgMeta, payload: &P) -> CodecResult<Bytes> {
 
 /// Encodes directly into a frame while reserving space as it grows.
 ///
+/// Pass a shared reference to a serializable value or an already encoded
+/// payload such as [`crate::EncodedPayload`]. Encoded bytes must use the
+/// codec selected by [`MsgMeta::payload_format`].
+///
 /// The caller covers the first `initial` wire bytes. Before exceeding that
 /// allowance, the writer passes the new total required to `reserve`, which
 /// returns the new total allowance or a transport error. The caller owns any
@@ -64,7 +68,7 @@ pub fn encode<P: Serialize>(meta: &MsgMeta, payload: &P) -> CodecResult<Bytes> {
 /// it directly or call [`BytesMut::freeze`] when it needs shared bytes.
 pub fn encode_with_reservation<E: From<CodecError>>(
     meta: &MsgMeta,
-    payload: &impl Serialize,
+    payload: impl crate::EncodePayload,
     initial: usize,
     reserve: impl FnMut(usize) -> Result<usize, E>,
 ) -> Result<BytesMut, E> {
@@ -739,6 +743,24 @@ mod tests {
             });
             assert_eq!(short.unwrap_err().kind, CodecErrorKind::InvalidArgument);
         }
+    }
+
+    #[test]
+    fn encoded_json_uses_the_same_framing_and_byte_budget_as_typed_json() {
+        let meta = MsgMeta::request("Echo/wide".into(), 7, PayloadFormat::Json);
+        let expected = encode(&meta, &u128::MAX).unwrap();
+        let json = u128::MAX.to_string();
+        let payload = crate::EncodedPayload(json.as_bytes());
+        let limit = expected.len() - 1;
+        let frame = encode_with_reservation(&meta, payload, limit, |needed| {
+            assert_eq!(needed, expected.len());
+            Ok::<_, CodecError>(needed)
+        })
+        .unwrap();
+        assert_eq!(frame, expected);
+        let error = CodecError::new(CodecErrorKind::InvalidArgument, "refused".into());
+        let refused = encode_with_reservation(&meta, payload, limit, |_| Err(error.clone()));
+        assert_eq!(refused.unwrap_err(), error);
     }
 
     #[test]

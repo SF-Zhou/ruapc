@@ -163,6 +163,28 @@ before traffic or disable instrumentation with `default-features = false`.
 `ruapcd` and the demo binaries also support
 [collector export](https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md#collector-export).
 
+## Call a method by name
+
+Use `ruapc::call_json` with a known wire name and a single JSON value when
+you do not have the service trait. It works over TCP, WebSocket and HTTP/2.
+The client keeps its timeout and retry settings. This call always uses JSON
+and leaves the codec for typed calls unchanged.
+
+```rust
+async fn example(client: &ruapc::Client, ctx: &ruapc::Context) -> ruapc::Result<()> {
+    let request = r#"{"message":"Rua!"}"#;
+    let reply = ruapc::call_json(client, ctx, "EchoService/echo", request).await?;
+    assert!(reply.is_ok);
+    assert_eq!(reply.body, r#"{"Ok":"Rua!"}"#);
+    Ok(())
+}
+```
+
+`reply.body` contains the original JSON result, including any application
+error. A remote runtime error also sets `reply.framework_error`. A local,
+transport or reply decoding failure returns `Err`. Use the typed API for
+buffer attachments or RDMA.
+
 ## Remote memory
 
 `Client::with_read_buffers` borrows immutable sources. Clients attach owned

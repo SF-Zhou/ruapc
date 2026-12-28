@@ -12,7 +12,8 @@
 //! three. HTTP routes and WebSocket upgrades are enabled independently.
 //! [`Client`] controls connection/response budgets, retries and payload format.
 //! Payloads default to MessagePack;
-//! setting [`Client::use_msgpack`] to `false` selects JSON.
+//! setting [`Client::use_msgpack`] to `false` selects JSON. To call a framed
+//! stream method by name without the service trait, use [`call_json`].
 //!
 //! The optional `rdma` feature requires libibverbs development files.
 //! With it enabled, [`SocketPoolConfig::default`] enables direct RDMA.
@@ -81,7 +82,7 @@ pub use ruapc_wire::MethodName;
 mod client;
 #[cfg(target_os = "linux")]
 pub mod managed;
-pub use client::{Client, ClientWithBuffers};
+pub use client::{Client, ClientWithBuffers, JsonReply, call_json};
 
 mod core;
 #[doc(hidden)]

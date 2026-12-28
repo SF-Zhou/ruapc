@@ -1,5 +1,5 @@
-//! Payload-specific operations for one network attempt. Both kinds of
-//! request use the same retry, admission, and source-service lifecycle.
+//! Payload-specific operations for one network attempt. All requests
+//! use the same retry, admission, and source-service lifecycle.
 
 use std::{sync::Arc, time::Instant};
 

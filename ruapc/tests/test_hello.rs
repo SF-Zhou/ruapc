@@ -60,6 +60,45 @@ async fn test_hello() {
 }
 
 #[tokio::test]
+async fn dynamic_json_and_typed_messagepack_share_a_stream_client() {
+    use ruapc::{Client, Context, ErrorKind, Router, Server, call_json};
+
+    let mut router = Router::default();
+    Arc::new(FooImpl).ruapc_export(&mut router);
+    let config = SocketPoolConfig {
+        listen_mode: ListenMode::UNIFIED,
+        ..SocketPoolConfig::stream_only()
+    };
+    let server = Server::create(router, &config).unwrap();
+    let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let client = Client::default();
+    let ctx = Context::create(&config).unwrap();
+    for scheme in ["tcp", "ws", "http"] {
+        let ctx = ctx.with_endpoint(format!("{scheme}://{addr}").parse().unwrap());
+        let reply = call_json(&client, &ctx, "Foo/hello", r#""world""#)
+            .await
+            .unwrap();
+        assert!(reply.is_ok);
+        assert_eq!(reply.body, r#"{"Ok":"hello world!"}"#);
+        let missing = call_json(&client, &ctx, "Foo/missing", "null")
+            .await
+            .unwrap();
+        assert!(!missing.is_ok);
+        assert_eq!(
+            missing.framework_error.unwrap().kind,
+            ErrorKind::InvalidArgument
+        );
+        assert!(client.use_msgpack);
+        assert_eq!(
+            client.hello(&ctx, &"typed".into()).await.unwrap(),
+            "hello typed!"
+        );
+    }
+    server.stop();
+    server.join().await;
+}
+
+#[tokio::test]
 async fn test_http() {
     let foo = Arc::new(FooImpl);
     let mut router = ruapc::Router::default();
