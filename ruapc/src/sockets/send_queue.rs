@@ -7,7 +7,7 @@ use std::{
 
 use tokio::sync::mpsc;
 
-use crate::{Error, ErrorKind, MsgMeta, Result, Waiter};
+use crate::{Error, ErrorKind, MsgMeta, Result, Waiter, client::wire_timeout_ms};
 
 /// A nonblocking submission either commits the entire group or leaves it
 /// to normal admission without spending a retry.
@@ -90,7 +90,7 @@ impl<'a> SendRequest<'a> {
                 .ok_or_else(|| Error::kind(ErrorKind::Timeout))?;
             // The binding lookup just established liveness. Prepare the wire
             // budget here instead of looking up the same entry again.
-            meta.timeout_ms = Self::wire_timeout_ms(Self::remaining_until(deadline)?);
+            meta.timeout_ms = wire_timeout_ms(Self::remaining_until(deadline)?);
             Some((meta.msgid, deadline))
         } else {
             None
@@ -126,7 +126,7 @@ impl<'a> SendRequest<'a> {
     /// Account for queue admission time before encoding the wire metadata.
     pub(crate) fn refresh(&self, meta: &mut MsgMeta) -> Result<()> {
         if let Some(remaining) = self.remaining()? {
-            meta.timeout_ms = Self::wire_timeout_ms(remaining);
+            meta.timeout_ms = wire_timeout_ms(remaining);
         }
         Ok(())
     }
@@ -147,10 +147,6 @@ impl<'a> SendRequest<'a> {
             return Err(ErrorKind::Timeout.into());
         }
         Ok(remaining)
-    }
-
-    fn wire_timeout_ms(remaining: Duration) -> u32 {
-        u32::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX)
     }
 }
 

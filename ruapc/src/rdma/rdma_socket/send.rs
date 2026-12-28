@@ -33,13 +33,6 @@ impl RdmaSocket {
         binding: RdmaBinding,
         reservations: &mut SendReservations,
     ) -> SubmitResult<()> {
-        if bytes == 0 {
-            return self
-                .bandwidth_limiter
-                .reserve_send(bytes, request_deadline)
-                .await
-                .map_err(SubmitError::Terminal);
-        }
         // A probe stays on one QP after acceptance. Before acceptance its
         // caller can retry on a sibling sharing the same port reservation.
         self.check_route(binding)?;

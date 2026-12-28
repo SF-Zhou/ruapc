@@ -31,7 +31,6 @@ use ruapc_wire::RdmaBinding;
 
 use super::attempt::{
     AttemptCycle, AttemptFailure, AttemptOptions, acquire_for_attempt, capped_deadline,
-    wire_timeout_ms,
 };
 
 use super::Client;
@@ -377,19 +376,20 @@ impl Client {
             #[cfg(all(feature = "rdma", target_os = "linux"))]
             dispatch,
         } = body.prepare(&path, write_target, response_deadline).await?;
-        socket
-            .reserve_rdma_send_bandwidth(
-                read_bytes,
-                Some(response_deadline),
-                #[cfg(feature = "rdma")]
-                binding,
-                #[cfg(feature = "rdma")]
-                &mut bandwidth.attachment,
-            )
-            .await
-            .map_err(failed)?;
-        let timeout = response_deadline.saturating_duration_since(std::time::Instant::now());
-        if timeout.is_zero() {
+        if read_bytes != 0 {
+            socket
+                .reserve_rdma_send_bandwidth(
+                    read_bytes,
+                    Some(response_deadline),
+                    #[cfg(feature = "rdma")]
+                    binding,
+                    #[cfg(feature = "rdma")]
+                    &mut bandwidth.attachment,
+                )
+                .await
+                .map_err(failed)?;
+        }
+        if std::time::Instant::now() >= response_deadline {
             return Err(AttemptFailure::deadline());
         }
 
@@ -411,13 +411,12 @@ impl Client {
                 write_target: write_target.cloned(),
             },
         );
-        // Send the effective budget so nested calls inherit the capped deadline.
+        // SendRequest::bind writes the remaining budget from the registered deadline.
         let mut meta = MsgMeta::request(
             method_name.clone(),
             msgid,
             PayloadFormat::from_use_msgpack(self.use_msgpack),
-        )
-        .with_timeout_ms(wire_timeout_ms(timeout));
+        );
         meta.parent_msgid = match &ctx.endpoint {
             #[cfg(feature = "rdma")]
             ContextEndpoint::RdmaSession(_) => NonZeroU64::new(ctx.msg_meta().msgid),

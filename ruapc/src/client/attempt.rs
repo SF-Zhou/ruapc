@@ -364,9 +364,16 @@ mod tests {
             split_connection_deadline(now, now + Duration::from_nanos(1), u64::from(u32::MAX),),
             None
         );
+    }
+
+    #[test]
+    fn wire_budgets_round_up_and_saturate() {
+        assert_eq!(wire_timeout_ms(Duration::ZERO), 0);
         assert_eq!(wire_timeout_ms(Duration::from_nanos(1)), 1);
         assert_eq!(wire_timeout_ms(Duration::from_micros(999)), 1);
         assert_eq!(wire_timeout_ms(Duration::from_millis(1)), 1);
+        assert_eq!(wire_timeout_ms(Duration::from_micros(1001)), 2);
+        assert_eq!(wire_timeout_ms(Duration::MAX), u32::MAX);
     }
 
     #[test]
