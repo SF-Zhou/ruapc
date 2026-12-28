@@ -10,6 +10,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 - Network and IPC payloads share a contiguous byte view. A pool-backed
   `Payload::into_bytes()` now retains its buffer until the last view drops.
+- **Breaking** `ruapc_wire::frame::encode_with_reservation` returns `BytesMut`
+  so stream transports can write or batch frames before sharing them. Call
+  `.freeze()` for `Bytes`. The simpler `frame::encode` still returns `Bytes`.
 - Raise the per-call [attachment limits](docs/remote-memory.md#spaces-and-copy-operations)
   from 64 to 1024 buffers for each of the read and write spaces.
 - **Breaking** On 64-bit hosts, direct and managed RDMA support encoded

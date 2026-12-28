@@ -398,7 +398,7 @@ impl DataReservation<'_> {
         F: Future<Output = Result<(BytesMut, OwnedSemaphorePermit)>>,
     {
         let (bytes, queued) = gather(self.queued).await?;
-        Self { queued, ..self }.send(bytes.freeze().into()).await
+        Self { queued, ..self }.send(bytes.into()).await
     }
 
     pub(crate) async fn send(self, frame: Outbound) -> Result<()> {

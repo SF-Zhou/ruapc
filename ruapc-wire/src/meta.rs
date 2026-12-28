@@ -7,6 +7,7 @@ use std::{io::Write, num::NonZeroU64, ops::Deref};
 use thin_vec::ThinVec;
 
 mod plain;
+pub(crate) use plain::MAX_PLAIN_OVERHEAD;
 
 // Inline RPCs and the inner message of a body delivery share this attachment limit.
 mod read_regions {

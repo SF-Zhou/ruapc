@@ -85,7 +85,7 @@ layouts, carrier rules and batch limits. Choose the API by input or storage.
 
 | Operation | API |
 |---|---|
-| Encode a complete message frame | `frame::encode`, or `encode_with_reservation` to reserve wire bytes before growth |
+| Encode a complete message frame | `frame::encode` returns `Bytes`. `frame::encode_with_reservation` reserves wire bytes before growth and returns `BytesMut` for direct writes or batching |
 | Append a frame to a `Buffer` | Call `set_len(0)` on a fresh allocation. `frame::append_message` restores the previous length on failure |
 | Frame an encoded payload in place | `frame::prepend_message` returns `Ok(None)` for insufficient headroom and leaves the payload intact |
 | Backfill the outer header | `frame::encode_header` validates the complete frame size |

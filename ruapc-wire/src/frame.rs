@@ -49,7 +49,7 @@ pub fn encode_header(body_len: usize) -> CodecResult<[u8; HEADER_LEN]> {
 /// message or an RDMA SEND can carry multiple complete message frames.
 /// WebSocket carries each data frame in its own binary message.
 pub fn encode<P: Serialize>(meta: &MsgMeta, payload: &P) -> CodecResult<Bytes> {
-    encode_with_reservation(meta, payload, MAX_MSG_SIZE, |_| Ok(MAX_MSG_SIZE))
+    encode_with_reservation(meta, payload, MAX_MSG_SIZE, |_| Ok(MAX_MSG_SIZE)).map(BytesMut::freeze)
 }
 
 /// Encodes directly into a frame while reserving space as it grows.
@@ -59,13 +59,22 @@ pub fn encode<P: Serialize>(meta: &MsgMeta, payload: &P) -> CodecResult<Bytes> {
 /// returns the new total allowance or a transport error. The caller owns any
 /// reservations, including on failure. The exclusive frame limit applies even
 /// when the allowance is larger.
+///
+/// The returned frame retains its exclusive allocation. A carrier can write
+/// it directly or call [`BytesMut::freeze`] when it needs shared bytes.
 pub fn encode_with_reservation<E: From<CodecError>>(
     meta: &MsgMeta,
     payload: &impl Serialize,
     initial: usize,
     reserve: impl FnMut(usize) -> Result<usize, E>,
-) -> Result<Bytes, E> {
-    let mut frame = StreamFrame::new(initial, reserve);
+) -> Result<BytesMut, E> {
+    // Cover both length prefixes and ordinary metadata. Attachments and
+    // payloads grow with the actual writes under the same wire allowance.
+    let prefix = HEADER_LEN + size_of::<u32>() + crate::meta::MAX_PLAIN_OVERHEAD;
+    let capacity = (prefix + meta.method.len())
+        .min(initial)
+        .min(MAX_MSG_SIZE - 1);
+    let mut frame = StreamFrame::new(BytesMut::with_capacity(capacity), initial, reserve);
     let result = meta.serialize_to(payload, &mut frame);
     // Serde wraps writer errors in codec-specific errors. Preserve the
     // original cause even if a custom serializer ignored an I/O error.
@@ -73,7 +82,7 @@ pub fn encode_with_reservation<E: From<CodecError>>(
         return Err(error);
     }
     result?;
-    Ok(frame.bytes.freeze())
+    Ok(frame.bytes)
 }
 
 /// Appends a complete frame at `storage.len()`. Call `set_len(0)` before
@@ -162,11 +171,9 @@ where
     F: FnMut(usize) -> Result<usize, E>,
     E: From<CodecError>,
 {
-    fn new(initial: usize, reserve: F) -> Self {
+    fn new(bytes: BytesMut, initial: usize, reserve: F) -> Self {
         Self {
-            // A short method name and a small payload typically fit in 128
-            // bytes. Larger frames grow under the wire allowance.
-            bytes: BytesMut::with_capacity(128),
+            bytes,
             allowed: initial.min(MAX_MSG_SIZE - 1),
             reserve,
             error: None,
@@ -697,7 +704,7 @@ mod tests {
 
     #[test]
     fn frame_growth_checks_limits_before_copying_and_preserves_transport_errors() {
-        let mut frame = StreamFrame::new(HEADER_LEN, |_| -> CodecResult<usize> {
+        let mut frame = StreamFrame::new(BytesMut::new(), HEADER_LEN, |_| -> CodecResult<usize> {
             panic!("an oversized frame must never reserve storage")
         });
         frame.prepare().unwrap();
@@ -738,7 +745,7 @@ mod tests {
     fn frame_reservations_follow_wire_length_across_buffer_growth() {
         const ALLOWED: usize = 777;
         let mut requests = Vec::new();
-        let mut frame = StreamFrame::new(ALLOWED, |needed| {
+        let mut frame = StreamFrame::new(BytesMut::new(), ALLOWED, |needed| {
             requests.push(needed);
             Ok::<_, CodecError>(needed)
         });
@@ -753,7 +760,7 @@ mod tests {
     #[test]
     fn repeated_writes_after_denial_keep_the_first_error() {
         let mut attempts = 0;
-        let mut frame = StreamFrame::new(HEADER_LEN, |_| {
+        let mut frame = StreamFrame::new(BytesMut::new(), HEADER_LEN, |_| {
             attempts += 1;
             Err(CodecError::new(
                 CodecErrorKind::SerializeFailed,
@@ -770,8 +777,9 @@ mod tests {
     #[test]
     fn reused_stream_frame_replaces_header_body_and_old_tail() {
         for format in [PayloadFormat::Json, PayloadFormat::MessagePack] {
-            let mut frame = StreamFrame::new(MAX_MSG_SIZE, |_| Ok::<_, CodecError>(MAX_MSG_SIZE));
-            frame.bytes.reserve(8192);
+            let mut frame = StreamFrame::new(BytesMut::with_capacity(8192), MAX_MSG_SIZE, |_| {
+                Ok::<_, CodecError>(MAX_MSG_SIZE)
+            });
             let pointer = frame.bytes.as_ptr();
             let capacity = frame.bytes.capacity();
             let mut meta = MsgMeta::request("Echo/first".into(), 1, format);

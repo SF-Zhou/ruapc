@@ -133,7 +133,7 @@ pub(super) async fn push(
         for (offset, length) in contiguous_ranges(&piece, |op| op.src_offset) {
             source.for_each_slice(offset, length, |slice| frame.extend_from_slice(slice))?;
         }
-        reservation.send(frame.freeze().into()).await?;
+        reservation.send(frame.into()).await?;
         #[cfg(feature = "metrics")]
         ctx.state.metrics.data_frame_sent(len);
     }
