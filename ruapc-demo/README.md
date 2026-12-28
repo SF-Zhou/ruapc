@@ -314,9 +314,9 @@ on demand.
 
 ### Two-host RDMA recovery
 
-Run the [recovery example](examples/recovery) on two dedicated Linux RDMA
+Run the [recovery example](examples/recovery) on dedicated Linux RDMA
 hosts on a trusted network. The [controller](benchmarks/recovery.py) needs
-Python 3.10+ on a POSIX host with noninteractive SSH access to both machines.
+Python 3.10+ on a POSIX host with noninteractive SSH access to each machine.
 Each remote host needs GNU `timeout`. Only workload and normal connection
 traffic use RuaPC. The controller carries fault commands and replies over SSH.
 
@@ -386,6 +386,48 @@ once (`failed_after_entry` counts those that did). During a pause only
 `ConnectionClosed` before handler entry is permitted, since changing paths
 during admission can require a retry. Duplicate entries, corrupt data and
 unrestored lent destinations fail the run.
+
+#### Peer isolation
+
+Add `--isolation` to the two-host command to start a second server on the
+same host and IP with a separate process and bootstrap port. Only the
+primary server receives faults. To separate server-side resources as well,
+install the same `recovery` binary on a third host and run
+
+```bash
+python3 ruapc-demo/benchmarks/recovery.py \
+  --server "$server_host" --client "$client_host" --address "$server_ip:0" \
+  --server-device "$server_nic" --client-device "$client_nic" --bin-dir "$bin_dir" \
+  --isolation --healthy-server "$healthy_host" --healthy-address "$healthy_ip:0" \
+  --healthy-device "$healthy_nic" --cycles 3 > "$out/isolation.jsonl"
+```
+
+One client uses two distinct endpoints with four QPs each on the same
+local NIC. Both share one direct `State` or one SDK on the same private
+`ruapcd`. The primary keeps its mixed workload. One additional worker
+sends sequential 16-byte echoes to the healthy peer without retries.
+Both servers audit execution independently. Every healthy call must
+succeed exactly once, including warmup and the final check. The final
+`healthy` object reports that peer's audit and call count separately.
+
+Each fault record includes two windows for the healthy worker.
+`isolation.baseline` starts after warmup with both workloads running and
+lasts at least 500 ms. `isolation.recovery` starts at the fault command and
+ends when the primary has restored coverage and every primary worker has
+resumed. At least one healthy echo must start after acknowledgement and
+finish before that window closes. Each window reports completions,
+duration, RPC/s and p50, p99 and p99.9 latency by completion time. The
+longest gap between verified completions (`max_gap_us`) includes the full
+gap across either boundary. A gap over 100 ms fails this test. Compare the
+two windows with care since the primary can generate less traffic during
+recovery.
+
+The client checks `local.healthy` against the original session and QP
+numbers on every recovery sample. The controller checks the second server
+(`healthy_remote`) before injection and during reclamation. Compare
+identities only within the same process. After both workloads stop, shared
+client resources must return to the eight-QP baseline and each server to
+its own four-QP baseline.
 
 ### Comparing direct and managed RDMA
 

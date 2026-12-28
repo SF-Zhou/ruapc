@@ -54,8 +54,11 @@ Keep placement decisions in
 The [two-host recovery test](../ruapc-demo/README.md#two-host-rdma-recovery)
 exercises direct clients and `ruapcd` with mixed RPCs, zero client retries
 and a per-call execution audit. It covers single and full path loss,
-in-process server restarts and short process pauses. Physical link loss,
-multi-peer isolation and constrained capacity need separate experiments.
+in-process server restarts and short process pauses. The optional
+[peer isolation test](../ruapc-demo/README.md#peer-isolation) checks
+that another peer on the same client keeps serving calls and retains
+its paths through those faults. Physical link loss and constrained
+capacity need separate experiments.
 
 | Scenario | What to verify |
 |---|---|
