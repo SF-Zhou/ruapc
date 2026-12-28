@@ -168,6 +168,51 @@ async fn bootstrap_group_reuses_stripes_after_listeners_stop() {
     stop_server(&server).await;
 }
 
+#[tokio::test]
+async fn injected_path_loss_is_scoped_to_one_inbound_session() {
+    use ruapc::bench_support::{fail_inbound, outstanding};
+
+    let mut config = config();
+    let rdma = config.rdma.as_mut().unwrap();
+    rdma.peers.connections_per_peer = 3;
+    // Keep the idle initiator from discovering the loss during the assertions.
+    rdma.probe.interval_ms = 0;
+    let (server, address) = start_server(&config).await;
+    let endpoint = Endpoint::rdma(Transport::TCP, [address]).unwrap();
+    let first = Context::create(&config)
+        .unwrap()
+        .with_endpoint(endpoint.clone());
+    let client = Client {
+        max_retries: 0,
+        ..Default::default()
+    };
+    assert_eq!(client.ping(&first, &1).await.unwrap(), 1);
+    wait_for_stripes(&first, &server, 3).await;
+    let state = server.state();
+    let session = state.rdma_path_report().await.unwrap().paths[0].session_id;
+
+    config.rdma.as_mut().unwrap().peers.connections_per_peer = 1;
+    let other = Context::create(&config).unwrap().with_endpoint(endpoint);
+    assert_eq!(client.ping(&other, &2).await.unwrap(), 2);
+    let report = state.rdma_path_report().await.unwrap();
+    let survivor = report
+        .paths
+        .iter()
+        .find(|p| p.session_id != session)
+        .unwrap();
+    assert_eq!(outstanding(state), (0, 0));
+    assert_eq!(fail_inbound(state, session, false), 1);
+    assert_eq!(fail_inbound(state, session, true), 2);
+    assert_eq!(fail_inbound(state, session, true), 0);
+    let remaining = state.rdma_path_report().await.unwrap().paths;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].session_id, survivor.session_id);
+    assert_eq!(remaining[0].qp_num, survivor.qp_num);
+    assert_eq!(client.ping(&other, &3).await.unwrap(), 3);
+    drop((first, other));
+    stop_server(&server).await;
+}
+
 /// Only one concurrent handshake can reserve completion capacity. The
 /// other fails before the peer
 /// prepare RPC creates a lease. The published stripe must stay healthy and no

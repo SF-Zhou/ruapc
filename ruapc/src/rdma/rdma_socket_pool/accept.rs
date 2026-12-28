@@ -139,6 +139,26 @@ impl RdmaSocketPool {
             .filter(|socket| socket.was_issued())
     }
 
+    #[cfg(feature = "test-support")]
+    pub(crate) fn fail_inbound(&self, session_id: u64, all: bool) -> usize {
+        // Freeze the victim set before detaching any path. Recovery can
+        // publish replacements while the old QPs are still closing.
+        let paths: Vec<_> = self
+            .inbound_paths()
+            .filter(|p| p.session.conn_id == session_id && p.is_active() && p.state.is_ok())
+            .take(if all { usize::MAX } else { 1 })
+            .collect();
+        for path in &paths {
+            path.retire_from_peer();
+        }
+        paths.len()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn pending_accept_leases(&self) -> usize {
+        self.accept_leases.len()
+    }
+
     fn can_introduce(&self, socket: &RdmaSocket) -> bool {
         if !socket.state.is_ok() {
             return false;

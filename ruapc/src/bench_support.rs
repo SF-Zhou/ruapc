@@ -1,8 +1,30 @@
-//! Shared configuration for the echo and remote-memory RPC benchmarks.
+//! Shared configuration and test hooks for RPC benchmarks.
 
 #[cfg(feature = "rdma")]
 use crate::rdma::RdmaSocketPoolConfig;
 use crate::{BUILD_FEATURES, ListenMode, SocketPoolConfig, Transport};
+
+/// Silently fail one or all healthy active inbound paths in a server-local
+/// session. Returns the number selected from the snapshot. A stale session
+/// ID cannot affect paths that replaced it.
+#[cfg(feature = "rdma")]
+pub fn fail_inbound(state: &crate::State, session_id: u64, all: bool) -> usize {
+    state
+        .socket_pool
+        .rdma_pool()
+        .map_or(0, |pool| pool.fail_inbound(session_id, all))
+}
+
+/// Sample local response waiters and outstanding RDMA accept leases.
+/// Managed network state belongs to the daemon, not the SDK.
+#[cfg(feature = "rdma")]
+pub fn outstanding(state: &crate::State) -> (usize, usize) {
+    let leases = state
+        .socket_pool
+        .rdma_pool()
+        .map_or(0, |pool| pool.pending_accept_leases());
+    (state.waiter.pending_count(), leases)
+}
 
 pub struct BenchOptions {
     pub warmup_iters: usize,
