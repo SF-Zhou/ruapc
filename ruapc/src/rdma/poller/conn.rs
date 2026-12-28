@@ -3,7 +3,10 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Wake, Waker},
     time::Instant,
 };
@@ -15,7 +18,7 @@ use ruapc_rdma::{
 
 use super::{RegisterConn, RingReservation, dispatch::DispatchBatch, flow::FlowControl};
 use crate::{
-    Buffer, Error, ErrorKind, Result, Socket, State,
+    Buffer, BufferPool, Error, ErrorKind, Result, Socket, State,
     rdma::{RdmaSocket, SendPermit},
     task::TaskSupervisorGuard,
 };
@@ -23,12 +26,6 @@ use crate::{
 /// Upper bound for one aggregated send; packing more rarely helps and would
 /// only add head-of-line latency for the packed messages.
 const MAX_AGG_BYTES: usize = 64 * 1024;
-
-/// Copy received frame batches up to this size and cache the registered
-/// buffer for reposting. This keeps small messages from holding receive-ring
-/// memory while handlers run. Larger batches retain the zero-copy path and
-/// require another pool buffer for reposting; pool pressure can shrink the ring.
-const SMALL_MSG_COPY_MAX: usize = 1024;
 
 // The posted buffer capacity may round up to the next pool size class.
 fn checked_recv_len(byte_len: u32, negotiated: usize) -> Result<usize> {
@@ -40,6 +37,98 @@ fn checked_recv_len(byte_len: u32, negotiated: usize) -> Result<usize> {
         ));
     }
     Ok(len)
+}
+
+/// A live DATA completion always leaves a full-size buffer for repost.
+/// Allow dispatch to borrow up to one ring from existing pool capacity.
+/// Only the poll thread can create a loan. Readers share one owner per
+/// completion, so slicing a packed batch never spends another slot.
+struct ReceiveLoans {
+    depth: u64,
+    active: Arc<()>,
+    copies: Arc<CopyBudget>,
+}
+
+/// Once dispatch holds one receive ring's worth of copies, withhold
+/// DATA credits. The peer can still spend its outstanding SEND window.
+/// The last view crossing back below the limit wakes the poller.
+struct CopyBudget {
+    bytes: AtomicU64,
+    limit: u64,
+    resume: Waker,
+}
+
+impl CopyBudget {
+    fn has_room(&self) -> bool {
+        self.bytes.load(Ordering::Relaxed) < self.limit
+    }
+}
+
+struct Copied {
+    bytes: Box<[u8]>,
+    budget: Arc<CopyBudget>,
+}
+
+impl AsRef<[u8]> for Copied {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for Copied {
+    fn drop(&mut self) {
+        let len = self.bytes.len() as u64;
+        let before = self.budget.bytes.fetch_sub(len, Ordering::Relaxed);
+        if before >= self.budget.limit && before - len < self.budget.limit {
+            self.budget.resume.wake_by_ref();
+        }
+    }
+}
+
+struct Received {
+    buffer: Buffer,
+    _loan: Arc<()>,
+}
+
+impl AsRef<[u8]> for Received {
+    fn as_ref(&self) -> &[u8] {
+        &self.buffer
+    }
+}
+
+impl ReceiveLoans {
+    fn new(depth: u64, size: usize, resume: Waker) -> Self {
+        Self {
+            depth,
+            active: Arc::new(()),
+            copies: Arc::new(CopyBudget {
+                bytes: AtomicU64::new(0),
+                limit: depth.max(1) * size as u64,
+                resume,
+            }),
+        }
+    }
+
+    fn take(&mut self, buffer: &mut Buffer, pool: &Arc<BufferPool>) -> Bytes {
+        // The poller holds one reference. Other threads can only release
+        // loans, so a stale count can at worst cause an extra copy.
+        if Arc::strong_count(&self.active) as u64 <= self.depth
+            && let Some(next) = pool.try_allocate_resident(buffer.capacity())
+        {
+            return Bytes::from_owner(Received {
+                buffer: std::mem::replace(buffer, next),
+                _loan: self.active.clone(),
+            });
+        }
+        let bytes = Box::<[u8]>::from(&buffer[..]);
+        self.copies
+            .bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Bytes::from_owner(Copied {
+            bytes,
+            budget: self.copies.clone(),
+        })
+    }
 }
 
 /// Owns the open-connection accounting and failure notification. There is one
@@ -131,14 +220,11 @@ pub(super) struct ConnState {
     pending: Option<PendingSends>,
     /// Progress of the QP-owned selective SEND reclamation.
     completion_cursor: CompletionCursor,
-    /// Negotiated receive buffer size (`max_msg_size`).
-    recv_buf_size: usize,
+    /// Negotiated limit for each SEND, before pool rounding.
+    max_msg_size: usize,
+    loans: ReceiveLoans,
     /// Whether to aggregate window-blocked sends.
     msg_aggregation: bool,
-    /// Recycled receive buffers: pure-ACK completions and copied-out small
-    /// messages return their buffer here so the repost skips the shared
-    /// pool.
-    recv_buf_cache: Vec<Buffer>,
     terminal_buffer: Option<Buffer>,
     // The provider returns this buffer with the signaled SEND completion.
     terminal_sequence: Option<u64>,
@@ -151,10 +237,6 @@ pub(super) struct ConnState {
     /// them once per drain takes each semaphore's lock once, not per CQE;
     /// maintenance returns them before any idle or teardown check.
     read_credits_due: usize,
-    /// Receive work requests that could not be reposted (transient buffer
-    /// pool exhaustion); retried on subsequent iterations instead of
-    /// failing the connection.
-    pub(super) recv_deficit: u64,
     pub(super) socket: Arc<RdmaSocket>,
     registration: RegisteredConnection,
     _supervisor_guard: TaskSupervisorGuard,
@@ -168,6 +250,7 @@ impl ConnState {
         // Registration marks the connection dirty, covering any wake that was
         // queued before the poll thread could route it.
         reg.socket.clear_maintenance_wake();
+        let waker = Waker::from(Arc::new(PendingWake(Arc::downgrade(&reg.socket))));
         Self {
             dirty: false,
             progress: Default::default(),
@@ -176,17 +259,16 @@ impl ConnState {
             pending: Some(PendingSends {
                 staged: VecDeque::new(),
                 ingress: reg.pending_receiver,
-                waker: Waker::from(Arc::new(PendingWake(Arc::downgrade(&reg.socket)))),
+                waker: waker.clone(),
             }),
             completion_cursor: CompletionCursor::default(),
-            recv_buf_size: reg.recv_buf_size,
+            max_msg_size: reg.recv_buf_size,
+            loans: ReceiveLoans::new(reg.recv_submitted, reg.recv_buf_size, waker),
             msg_aggregation: reg.msg_aggregation,
-            recv_buf_cache: Vec::new(),
             terminal_buffer: reg.terminal_buffer,
             terminal_sequence: None,
             pending_reposts: Vec::new(),
             read_credits_due: 0,
-            recv_deficit: 0,
             socket: reg.socket,
             registration,
             _supervisor_guard: reg.supervisor_guard,
@@ -271,7 +353,7 @@ impl ConnState {
             return Ok(());
         }
 
-        let len = checked_recv_len(wc.byte_len, self.recv_buf_size)?;
+        let len = checked_recv_len(wc.byte_len, self.max_msg_size)?;
 
         // Immediate data (ACK credit counters) can arrive standalone or
         // piggybacked on a data send.
@@ -279,59 +361,22 @@ impl ConnState {
             self.flow.peer_ack(ack);
         }
 
-        if let Some(mut buf) = buffer {
-            buf.set_len(len);
-            if buf.is_empty() {
-                // Standalone ACK: the buffer is untouched, recycle it.
-                self.flow.received_ack();
-                self.cache_recv_buf(buf);
-            } else {
-                // One receive completion = one flow control credit, no
-                // matter how many frames the buffer carries: the credit
-                // stands for the receive-ring buffer, which is consumed
-                // exactly once per WC. The frames are walked and parsed by
-                // the dispatch workers, never here.
-                self.flow.received_data();
-                let frames = if buf.len() <= SMALL_MSG_COPY_MAX {
-                    // Copy small buffers out and recycle the receive
-                    // buffer; see `SMALL_MSG_COPY_MAX` for why.
-                    let copied = Bytes::copy_from_slice(&buf);
-                    self.cache_recv_buf(buf);
-                    copied
-                } else {
-                    Bytes::from_owner(buf)
-                };
-                batch.push((
-                    self.registration.state.clone(),
-                    Socket::from(&self.socket),
-                    frames,
-                ));
-            }
-        } else if wc.imm().is_some() {
+        // A live receive always consumes exactly one posted buffer. Never
+        // publish its credit unless we can put a buffer back on the RQ.
+        let mut buffer = buffer.ok_or(ErrorKind::RdmaRecvFailed)?;
+        if len == 0 {
             self.flow.received_ack();
         } else {
             self.flow.received_data();
+            buffer.set_len(len);
+            let frames = self.loans.take(&mut buffer, &self.socket.rdmabuf_pool);
+            batch.push((
+                self.registration.state.clone(),
+                Socket::from(&self.socket),
+                frames,
+            ));
         }
-
-        // Post a new recv buffer to replace the consumed one, preferring a
-        // recycled buffer over a shared pool round trip.
-        let new_buf = match self.recv_buf_cache.pop() {
-            Some(buf) => buf,
-            None => match self.socket.rdmabuf_pool.allocate(self.recv_buf_size) {
-                Ok(buf) => buf,
-                Err(e) => {
-                    // Transient pool exhaustion: don't fail the connection,
-                    // retry the repost during housekeeping. The ring shrank
-                    // by one in the meantime.
-                    if self.recv_deficit == 0 {
-                        tracing::warn!("recv repost allocation failed (will retry): {e}");
-                    }
-                    self.recv_deficit += 1;
-                    return Ok(());
-                }
-            },
-        };
-        self.pending_reposts.push(new_buf);
+        self.pending_reposts.push(buffer);
         Ok(())
     }
 
@@ -364,38 +409,6 @@ impl ConnState {
     #[cfg(test)]
     pub(super) fn has_pending_reposts_for_test(&self) -> bool {
         !self.pending_reposts.is_empty()
-    }
-
-    /// Retries receive reposts that previously failed on allocation.
-    pub(super) fn retry_recv_deficit(&mut self) {
-        while self.recv_deficit > 0 {
-            let buf = match self.recv_buf_cache.pop() {
-                Some(buf) => buf,
-                None => match self.socket.rdmabuf_pool.allocate(self.recv_buf_size) {
-                    Ok(buf) => buf,
-                    Err(_) => return,
-                },
-            };
-            match self.socket.qp().recv(buf) {
-                Ok(()) => {
-                    self.flow.receive_posted();
-                    self.recv_deficit -= 1;
-                }
-                Err(e) => {
-                    tracing::error!("recv repost failed: {e}");
-                    self.socket.set_error();
-                    return;
-                }
-            }
-        }
-    }
-
-    /// Keeps a bounded number of receive-sized buffers for repost reuse.
-    fn cache_recv_buf(&mut self, buf: Buffer) {
-        const MAX_CACHED: usize = 8;
-        if buf.capacity() >= self.recv_buf_size && self.recv_buf_cache.len() < MAX_CACHED {
-            self.recv_buf_cache.push(buf);
-        }
     }
 
     fn handle_send_completion(&mut self, wc: &ibv_wc, buffer: Option<WrBuffers>) -> Result<()> {
@@ -486,7 +499,11 @@ impl ConnState {
         // Decide whether an ACK is due *before* flushing pending sends so it
         // can piggyback on one of them (saving a standalone WR + CQE + a
         // recv buffer cycle on the peer).
-        let mut ack = self.flow.due_ack(now, self.socket.sends_released());
+        let mut ack = self.flow.due_ack(
+            now,
+            self.socket.sends_released(),
+            self.loans.copies.has_room(),
+        );
 
         // Flush pending sends against the *unpublished* finished value:
         // the backlog spends freshly freed credits before
@@ -536,7 +553,7 @@ impl ConnState {
         if self.socket.payload_controls.ready() {
             self.flush_terminal(finished, ack)?;
         }
-        let agg_cap = self.recv_buf_size.min(MAX_AGG_BYTES);
+        let agg_cap = self.max_msg_size.min(MAX_AGG_BYTES);
         while let Some(pending) = &mut self.pending {
             if pending.staged.is_empty() {
                 // A capped drain can leave messages in the ingress channel.
@@ -656,7 +673,7 @@ impl ConnState {
             let mut buffer = self.terminal_buffer.take().unwrap();
             self.socket
                 .payload_controls
-                .pack(&mut buffer, self.recv_buf_size)?;
+                .pack(&mut buffer, self.max_msg_size)?;
             self.terminal_sequence = Some(self.post_data(buffer, ack)?);
         }
         Ok(())
@@ -798,6 +815,105 @@ mod tests {
     use crate::test_utils::{DebugValue, TestRecorder};
     use crate::{Context, SocketPoolConfig};
     use std::time::Duration;
+
+    #[test]
+    fn loans_follow_ring_depth_and_the_last_view_of_a_batch() {
+        const SIZE: usize = 16 << 10;
+        let pool = ruapc_bufpool::BufferPoolBuilder::new(vec![])
+            .thread_cache(false)
+            .build();
+        let mut loans = ReceiveLoans::new(2, SIZE, Waker::noop().clone());
+        let mut buffer = pool.allocate(SIZE).unwrap();
+        let allocated = pool.allocated_memory();
+        let mut receive = |len: usize, value: u8, borrowed: bool| {
+            let original = buffer.as_ptr();
+            buffer.set_len(len);
+            buffer.fill(value);
+            let bytes = loans.take(&mut buffer, &pool);
+            assert_eq!(bytes.len(), len);
+            assert_eq!(bytes.as_ptr() == original, borrowed);
+            assert_eq!(buffer.as_ptr() != original, borrowed);
+            assert!(buffer.capacity() >= SIZE);
+            bytes
+        };
+
+        let first = receive(32, 1, true);
+        let tail = first.slice(16..);
+        let second = receive(SIZE, 2, true);
+        drop(first);
+        let copy = receive(SIZE, 3, false);
+        for _ in 0..128 {
+            assert_eq!(receive(1, 4, false)[0], 4);
+        }
+        assert_eq!(tail, [1; 16][..]);
+        assert!(second.iter().all(|&b| b == 2));
+        assert!(copy.iter().all(|&b| b == 3));
+        assert!(pool.allocate(4096).is_ok());
+        std::thread::spawn(move || drop(tail)).join().unwrap();
+        let last = receive(1, 5, true);
+        assert_eq!(pool.allocated_memory(), allocated);
+        drop(loans);
+        assert_eq!(last[0], 5);
+    }
+
+    #[test]
+    fn packed_copies_resume_data_only_on_crossing_below_the_ring_budget() {
+        #[derive(Default)]
+        struct Resume(AtomicU64);
+        impl Wake for Resume {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let pool = BufferPool::new(vec![]);
+        let mut buf = pool.allocate(64).unwrap();
+        let resume = Arc::new(Resume::default());
+        let mut loans = ReceiveLoans::new(1, 64, resume.clone().into());
+        buf.set_len(64);
+        let registered = loans.take(&mut buf, &pool);
+        assert!(loans.copies.has_room());
+        let full = loans.take(&mut buf, &pool);
+        let tail = full.slice(63..);
+        drop(full);
+        assert!(!loans.copies.has_room());
+        buf.set_len(1);
+        let extra = loans.take(&mut buf, &pool);
+        drop(registered);
+        assert!(!loans.copies.has_room());
+        assert_eq!(resume.0.load(Ordering::Relaxed), 0);
+        std::thread::spawn(move || drop(tail)).join().unwrap();
+        assert!(loans.copies.has_room());
+        assert_eq!(resume.0.load(Ordering::Relaxed), 1);
+        drop(extra);
+        assert_eq!(loans.copies.bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(resume.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_full_pool_never_shortens_the_receive_ring() {
+        const SIZE: usize = 256 << 10;
+        let pool = ruapc_bufpool::BufferPoolBuilder::new(vec![])
+            .thread_cache(false)
+            .build();
+        let mut loans = ReceiveLoans::new(4, SIZE, Waker::noop().clone());
+        let mut buffer = pool.allocate(SIZE).unwrap();
+        let held = std::iter::from_fn(|| pool.try_allocate_resident(SIZE)).collect::<Vec<_>>();
+        let allocated = pool.allocated_memory();
+        let original = buffer.as_ptr();
+        for len in [1, 1024, 1025, SIZE] {
+            buffer.set_len(len);
+            buffer.fill(9);
+            let bytes = loans.take(&mut buffer, &pool);
+            assert_eq!(buffer.as_ptr(), original);
+            assert_eq!(buffer.capacity(), SIZE);
+            buffer.fill(0);
+            assert_eq!(bytes.len(), len);
+            assert!(bytes.iter().all(|&b| b == 9));
+            assert_eq!(pool.allocated_memory(), allocated);
+        }
+        drop(held);
+        assert_eq!(loans.take(&mut buffer, &pool).as_ptr(), original);
+    }
 
     #[test]
     fn pending_ingress_wakes_on_publication_after_each_empty_poll() {

@@ -33,6 +33,17 @@ QP with the defaults. The pool rounds each allocation up to its size class.
 For example, raising `max_msg_size` from 256 KiB to 256 KiB + 1 increases
 the capacity needed by an eight-buffer ring from 2 MiB to 8 MiB.
 Use `BufferPool::allocation_capacity` when sizing custom rings.
+[Receive dispatch](qp-registry.md#receive-dispatch) can retain up to
+`R` additional buffers per QP from installed capacity. It falls back to
+copying when no replacement is available. These loans can outlive the QP
+if a consumer holds a payload view.
+
+Copied batches also retain storage until the last view drops. At
+`R × max_msg_size` copied wire bytes on one QP, the poller pauses DATA
+credit return. A peer respecting the negotiated window can still send
+up to one window of DATA, so allow for another `W × max_msg_size` bytes,
+plus queue and allocation overhead. This bound covers the retained copies
+on that QP, excluding application values and other connections.
 
 Every candidate in a [parallel connection attempt](rdma-connection.md#establishment-and-activation)
 reserves its own CQ credits and receive ring. Include prepared and draining

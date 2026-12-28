@@ -31,6 +31,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   and `segments()` for borrowed access, or `into_bytes()` for owned contiguous bytes.
 - Built-in transports stream MessagePack maps and sequences with unknown
   lengths into the send buffers, including structs that use `#[serde(flatten)]`.
+- RDMA receives reuse their slot under pool pressure. The poller can lend
+  up to one ring of registered buffers to dispatch without growing the pool.
 - Prefer the same idle dispatch worker across a session's QPs for single
   receive buffers. Check the queue in short bursts while spinning.
 - Recheck an empty shared-memory ring in short bursts during active polling

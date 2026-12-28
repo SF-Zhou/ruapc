@@ -19,6 +19,12 @@ reserving memory. `allocate(size)` fails when capacity is unavailable.
 runtime. Both reject zero and sizes over 64 MiB. Growth and registration
 can block the calling thread in either API.
 
+For speculative work, `try_allocate_spare(size)` takes an existing chunk
+or free buddy block. `try_allocate_resident(size)` can also refill a thread
+cache or start a slab from an installed block. It backs off when it observes
+pending waiters. Both return `None` on a miss and skip pool growth and
+device registration.
+
 `BufferPool` returns buffers with `len() == capacity()`. Use `set_len`
 to select the logical length. `extend_from_slice` appends at that length.
 Dropping a buffer returns its allocation to the pool.
