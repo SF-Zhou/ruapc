@@ -137,8 +137,14 @@ impl Deadline {
         ClockSample::now().deadline(end)
     }
 
+    // Connect admission and worker handoff only need a remaining duration.
+    // Compare on the IPC clock directly, including all time spent in transit.
+    pub(super) fn remaining(self) -> Duration {
+        Duration::from_nanos(self.0.saturating_sub(now_ns()))
+    }
+
     pub(super) fn instant(self) -> Instant {
-        Instant::now() + Duration::from_nanos(self.0.saturating_sub(now_ns()))
+        Instant::now() + self.remaining()
     }
 }
 
@@ -371,9 +377,12 @@ mod tests {
     #[test]
     fn relaying_a_monotonic_deadline_cannot_restart_the_timeout() {
         let end = Instant::now() + Duration::from_secs(1);
-        let relayed = Deadline::new(end).instant();
-        assert!(relayed <= end);
+        let wire = Deadline::new(end);
+        let remaining = end.saturating_duration_since(Instant::now());
+        assert!(wire.remaining() <= remaining);
+        assert!(wire.instant() <= end);
         let expired = Deadline::new(Instant::now() - Duration::from_millis(10));
+        assert!(expired.remaining().is_zero());
         assert!(expired.instant() <= Instant::now());
     }
 }
