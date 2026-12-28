@@ -1,6 +1,8 @@
 //! Keep the same client and server audit across all injections. Quiesce
 //! between faults so residual work is observable independently of recovery.
 
+mod isolation;
+
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -24,7 +26,7 @@ use tokio::{
 
 use super::{
     Command, Fault, LIMIT, PATHS, Result, config,
-    observation::View,
+    observation::{Peers, View},
     receive, request,
     workload::{Ledger, Worker},
 };
@@ -33,6 +35,9 @@ use super::{
 pub(super) struct Options {
     #[arg(long)]
     device: String,
+    /// Run a second, healthy echo peer on the same client.
+    #[arg(long)]
+    isolation: bool,
     /// Launch a private daemon and sample its read-only admin socket.
     #[cfg(target_os = "linux")]
     #[arg(long)]
@@ -47,8 +52,12 @@ pub(super) struct Options {
     cycles: NonZeroU32,
 }
 
+const PRIMARY: char = '>';
+const HEALTHY: char = '@';
+
 struct Owner {
     ctx: Context,
+    peers: Peers,
     // Drop the SDK before its daemon.
     #[cfg(target_os = "linux")]
     daemon: Option<Daemon>,
@@ -58,45 +67,103 @@ impl Owner {
     async fn sample(&self) -> Result<View> {
         #[cfg(target_os = "linux")]
         if let Some(daemon) = &self.daemon {
-            return timeout(Duration::from_secs(3), View::managed(&daemon.sock)).await?;
+            return timeout(
+                Duration::from_secs(3),
+                View::managed(&daemon.sock, &self.peers),
+            )
+            .await?;
         }
-        View::local(&self.ctx.state).await
+        View::local(&self.ctx.state, Some(&self.peers)).await
     }
 
-    async fn idle(&self, baseline: Option<&Pair>) -> Result<Pair> {
+    async fn snapshot(&self, baseline: Option<&Snapshot>) -> Result<Snapshot> {
+        let local = self.sample().await?;
+        let remote = request(PRIMARY, Command::Status)?;
+        let healthy_remote = self
+            .peers
+            .healthy
+            .as_ref()
+            .map(|_| request(HEALTHY, Command::Status))
+            .transpose()?;
+        let current = Snapshot {
+            local,
+            remote,
+            healthy_remote,
+        };
+        if let Some(old) = baseline {
+            old.check_healthy(&current.local)?;
+            if let (Some(previous), Some(now)) = (&old.healthy_remote, &current.healthy_remote)
+                && !now.primary.stable_since(&previous.primary)
+            {
+                return Err(
+                    format!("healthy server membership changed: {previous:?} -> {now:?}").into(),
+                );
+            }
+        }
+        Ok(current)
+    }
+
+    async fn idle(&self, baseline: Option<&Snapshot>) -> Result<Snapshot> {
         let start = Instant::now();
         loop {
-            let local = self.sample().await?;
-            let remote: View = request(Command::Status)?;
+            let current = self.snapshot(baseline).await?;
             if start.elapsed() > LIMIT {
-                return Err(format!("resources did not settle: {local:?} {remote:?}").into());
+                return Err(format!("resources did not settle: {current:?}").into());
             }
-            if local.settled(baseline.map(|p| &p.local))
-                && remote.settled(baseline.map(|p| &p.remote))
+            if current.local.settled(baseline.map(|p| &p.local))
+                && current.remote.settled(baseline.map(|p| &p.remote))
+                && current.healthy_remote.as_ref().is_none_or(|view| {
+                    view.settled(baseline.and_then(|p| p.healthy_remote.as_ref()))
+                })
             {
-                return Ok(Pair { local, remote });
+                return Ok(current);
             }
             sleep(Duration::from_millis(10)).await;
         }
     }
 }
 
-#[derive(serde::Serialize)]
-struct Pair {
+#[derive(Debug, serde::Serialize)]
+struct Snapshot {
     local: View,
     remote: View,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    healthy_remote: Option<View>,
+}
+
+impl Snapshot {
+    fn check_healthy(&self, local: &View) -> Result<()> {
+        if let Some(old) = &self.local.healthy
+            && !local
+                .healthy
+                .as_ref()
+                .is_some_and(|now| now.stable_since(old))
+        {
+            return Err(format!(
+                "healthy client membership changed: {old:?} -> {:?}",
+                local.healthy
+            )
+            .into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
 struct Phase {
-    injected: OnceLock<Fault>,
+    baseline: OnceLock<Instant>,
+    injected: OnceLock<(Fault, Instant)>,
     acknowledged: AtomicBool,
-    stop: AtomicBool,
+    stop: OnceLock<Instant>,
 }
 
 impl Phase {
+    fn fault(&self) -> Option<Fault> {
+        self.injected.get().map(|&(fault, _)| fault)
+    }
+
     fn tolerates(&self, kind: &ErrorKind) -> bool {
-        match self.injected.get() {
+        match self.fault() {
             None => false,
             // Changing routes during admission costs a retry. With none
             // available, a stalled QP can yield ConnectionClosed. The final
@@ -131,6 +198,11 @@ struct Record {
     pause_failures: Vec<u64>,
 }
 
+struct Attempts {
+    primary: Vec<Record>,
+    healthy: u64,
+}
+
 struct Stats {
     name: &'static str,
     latency: Histogram<u64>,
@@ -156,7 +228,7 @@ async fn traffic(
     loop {
         // A request started after the controller observed complete recovery
         // must succeed on each worker, even if it succeeded on a survivor earlier.
-        let final_check = phase.stop.load(Ordering::Acquire);
+        let final_check = phase.stop.get().is_some();
         let after = phase.acknowledged.load(Ordering::Acquire);
         let sent = Instant::now();
         let seq = record.count;
@@ -174,7 +246,7 @@ async fn traffic(
                 }
             }
             Err(e) if !final_check && phase.tolerates(&e.kind) => {
-                if phase.injected.get() == Some(&Fault::Pause) {
+                if phase.fault() == Some(Fault::Pause) {
                     record.pause_failures.push(seq);
                 }
                 record.failures.push(seq);
@@ -224,16 +296,21 @@ fn summarize(stats: Vec<Stats>) -> Result<serde_json::Value> {
 async fn exercise(
     owner: &Owner,
     bytes: usize,
-    records: &mut [Record],
-    baseline: &Pair,
+    attempts: &mut Attempts,
+    baseline: &Snapshot,
     fault: Fault,
     cycle: u32,
     mode: &str,
-) -> Result<Pair> {
+) -> Result<Snapshot> {
     let phase = Arc::new(Phase::default());
     let mut progress = Vec::new();
     let mut tasks = JoinSet::new();
-    for (id, record) in records.iter_mut().enumerate() {
+    let mut healthy = JoinSet::new();
+    if let Some(endpoint) = &owner.peers.healthy {
+        let ctx = owner.ctx.with_endpoint(endpoint.clone());
+        healthy.spawn(isolation::traffic(ctx, attempts.healthy, phase.clone()));
+    }
+    for (id, record) in attempts.primary.iter_mut().enumerate() {
         let worker = Worker::new(&owner.ctx, id, bytes)?;
         let state = Arc::new(Progress::default());
         let run = traffic(
@@ -248,8 +325,12 @@ async fn exercise(
     }
 
     let warmup = Instant::now();
-    let (before, remote) = loop {
+    let before = loop {
         tokio::select! {
+            Some(result) = healthy.join_next() => {
+                result??;
+                return Err("healthy worker stopped before injection".into());
+            }
             Some(result) = tasks.join_next() => {
                 result?.1?;
                 return Err("worker stopped before injection".into());
@@ -264,23 +345,33 @@ async fn exercise(
         {
             continue;
         }
+        if owner.peers.healthy.is_some() {
+            // Compare the same mixed load immediately before each fault.
+            let start = phase.baseline.get_or_init(Instant::now);
+            if start.elapsed() < Duration::from_millis(500) {
+                continue;
+            }
+        }
         // Wait out transient suspicion under load, but do not hide a lost
         // member or a new session between the previous idle check and injection.
-        let local = owner.sample().await?;
-        let remote: View = request(Command::Status)?;
-        if local.changed(&baseline.local) || remote.changed(&baseline.remote) {
-            return Err(format!("paths changed during warmup: {local:?} {remote:?}").into());
+        let current = owner.snapshot(Some(baseline)).await?;
+        if current.local.primary.changed(&baseline.local.primary)
+            || current.remote.primary.changed(&baseline.remote.primary)
+        {
+            return Err(format!("paths changed during warmup: {current:?}").into());
         }
-        if local.covered() && remote.covered() {
-            break (local, remote);
+        if current.local.primary.covered() && current.remote.primary.covered() {
+            break current;
         }
     };
-    let start = Instant::now();
-    phase.injected.set(fault).unwrap();
-    let closed: usize = request(Command::Inject {
-        fault,
-        session: remote.session.unwrap(),
-    })?;
+    let &(_, start) = phase.injected.get_or_init(|| (fault, Instant::now()));
+    let closed: usize = request(
+        PRIMARY,
+        Command::Inject {
+            fault,
+            session: before.remote.primary.session.unwrap(),
+        },
+    )?;
     let ack = start.elapsed();
     let expected = match fault {
         Fault::Pause => 0,
@@ -297,30 +388,36 @@ async fn exercise(
     let mut covered = None;
     let mut restored = false;
     loop {
-        let view = owner.sample().await?;
+        let sample = owner.sample().await?;
+        before.check_healthy(&sample)?;
+        let view = &sample.primary;
         let elapsed = start.elapsed();
         if elapsed > LIMIT {
             break;
         }
-        if fault == Fault::Pause && view.changed(&before) {
+        if fault == Fault::Pause && view.changed(&before.local.primary) {
             return Err(format!("pause lost a path: {before:?} -> {view:?}").into());
         }
         // Routing can avoid a suspect path well before membership changes.
         if view.suspect != 0 {
             suspect.get_or_insert(elapsed);
         }
-        if view.detected(&before, fault) {
+        if view.detected(&before.local.primary, fault) {
             detected.get_or_insert(elapsed);
         }
         // A few outstanding calls may never fill a SEND window. In that
         // case a pause can preserve every QP without arming a stall clock.
         let resumed = progress.iter().all(|p| p.first_ok.get().is_some());
-        if view.recovered(&before, fault) && (fault != Fault::Pause || resumed) {
+        if view.recovered(&before.local.primary, fault) && (fault != Fault::Pause || resumed) {
             covered.get_or_insert(elapsed);
             if resumed {
                 restored = true;
                 break;
             }
+        }
+        if let Some(result) = healthy.try_join_next() {
+            result??;
+            return Err("healthy worker stopped during injection".into());
         }
         if let Some(result) = tasks.try_join_next() {
             result?.1?;
@@ -336,39 +433,47 @@ async fn exercise(
         .filter(|elapsed| *elapsed <= LIMIT);
     let all = successes.clone().count() == progress.len();
     let first = successes.min();
-    phase.stop.store(true, Ordering::Release);
+    phase.stop.get_or_init(Instant::now);
     let mut stats = Vec::new();
     timeout(LIMIT, async {
         while let Some(result) = tasks.join_next().await {
             let (id, outcome) = result?;
             let (record, summary) = outcome?;
-            records[id] = record;
+            attempts.primary[id] = record;
             stats.push(summary);
         }
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     })
     .await??;
+    let isolation = if let Some(outcome) = timeout(LIMIT, healthy.join_next()).await? {
+        let (issued, report) = outcome??;
+        attempts.healthy = issued;
+        Some(report)
+    } else {
+        None
+    };
     let idle = owner.idle(Some(baseline)).await;
     let reclaimed = idle.as_ref().ok().map(|_| start.elapsed());
     let ms = |duration: Duration| duration.as_micros() as f64 / 1000.;
-    println!(
-        "{}",
-        json!({
-            "mode":mode, "fault":fault, "cycle":cycle, "fault_ms":0,
-            "ack_ms":ms(ack), "suspect_ms":suspect.map(ms), "detection_ms":detected.map(ms),
-            "first_success_ms":first.map(ms), "all_workers_recovered":all, "restored":restored,
-            "coverage_ms":covered.map(ms), "reclaimed_ms":reclaimed.map(ms),
-            "workloads":summarize(stats)?, "before":{"local":before, "remote":remote},
-            "resources":idle.as_ref().ok(),
-        })
-    );
+    let mut event = json!({
+        "mode":mode, "fault":fault, "cycle":cycle, "fault_ms":0,
+        "ack_ms":ms(ack), "suspect_ms":suspect.map(ms), "detection_ms":detected.map(ms),
+        "first_success_ms":first.map(ms), "all_workers_recovered":all, "restored":restored,
+        "coverage_ms":covered.map(ms), "reclaimed_ms":reclaimed.map(ms),
+        "workloads":summarize(stats)?, "before":before,
+        "resources":idle.as_ref().ok(),
+    });
+    if let Some(report) = isolation {
+        event["isolation"] = report;
+    }
+    println!("{event}");
     let idle = idle?;
     if !restored
         || !all
         || (fault != Fault::Pause && detected.is_none())
         || covered.is_none()
-        || !idle.local.recovered(&before, fault)
-        || !idle.remote.recovered(&remote, fault)
+        || !idle.local.primary.recovered(&before.local.primary, fault)
+        || !idle.remote.primary.recovered(&before.remote.primary, fault)
     {
         return Err("failed to restore the expected session and path coverage".into());
     }
@@ -376,7 +481,15 @@ async fn exercise(
 }
 
 pub(super) async fn run(opts: Options) -> Result<()> {
-    let address: SocketAddr = receive()?;
+    let endpoint =
+        || -> Result<Endpoint> { Ok(Endpoint::rdma(Transport::TCP, [receive::<SocketAddr>()?])?) };
+    let peers = Peers {
+        primary: endpoint()?,
+        healthy: opts.isolation.then(endpoint).transpose()?,
+    };
+    if peers.healthy.as_ref() == Some(&peers.primary) {
+        return Err("isolation requires two distinct endpoints".into());
+    }
     let network = config(opts.device);
     #[cfg(target_os = "linux")]
     let daemon = match &opts.ruapcd {
@@ -396,13 +509,17 @@ pub(super) async fn run(opts: Options) -> Result<()> {
     } else {
         "direct"
     };
-    let ctx = Context::create(&network)?.with_endpoint(Endpoint::rdma(Transport::TCP, [address])?);
+    let ctx = Context::create(&network)?.with_endpoint(peers.primary.clone());
     let owner = Owner {
         ctx,
+        peers,
         #[cfg(target_os = "linux")]
         daemon,
     };
-    let mut records: Vec<_> = (0..opts.workers).map(|_| Record::default()).collect();
+    let mut attempts = Attempts {
+        primary: (0..opts.workers).map(|_| Record::default()).collect(),
+        healthy: 0,
+    };
     let client = Client {
         max_retries: 0,
         ..Default::default()
@@ -410,7 +527,12 @@ pub(super) async fn run(opts: Options) -> Result<()> {
     Worker::new(&owner.ctx, 0, opts.bytes)?
         .call(&client, &owner.ctx, 0)
         .await?;
-    records[0].count = 1;
+    attempts.primary[0].count = 1;
+    if let Some(endpoint) = &owner.peers.healthy {
+        let ctx = owner.ctx.with_endpoint(endpoint.clone());
+        Worker::new(&ctx, 0, 16)?.call(&client, &ctx, 0).await?;
+        attempts.healthy = 1;
+    }
     let mut baseline = owner.idle(None).await?;
     println!(
         "{}",
@@ -422,7 +544,7 @@ pub(super) async fn run(opts: Options) -> Result<()> {
             baseline = exercise(
                 &owner,
                 opts.bytes,
-                &mut records,
+                &mut attempts,
                 &baseline,
                 fault,
                 cycle,
@@ -433,7 +555,8 @@ pub(super) async fn run(opts: Options) -> Result<()> {
         }
     }
 
-    let ledger: Ledger = request(Command::Finish)?;
+    let ledger: Ledger = request(PRIMARY, Command::Finish)?;
+    let records = attempts.primary;
     let issued = records.iter().map(|r| r.count).sum::<u64>();
     let failed = records.iter().map(|r| r.failures.len()).sum::<usize>();
     for (id, record) in records.iter().enumerate() {
@@ -448,11 +571,14 @@ pub(super) async fn run(opts: Options) -> Result<()> {
     }
     let results: Vec<_> = records.into_iter().map(|r| (r.count, r.failures)).collect();
     let entered = ledger.verify(&results)?;
-    println!(
-        "{}",
-        json!({"mode":mode, "issued":issued, "failed":failed,
-        "failed_after_entry":entered, "audit":"passed"})
-    );
+    let mut result = json!({"mode":mode, "issued":issued, "failed":failed,
+        "failed_after_entry":entered, "audit":"passed"});
+    if opts.isolation {
+        let healthy: Ledger = request(HEALTHY, Command::Finish)?;
+        healthy.verify(&[(attempts.healthy, vec![])])?;
+        result["healthy"] = json!({"issued":attempts.healthy, "failed":0, "audit":"passed"});
+    }
+    println!("{result}");
     Ok(())
 }
 
@@ -465,7 +591,7 @@ mod tests {
         for fault in [Fault::One, Fault::All, Fault::Restart, Fault::Pause] {
             let phase = Phase::default();
             assert!(!phase.tolerates(&ErrorKind::ConnectionClosed));
-            phase.injected.set(fault).unwrap();
+            phase.injected.set((fault, Instant::now())).unwrap();
             assert!(phase.tolerates(&ErrorKind::ConnectionClosed));
             assert_eq!(phase.tolerates(&ErrorKind::Timeout), fault != Fault::Pause);
             assert!(!phase.tolerates(&ErrorKind::InvalidArgument));

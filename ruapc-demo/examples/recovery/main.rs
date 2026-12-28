@@ -70,8 +70,8 @@ fn receive<T: DeserializeOwned>() -> Result<T> {
     Ok(serde_json::from_str(&line)?)
 }
 
-fn request<T: DeserializeOwned>(command: Command) -> Result<T> {
-    println!(">{}", serde_json::to_string(&command)?);
+fn request<T: DeserializeOwned>(target: char, command: Command) -> Result<T> {
+    println!("{target}{}", serde_json::to_string(&command)?);
     receive()
 }
 
@@ -114,13 +114,13 @@ async fn server(config: SocketPoolConfig, address: SocketAddr) -> Result<()> {
         match receive()? {
             Command::Status => {
                 retired.retain(|state| state.strong_count() != 0);
-                let mut view = View::local(server.state()).await?;
+                let mut view = View::local(server.state(), None).await?;
                 view.retired = retired.len();
                 println!("{}", serde_json::to_string(&view)?);
             }
             Command::Inject { fault, session } => {
-                let view = View::local(server.state()).await?;
-                if !view.covered() || view.session != Some(session) {
+                let view = View::local(server.state(), None).await?;
+                if !view.primary.covered() || view.primary.session != Some(session) {
                     return Err("server session changed before injection".into());
                 }
                 if fault == Fault::Pause {
