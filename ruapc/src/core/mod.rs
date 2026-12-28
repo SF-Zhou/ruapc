@@ -8,7 +8,7 @@ mod server;
 pub use server::Server;
 
 mod router;
-pub use router::{MethodSchema, Router};
+pub use router::{MethodSchema, Router, fetch_openapi};
 
 mod state;
 pub use state::State;

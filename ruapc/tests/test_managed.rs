@@ -399,9 +399,13 @@ async fn callbacks_route_to_the_parent_across_clients_and_nested_calls() {
         parent: stale.msg_meta().msgid,
         value: 0,
     };
-    let (rejected, current) =
-        tokio::join!(rpc.identify(&stale, &stale_call), rpc.roundtrip(&two, &0));
+    let (rejected, discovery, current) = tokio::join!(
+        rpc.identify(&stale, &stale_call),
+        fetch_openapi(&rpc, &stale),
+        rpc.roundtrip(&two, &0),
+    );
     assert_eq!(rejected.unwrap_err().kind, ErrorKind::InvalidArgument);
+    assert_eq!(discovery.unwrap_err().kind, ErrorKind::InvalidArgument);
     assert_eq!(current, Ok(201));
     drop(stale);
     // Enough outstanding submissions to activate all three lanes. Each

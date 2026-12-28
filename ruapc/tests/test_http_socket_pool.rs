@@ -67,6 +67,7 @@ async fn test_http_openapi_includes_builtin_methods() {
         "/MemoryService/read_inline",
         "/MemoryService/read_into_target",
         "/MemoryService/validate_read_source",
+        "/SchemaService/openapi",
         #[cfg(feature = "rdma")]
         "/RdmaService/discover",
         #[cfg(feature = "rdma")]
@@ -426,6 +427,23 @@ async fn test_http_base_path_routes() {
         .await
         .unwrap();
     assert_eq!(openapi["servers"][0]["url"], "/api/v1");
+
+    let discovery = client
+        .post(format!("http://{addr}/api/v1/SchemaService/openapi"))
+        .json(&())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<ruapc::Result<String>>()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&discovery).unwrap(),
+        openapi
+    );
 
     let rapidoc = client
         .get(format!("http://{addr}/api/v1/rapidoc"))

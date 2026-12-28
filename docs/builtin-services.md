@@ -1,7 +1,7 @@
 # Built-in RPC services
 
-`Router::default()` registers `MemoryService` in every build and
-`RdmaService` with the `rdma` feature. Built-in methods return
+`Router::default()` registers `SchemaService` and `MemoryService` in every
+build and `RdmaService` with the `rdma` feature. Built-in methods return
 `Result<T, ruapc::Error>`. A `()` request is JSON `null` or MessagePack `nil`.
 
 ## Discovery and dispatch
@@ -63,6 +63,27 @@ The budget starts after the complete request body arrives. It sets the handler's
 checks expiry every 50 milliseconds, subject to scheduler delay. If the waiter
 expires, the HTTP exchange ends with a transport error. A running handler can
 check `Context::is_expired()` to stop cooperatively.
+
+## Schema discovery
+
+Use `ruapc::fetch_openapi(&client, &ctx).await?` to retrieve the peer's
+OpenAPI document over the selected RPC transport. A TCP-only listener
+supports discovery directly. The call uses the client's normal payload
+codec, deadlines and retry policy. Older peers without this method return
+`InvalidArgument` for a framed call. You can still call known methods by name.
+
+The wire method `SchemaService/openapi` accepts `()` and returns
+`Result<String>`. For a JSON call, send `null` and parse the string inside
+`Ok` as JSON. The document describes the same methods and components as
+`GET /openapi.json`, including built-ins, application services and the
+configured HTTP base path. The base path does not change wire names.
+
+**Exposure.** Every RPC peer can fetch the complete document without
+authentication. This includes reverse calls to a client router over an
+established bidirectional connection. With `ruapcd`, [reverse discovery](rdma-manager.md#reverse-calls)
+requires a live parent request and returns that SDK's document. Review
+schema descriptions and examples for sensitive data. Disabling HTTP
+leaves RPC discovery available.
 
 ## Remote memory: `MemoryService`
 

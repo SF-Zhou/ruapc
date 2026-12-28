@@ -183,3 +183,48 @@ fn unsupported_openapi_schema_is_returned_as_an_error() {
             .is_err()
     );
 }
+
+#[test]
+fn unit_request_is_described_by_a_nullable_enum() {
+    let mut registry = SchemaRegistry::default();
+    let method = registry.register::<(), String>();
+    let doc = registry.build([("Svc/get", &method)].into_iter()).unwrap();
+    let value = serde_json::to_value(doc).unwrap();
+    let request =
+        &value["paths"]["/Svc/get"]["post"]["requestBody"]["content"]["application/json"]["schema"];
+    assert_eq!(request, &json!({"nullable": true, "enum": [null]}));
+}
+
+#[test]
+fn inline_nullable_request_and_response_use_openapi_types() {
+    let mut registry = SchemaRegistry::default();
+    let method = registry.register::<Option<u64>, Option<String>>();
+    let before = serde_json::to_value(&method).unwrap();
+    let build = || {
+        let doc = registry.build([("Svc/get", &method)].into_iter()).unwrap();
+        serde_json::to_value(doc).unwrap()
+    };
+    let document = build();
+    let operation = &document["paths"]["/Svc/get"]["post"];
+    let request = &operation["requestBody"]["content"]["application/json"]["schema"];
+    let response = &operation["responses"]["200"]["content"]["application/json"]["schema"];
+    assert_eq!(request["type"], "integer");
+    assert_eq!(request["nullable"], true);
+    assert_eq!(response["type"], "string");
+    assert_eq!(response["nullable"], true);
+    assert_eq!(document, build());
+    assert_eq!(before, serde_json::to_value(method).unwrap());
+}
+
+#[test]
+fn inline_tuple_request_keeps_its_array_bounds() {
+    let mut registry = SchemaRegistry::default();
+    let method = registry.register::<(usize, usize), ()>();
+    let doc = registry.build([("Svc/get", &method)].into_iter()).unwrap();
+    let value = serde_json::to_value(doc).unwrap();
+    let post = &value["paths"]["/Svc/get"]["post"];
+    let request = &post["requestBody"]["content"]["application/json"]["schema"];
+    assert_eq!(request["type"], "array");
+    assert_eq!(request["minItems"], 2);
+    assert_eq!(request["maxItems"], 2);
+}

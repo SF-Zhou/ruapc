@@ -837,6 +837,13 @@ registry is required. The normal router applies admission, deadlines and
 panic handling. Built-in memory and transport methods stay in the daemon.
 After parent removal, a new callback cannot be routed to that client.
 
+[Schema discovery](builtin-services.md#schema-discovery) follows the same
+route as application callbacks. During a live RPC, `SchemaService/openapi`
+returns the document of the SDK that issued the parent request. Clients
+sharing a daemon can expose different callback methods. The daemon has no
+local discovery handler, so a call without a matching parent cannot
+retrieve a client's document.
+
 When a reverse request's encoded body exceeds 4 MiB and its parent has a
 live managed route, the daemon can READ directly into that SDK's shared RX
 blocks. It checks the same parent, connection and SDK route again after
