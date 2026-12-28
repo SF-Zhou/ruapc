@@ -38,10 +38,14 @@ impl Activity {
         self.expected.load(Ordering::Acquire) != 0
     }
 
+    pub(crate) fn checks_membership(&self) -> bool {
+        self.verify && !self.timeout.is_zero()
+    }
+
     /// Concurrent posters can publish out of order. Sampling any one
     /// accepted request is enough to check for a lost generation.
     pub(crate) fn submitted_request(&self, id: u64) {
-        if self.verify && !self.timeout.is_zero() {
+        if self.checks_membership() {
             self.latest_request.store(id, Ordering::Relaxed);
         }
     }

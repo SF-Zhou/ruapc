@@ -24,6 +24,7 @@ use super::{
 };
 use crate::{
     Buffer, Error, ErrorKind, Message, MsgMeta, Payload, Result, Socket, State,
+    rdma::RdmaConnDirection,
     sockets::{SendRequest, SubmitError, SubmitResult, reserve_send},
 };
 
@@ -59,6 +60,27 @@ struct Source {
 struct Sources {
     next: u64,
     active: HashMap<u64, Source>,
+    // Only housekeeping advances these samples. Delivery IDs are nonzero,
+    // monotonic and never reused on this physical path.
+    sampled: u64,
+    quiet: u64,
+}
+
+impl Sources {
+    /// A younger delivery can finish between every pair of sweeps. Follow
+    /// the oldest one until its receipt arrives, even after its RPC ends.
+    fn sample_delivery(&mut self, oldest: u64) -> bool {
+        let previous = std::mem::replace(&mut self.sampled, oldest);
+        if oldest != previous || self.quiet == oldest {
+            return false;
+        }
+        self.quiet = oldest;
+        true
+    }
+
+    fn quiet_delivery(&self) -> Option<u64> {
+        self.active.contains_key(&self.quiet).then_some(self.quiet)
+    }
 }
 
 /// Compressed, permanent replay rejection. Concurrent dispatch can observe
@@ -727,17 +749,32 @@ impl RdmaSocket {
         }
     }
 
+    pub(in crate::rdma) fn quiet_delivery(&self) -> Option<u64> {
+        self.large().sources.lock().unwrap().quiet_delivery()
+    }
+
     pub(crate) fn sweep_large_transfers(&self, now: Instant) {
-        if self
-            .large()
-            .sources
-            .lock()
-            .unwrap()
-            .active
-            .values()
-            .any(|source| now >= source.cleanup_at)
+        let mut sources = self.large().sources.lock().unwrap();
+        if sources.active.is_empty() {
+            return;
+        }
+        let mut oldest = u64::MAX;
+        for (&id, source) in &sources.active {
+            if now >= source.cleanup_at {
+                drop(sources);
+                self.set_error();
+                return;
+            }
+            oldest = oldest.min(id);
+        }
+        if self.direction == RdmaConnDirection::Outbound
+            && self.progress.checks_membership()
+            && self.is_active()
+            && !self.state.is_stalled()
+            && sources.sample_delivery(oldest)
         {
-            self.set_error();
+            drop(sources);
+            self.state.stall_changed().notify_waiters();
         }
     }
 }
@@ -913,6 +950,16 @@ mod tests {
     const CONNECTION_ID: u64 = 41;
     const BYTE_LIMIT: usize = 16 * 1024;
 
+    impl RdmaSocket {
+        pub(in crate::rdma) fn install_test_delivery(&self, state: &State, id: u64) {
+            install_source(self.large(), state, id, None, None);
+        }
+
+        pub(in crate::rdma) fn remove_test_delivery(&self, id: u64) {
+            self.large().settle_source(id, Receipt::Rejected).unwrap();
+        }
+    }
+
     fn context() -> Context {
         Context::create(&SocketPoolConfig {
             rdma: None,
@@ -958,6 +1005,31 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn quiet_delivery_requires_a_repeated_id_and_an_outstanding_receipt() {
+        let ctx = context();
+        let transfers = LargeTransfers::new(BYTE_LIMIT);
+        install_source(&transfers, &ctx.state, 1, None, None);
+        assert!(!transfers.sources.lock().unwrap().sample_delivery(1));
+        transfers.settle_source(1, Receipt::Rejected).unwrap();
+
+        install_source(&transfers, &ctx.state, 2, None, None);
+        {
+            let mut sources = transfers.sources.lock().unwrap();
+            assert!(!sources.sample_delivery(2));
+            assert_eq!(sources.quiet_delivery(), None);
+            assert!(sources.sample_delivery(2));
+            assert!(!sources.sample_delivery(2));
+            assert_eq!(sources.quiet_delivery(), Some(2));
+        }
+        assert!(transfers.validate_source(2, &ctx.state, true).unwrap());
+        assert_eq!(transfers.sources.lock().unwrap().quiet_delivery(), Some(2));
+        assert_eq!(transfers.send_bytes.available_permits(), 0);
+        transfers.settle_source(2, Receipt::Delivered).unwrap();
+        assert_eq!(transfers.sources.lock().unwrap().quiet_delivery(), None);
+        assert_eq!(transfers.send_bytes.available_permits(), BYTE_LIMIT);
     }
 
     #[tokio::test]

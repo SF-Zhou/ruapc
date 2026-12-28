@@ -33,6 +33,7 @@ pub(super) async fn watch_stalls(
     timeout: Duration,
 ) {
     let mut quiet = None;
+    let mut checked_delivery = None;
     while let Some(path) = socket.upgrade() {
         let signal = path.state.stall_changed().clone();
         // Subscribe before sampling so even a complete recovery and a second
@@ -46,12 +47,20 @@ pub(super) async fn watch_stalls(
         if stalled {
             quiet = None;
         }
-        if (stalled || quiet.is_some()) && path.is_active() {
+        // A queued body can outlive both the descriptor SEND and the inner
+        // RPC. Its receipt belongs to the physical path, not the waiter.
+        let delivery = if !stalled && peer.is_some() {
+            path.quiet_delivery()
+                .filter(|id| Some(*id) != checked_delivery)
+        } else {
+            None
+        };
+        if (stalled || quiet.is_some() || delivery.is_some()) && path.is_active() {
             let check = async {
                 if let Some(epoch) = path.state.verification_epoch() {
                     check_recovery(&path, state, timeout, epoch).await;
                 } else if let Some(peer) = peer {
-                    check_membership(&path, state, peer, timeout, quiet).await;
+                    check_membership(&path, state, peer, timeout, quiet, delivery).await;
                 }
             };
             tokio::select! {
@@ -61,6 +70,9 @@ pub(super) async fn watch_stalls(
                 () = Box::pin(check) => {}
             }
         }
+        // An unrelated request hint must not restart a completed query for
+        // the same slow delivery. A cancelled check continues above instead.
+        checked_delivery = delivery.or(checked_delivery);
         quiet = None;
         drop(path);
         changed.await;
@@ -77,10 +89,15 @@ async fn check_membership(
     peer: &Weak<PeerState>,
     timeout: Duration,
     pending: Option<u64>,
+    delivery: Option<u64>,
 ) {
     let epoch = path.state.stall_epoch();
+    let quiet = pending.is_some() || delivery.is_some();
     let waiting = |state: &State| {
-        pending.is_none_or(|id| state.waiter.pending_on_connection(id, path.session.conn_id))
+        !quiet
+            || pending
+                .is_some_and(|id| state.waiter.pending_on_connection(id, path.session.conn_id))
+            || delivery.is_some_and(|id| path.quiet_delivery() == Some(id))
     };
     let request = CheckPathRequest {
         session_token: path.session.token,
@@ -94,9 +111,9 @@ async fn check_membership(
         return;
     };
     let budget = timeout.min(Duration::from_millis(250));
-    // A quiet request already waited a full housekeeping interval.
+    // A quiet request or delivery already waited a full housekeeping interval.
     let initial = Duration::from_millis(100);
-    let mut delay = if pending.is_some() {
+    let mut delay = if quiet {
         Duration::from_millis(10)
     } else {
         initial
@@ -133,7 +150,7 @@ async fn check_membership(
             return;
         }
         match status {
-            PathStatus::Present if pending.is_some() => return,
+            PathStatus::Present if quiet => return,
             PathStatus::Present => continue,
             PathStatus::PathGone => path.retire_from_peer(),
             PathStatus::SessionGone => path.session.retire_from_peer(),
@@ -940,6 +957,75 @@ mod tests {
             }
         }
         assert!(calls.try_recv().is_err());
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_delivery_receipt_checks_membership_without_a_waiter_or_stall() {
+        let fixture = Fixture::new(60_000, 0, 500).await;
+        let state = &fixture.context.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let old = peer.all_sockets();
+        let path = &old[0];
+        let acceptor = fixture.server.state().socket_pool.rdma_pool().unwrap();
+        let session = acceptor.inbound_session(path.session.token).unwrap();
+        let (gate, mut checks) = tokio::sync::mpsc::unbounded_channel();
+        fixture.server_observer.0.lock().unwrap().checks = Some(gate);
+        wait_until(|| path.state.window_pressure() == 0 && state.waiter.pending_count() == 0).await;
+
+        for (id, expected) in [
+            (1, PathStatus::Present),
+            (2, PathStatus::SessionGone),
+            (3, PathStatus::PathGone),
+        ] {
+            // Only the owned body remains. No application call or signaled WR
+            // can drive discovery of the missing receipt.
+            path.install_test_delivery(state, id);
+            let (mut query, request) = tokio::time::timeout(Duration::from_secs(5), checks.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.session_token, path.session.token);
+            assert_eq!(request.accepted_id, path.accepted_id);
+            assert_eq!(path.state.window_pressure(), 0);
+            assert!(!path.state.is_suspect());
+            let status = match expected {
+                PathStatus::Present => {
+                    let status = ().check_path(&query, &request).await.unwrap();
+                    assert!(matches!(status, PathStatus::Present));
+                    status
+                }
+                PathStatus::SessionGone => {
+                    // The receipt beat this simulated late negative reply.
+                    // It can no longer retire even the original session.
+                    path.remove_test_delivery(id);
+                    PathStatus::SessionGone
+                }
+                PathStatus::PathGone => {
+                    session.member(path.accepted_id).unwrap().retire_from_peer();
+                    let status = ().check_path(&query, &request).await.unwrap();
+                    assert!(matches!(status, PathStatus::PathGone));
+                    status
+                }
+            };
+            query.send_rsp(Ok::<_, Error>(status)).await;
+            if !matches!(expected, PathStatus::PathGone) {
+                let slots = &state.rdma_devices[path.device_index()].recovery_probes;
+                wait_until(|| state.waiter.pending_count() == 0 && slots.available_permits() == 4)
+                    .await;
+                fixture.assert_unchanged().await;
+                assert!(!path.state.is_suspect());
+                if matches!(expected, PathStatus::Present) {
+                    assert_eq!(path.quiet_delivery(), Some(id));
+                    path.remove_test_delivery(id);
+                }
+            }
+        }
+        wait_until(|| !path.state.is_ok() && peer.healthy_count() == 2).await;
+        assert!(peer.contains_active(&old[1]));
+        assert!(Arc::ptr_eq(&path.session, &peer.live_session().unwrap()));
+        drop(old);
         fixture.shutdown().await;
     }
 
