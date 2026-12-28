@@ -53,6 +53,11 @@ workload failures make the client exit with a nonzero status.
 The demo client defaults to JSON. Pass `--use-msgpack` to use the library's
 default MessagePack encoding on any typed transport. The server accepts both.
 
+In all client modes, `--max-retries N` limits [retries](../docs/endpoints.md#acquisition-and-retries)
+for transient failures before transport acceptance (default 2). Use
+`--max-retries 0` to observe failures on the first attempt. The pool can
+still try equivalent addresses within that attempt.
+
 ## HTTP and OpenAPI
 
 When the listener includes `http`, ordinary HTTP callers can invoke registered

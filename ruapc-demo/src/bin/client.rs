@@ -35,6 +35,10 @@ struct Args {
     #[arg(long)]
     use_msgpack: bool,
 
+    /// Retry transient failures before transport acceptance up to N times.
+    #[arg(long, value_name = "N", default_value_t = Client::default().max_retries)]
+    max_retries: u32,
+
     /// HTTP base path, matching the server (e.g. /api).
     #[arg(long, default_value = "")]
     http_base_path: String,
@@ -108,6 +112,14 @@ impl Args {
             return Ok(());
         };
         Err(Error::new(ErrorKind::InvalidArgument, message.into()))
+    }
+
+    fn client(&self) -> Client {
+        Client {
+            use_msgpack: self.use_msgpack,
+            max_retries: self.max_retries,
+            ..Default::default()
+        }
     }
 
     fn context(&self) -> Result<Context> {
@@ -388,8 +400,7 @@ async fn load_test(args: Args, ctx: Context) -> Result<()> {
         tasks.spawn(async move {
             let client = Client {
                 timeout: Duration::from_secs(5),
-                use_msgpack: args.use_msgpack,
-                ..Default::default()
+                ..args.client()
             };
             let mut op = Workload::create(&client, &ctx, &args, seed)?;
             let mut latencies = args.bench.then(histogram);
@@ -538,10 +549,7 @@ async fn async_main(args: Args) -> Result<()> {
     if args.bench || args.stress {
         return load_test(args, ctx).await;
     }
-    let client = Client {
-        use_msgpack: args.use_msgpack,
-        ..Default::default()
-    };
+    let client = args.client();
     match args.rpc {
         Rpc::Echo => {
             let request = Request(args.value);
@@ -569,6 +577,15 @@ mod tests {
     use super::*;
     #[cfg(feature = "rdma")]
     use ruapc::rdma::RdmaSubnetPolicy;
+
+    #[test]
+    fn client_retry_limit_applies_to_all_modes() {
+        let retries = |args: &[&str]| Args::try_parse_from(args).unwrap().client().max_retries;
+        assert_eq!(retries(&["client"]), Client::default().max_retries);
+        assert_eq!(retries(&["client", "--max-retries", "1"]), 1);
+        assert_eq!(retries(&["client", "--bench", "--max-retries=0"]), 0);
+        assert_eq!(retries(&["client", "--stress", "--max-retries=0"]), 0);
+    }
 
     #[test]
     fn echo_workers_cycle_prepared_inputs_independently() {
