@@ -32,9 +32,15 @@ async fn check_discovery(
     let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let endpoint: Endpoint = format!("{scheme}://{addr}").parse().unwrap();
     let transport = endpoint.transport();
-    let ctx = Context::create(client_config)
-        .unwrap()
-        .with_endpoint(endpoint);
+    // Distinct callback names make a daemon's or another client's document detectable.
+    let make_client = |method: &'static str| {
+        let mut router = Router::default();
+        router.add_method::<(), ruapc::Result<()>>(method, Box::new(|_, _| Ok(())));
+        Context::create_with_router(router, client_config)
+            .unwrap()
+            .with_endpoint(endpoint.clone())
+    };
+    let ctx = make_client("First/callback");
     let client = Client::default();
 
     let json = fetch_openapi(&client, &ctx).await.unwrap();
@@ -62,14 +68,21 @@ async fn check_discovery(
         assert_eq!(json, raw);
     }
 
-    // The client has its own directory and no listener.
-    let peer = client.peer_schema(&ctx, &()).await.unwrap();
-    let peer: Value = serde_json::from_str(&peer).unwrap();
-    assert_eq!(
-        peer,
-        serde_json::to_value(&ctx.state.router.openapi).unwrap()
+    // Through ruapcd both SDK contexts share a daemon and the same remote peer.
+    let other = make_client("Second/callback");
+    let check_peer = async |ctx: &Context, path: &str| {
+        let peer = client.peer_schema(ctx, &()).await.unwrap();
+        let peer: Value = serde_json::from_str(&peer).unwrap();
+        assert!(peer["paths"][path]["post"].is_object(), "missing {path}");
+        assert_eq!(
+            peer,
+            serde_json::to_value(&ctx.state.router.openapi).unwrap()
+        );
+    };
+    tokio::join!(
+        check_peer(&ctx, "/First/callback"),
+        check_peer(&other, "/Second/callback")
     );
-    assert!(peer["paths"].get("/Inspect/peer_schema").is_none());
 
     server.stop();
     server.join().await;

@@ -96,6 +96,16 @@ pub struct Router {
 
 impl Default for Router {
     fn default() -> Self {
+        let mut router = Self::transport_only();
+        SchemaService::ruapc_export(Arc::new(()), &mut router);
+        router
+    }
+}
+
+impl Router {
+    /// The shared RDMA daemon handles memory and transport operations locally.
+    /// Discovery belongs to the SDK router that owns the parent request.
+    pub(crate) fn transport_only() -> Self {
         let mut this = Self {
             schemas: SchemaRegistry::default(),
             methods: HashMap::default(),
@@ -104,13 +114,10 @@ impl Default for Router {
         let dummy = Arc::new(());
         MemoryService::ruapc_export(dummy.clone(), &mut this);
         #[cfg(feature = "rdma")]
-        RdmaService::ruapc_export(dummy.clone(), &mut this);
-        SchemaService::ruapc_export(dummy, &mut this);
+        RdmaService::ruapc_export(dummy, &mut this);
         this
     }
-}
 
-impl Router {
     /// Interposes on an existing handler without changing its schemas.
     #[cfg(any(
         test,

@@ -106,7 +106,8 @@ pub async fn serve_with_admin(
     let lanes = lane_count(config.rdma_manager_lanes, qps, threads)?;
     let count = worker::worker_count(config.rdma_manager_workers, lanes, threads, qps)?;
     let mut incoming = connections::Connections::new(config)?;
-    let base = Context::create(config)?;
+    // A local handler takes precedence over forwarding to the caller's SDK.
+    let base = Context::create_with_router(crate::Router::transport_only(), config)?;
     if base.state.rdma_devices.is_empty() {
         return Err(invalid("ruapcd found no usable RDMA devices"));
     }

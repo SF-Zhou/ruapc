@@ -60,8 +60,8 @@ pub struct State {
 impl State {
     /// Validates configuration, discovers devices, builds method schemas, and
     /// creates buffer/connection pools and response-waiter expiry tracking.
-    /// Requires a Tokio runtime. Built-in methods are registered by
-    /// [`Router::default`], before this function receives the router.
+    /// Requires a Tokio runtime. The supplied router already contains the
+    /// built-in methods handled by this state.
     ///
     /// Returns shared state and a guard that requests connection-pool shutdown
     /// on drop. Configuration, OpenAPI conversion and pool initialization errors

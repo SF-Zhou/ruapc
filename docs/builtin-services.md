@@ -80,8 +80,10 @@ configured HTTP base path. The base path does not change wire names.
 
 **Exposure.** Every RPC peer can fetch the complete document without
 authentication. This includes reverse calls to a client router over an
-established bidirectional connection. Review schema descriptions and
-examples for sensitive data. Disabling HTTP leaves RPC discovery available.
+established bidirectional connection. With `ruapcd`, [reverse discovery](rdma-manager.md#reverse-calls)
+requires a live parent request and returns that SDK's document. Review
+schema descriptions and examples for sensitive data. Disabling HTTP
+leaves RPC discovery available.
 
 ## Remote memory: `MemoryService`
 
