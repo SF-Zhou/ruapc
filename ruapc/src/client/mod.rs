@@ -14,6 +14,7 @@ use std::time::Duration;
 
 mod request;
 pub(crate) use request::ReadAttachment;
+pub use request::{JsonReply, call_json};
 
 /// Configuration shared by generated RPC client methods.
 ///

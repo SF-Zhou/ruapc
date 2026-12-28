@@ -1,6 +1,8 @@
 //! Request execution: validate, acquire/send with retries, receive exactly once.
 
 mod body;
+mod json;
+pub use json::{JsonReply, call_json};
 
 use body::{Direct, Prepared, RequestBody, SendPath};
 use schemars::JsonSchema;
@@ -834,6 +836,34 @@ mod tests {
             1,
             "closure must not restart an exhausted response budget"
         );
+    }
+
+    #[tokio::test]
+    async fn dynamic_json_preserves_bytes_and_does_not_replay_an_accepted_request() {
+        use crate::sockets::test_util::Sent;
+
+        let (sender, mut queue) = tokio::sync::mpsc::channel(1);
+        let mut ctx = connected_context(sender);
+        ctx.deadline = Some(std::time::Instant::now() + Duration::from_secs(5));
+        let client = Client {
+            timeout: Duration::from_secs(60),
+            ..Client::default()
+        };
+        let body = r#"{ "id": 340282366920938463463374607431768211455, "v": 1.00e2 }"#;
+        let mut request = Box::pin(call_json(&client, &ctx, "Test/raw", body));
+        assert!(futures_util::poll!(request.as_mut()).is_pending());
+        let sent = Sent::decode(queue.try_recv().unwrap()).message();
+        assert_eq!(sent.meta.method.as_str(), "Test/raw");
+        assert_eq!(sent.meta.payload_format(), PayloadFormat::Json);
+        assert!((1..=5000).contains(&sent.meta.timeout_ms));
+        assert_eq!(sent.payload.contiguous().unwrap(), body.as_bytes());
+        ctx.state.waiter.fail_connection(
+            ctx.conn_id().unwrap(),
+            &Error::kind(ErrorKind::ConnectionClosed),
+        );
+        assert_eq!(request.await.unwrap_err().kind, ErrorKind::ConnectionClosed);
+        assert_eq!(ctx.state.waiter.pending_count(), 0);
+        assert_eq!(send_attempts(&ctx), 1);
     }
 
     #[tokio::test]

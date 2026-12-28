@@ -6,12 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- `ruapc::call_json` calls a method by name over TCP, WebSocket or HTTP/2.
+  It preserves the JSON result envelope and distinguishes remote framework
+  errors from application errors.
+- `Router::is_valid_method_name` checks wire names without registering a method.
+
 ### Changed
 
 - Network and IPC payloads share a contiguous byte view. A pool-backed
   `Payload::into_bytes()` now retains its buffer until the last view drops.
-- **Breaking** `ruapc_wire::frame::encode_with_reservation` returns `BytesMut`
-  so stream transports can write or batch frames before sharing them. Call
+- **Breaking** `ruapc_wire::frame::encode_with_reservation` now accepts
+  `impl EncodePayload` and returns `BytesMut`. Pass a shared reference to a
+  serializable value or use `EncodedPayload` for pre-encoded bytes. Call
   `.freeze()` for `Bytes`. The simpler `frame::encode` still returns `Bytes`.
 - Ordinary RDMA replies can reuse a [ready ingress QP](docs/rdma-connection.md).
 - Raise the per-call [attachment limits](docs/remote-memory.md#spaces-and-copy-operations)

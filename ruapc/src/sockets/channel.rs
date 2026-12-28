@@ -109,10 +109,10 @@ impl ChannelConnection {
     /// Charge large frames incrementally, before the encoder grows its
     /// buffer. Never block with a partially serialized frame or a queue slot
     /// held. Small replies, including overload errors, need no byte permits.
-    pub(super) fn encode_message(
+    pub(crate) fn encode_message(
         &self,
         meta: &MsgMeta,
-        payload: &impl Serialize,
+        payload: impl ruapc_wire::EncodePayload,
     ) -> Result<Outbound> {
         let mut queued: Option<OwnedSemaphorePermit> = None;
         let bytes = frame::encode_with_reservation(meta, payload, SMALL_MESSAGE_BYTES, |needed| {

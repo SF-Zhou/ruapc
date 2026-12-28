@@ -85,6 +85,29 @@ impl Router {
         method.func = wrap(original);
     }
 
+    /// Checks the wire name syntax accepted by [`Self::add_method`].
+    /// This does not require a registered method or a running server.
+    /// An HTTP client must also ensure the path is valid for its transport.
+    ///
+    /// ```
+    /// use ruapc::Router;
+    /// assert!(Router::is_valid_method_name("Catalog.v1/get"));
+    /// assert!(!Router::is_valid_method_name("Catalog.v1/get/extra"));
+    /// ```
+    #[must_use]
+    pub fn is_valid_method_name(name: &str) -> bool {
+        name.split_once('/').is_some_and(|(service, method)| {
+            // Match the macro's service name rules. URL parsers normalize dot segments.
+            !matches!(service, "" | "." | "..")
+                && service
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+                && !method.is_empty()
+                && !method.contains('/')
+                && method.trim() == method
+        })
+    }
+
     /// Registers a method and its request/response schemas.
     ///
     /// Normally called by [`#[service]`](crate::service). `name` is the wire name
@@ -104,18 +127,8 @@ impl Router {
         Rsp: JsonSchema,
     {
         let name = name.into();
-        let valid_name = name.split_once('/').is_some_and(|(service, method)| {
-            // Match the macro's service name rules. URL parsers normalize dot segments.
-            !matches!(service, "" | "." | "..")
-                && service
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
-                && !method.is_empty()
-                && !method.contains('/')
-                && method.trim() == method
-        });
         assert!(
-            valid_name,
+            Self::is_valid_method_name(&name),
             "RPC method `{name}` must have the form `Service/method`. \
              Use ASCII letters, digits or `-._~` for the service, excluding `.` and `..`"
         );

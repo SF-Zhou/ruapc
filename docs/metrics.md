@@ -44,7 +44,9 @@ records the original RPC method. The internal delivery and validation RPCs use
 transport admission and add no application method samples.
 
 `method` is the registered wire name, such as `Echo/echo`. All unrecognized
-framed methods share the server label `_OTHER`. `transport` is `TCP`, `WS`,
+framed methods share the server label `_OTHER`. Dynamic `ruapc::call_json`
+calls share the client label `_DYNAMIC` so arbitrary wire names cannot grow
+the client metrics cache. `transport` is `TCP`, `WS`,
 `HTTP` (unary or streaming), `RDMA`, or `unknown` when the client has no
 destination. These labels exclude addresses, connection IDs, request IDs, and
 error text.
