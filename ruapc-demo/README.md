@@ -53,6 +53,11 @@ workload failures make the client exit with a nonzero status.
 The demo client defaults to JSON. Pass `--use-msgpack` to use the library's
 default MessagePack encoding on any typed transport. The server accepts both.
 
+In all client modes, `--max-retries N` limits [retries](../docs/endpoints.md#acquisition-and-retries)
+for transient failures before transport acceptance (default 2). Use
+`--max-retries 0` to observe failures on the first attempt. The pool can
+still try equivalent addresses within that attempt.
+
 ## HTTP and OpenAPI
 
 When the listener includes `http`, ordinary HTTP callers can invoke registered
@@ -306,6 +311,81 @@ Add `--pool-mem-mb 10240 --pool-preallocate` to allocate and register a
 [application memory requirements](../docs/rdma-manager.md#application-memory)
 before launching the client. Without `--pool-preallocate` the pool grows
 on demand.
+
+### Two-host RDMA recovery
+
+Run the [recovery example](examples/recovery) on two dedicated Linux RDMA
+hosts on a trusted network. The [controller](benchmarks/recovery.py) needs
+Python 3.10+ on a POSIX host with noninteractive SSH access to both machines.
+Each remote host needs GNU `timeout`. Only workload and normal connection
+traffic use RuaPC. The controller carries fault commands and replies over SSH.
+
+```bash
+cargo build --locked --release -p ruapc-demo --no-default-features --features rdma --example recovery
+cargo build --locked --release -p ruapc --no-default-features --features rdma --bin ruapcd
+```
+
+Place `target/release/examples/recovery` on both hosts and
+`target/release/ruapcd` on the client in the same absolute directory
+(`$bin_dir`). Set the host names, one RDMA device per host and a server IP
+reachable from the client. Port zero lets the server choose the bootstrap port.
+Keep the resulting JSON Lines and host details private.
+
+```bash
+umask 077
+out=$(mktemp -d)
+python3 ruapc-demo/benchmarks/recovery.py \
+  --server "$server_host" --client "$client_host" --address "$server_ip:0" \
+  --server-device "$server_nic" --client-device "$client_nic" --bin-dir "$bin_dir" \
+  --workers 48 --cycles 5 > "$out/recovery.jsonl"
+```
+
+By default the controller runs direct RDMA and then a private `ruapcd`.
+Select one with `--mode direct` or `--mode managed`. The timeout is 300 seconds
+per mode. Increase `--timeout` for longer runs. Each mode keeps one client
+across all cycles and sets `Client::max_retries = 0`. Workers (4–256, default 8)
+cycle through a 16-byte echo, a typed echo, `remote_read` and `remote_write`
+with a lent destination. The last three use `--bytes` (1 byte to 4 MiB,
+default 1 MiB). Small typed bodies may fit inline. Each worker must succeed
+before injection, after acknowledgement and again after coverage returns.
+
+One cycle runs `--faults one,all,restart,pause` in order. Select a subset
+with a comma-separated list. None of the faults changes the physical link.
+
+| Fault | Server action | Expected recovery on both sides |
+|---|---|---|
+| `one` | Silently retire one active inbound QP. | Same session, three original QP numbers and one replacement. |
+| `all` | Retire all four inbound QPs in the selected session. | New session with four active QPs. |
+| `restart` | Stop and recreate the server in the same process at the same address, preserving the audit. | New session and release of the old server state. |
+| `pause` | Suspend only the example server process for 350 ms. | Same session and QP numbers, with no suspect paths left. |
+
+Times use the client's monotonic clock from sending the command (`fault_ms`).
+`ack_ms` includes the control round trip. `suspect_ms` records the first
+client sample with any suspect path, if observed. `detection_ms` is the first
+sampled change in active membership or an increased stall count during a pause.
+Light traffic may leave the [stall clocks](../docs/rdma-connection.md#fast-stall-detection)
+unarmed, in which case pause detection can be `null`. `first_success_ms` is
+the first verified completion of a call started after acknowledgement.
+`coverage_ms` records the expected healthy client paths, also requiring all
+workers to resume for a pause. Samples compare session IDs and QP numbers
+locally on each host. Immediate reuse of a QP number can obscure a replacement.
+
+`reclaimed_ms` includes draining workers and observing both ends idle.
+Connections, registered QPs and reserved CQ credits must return to baseline.
+READ usage, outstanding waiters, pending accept leases and retired server
+states must clear. The daemon reports SDK admission slots in place of internal
+waiters and leases. Unavailable counters are `null`. These observations bound
+reclamation time and do not establish individual DMA completion.
+
+Check the exit status and the final `"audit":"passed"` for each mode.
+Per-workload latency percentiles include verified successes during warmup
+and final checks. The audit also counts one initial bootstrap echo.
+Transport errors during injection are counted by kind. Every successful
+call must enter its handler exactly once. Failed calls may enter at most
+once (`failed_after_entry` counts those that did). During a pause only
+`ConnectionClosed` before handler entry is permitted, since changing paths
+during admission can require a retry. Duplicate entries, corrupt data and
+unrestored lent destinations fail the run.
 
 ### Comparing direct and managed RDMA
 

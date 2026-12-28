@@ -287,7 +287,16 @@ async fn client_accepts_one_address_group_and_rejects_multiple_schemes() {
     drop(unavailable);
     for transport in ["tcp", "ws", "http"] {
         let endpoint = format!("{transport}://{dead},{},{}", server.addr, server.addr);
-        let output = client(&[&endpoint, "--rpc", "read", "--buffer-size", "4097"]).await;
+        // Trying another address in this group does not spend a retry.
+        let output = client(&[
+            &endpoint,
+            "--max-retries=0",
+            "--rpc",
+            "read",
+            "--buffer-size",
+            "4097",
+        ])
+        .await;
         assert!(
             output.status.success(),
             "{}",
@@ -308,6 +317,7 @@ async fn client_accepts_one_address_group_and_rejects_multiple_schemes() {
 async fn client_reports_argument_connection_and_preparation_errors() {
     for (flags, message) in [
         (vec!["--secs", "0"], "--secs"),
+        (vec!["--max-retries", "4294967296"], "--max-retries"),
         (vec!["--coroutines", "0"], "--coroutines"),
         (vec!["--offered-rps", "1"], "--bench"),
         (vec!["--bench", "--offered-rps", "0"], "--offered-rps"),

@@ -5,6 +5,8 @@ two-host measurements. The [published results](benchmark-results.md) include
 echo latency, RPC rates and verified remote-memory throughput. The
 [paired manager benchmark](../ruapc-demo/README.md#comparing-direct-and-managed-rdma)
 compares direct and shared RDMA in separate processes on one Linux host.
+Use the [two-host recovery test](../ruapc-demo/README.md#two-host-rdma-recovery)
+to verify mixed workloads across injected RDMA failures.
 The Cargo harnesses below isolate RPC and component costs.
 
 <a id="allocator"></a>
