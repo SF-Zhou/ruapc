@@ -41,6 +41,14 @@ let selected = choose_path(&candidates, preference, RdmaSubnetPolicy::Prefer, [0
 assert_eq!(selected, Some(1));
 ```
 
+## Comparing active paths
+
+`route::RouteSample` ranks the load on an active QP. Use `rank()` for
+ordinary selection and `ingress_rank()` for the QP that received a
+request when choosing a reply path. Lower ranks win. A default rank
+permits early exit. The runtime still checks the selected path at
+submission. See [routing within a session](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-connection.md#routing-within-a-session).
+
 ## Planning concurrent connections
 
 Use `assignment::plan_additions` to choose several paths in launch order.

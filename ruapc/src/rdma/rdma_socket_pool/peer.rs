@@ -251,7 +251,7 @@ impl PeerState {
         let generation = self.session.load();
         let session = generation.as_ref()?;
         let path = if avoided_remote_nics.is_empty() {
-            session.select_for_read(read_charge, &self.next_stripe)
+            session.select_route(read_charge, &self.next_stripe, None)
         } else {
             session.select_where(read_charge, &self.next_stripe, |s| {
                 !avoided_remote_nics.contains(&s.path.remote.device)
@@ -474,11 +474,27 @@ mod tests {
             }
         };
 
+        let ingress = Arc::downgrade(&a);
+        let cursor = AtomicUsize::new(1);
+        let reply = || {
+            a.session
+                .select_route(0, &cursor, Some(&ingress))
+                .unwrap()
+                .conn_id
+        };
+        // An optimal ingress wins without consuming a rotation ticket.
+        assert_eq!(reply(), a.conn_id);
+        assert_eq!(cursor.load(Ordering::Relaxed), 1);
+        a.state.set_suspect(true);
+        assert_eq!(reply(), b.conn_id);
+        a.state.set_suspect(false);
+
         let slot = a.pending_sender.try_reserve().unwrap();
+        assert_eq!(reply(), b.conn_id);
         assert_selected(b.conn_id);
         drop(slot);
 
-        assert_eq!(a.route_rank(&mut None, 0), b.route_rank(&mut None, 0));
+        assert_eq!(a.route_load(&mut None, 0), b.route_load(&mut None, 0));
         let pool_order = [pick(), pick()];
         let session_order = [select(), select()];
         for order in [pool_order, session_order] {
@@ -492,6 +508,17 @@ mod tests {
             pool.try_acquire(&endpoint, &HashSet::from([a.path.remote.device.clone()]))
                 .is_none()
         );
+        // A single outstanding credit affects ordinary traffic. A reply
+        // can still prefer the ingress until it exhausts the negotiated window.
+        assert!(matches!(
+            a.state.try_acquire(),
+            crate::rdma::SendPermit::Granted { window_tail: false }
+        ));
+        assert_selected(b.conn_id);
+        assert_eq!(reply(), a.conn_id);
+        while let crate::rdma::SendPermit::Granted { .. } = a.state.try_acquire() {}
+        assert_eq!(reply(), b.conn_id);
+
         // A reader can still hold the snapshot from before the drain.
         b.mark_draining();
         assert!(b.state.is_ok());

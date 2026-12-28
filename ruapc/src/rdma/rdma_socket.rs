@@ -14,11 +14,11 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use ruapc_rdma_policy::route::RouteSample;
 use ruapc_wire::RdmaBinding;
 use tokio::sync::{Notify, mpsc::Sender, oneshot};
 
 use self::{read::ReadCredits, transport::QpTransport};
-use super::rdma_state::RouteRank;
 use super::{RdmaBandwidthLimiter, RdmaConnDirection, RdmaPathInfo, RdmaSession, RdmaState};
 use crate::{
     Buffer, BufferPool, Context, Error, State,
@@ -177,8 +177,8 @@ impl RdmaSocket {
         self.read_credits().device_exhausted()
     }
 
-    pub(super) fn route_rank(&self, now: &mut Option<Instant>, read_charge: u64) -> RouteRank {
-        self.state.route_rank(
+    pub(super) fn route_load(&self, now: &mut Option<Instant>, read_charge: u64) -> RouteSample {
+        self.state.route_load(
             &self.pending_sender,
             &self.bandwidth_limiter,
             now,

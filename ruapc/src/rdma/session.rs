@@ -14,6 +14,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
+use ruapc_rdma_policy::route::RouteRank;
 use ruapc_wire::RdmaBinding;
 use tokio::sync::{Notify, mpsc::Sender};
 
@@ -157,19 +158,18 @@ impl Members {
 
 /// Prefer the first minimum in the caller's rotated order. A verified,
 /// idle path has the minimum (default) rank. Leave later weak members
-/// untouched and share one lazy clock sample among all busy paths.
+/// untouched.
 #[inline]
 fn best_route<T, R: Ord + Default>(
     mut paths: impl Iterator<Item = T>,
-    rank: impl Fn(&T, &mut Option<Instant>) -> R,
+    mut rank: impl FnMut(&T) -> R,
 ) -> Option<T> {
     let mut best = paths.next()?;
-    let mut now = None;
-    let mut best_rank = rank(&best, &mut now);
+    let mut best_rank = rank(&best);
     while best_rank != R::default()
         && let Some(path) = paths.next()
     {
-        let candidate = rank(&path, &mut now);
+        let candidate = rank(&path);
         if candidate < best_rank {
             best = path;
             best_rank = candidate;
@@ -454,7 +454,7 @@ impl RdmaSession {
             .filter_map(|&i| members.all[i].live())
             .filter(|p| !p.state.is_suspect())
             .map(|p| (p.managed_qp_rank(inbound), p));
-        let (rank, preferred) = best_route(paths, |(rank, _), _| *rank)?;
+        let (rank, preferred) = best_route(paths, |(rank, _)| *rank)?;
         // Defer to the pool's selection when it avoids a local queue. A
         // single busy QP must not throttle unrelated paths on this NIC.
         if rank.0 != 0
@@ -490,7 +490,7 @@ impl RdmaSession {
     /// Rank the published load signals first. Upgrading every weak socket
     /// writes to each QP's reference count on every response.
     pub(crate) fn select(&self) -> Option<Arc<RdmaSocket>> {
-        self.select_for_read(0, &self.cursor)
+        self.select_route(0, &self.cursor, None)
     }
 
     /// A reader can hold the old snapshot until after a handoff closed its
@@ -511,25 +511,47 @@ impl RdmaSession {
         })
     }
 
-    pub(super) fn select_for_read(
+    pub(super) fn select_route(
         &self,
         read_charge: u64,
         cursor: &AtomicUsize,
+        ingress: Option<&Weak<RdmaSocket>>,
     ) -> Option<Arc<RdmaSocket>> {
+        // Seed the rotated scan with the ingress, if any. Only a provably
+        // minimal rank can win without taking a membership snapshot.
+        let mut now = None;
+        let mut hint = None;
+        if let Some(path) = ingress.and_then(|origin| self.preferred_ingress(origin)) {
+            let rank = path.route_load(&mut now, read_charge).ingress_rank();
+            if rank == RouteRank::default() {
+                return Some(path);
+            }
+            hint = Some((path.conn_id, rank));
+        }
         self.select_current(|members| {
             if let &[only] = members.active.as_slice() {
                 return members.all[only].live();
             }
             let paths = members.rotated(cursor);
             let usable = paths.clone().filter(|m| m.selectable());
-            let chosen = best_route(usable, |m, now| {
-                m.state.route_rank(&m.pending, &m.limiter, now, read_charge)
+            // Use one lazy clock sample for the entire scan, including the
+            // ingress observation. Congested ties retain rotated order.
+            let mut now = now;
+            let chosen = best_route(usable, |m| {
+                if let Some((id, rank)) = hint
+                    && id == m.id
+                {
+                    return rank;
+                }
+                m.state
+                    .route_load(&m.pending, &m.limiter, &mut now, read_charge)
+                    .rank()
             })?;
             // A concurrent close or drain can invalidate the winner. Recheck
             // live sockets in the same order without rotating the cursor twice.
             chosen.live().or_else(|| {
-                best_route(paths.filter_map(Member::live), |p, now| {
-                    p.route_rank(now, read_charge)
+                best_route(paths.filter_map(Member::live), |p| {
+                    p.route_load(&mut now, read_charge).rank()
                 })
             })
         })
@@ -549,7 +571,8 @@ impl RdmaSession {
                 .rotated(cursor)
                 .filter_map(Member::live)
                 .filter(|p| allowed(p));
-            best_route(paths, |p, now| p.route_rank(now, read_charge))
+            let mut now = None;
+            best_route(paths, |p| p.route_load(&mut now, read_charge).rank())
         })
     }
 
@@ -570,32 +593,45 @@ impl RdmaSession {
 
     /// Wait for a selectable path until the caller's deadline or the last
     /// member detaches. Without a deadline, fail immediately if none is ready.
-    pub(crate) async fn acquire(&self, deadline: Option<Instant>) -> Result<Arc<RdmaSocket>> {
-        self.acquire_for_read(deadline, 0).await
+    pub(crate) fn acquire(
+        &self,
+        deadline: Option<Instant>,
+    ) -> impl Future<Output = Result<Arc<RdmaSocket>>> {
+        self.acquire_route(deadline, 0, None)
     }
 
-    pub(crate) async fn acquire_for_read(
+    pub(crate) fn acquire_for_read(
         &self,
         deadline: Option<Instant>,
         read_charge: u64,
+    ) -> impl Future<Output = Result<Arc<RdmaSocket>>> {
+        self.acquire_route(deadline, read_charge, None)
+    }
+
+    async fn acquire_route(
+        &self,
+        deadline: Option<Instant>,
+        read_charge: u64,
+        ingress: Option<&Weak<RdmaSocket>>,
     ) -> Result<Arc<RdmaSocket>> {
-        if let Some(path) = self.select_for_read(read_charge, &self.cursor) {
+        if let Some(path) = self.select_route(read_charge, &self.cursor, ingress) {
             return Ok(path);
         }
-        Box::pin(self.wait_for_activation(deadline, read_charge)).await
+        Box::pin(self.wait_for_activation(deadline, read_charge, ingress)).await
     }
 
     async fn wait_for_activation(
         &self,
         deadline: Option<Instant>,
         read_charge: u64,
+        ingress: Option<&Weak<RdmaSocket>>,
     ) -> Result<Arc<RdmaSocket>> {
         let deadline = deadline.ok_or_else(|| Error::kind(ErrorKind::ConnectionClosed))?;
         loop {
             // Subscribe before checking again to avoid missing a concurrent
             // activation or the final detach.
             let changed = self.changed.notified();
-            if let Some(path) = self.select_for_read(read_charge, &self.cursor) {
+            if let Some(path) = self.select_route(read_charge, &self.cursor, ingress) {
                 return Ok(path);
             }
             if self.members.load().all.is_empty() {
@@ -733,14 +769,12 @@ impl RdmaSession {
         let prefer_ingress = meta.prefer_rdma_ingress();
         meta.set_prefer_rdma_ingress(false);
         loop {
-            let origin = if prefer_ingress || !self.multiple.load(Ordering::Relaxed) {
-                self.preferred_ingress(origin)
+            // Managed classes and an unconfirmed retirement can explicitly
+            // request the ingress. Ordinary replies share request ranking.
+            let path = if prefer_ingress && let Some(path) = self.preferred_ingress(origin) {
+                path
             } else {
-                None
-            };
-            let path = match origin {
-                Some(path) => path,
-                None => self.acquire(deadline).await?,
+                self.acquire_route(deadline, 0, Some(origin)).await?
             };
             match path
                 .send_encoded(
@@ -856,7 +890,7 @@ mod tests {
         let rank = || {
             member
                 .state
-                .route_rank(&member.pending, &member.limiter, &mut None, 0)
+                .route_load(&member.pending, &member.limiter, &mut None, 0)
         };
         let held = conn.socket.pending_sender.try_reserve().unwrap();
         assert_eq!(rank().queued, 1);
@@ -1061,7 +1095,7 @@ mod tests {
             visited += 1;
             member.upgrade()
         });
-        let chosen = best_route(paths, |load, _| (0, 0, 0, **load)).unwrap();
+        let chosen = best_route(paths, |load| (0, 0, 0, **load)).unwrap();
         assert!(Arc::ptr_eq(&chosen, &idle));
         assert_eq!(visited, 3);
     }
@@ -1079,11 +1113,8 @@ mod tests {
         for start in 0..ranks.len() {
             let paths = (start..ranks.len()).chain(0..start);
             let expected = paths.clone().min_by_key(|&i| ranks[i]);
-            assert_eq!(best_route(paths, |&i, _| ranks[i]), expected);
+            assert_eq!(best_route(paths, |&i| ranks[i]), expected);
         }
-        assert_eq!(
-            best_route(std::iter::empty::<usize>(), |&i, _| ranks[i]),
-            None
-        );
+        assert_eq!(best_route(std::iter::empty::<usize>(), |&i| ranks[i]), None);
     }
 }

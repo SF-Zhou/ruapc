@@ -3,6 +3,7 @@
 pub mod assignment;
 pub mod coverage;
 pub mod rebalance;
+pub mod route;
 
 use std::collections::{HashMap, HashSet};
 
