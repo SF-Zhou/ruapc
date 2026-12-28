@@ -691,33 +691,31 @@ impl RdmaSession {
     }
 
     /// A failed submission can choose another member. Acceptance is final.
-    pub(crate) async fn respond(
+    pub(crate) fn respond(
         &self,
         origin: &Weak<RdmaSocket>,
         meta: &mut MsgMeta,
         payload: impl ruapc_wire::EncodePayload + Copy,
         state: &Arc<State>,
         deadline: Option<Instant>,
-    ) -> Result<()> {
-        self.respond_with(origin, meta, state, deadline, |path, meta| {
+    ) -> impl Future<Output = Result<()>> {
+        self.respond_with(origin, meta, state, deadline, move |path, meta| {
             path.serialize_msg(RdmaBinding::Session, meta, payload, deadline)
         })
-        .await
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) async fn respond_shared(
+    pub(crate) fn respond_shared(
         &self,
         origin: &Weak<RdmaSocket>,
         meta: &mut MsgMeta,
         state: &Arc<State>,
         deadline: Instant,
         claim: impl Fn() -> Result<Vec<Buffer>>,
-    ) -> Result<()> {
-        self.respond_with(origin, meta, state, Some(deadline), |path, meta| {
+    ) -> impl Future<Output = Result<()>> {
+        self.respond_with(origin, meta, state, Some(deadline), move |path, meta| {
             path.frame_body_blocks(RdmaBinding::Session, meta, claim()?, Some(deadline))
         })
-        .await
     }
 
     async fn respond_with(

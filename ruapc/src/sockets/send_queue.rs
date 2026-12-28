@@ -173,7 +173,7 @@ pub(crate) async fn reserve_send<T, F: Future<Output = SubmitError>>(
 }
 
 #[cold]
-pub(super) async fn wait_for_slot<T>(
+pub(crate) async fn wait_for_slot<T>(
     sender: &mpsc::Sender<T>,
     deadline: Option<Instant>,
     closed: impl Future<Output = SubmitError>,

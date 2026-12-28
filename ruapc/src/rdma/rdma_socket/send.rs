@@ -20,7 +20,7 @@ use super::{
 use crate::{
     Buffer, Error, ErrorKind, MsgMeta, State,
     rdma::{SendPermit, SendReservations},
-    sockets::{SendRequest, SubmitError, SubmitResult, reserve_send},
+    sockets::{SendRequest, SubmitError, SubmitResult, wait_for_slot},
 };
 
 impl RdmaSocket {
@@ -69,7 +69,7 @@ impl RdmaSocket {
         .map_err(SubmitError::into_error)
     }
 
-    pub(crate) async fn send_on_path(
+    pub(crate) fn send_on_path(
         self: &Arc<Self>,
         binding: RdmaBinding,
         meta: &mut MsgMeta,
@@ -77,31 +77,30 @@ impl RdmaSocket {
         state: &Arc<State>,
         response_deadline: Option<Instant>,
         reservations: &mut SendReservations,
-    ) -> SubmitResult<()> {
+    ) -> impl Future<Output = SubmitResult<()>> {
         self.send_encoded(
             binding,
             meta,
-            |meta, by| self.serialize_msg(binding, meta, payload, by),
+            move |meta, by| self.serialize_msg(binding, meta, payload, by),
             state,
             response_deadline,
             reservations,
         )
-        .await
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) async fn send_forwarded(
+    pub(crate) fn send_forwarded(
         self: &Arc<Self>,
         binding: RdmaBinding,
         meta: &mut MsgMeta,
         forward: &crate::managed::Forward,
         state: &Arc<State>,
         reservations: &mut SendReservations,
-    ) -> SubmitResult<()> {
+    ) -> impl Future<Output = SubmitResult<()>> {
         self.send_encoded(
             binding,
             meta,
-            |meta, by| {
+            move |meta, by| {
                 if let Some(blocks) = forward.claim_blocks()? {
                     self.frame_body_blocks(binding, meta, blocks, by)
                 } else if let Some(buffer) = forward.claim_payload()? {
@@ -123,7 +122,6 @@ impl RdmaSocket {
             None,
             reservations,
         )
-        .await
     }
 
     pub(in crate::rdma) async fn send_encoded(
@@ -216,18 +214,32 @@ impl RdmaSocket {
         // Window exhausted: hand the framed message to the poll
         // thread, which flushes (and opportunistically aggregates)
         // pending sends as credits free up.
-        let slot = match self.pending_sender.try_reserve() {
-            Ok(slot) => slot,
-            Err(_) => {
-                // Before parking, reject a lost route or cancelled request
-                // even when the software queue remains full.
-                if binding == RdmaBinding::Session {
-                    self.check_route(binding)?;
-                }
-                request.check_before_send(deadline)?;
-                reserve_send(&self.pending_sender, deadline, || self.send_closed(binding)).await?
+        let Ok(slot) = self.pending_sender.try_reserve() else {
+            // Keep both the frame and reservation state out of the common
+            // submission future once a full queue forces this send to park.
+            if binding == RdmaBinding::Session {
+                self.check_route(binding)?;
             }
+            request.check_before_send(deadline)?;
+            return Box::pin(async move {
+                let slot = wait_for_slot(&self.pending_sender, deadline, self.send_closed(binding))
+                    .await?;
+                self.enqueue_frame(slot, meta, frame, request, deadline)
+            })
+            .await;
         };
+        self.enqueue_frame(slot, meta, frame, request, deadline)
+    }
+
+    fn enqueue_frame(
+        &self,
+        slot: tokio::sync::mpsc::Permit<'_, Buffer>,
+        meta: &mut MsgMeta,
+        mut frame: InlineFrame,
+        request: &SendRequest<'_>,
+        deadline: Option<Instant>,
+    ) -> SubmitResult<()> {
+        let binding = meta.rdma_binding();
         if !self.state.is_ok() {
             // A session submission checks route eligibility first. Physical
             // submissions check the deadline before observing the closed QP.
@@ -422,6 +434,7 @@ impl RdmaSocket {
 mod tests {
     use super::super::ReadCredits;
     use super::*;
+    use crate::sockets::reserve_send;
     use tokio::sync::Semaphore;
 
     #[tokio::test]

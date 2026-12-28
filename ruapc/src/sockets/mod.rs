@@ -10,7 +10,7 @@ mod send_queue;
 pub(crate) use send_queue::TrySubmit;
 #[cfg(test)]
 pub(crate) mod test_util;
-pub(crate) use send_queue::{SendRequest, SubmitError, SubmitResult, reserve_send};
+pub(crate) use send_queue::{SendRequest, SubmitError, SubmitResult, reserve_send, wait_for_slot};
 mod connect;
 pub(crate) use channel::ChannelConnection;
 #[cfg(test)]
