@@ -70,9 +70,9 @@ struct Args {
     #[arg(long, requires = "bench", value_parser = clap::value_parser!(u64).range(1..=1_000_000_000))]
     offered_rps: Option<u64>,
 
-    /// Echo payload size in bytes (bench mode).
-    #[arg(long, default_value = "1024")]
-    payload_size: usize,
+    /// Echo payload sizes in bytes, cycled in order per benchmark worker.
+    #[arg(long, value_delimiter = ',', default_value = "1024")]
+    payload_size: Vec<usize>,
 
     /// RPC to exercise; read/write verify CRC32C on every call.
     #[arg(long, value_enum, default_value_t = Rpc::Echo)]
@@ -143,8 +143,41 @@ struct Workload<'a> {
     operation: Operation,
 }
 
+// Prepare strings before the start barrier. Stagger workers so that even
+// the first batch can contain different sizes. Repeated sizes keep their weight.
+struct EchoInputs {
+    requests: Vec<Request>,
+    index: usize,
+}
+
+impl EchoInputs {
+    fn new(args: &Args, worker: usize) -> Self {
+        let requests = if args.bench {
+            args.payload_size
+                .iter()
+                .map(|&len| Request("x".repeat(len)))
+                .collect()
+        } else {
+            vec![Request(args.value.clone())]
+        };
+        Self {
+            index: worker % requests.len(),
+            requests,
+        }
+    }
+
+    fn next(&mut self) -> &Request {
+        let request = &self.requests[self.index];
+        self.index += 1;
+        if self.index == self.requests.len() {
+            self.index = 0;
+        }
+        request
+    }
+}
+
 enum Operation {
-    Echo(Request),
+    Echo(EchoInputs),
     Read {
         source: Buffer,
         expected_crc: u32,
@@ -157,19 +190,13 @@ enum Operation {
 }
 
 impl<'a> Workload<'a> {
-    fn create(
-        client: &'a Client,
-        rpc: Rpc,
-        ctx: &Context,
-        payload: Request,
-        buffer_size: usize,
-        seed: u64,
-    ) -> Result<Self> {
-        let operation = match rpc {
-            Rpc::Echo => Operation::Echo(payload),
+    fn create(client: &'a Client, ctx: &Context, args: &Args, worker: usize) -> Result<Self> {
+        let buffer_size = args.buffer_size;
+        let operation = match args.rpc {
+            Rpc::Echo => Operation::Echo(EchoInputs::new(args, worker)),
             Rpc::Read => {
                 let mut buffer = allocate(ctx, buffer_size)?;
-                fill_pattern(&mut buffer, seed);
+                fill_pattern(&mut buffer, worker as u64);
                 let expected_crc = crc32c_of([&buffer]);
                 Operation::Read {
                     source: buffer,
@@ -187,7 +214,8 @@ impl<'a> Workload<'a> {
 
     async fn call(&mut self, ctx: &Context) -> Result<()> {
         match &mut self.operation {
-            Operation::Echo(payload) => {
+            Operation::Echo(inputs) => {
+                let payload = inputs.next();
                 let response = self.client.echo(ctx, payload).await?;
                 if response != payload.0 {
                     return Err(Error::new(
@@ -339,6 +367,9 @@ impl Schedule {
 }
 
 async fn load_test(args: Args, ctx: Context) -> Result<()> {
+    if args.bench && args.rpc == Rpc::Echo {
+        tracing::info!("echo payload sizes (bytes): {:?}", args.payload_size);
+    }
     let counters = Arc::new(Counters::default());
     let ready = Arc::new(tokio::sync::Barrier::new(args.coroutines.get()));
     let start = Arc::new(OnceLock::new());
@@ -360,19 +391,7 @@ async fn load_test(args: Args, ctx: Context) -> Result<()> {
                 use_msgpack: args.use_msgpack,
                 ..Default::default()
             };
-            let payload = if args.bench && args.rpc == Rpc::Echo {
-                Request("x".repeat(args.payload_size))
-            } else {
-                Request(args.value)
-            };
-            let mut op = Workload::create(
-                &client,
-                args.rpc,
-                &ctx,
-                payload,
-                args.buffer_size,
-                seed as u64,
-            )?;
+            let mut op = Workload::create(&client, &ctx, &args, seed)?;
             let mut latencies = args.bench.then(histogram);
             let mut schedule = args.offered_rps.map(|rate| Schedule {
                 next: seed as u64,
@@ -523,16 +542,16 @@ async fn async_main(args: Args) -> Result<()> {
         use_msgpack: args.use_msgpack,
         ..Default::default()
     };
-    let request = Request(args.value);
     match args.rpc {
         Rpc::Echo => {
+            let request = Request(args.value);
             let response = client.echo(&ctx, &request).await?;
             tracing::info!("echo rsp: {response:?}");
             let response = client.greet(&ctx, &request).await?;
             tracing::info!("greet rsp: {response:?}");
         }
         Rpc::Read | Rpc::Write | Rpc::WriteLent => {
-            Workload::create(&client, args.rpc, &ctx, request, args.buffer_size, 0)?
+            Workload::create(&client, &ctx, &args, 0)?
                 .call(&ctx)
                 .await?;
             tracing::info!(
@@ -550,6 +569,23 @@ mod tests {
     use super::*;
     #[cfg(feature = "rdma")]
     use ruapc::rdma::RdmaSubnetPolicy;
+
+    #[test]
+    fn echo_workers_cycle_prepared_inputs_independently() {
+        let args =
+            Args::try_parse_from(["client", "--bench", "--payload-size", "0,64,16,64"]).unwrap();
+        let mut first = EchoInputs::new(&args, 0);
+        let mut second = EchoInputs::new(&args, 5);
+        let sequence =
+            |inputs: &mut EchoInputs| std::array::from_fn::<_, 5, _>(|_| inputs.next().0.len());
+        assert_eq!(sequence(&mut first), [0, 64, 16, 64, 0]);
+        assert_eq!(sequence(&mut second), [64, 16, 64, 0, 64]);
+        let single = Args::try_parse_from(["client", "--bench"]).unwrap();
+        assert_eq!(sequence(&mut EchoInputs::new(&single, 3)), [1024; 5]);
+        let stress = Args::try_parse_from(["client", "--stress", "--value", "abc"]).unwrap();
+        assert_eq!(EchoInputs::new(&stress, 9).next().0, "abc");
+        assert!(Args::try_parse_from(["client", "--payload-size", "16,,64"]).is_err());
+    }
 
     #[cfg(feature = "rdma")]
     #[test]

@@ -254,6 +254,7 @@ async fn paced_client_accounts_for_all_measured_arrivals() {
             "--secs=2",
             "--warmup-secs=1",
             "--offered-rps=1000",
+            "--payload-size=0,16,32,64,128",
         ],
         "info",
     )
@@ -275,6 +276,7 @@ async fn paced_client_accounts_for_all_measured_arrivals() {
     assert!(ok > 0 && log.contains("0 fails"), "{log}");
     assert_eq!(ok + count("arrivals: 1000 offered, "), 1000);
     assert!(log.contains("dispatch delay p99_us="));
+    assert!(log.contains("echo payload sizes (bytes): [0, 16, 32, 64, 128]"));
 }
 
 #[tokio::test]
