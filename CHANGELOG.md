@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Network and IPC payloads share a contiguous byte view. A pool-backed
+  `Payload::into_bytes()` now retains its buffer until the last view drops.
 - Raise the per-call [attachment limits](docs/remote-memory.md#spaces-and-copy-operations)
   from 64 to 1024 buffers for each of the read and write spaces.
 - **Breaking** On 64-bit hosts, direct and managed RDMA support encoded

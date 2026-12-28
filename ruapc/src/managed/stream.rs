@@ -661,14 +661,6 @@ impl Stream {
     ) -> Result<usize> {
         let mut frames = 0;
         while frames < MAX_BATCH {
-            if decoder.is_inline(buf) {
-                let Some((control, body)) = ipc::parse_frame(buf)? else {
-                    break;
-                };
-                receive(control, Payload::take_frame(buf, body))?;
-                frames += 1;
-                continue;
-            }
             let Some((control, body)) = decoder.next_frame(buf, |op, len| {
                 let allowed = match op {
                     Op(Descriptor::Reply { .. }) | Control::Callback { shared: None, .. } => {

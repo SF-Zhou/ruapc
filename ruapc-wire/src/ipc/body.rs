@@ -81,15 +81,24 @@ impl<T: DeserializeOwned + From<Descriptor>, G> BodyDecoder<T, G> {
     /// consume its prefix and full blocks, bounding the contiguous input buffer.
     /// The receiver grants space before retaining any body blocks. A refusal
     /// drains the declared bytes without allocating room for the whole body.
+    #[inline]
     pub fn next_frame(
         &mut self,
         input: &mut BytesMut,
         admit: impl FnOnce(&T, usize) -> CodecResult<Option<G>>,
     ) -> CodecResult<Option<(T, Body<G>)>> {
+        if self.is_inline(input) {
+            return Ok(decode_frame(input)?.map(|(op, data)| (op, Body::Inline(data))));
+        }
+        self.next_segmented(input, admit)
+    }
+
+    fn next_segmented(
+        &mut self,
+        input: &mut BytesMut,
+        admit: impl FnOnce(&T, usize) -> CodecResult<Option<G>>,
+    ) -> CodecResult<Option<(T, Body<G>)>> {
         if self.pending.is_none() {
-            if self.is_inline(input) {
-                return Ok(decode_frame(input)?.map(|(op, data)| (op, Body::Inline(data))));
-            }
             if input.len() < PREFIX_LEN {
                 return Ok(None);
             }
