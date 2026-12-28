@@ -1,6 +1,7 @@
 //! Each direction has a single byte stream. Concurrent local callers serialize
 //! publication under a short lock. Only a full ring needs a local FIFO.
 use std::{
+    cell::Cell,
     collections::VecDeque,
     fmt, io,
     sync::{Arc, Mutex},
@@ -80,6 +81,20 @@ pub(super) enum RingBody {
         payload: Payload,
         permit: OwnedSemaphorePermit,
     },
+}
+
+thread_local! {
+    // A reused allocation must fit the minimum FIFO charge even if the next
+    // payload is a single byte. Retain at most one per thread.
+    static INLINE_SPARE: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+impl RingBody {
+    // Take ownership so a nested serializer can run and the task can move
+    // between threads without borrowing the original slot.
+    pub(super) fn take_spare() -> Vec<u8> {
+        INLINE_SPARE.try_with(Cell::take).unwrap_or_default()
+    }
 }
 
 struct Frame {
@@ -384,22 +399,22 @@ impl Sender {
         deadline: Instant,
     ) -> Result<Option<(Bytes, Bytes)>> {
         match body {
-            RingBody::Inline(bytes) => self.try_inline(control, bytes, deadline),
+            RingBody::Inline(mut bytes) => {
+                if let Some(head) = self.0.try_frame(control, &bytes, Some(deadline))? {
+                    return Ok(Some((head, bytes.into())));
+                }
+                // The ring owns a copy. Queued frames above keep their allocation.
+                if (1..=MIN_CREDIT).contains(&bytes.capacity()) {
+                    bytes.clear();
+                    let _ = INLINE_SPARE.try_with(|slot| slot.set(bytes));
+                }
+                Ok(None)
+            }
             RingBody::Segmented { payload, permit } => {
                 self.publish_large(control, payload, permit, Some(deadline))?;
                 Ok(None)
             }
         }
-    }
-
-    fn try_inline(
-        &self,
-        control: Control,
-        data: impl AsRef<[u8]> + Into<Bytes>,
-        deadline: Instant,
-    ) -> Result<Option<(Bytes, Bytes)>> {
-        let head = self.0.try_frame(control, data.as_ref(), Some(deadline))?;
-        Ok(head.map(|head| (head, data.into())))
     }
 
     pub(super) async fn finish_queued(
@@ -432,8 +447,8 @@ impl Sender {
         data: impl AsRef<[u8]> + Into<Bytes>,
         deadline: Instant,
     ) -> Result<()> {
-        if let Some(frame) = self.try_inline(control, data, deadline)? {
-            Box::pin(self.finish_queued(frame, deadline)).await?;
+        if let Some(head) = self.0.try_frame(control, data.as_ref(), Some(deadline))? {
+            Box::pin(self.finish_queued((head, data.into()), deadline)).await?;
         }
         Ok(())
     }
@@ -661,14 +676,6 @@ impl Stream {
     ) -> Result<usize> {
         let mut frames = 0;
         while frames < MAX_BATCH {
-            if decoder.is_inline(buf) {
-                let Some((control, body)) = ipc::parse_frame(buf)? else {
-                    break;
-                };
-                receive(control, Payload::take_frame(buf, body))?;
-                frames += 1;
-                continue;
-            }
             let Some((control, body)) = decoder.next_frame(buf, |op, len| {
                 let allowed = match op {
                     Op(Descriptor::Reply { .. }) | Control::Callback { shared: None, .. } => {
@@ -866,6 +873,36 @@ mod tests {
             Credits::default().open(tokio::net::UnixStream::from_std(right).unwrap(), client);
 
         ((sender, stream), (peer, reader))
+    }
+
+    #[tokio::test]
+    async fn only_a_small_published_frame_returns_spare_storage() {
+        let (tx, _stream, _socket, _reader) = test_sender();
+        let _ = RingBody::take_spare();
+        let reply = Descriptor::Reply {
+            id: 1,
+            header: ReplyHeader::new(PayloadFormat::MessagePack, ReplyKind::Application),
+        };
+        let publish = |data| {
+            tx.try_encoded(Op(reply.clone()), RingBody::Inline(data), deadline())
+                .unwrap()
+        };
+        // A short payload with excess capacity must not grow the spare.
+        let mut oversized = Vec::with_capacity(MIN_CREDIT + 1);
+        oversized.push(1);
+        assert!(publish(oversized).is_none());
+        assert_eq!(RingBody::take_spare().capacity(), 0);
+
+        // Fill the remaining ring. The next frame must own its storage until
+        // it is enqueued or cancelled, even if a new caller starts encoding.
+        let remaining = CAPACITY - 2 * reply.header_len().unwrap() - 1;
+        assert!(publish(vec![0; remaining]).is_none());
+        let bytes = b"queued".to_vec();
+        let ptr = bytes.as_ptr();
+        let (_, queued) = publish(bytes).unwrap();
+        assert_eq!(queued.as_ptr(), ptr);
+        assert_eq!(RingBody::take_spare().capacity(), 0);
+        assert_eq!(queued.as_ref(), b"queued");
     }
 
     #[tokio::test]

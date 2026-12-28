@@ -53,7 +53,7 @@ impl OutboundQueue {
         for frame in self.ready.drain(self.ready.len() - count..).rev() {
             bytes.extend_from_slice(&frame.bytes);
         }
-        Poll::Ready(Some(bytes.freeze().into()))
+        Poll::Ready(Some(bytes.into()))
     }
 }
 
@@ -61,12 +61,14 @@ impl OutboundQueue {
 /// their byte reservations until the carrier writes or drops them.
 #[derive(Debug)]
 pub(crate) struct Outbound {
-    pub(super) bytes: Bytes,
+    // TCP writes slices directly and batching consumes the originals. Freezing
+    // a frame with spare capacity can allocate a shared owner for each one.
+    pub(super) bytes: BytesMut,
     queued: Option<OwnedSemaphorePermit>,
 }
 
-impl From<Bytes> for Outbound {
-    fn from(bytes: Bytes) -> Self {
+impl From<BytesMut> for Outbound {
+    fn from(bytes: BytesMut) -> Self {
         Self {
             bytes,
             queued: None,
@@ -95,7 +97,7 @@ impl Outbound {
         if self.queued.is_some() {
             Bytes::from_owner(self)
         } else {
-            self.bytes
+            self.bytes.freeze()
         }
     }
 }
@@ -109,6 +111,12 @@ mod tests {
 
     use super::*;
 
+    impl From<Bytes> for Outbound {
+        fn from(bytes: Bytes) -> Self {
+            Self::from(BytesMut::from(bytes))
+        }
+    }
+
     /// A frame that was admitted with all `permits` of the returned budget.
     fn admitted(frame: Outbound, permits: u32) -> (Outbound, Arc<Semaphore>) {
         let budget = Arc::new(Semaphore::new(permits as usize));
@@ -120,13 +128,15 @@ mod tests {
     async fn one_ready_message_is_immediate_and_keeps_its_storage() {
         let (tx, rx) = mpsc::channel(1);
         let mut queue = OutboundQueue::new(rx);
-        let message = Bytes::from_static(b"one");
-        tx.try_send(message.clone().into()).unwrap();
+        let mut message = BytesMut::with_capacity(128);
+        message.extend_from_slice(b"one");
+        let ptr = message.as_ptr();
+        tx.try_send(message.into()).unwrap();
         let first = poll_fn(|cx| queue.poll_recv(cx))
             .now_or_never()
             .unwrap()
             .unwrap();
-        assert_eq!(first.into_bytes().as_ptr(), message.as_ptr());
+        assert_eq!(first.into_bytes().as_ptr(), ptr);
         assert!(poll_fn(|cx| queue.poll_recv(cx)).now_or_never().is_none());
     }
 
@@ -140,14 +150,15 @@ mod tests {
         for &value in &sequence {
             tx.try_send(Bytes::from(vec![value]).into()).unwrap();
         }
-        let big = Bytes::from(vec![4; size + 1]);
+        let big = BytesMut::zeroed(size + 1);
+        let ptr = big.as_ptr();
         for bytes in [
-            Bytes::from(vec![1; size - 1]),
-            Bytes::from_static(&[2]),
-            Bytes::from_static(&[3]),
-            big.clone(),
-            Bytes::from_static(&[5]),
-            Bytes::from_static(&[6]),
+            BytesMut::from(vec![1; size - 1].as_slice()),
+            BytesMut::from(&[2][..]),
+            BytesMut::from(&[3][..]),
+            big,
+            BytesMut::from(&[5][..]),
+            BytesMut::from(&[6][..]),
         ] {
             tx.try_send(bytes.into()).unwrap();
         }
@@ -161,7 +172,7 @@ mod tests {
         assert_eq!(chunks[1].len(), size);
         assert_eq!(chunks[1][size - 1], 2);
         assert_eq!(chunks[2], [3][..]);
-        assert_eq!(chunks[3].as_ptr(), big.as_ptr());
+        assert_eq!(chunks[3].as_ptr(), ptr);
         assert_eq!(chunks[4], [5, 6][..]);
     }
 
@@ -192,10 +203,11 @@ mod tests {
 
     #[test]
     fn a_chunk_slice_holds_the_frames_budget_without_copying() {
-        let data = Bytes::from_static(b"data");
-        let (frame, budget) = admitted(data.clone().into(), 4);
+        let data = BytesMut::from(&b"data"[..]);
+        let ptr = data.as_ptr();
+        let (frame, budget) = admitted(data.into(), 4);
         let chunk = frame.into_bytes();
-        assert_eq!(chunk.as_ptr(), data.as_ptr());
+        assert_eq!(chunk.as_ptr(), ptr);
         let tail = chunk.slice(2..);
         drop(chunk);
         assert_eq!(budget.available_permits(), 0);

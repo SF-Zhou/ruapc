@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Network and IPC payloads share a contiguous byte view. A pool-backed
+  `Payload::into_bytes()` now retains its buffer until the last view drops.
+- **Breaking** `ruapc_wire::frame::encode_with_reservation` returns `BytesMut`
+  so stream transports can write or batch frames before sharing them. Call
+  `.freeze()` for `Bytes`. The simpler `frame::encode` still returns `Bytes`.
+- Ordinary RDMA replies can reuse a [ready ingress QP](docs/rdma-connection.md).
 - Raise the per-call [attachment limits](docs/remote-memory.md#spaces-and-copy-operations)
   from 64 to 1024 buffers for each of the read and write spaces.
 - **Breaking** On 64-bit hosts, direct and managed RDMA support encoded
@@ -26,6 +32,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   and `segments()` for borrowed access, or `into_bytes()` for owned contiguous bytes.
 - Built-in transports stream MessagePack maps and sequences with unknown
   lengths into the send buffers, including structs that use `#[serde(flatten)]`.
+- RDMA receives reuse their slot under pool pressure. The poller can lend
+  up to one ring of registered buffers to dispatch without growing the pool.
+  Requests and ordinary replies rank paths from the same load signals.
 - Prefer the same idle dispatch worker across a session's QPs for single
   receive buffers. Check the queue in short bursts while spinning.
 - Recheck an empty shared-memory ring in short bursts during active polling

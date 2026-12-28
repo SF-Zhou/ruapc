@@ -453,10 +453,6 @@ impl PollLoop {
     /// Acknowledge CQ events in batches to amortize the syscall-free ack.
     const ACK_EVENTS_BATCH: u32 = 1024;
 
-    /// Retry receive-buffer allocation during pool pressure while busy. Idle
-    /// polling uses a 1 ms timeout, preserving `poll_spin_us = 0` semantics.
-    const RECEIVE_RETRY_INTERVAL: Duration = Duration::from_micros(100);
-
     /// Full scans cover idle keepalives, READ deadlines and error teardown.
     const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -478,7 +474,6 @@ impl PollLoop {
         let mut spin_until = Instant::now();
         let mut next_housekeeping = Instant::now();
         let mut next_tick = Instant::now();
-        let mut next_receive_retry = Instant::now();
         let mut last_dump = Instant::now();
         // Notifications are armed once per idle transition. The drain after
         // arming observes any completion that raced the arm; one arriving
@@ -504,15 +499,11 @@ impl PollLoop {
                 self.drain_woken_connections();
             }
             let housekeeping = now >= next_housekeeping;
-            let retry_receives = now >= next_receive_retry;
-            if retry_receives {
-                next_receive_retry = now + Self::RECEIVE_RETRY_INTERVAL;
-            }
             if housekeeping {
                 next_housekeeping = now + Self::HOUSEKEEPING_INTERVAL;
-                self.maintain_connections(now, true, retry_receives);
-            } else if progressed || registered || woken || retry_receives {
-                self.maintain_dirty_connections(now, retry_receives);
+                self.maintain_connections(now, true);
+            } else if progressed || registered || woken {
+                self.maintain_dirty_connections(now);
             }
             if !self.watched.is_empty() && now >= next_tick {
                 self.check_progress(now);
@@ -624,45 +615,24 @@ impl PollLoop {
         self.woken_qps.clear();
     }
 
-    fn maintain_connections(&mut self, now: Instant, sweep_reads: bool, retry_receives: bool) {
-        // Every old entry is covered by this scan. Rebuild only the receive
-        // deficits that need another timed attempt, without stale QP entries.
+    fn maintain_connections(&mut self, now: Instant, sweep_reads: bool) {
         self.dirty_qps.clear();
-        self.conns.retain(|&qp_num, conn| {
-            let keep = Self::maintain_connection(conn, now, sweep_reads, retry_receives);
-            if keep && conn.dirty {
-                self.dirty_qps.push(qp_num);
-            }
-            keep
-        });
+        self.conns
+            .retain(|_, conn| Self::maintain_connection(conn, now, sweep_reads));
     }
 
-    fn maintain_dirty_connections(&mut self, now: Instant, retry_receives: bool) {
-        // Compact in place: completions cannot append QPs while this same
-        // poll thread is maintaining them, so the vector retains its allocation.
-        let mut retained = 0;
-        for index in 0..self.dirty_qps.len() {
-            let qp_num = self.dirty_qps[index];
-            if let Entry::Occupied(mut entry) = self.conns.entry(qp_num) {
-                if !Self::maintain_connection(entry.get_mut(), now, false, retry_receives) {
-                    entry.remove();
-                } else if entry.get().dirty {
-                    self.dirty_qps[retained] = qp_num;
-                    retained += 1;
-                }
+    fn maintain_dirty_connections(&mut self, now: Instant) {
+        for qp_num in self.dirty_qps.drain(..) {
+            if let Entry::Occupied(mut entry) = self.conns.entry(qp_num)
+                && !Self::maintain_connection(entry.get_mut(), now, false)
+            {
+                entry.remove();
             }
         }
-        self.dirty_qps.truncate(retained);
     }
 
-    /// Returns whether the connection must remain registered. Receive-buffer
-    /// pressure leaves its dirty bit set for another timed pass.
-    fn maintain_connection(
-        conn: &mut ConnState,
-        now: Instant,
-        sweep_reads: bool,
-        retry_receives: bool,
-    ) -> bool {
+    /// Returns whether the connection must remain registered.
+    fn maintain_connection(conn: &mut ConnState, now: Instant, sweep_reads: bool) -> bool {
         conn.dirty = false;
         conn.post_pending_reposts();
         conn.return_read_credits();
@@ -675,9 +645,6 @@ impl PollLoop {
             }
         }
         conn.drain_pending();
-        if retry_receives && conn.recv_deficit > 0 && conn.socket.state.is_ok() {
-            conn.retry_recv_deficit();
-        }
         if let Err(e) = conn.update_flow_control() {
             tracing::error!("flow control update error: {e}");
         }
@@ -686,7 +653,6 @@ impl PollLoop {
             // the socket after poller teardown.
             return false;
         }
-        conn.dirty = conn.recv_deficit > 0 && conn.socket.state.is_ok();
         true
     }
 
@@ -702,10 +668,10 @@ impl PollLoop {
         let polled = poll_readable2(
             self.comp_channel.fd().as_raw_fd(),
             self.wake_rx.as_raw_fd(),
-            if self.dirty_qps.is_empty() && self.watched.is_empty() {
+            if self.watched.is_empty() {
                 Self::IDLE_TIMEOUT_MS
             } else {
-                // Bound both receive retries and active progress checks.
+                // Bound the interval between active progress checks.
                 1
             },
         );
@@ -1396,7 +1362,7 @@ mod tests {
             .get_mut(&socket.qp_num())
             .unwrap()
             .flow
-            .receive_posted();
+            .receive_posted_n(1);
         let mut message = pool.allocate(64).unwrap();
         message.set_len(64);
         message.fill(0x5a);
@@ -1444,7 +1410,7 @@ mod tests {
         );
         conn.update_flow_control().unwrap();
         assert!(conn.ready_to_remove());
-        poll_loop.maintain_connections(Instant::now(), false, false);
+        poll_loop.maintain_connections(Instant::now(), false);
         assert!(!poll_loop.conns.contains_key(&socket.qp_num()));
         poll_loop.shutdown_cleanup();
     }
@@ -1483,7 +1449,7 @@ mod tests {
         );
         socket.qp().recv(pool.allocate(64).unwrap()).unwrap();
         let conn = poll_loop.conns.get_mut(&socket.qp_num()).unwrap();
-        conn.flow.receive_posted();
+        conn.flow.receive_posted_n(1);
         assert!(!conn.ready_to_remove());
         assert!(!socket.pending_sender.is_closed());
         conn.update_flow_control().unwrap();
@@ -1526,7 +1492,7 @@ mod tests {
         assert!(conn.flow.flushed());
         assert!(conn.ready_to_remove());
         assert!(batch.is_empty());
-        poll_loop.maintain_connections(Instant::now(), false, false);
+        poll_loop.maintain_connections(Instant::now(), false);
         assert!(!poll_loop.conns.contains_key(&socket.qp_num()));
         poll_loop.shutdown_cleanup();
     }
@@ -1751,7 +1717,7 @@ mod tests {
 
             // Admission expiry alone does not prove this QP is faulty. Its
             // outstanding prefix is still subject to the poller's hard watchdog.
-            poll_loop.maintain_connections(Instant::now() + Duration::from_secs(10), true, false);
+            poll_loop.maintain_connections(Instant::now() + Duration::from_secs(10), true);
             assert!(!socket.state.is_ok());
             assert_eq!(socket.qp().pending_read_count(), 1);
             assert_eq!(permits.available_permits(), 0);
@@ -1844,7 +1810,7 @@ mod tests {
         if cancel_receiver {
             drop(read);
         } else {
-            poll_loop.maintain_connections(now + Duration::from_millis(100), true, false);
+            poll_loop.maintain_connections(now + Duration::from_millis(100), true);
             let error = tokio::time::timeout(Duration::from_secs(1), read)
                 .await
                 .expect("the parent deadline must settle an already-posted batch")
@@ -1858,7 +1824,7 @@ mod tests {
 
         // Taking the receiver at the parent deadline must not disable the
         // independent watchdog for READs still owned by this QP.
-        poll_loop.maintain_connections(now + Duration::from_secs(2), true, false);
+        poll_loop.maintain_connections(now + Duration::from_secs(2), true);
         assert!(!socket.state.is_ok());
         assert_eq!(socket.qp().pending_read_count(), 1);
         assert_eq!(permits.available_permits(), 0);
@@ -2543,7 +2509,7 @@ mod tests {
         // Repeated sender wakes and housekeeping must not move the ingress
         // backlog into an ever-growing FIFO while the SEND window is exhausted.
         for _ in 0..8 {
-            poll_loop.maintain_connections(Instant::now(), false, false);
+            poll_loop.maintain_connections(Instant::now(), false);
             assert_eq!(poll_loop.conns[&qp_num].staged_len(), 4);
             assert_eq!(socket.pending_sender.capacity(), 0);
             assert!(futures_util::poll!(sending.as_mut()).is_pending());
@@ -2713,7 +2679,7 @@ mod tests {
             for buffer in claim(&grants).into_vec() {
                 socket.pending_sender.try_send(buffer).unwrap();
             }
-            poll_loop.maintain_connections(Instant::now(), false, false);
+            poll_loop.maintain_connections(Instant::now(), false);
         }
         assert_eq!(socket.state.try_acquire(), SendPermit::Full);
         assert_eq!(poll_loop.conns[&socket.qp_num()].staged_len(), 0);
@@ -2833,7 +2799,7 @@ mod tests {
         ] {
             let expected = encode_delivery_terminal(&control).unwrap();
             socket.queue_delivery_terminal(&control).unwrap();
-            poll_loop.maintain_connections(Instant::now(), false, false);
+            poll_loop.maintain_connections(Instant::now(), false);
             assert!(poll_loop.conns[&qpn].terminal_buffer_for_test().is_none());
             assert_eq!(socket.state.try_acquire(), SendPermit::Full);
             assert_eq!(poll_loop.conns[&qpn].staged_len(), 1);
@@ -2933,7 +2899,7 @@ mod tests {
 
             // No CQ polling occurs between batches. The second SEND credit must
             // drain the ingress stage after the first FIFO batch is posted.
-            poll_loop.maintain_connections(Instant::now(), false, false);
+            poll_loop.maintain_connections(Instant::now(), false);
             assert_eq!(poll_loop.conns[&qp_num].staged_len(), 0);
             assert_eq!(socket.pending_sender.capacity(), capacity);
             assert_eq!(socket.state.try_acquire(), SendPermit::Full);
@@ -2988,7 +2954,7 @@ mod tests {
                 .pending
                 .store(false, Ordering::SeqCst);
             poll_loop.drain_woken_connections();
-            poll_loop.maintain_connections(Instant::now(), false, false);
+            poll_loop.maintain_connections(Instant::now(), false);
             assert!(!socket.state.window_full());
             assert!(
                 poller
@@ -3024,7 +2990,7 @@ mod tests {
             assert_eq!(ready, (false, true));
             assert!(poll_loop.shared.waker.pending.swap(false, Ordering::AcqRel));
             poll_loop.drain_woken_connections();
-            poll_loop.maintain_dirty_connections(Instant::now(), false);
+            poll_loop.maintain_dirty_connections(Instant::now());
             assert_eq!(socket.pending_sender.capacity(), capacity);
             assert_eq!(poll_loop.conns[&qp_num].staged_len(), 0);
             assert!(socket.state.is_ok());
@@ -3060,7 +3026,7 @@ mod tests {
         let second_qp = second.qp_num();
         assert!(poll_loop.drain_incoming(false));
         assert_eq!(poll_loop.dirty_qps.len(), 2);
-        poll_loop.maintain_dirty_connections(Instant::now(), false);
+        poll_loop.maintain_dirty_connections(Instant::now());
         assert!(poll_loop.dirty_qps.is_empty());
 
         // A pending send on an unrelated connection must stay untouched when
@@ -3077,28 +3043,19 @@ mod tests {
         mark_dirty(&mut poll_loop, first_qp);
         mark_dirty(&mut poll_loop, first_qp);
         assert_eq!(poll_loop.dirty_qps, [first_qp]);
-        poll_loop.maintain_dirty_connections(Instant::now(), false);
+        poll_loop.maintain_dirty_connections(Instant::now());
         assert_eq!(poll_loop.conns[&second_qp].staged_len(), 0);
-        poll_loop.maintain_connections(Instant::now(), false, false);
+        poll_loop.maintain_connections(Instant::now(), false);
         assert_eq!(poll_loop.conns[&second_qp].staged_len(), 1);
         assert!(
             poll_loop.dirty_qps.is_empty(),
             "a full window must not force retry polling"
         );
 
-        // A receive allocation deficit stays listed once across both kinds of
-        // maintenance, including more CQEs before the next timed retry.
-        poll_loop.conns.get_mut(&first_qp).unwrap().recv_deficit = 1;
-        mark_dirty(&mut poll_loop, first_qp);
-        poll_loop.maintain_dirty_connections(Instant::now(), false);
         mark_dirty(&mut poll_loop, first_qp);
         assert_eq!(poll_loop.dirty_qps, [first_qp]);
-        poll_loop.maintain_connections(Instant::now(), false, false);
-        assert_eq!(poll_loop.dirty_qps, [first_qp]);
-        poll_loop.conns.get_mut(&first_qp).unwrap().recv_deficit = 0;
-
         first.set_error();
-        poll_loop.maintain_dirty_connections(Instant::now(), false);
+        poll_loop.maintain_dirty_connections(Instant::now());
         assert!(!poll_loop.conns.contains_key(&first_qp));
         assert!(poll_loop.dirty_qps.is_empty());
         drop(first);
@@ -3109,7 +3066,7 @@ mod tests {
         let replacement_qp = replacement.qp_num();
         assert!(poll_loop.drain_incoming(false));
         assert_eq!(poll_loop.dirty_qps, [replacement_qp]);
-        poll_loop.maintain_dirty_connections(Instant::now(), false);
+        poll_loop.maintain_dirty_connections(Instant::now());
         assert!(!poll_loop.conns[&replacement_qp].dirty);
         assert!(poll_loop.dirty_qps.is_empty());
         poll_loop.shutdown_cleanup();
@@ -3163,7 +3120,7 @@ mod tests {
         }
         assert!(poll_loop.drain_incoming(false));
         // The poller owns provider ERR transitions, after receive posting ends.
-        poll_loop.maintain_connections(Instant::now(), false, false);
+        poll_loop.maintain_connections(Instant::now(), false);
         let mut seen = std::collections::HashSet::new();
         let mut wrid = None;
         let mut storage = CompletionBatch::<8>::new();
@@ -3198,7 +3155,7 @@ mod tests {
                     .ready_to_remove()
             );
         }
-        poll_loop.maintain_dirty_connections(Instant::now(), false);
+        poll_loop.maintain_dirty_connections(Instant::now());
         assert!(poll_loop.conns.is_empty());
         assert!(poll_loop.dirty_qps.is_empty());
         poll_loop.shutdown_cleanup();

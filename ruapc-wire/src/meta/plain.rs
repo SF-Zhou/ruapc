@@ -11,6 +11,11 @@ const FLAGS: &[u8] = b"\xa5flags";
 const ID: &[u8] = b"\xa5msgid";
 const TIMEOUT: &[u8] = b"\xaatimeout_ms";
 
+// A map marker, three keys, and the widest possible field values.
+const MAX_SUFFIX: usize = 1 + FLAGS.len() + 2 + ID.len() + 9 + TIMEOUT.len() + 5;
+// Include the method key and str32 header, excluding the method itself.
+pub(crate) const MAX_PLAIN_OVERHEAD: usize = MAX_SUFFIX + METHOD.len() + 5;
+
 #[inline]
 fn map_header(method: bool, timeout: bool) -> u8 {
     0x82 + u8::from(method) + u8::from(timeout)
@@ -31,8 +36,6 @@ pub(super) fn encode(
 
     // Emit each dynamic field directly from its source; the numeric suffix
     // is bounded regardless of the method name or integer widths.
-    // A map marker, three keys, and the widest possible field values.
-    const MAX_SUFFIX: usize = 1 + FLAGS.len() + 2 + ID.len() + 9 + TIMEOUT.len() + 5;
     let mut buf = [0; MAX_SUFFIX];
     let mut remaining = &mut buf[..];
     remaining.write_all(&[header]).map_err(io_error)?;
@@ -136,6 +139,7 @@ mod tests {
                 let mut actual = Vec::new();
                 owned.encode_to(&mut actual).unwrap();
                 assert_eq!(actual, expected);
+                assert!(actual.len() <= MAX_PLAIN_OVERHEAD + name.len());
                 let got = decode(&actual).unwrap();
                 assert_eq!(got, Metadata::<&str>::decode(&expected).unwrap());
                 assert_eq!(got.into_owned_with(|name| name.into()), owned);

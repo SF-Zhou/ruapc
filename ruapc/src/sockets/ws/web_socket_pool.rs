@@ -225,7 +225,7 @@ impl WebSocketPool {
             // Tungstenite can drop the bytes before flushing its own buffer.
             // Leave the byte reservation in the frame until send completes.
             send_stream
-                .send(tungstenite::Message::Binary(frame.bytes))
+                .send(tungstenite::Message::Binary(frame.bytes.freeze()))
                 .await
                 .map_err(|e| Error::new(ErrorKind::WebSocketSendFailed, e.to_string()))?;
         }

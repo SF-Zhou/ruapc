@@ -75,9 +75,8 @@ sleeping. The poll thread sets that flag and rechecks the wake hint before
 sleep is skipped or the pipe is written. A busy poller costs senders no
 syscall.
 
-Only receive-buffer deficits remain dirty for timed recovery: retry every
-100 microseconds while busy and use a 1 ms idle wait. Window-blocked sends
-wait for a completion, wake or housekeeping pass and do not force spinning.
+Window-blocked sends wait for a completion, wake or housekeeping pass
+and do not force spinning.
 After `rdma.polling.poll_spin_us` (default 50 microseconds), the poller arms CQ
 notifications, re-polls to close the event race, and sleeps on the completion
 channel and wake pipe. Zero disables spinning.
@@ -108,13 +107,23 @@ widens the allowed set or changes memory policy. Set the option to
 
 ## Receive dispatch
 
-Each DATA receive completion consumes one flow credit, regardless of frame
-count. For receives of at most 1 KiB, the poller copies the frames out of
-registered storage for immediate buffer reuse. Larger receives retain the
-original buffer through dispatch. Maintenance posts available replacements
-in chains of up to 32 before checking for ACKs. A failed allocation leaves
-a deficit for timed retry without blocking ACKs. Closure discards unposted
-replacements.
+Each successful DATA receive on a live QP consumes one flow credit and
+queues one buffer for repost, regardless of the number of frames. The
+poller passes the completed buffer to dispatch if it can immediately
+replace it from installed pool memory and fewer than one ring of buffers
+are on loan. One loan lasts until the last view of the batch is dropped.
+Otherwise the poller copies the completed bytes and reuses the same
+registered buffer. Standalone ACKs always reuse their buffer.
+
+When live copies reach [one ring of bytes](rdma-capacity.md#completion-credit-budget),
+the poller withholds DATA credits. Standalone ACK credits and keepalives
+can still pass. Dropping the last view that brings the copied byte count
+below this level wakes the poller to resume normal credit return. A long
+pause can trigger the peer's existing progress checks.
+
+The poller never grows the pool or registers memory to replenish the ring.
+Maintenance posts the queued buffers in chains of up to 32 before checking
+for ACKs. Closure discards unposted replacements.
 
 Only Tokio tasks parse RPC frames. The poller hands off a batch at 256
 receive buffers and flushes any remainder at the end of each CQ drain.

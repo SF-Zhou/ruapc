@@ -346,6 +346,7 @@ impl RdmaBandwidthLimiter {
         self.recv.wait_until(ready).await;
     }
 
+    #[cfg(test)]
     pub(crate) async fn reserve_send(
         &self,
         bytes: u64,
@@ -371,6 +372,7 @@ impl RdmaBandwidthLimiter {
             .await
     }
 
+    #[cfg(test)]
     async fn reserve(
         &self,
         limiter: &GcraRateLimiter,

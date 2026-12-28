@@ -69,7 +69,6 @@ enum Mode {
 #[derive(Clone, Copy)]
 pub(super) struct RequestPlan {
     pub len: usize,
-    pub connect_by: Instant,
     pub parent: Option<Instant>,
     pub progress: bool,
     mode: Mode,
@@ -104,7 +103,6 @@ impl RequestPlan {
         Ok(Self {
             traffic,
             len,
-            connect_by: Deadline(request.connect_by).instant(),
             parent,
             progress: callback || parent.is_some(),
             mode,
@@ -291,7 +289,7 @@ impl Prepared {
             };
             if plan.mode != first.mode
                 || (count > 0 && plan.progress)
-                || plan.connect_by <= Instant::now()
+                || Deadline(request.connect_by).remaining().is_zero()
             {
                 break;
             }
@@ -353,7 +351,7 @@ impl Prepared {
             Some(buffer) => path.try_submit_frames(&self.meta, buffer, end),
             None => gather.submit(path, &self.meta, end),
         };
-        for (ticket, permit, plan) in ready.into_iter().take(count).flatten() {
+        for (ticket, permit, plan) in ready[..count].iter_mut().filter_map(Option::take) {
             let frame = pending.next().unwrap();
             if matches!(sent, Ok(TrySubmit::Accepted)) {
                 ticket.commit(permit);

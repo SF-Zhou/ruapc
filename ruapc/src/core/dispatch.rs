@@ -306,6 +306,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatch_leaves_even_a_ready_handler_to_its_own_task() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let mut router = crate::Router::default();
+        ran.clone().ruapc_export(&mut router);
+        let (ctx, mut queue) = stream_ctx(&limited_config(1), 30_000);
+        let state = ctx.state.clone();
+        router.dispatch(ctx, bytes::Bytes::from_static(b"0").into());
+
+        // A spawned task on this current-thread runtime must wait for a yield.
+        assert!(!ran.load(Ordering::Relaxed));
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 1);
+        queue.recv().await.unwrap();
+        assert!(ran.load(Ordering::Relaxed));
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
     async fn generated_handler_releases_decoded_request_before_waiting_for_reply() {
         static DROPPED: AtomicBool = AtomicBool::new(false);
         #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]

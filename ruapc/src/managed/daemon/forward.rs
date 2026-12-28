@@ -105,7 +105,11 @@ impl Peer {
             use_msgpack,
         } = call;
         let Submission {
-            id, shared, memory, ..
+            id,
+            connect_by,
+            shared,
+            memory,
+            ..
         } = request;
         let Memory {
             body,
@@ -139,7 +143,7 @@ impl Peer {
             ctx.deadline = Some(ctx.deadline.map_or(by, |d| d.min(by)));
         }
         let client = Client {
-            connect_timeout: plan.connect_by.saturating_duration_since(Instant::now()),
+            connect_timeout: Deadline(connect_by).remaining(),
             timeout,
             max_retries,
             use_msgpack,

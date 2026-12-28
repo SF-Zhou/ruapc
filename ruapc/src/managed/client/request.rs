@@ -146,7 +146,7 @@ impl<'a> Writer<'a> {
         Self {
             pool,
             next_prefix: SHARE_AT,
-            inline: Vec::with_capacity(if pool.is_some() { 64 } else { 0 }),
+            inline: Vec::new(),
             shared: None,
             registered: Vec::new(),
             len: 0,
@@ -230,7 +230,9 @@ impl<'a> Writer<'a> {
 
     fn append_inline(&mut self, bytes: &[u8]) {
         let capacity = self.inline.capacity();
-        if capacity > BODY_CHUNK_SIZE / 2 && bytes.len() > capacity - self.inline.len() {
+        if capacity == 0 && !bytes.is_empty() {
+            self.inline = RingBody::take_spare();
+        } else if capacity > BODY_CHUNK_SIZE / 2 && bytes.len() > capacity - self.inline.len() {
             // Doubling here would retain an oversized allocation as the first
             // FIFO block, whose charge covers exactly BODY_CHUNK_SIZE.
             self.inline
@@ -506,10 +508,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_and_callback_reuse_storage_without_borrowing_it_across_serde() {
+        use crate::managed::{
+            protocol::{Control, Descriptor, Op},
+            stream::test_sender,
+        };
+        use ruapc_wire::ipc;
+
+        struct Nested;
+        impl Serialize for Nested {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                s: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                // The outer tuple has already written its opening delimiter.
+                let budget = Arc::new(Semaphore::new(0));
+                let mut inner = Writer::new(None, &budget, deadline());
+                inner.encode(&"inner", PayloadFormat::Json).unwrap();
+                assert_eq!(inner.inline, br#""inner""#);
+                s.serialize_u8(7)
+            }
+        }
+
+        let (tx, _stream, _socket, mut reader) = test_sender();
+        let (_backing, pool, _server) = pair(4 << 20);
+        let reclaimer = Reclaimer::new();
+        let budget = tx.body_budget();
+        let value = "request".repeat(33);
+        let format = PayloadFormat::MessagePack;
+        let (_, body) = encode(&value, format, &pool, &reclaimer, budget, deadline()).unwrap();
+        let mut request = submission();
+        let (RingBody::Inline(bytes), None) = body.attach(&mut request) else {
+            panic!("expected inline request")
+        };
+        let ptr = bytes.as_ptr();
+        let control = Op(Descriptor::Submit {
+            template: 1,
+            request,
+        });
+        assert!(
+            tx.try_encoded(control, RingBody::Inline(bytes), deadline())
+                .unwrap()
+                .is_none()
+        );
+
+        let reply = encode_callback(
+            &("reply", Nested),
+            PayloadFormat::Json,
+            &pool,
+            &reclaimer,
+            budget,
+            deadline(),
+        )
+        .unwrap();
+        let WholeBody::Ring(RingBody::Inline(bytes)) = reply else {
+            panic!("expected inline reply")
+        };
+        assert_eq!(bytes.as_ptr(), ptr);
+        assert_eq!(bytes, br#"["reply",7]"#);
+        let mut buf = bytes::BytesMut::new();
+        reader.read(&mut buf, usize::MAX).unwrap();
+        let (_, body) = ipc::decode_frame::<Control>(&mut buf).unwrap().unwrap();
+        assert_eq!(
+            ruapc_wire::deserialize_payload::<String>(&body, format).unwrap(),
+            value
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
     async fn small_calls_skip_growth_and_large_calls_expose_only_the_encoded_body() {
         let (backing, pool, server) = pair(4 << 20);
         for format in [PayloadFormat::Json, PayloadFormat::MessagePack] {
-            for size in [12, SHARE_AT, MIN_SPLIT, 1 << 20] {
+            for size in [12, 64, SHARE_AT, MIN_SPLIT, 1 << 20] {
                 let value = "q".repeat(size);
                 let expected = crate::managed::protocol::payload(&value, format).unwrap();
                 if size >= SHARE_AT {
@@ -569,6 +640,9 @@ mod tests {
             let budget = Arc::new(Semaphore::new(3));
             let mut writer = Writer::new(Some(&pool), &budget, deadline());
             writer.write_all(&bytes).unwrap();
+            if expect_shared {
+                assert_eq!(writer.inline.capacity(), 0);
+            }
             let body = writer.finish_staged(&Reclaimer::new()).unwrap();
             let mut request = submission();
             // A serialized body and application attachment metadata coexist.

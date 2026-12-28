@@ -3,6 +3,8 @@ use std::sync::{
     atomic::{AtomicU8, AtomicU64, Ordering},
 };
 use std::time::Instant;
+
+use ruapc_rdma_policy::route::RouteSample;
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc::Sender};
 
 use super::{RdmaBandwidthLimiter, StripePhase};
@@ -28,17 +30,6 @@ pub enum SendPermit {
     Full,
     /// Connection is in the error state.
     Error,
-}
-
-/// Routing compares healthy paths before looking at congestion. The all-zero
-/// rank is an idle verified path, so a rotated scan can stop immediately.
-#[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct RouteRank {
-    suspect: bool,
-    pub(super) queued: usize,
-    read_exhausted: bool,
-    service: (u64, u64),
-    pressure: u64,
 }
 
 /// Observations shared with weak session members. Holding these handles
@@ -180,23 +171,24 @@ impl RdmaState {
     }
 
     /// This is advisory. Ranking never reserves a queue entry or a credit.
-    pub(super) fn route_rank(
+    pub(super) fn route_load(
         &self,
         pending: &Sender<Buffer>,
         limiter: &RdmaBandwidthLimiter,
         now: &mut Option<Instant>,
         read_charge: u64,
-    ) -> RouteRank {
+    ) -> RouteSample {
         let queued = pending.max_capacity() - pending.capacity();
         let (reading, read_pressure) = self.read_load();
         let bytes = self.sending_bytes().max(reading);
-        RouteRank {
+        RouteSample {
             suspect: self.is_suspect(),
             queued,
             read_exhausted: read_pressure == 1 << 32
                 || self.load.read_device.available_permits() == 0,
             service: limiter.route_cost(bytes, self.load.remote_rate, now, read_charge),
-            pressure: self.window_pressure().max(read_pressure),
+            send_pressure: self.window_pressure(),
+            read_pressure,
         }
     }
 
@@ -360,6 +352,7 @@ impl RdmaState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ruapc_rdma_policy::route::RouteRank;
 
     fn path_with_rate(remote_rate: u64) -> RdmaState {
         RdmaState::with_load(
@@ -376,6 +369,62 @@ mod tests {
     }
 
     #[test]
+    fn reply_affinity_tolerates_outstanding_sends_until_the_window_fills() {
+        let state = path_with_rate(1_000);
+        let port =
+            RdmaBandwidthLimiter::new("nic".into(), 1, 0, Default::default(), Default::default());
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let eligible =
+            || state.route_load(&tx, &port, &mut None, 0).ingress_rank() == RouteRank::default();
+        for _ in 0..4 {
+            assert!(eligible());
+            assert!(matches!(state.try_acquire(), SendPermit::Granted { .. }));
+        }
+        assert!(!eligible());
+        state.update_send_finished(1);
+        assert!(eligible());
+
+        let slot = tx.try_reserve().unwrap();
+        assert!(!eligible());
+        drop(slot);
+        assert!(eligible());
+        state.set_stalled(true);
+        assert!(!eligible());
+        state.set_stalled(false);
+        assert!(eligible());
+    }
+
+    #[tokio::test]
+    async fn reply_affinity_yields_to_transfers_and_port_reservations() {
+        let state = path_with_rate(1_000);
+        let port = RdmaBandwidthLimiter::new(
+            "nic".into(),
+            1,
+            1_000,
+            Default::default(),
+            Default::default(),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let eligible =
+            || state.route_load(&tx, &port, &mut None, 0).ingress_rank() == RouteRank::default();
+        assert!(eligible());
+        let body = state.load.send_bytes.try_acquire().unwrap();
+        assert!(!eligible());
+        drop(body);
+        // A READ can still hold its SQ credit after its byte estimate is gone.
+        let read = state.load.read_sq.try_acquire().unwrap();
+        assert!(!eligible());
+        drop(read);
+        let device = state.load.read_device.try_acquire_many(8).unwrap();
+        assert!(!eligible());
+        drop(device);
+        assert!(eligible());
+
+        port.reserve_recv(60_000, None).await.unwrap();
+        assert!(!eligible());
+    }
+
+    #[test]
     fn compare_200g_and_25g_paths_by_occupied_link_time() {
         let fast = path_with_rate(200_000_000_000 / 8);
         let slow = path_with_rate(25_000_000_000 / 8);
@@ -387,7 +436,7 @@ mod tests {
             Default::default(),
         );
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
-        let rank = |state: &RdmaState| state.route_rank(&tx, &port, &mut None, 0);
+        let rank = |state: &RdmaState| state.route_load(&tx, &port, &mut None, 0).rank();
         assert_eq!(rank(&fast), RouteRank::default());
         assert_eq!(rank(&fast), rank(&slow));
         let _slow = slow.load.send_bytes.try_acquire_many(1 << 20).unwrap();
@@ -413,7 +462,7 @@ mod tests {
             Default::default(),
         );
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
-        let rank = |state: &RdmaState, bytes| state.route_rank(&tx, &port, &mut None, bytes);
+        let rank = |state: &RdmaState, bytes| state.route_load(&tx, &port, &mut None, bytes).rank();
         assert_eq!(rank(&fast, 0), rank(&slow, 0));
         assert!(rank(&fast, 1 << 20) < rank(&slow, 1 << 20));
         let load = fast.load.send_bytes.try_acquire_many(2 << 20).unwrap();
@@ -435,27 +484,27 @@ mod tests {
         let port =
             RdmaBandwidthLimiter::new("nic".into(), 1, 0, Default::default(), Default::default());
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
-        let rank = || state.route_rank(&tx, &port, &mut None, 0);
+        let rank = || state.route_load(&tx, &port, &mut None, 0);
         let first = state.estimate_read(8_192);
         let second = state.estimate_read(1_024);
         let sq = state.load.read_sq.try_acquire().unwrap();
         assert_eq!(rank().service, (9_216, 9_216));
-        assert_eq!(rank().pressure, 1 << 30);
+        assert_eq!(rank().read_pressure, 1 << 30);
         drop(first);
         assert_eq!(rank().service, (1_024, 1_024));
         drop(second);
         assert_eq!(rank().service, (0, 0));
-        assert_eq!(rank().pressure, 1 << 30);
+        assert_eq!(rank().read_pressure, 1 << 30);
         assert!(!rank().read_exhausted);
         let all = state.load.read_sq.try_acquire_many(3).unwrap();
         assert!(rank().read_exhausted);
         let stale = state.estimate_read(64);
         drop((sq, all));
-        assert_eq!(rank(), RouteRank::default());
+        assert_eq!(rank(), RouteSample::default());
         let device = state.load.read_device.try_acquire_many(8).unwrap();
         assert!(rank().read_exhausted);
         drop((device, stale));
-        assert_eq!(rank(), RouteRank::default());
+        assert_eq!(rank(), RouteSample::default());
     }
 
     #[test]

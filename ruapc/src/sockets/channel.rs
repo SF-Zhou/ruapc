@@ -7,10 +7,7 @@ use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    ConnectionLifecycle, Outbound, SendRequest, SubmitError, reserve_send,
-    send_queue::wait_for_slot,
-};
+use super::{ConnectionLifecycle, Outbound, SendRequest, SubmitError, reserve_send, wait_for_slot};
 use crate::{Error, ErrorKind, MsgMeta, ReplyKind, Result, Waiter, msg::frame};
 
 /// Wire-byte budget shared by producers preparing payloads, queued frames,
@@ -253,9 +250,13 @@ impl ChannelConnection {
                 return Err(ErrorKind::ConnectionClosed.into());
             }
             Err(mpsc::error::TrySendError::Full(())) => {
-                let permit = reserve_send(&self.sender, request.deadline(), || self.send_closed())
-                    .await
-                    .map_err(SubmitError::into_error)?;
+                let permit = Box::pin(wait_for_slot(
+                    &self.sender,
+                    request.deadline(),
+                    self.send_closed(),
+                ))
+                .await
+                .map_err(SubmitError::into_error)?;
                 self.check_open()?;
                 request.refresh(meta)?;
                 permit
@@ -398,7 +399,7 @@ impl DataReservation<'_> {
         F: Future<Output = Result<(BytesMut, OwnedSemaphorePermit)>>,
     {
         let (bytes, queued) = gather(self.queued).await?;
-        Self { queued, ..self }.send(bytes.freeze().into()).await
+        Self { queued, ..self }.send(bytes.into()).await
     }
 
     pub(crate) async fn send(self, frame: Outbound) -> Result<()> {

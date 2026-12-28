@@ -714,16 +714,22 @@ mod tests {
             .clone()
             .try_acquire_many_owned(data.len() as u32)
             .unwrap();
-        let frame = Outbound::from(data.clone()).admitted(permit);
-        tx.try_send(before.clone().into()).unwrap();
-        tx.try_send(frame).unwrap();
-        tx.try_send(after.clone().into()).unwrap();
+        let frames = [
+            Outbound::from(before.clone()),
+            Outbound::from(data.clone()).admitted(permit),
+            Outbound::from(after.clone()),
+        ];
+        let pointers = frames.each_ref().map(|frame| frame.bytes.as_ptr());
+        for frame in frames {
+            tx.try_send(frame).unwrap();
+        }
         drop(tx);
 
-        for (expected, available) in [(&before, 0), (&data, 0), (&after, data.len())] {
+        let expected = [(&before, 0), (&data, 0), (&after, data.len())];
+        for ((expected, available), ptr) in expected.into_iter().zip(pointers) {
             let chunk = ready_chunk(&mut outgoing);
             assert_eq!(&chunk, expected);
-            assert_eq!(chunk.as_ptr(), expected.as_ptr());
+            assert_eq!(chunk.as_ptr(), ptr);
             assert_eq!(budget.available_permits(), available);
         }
         assert!(outgoing.frame().await.is_none());

@@ -143,6 +143,26 @@ impl BufferPool {
         self.available_buffer(size_to_level(size)?, size_to_class(size))
     }
 
+    /// Takes a buffer from installed storage, including free buddy blocks
+    /// that can back a new slab. Unlike [`Self::allocate`], this skips pool
+    /// growth, device registration and cache reclamation. It backs off when
+    /// it observes pending demand. The returned length follows [`Self::allocate`].
+    ///
+    /// Use [`Self::try_allocate_spare`] to avoid slab and magazine refills too.
+    #[must_use]
+    pub fn try_allocate_resident(self: &Arc<Self>, size: usize) -> Option<Buffer> {
+        if self.has_demand.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let Some(class) = size_to_class(size) else {
+            return self.try_allocate_spare(size);
+        };
+        self.try_take_chunk_fast(class).or_else(|| {
+            let backing = self.available_buffer(0, None)?;
+            Some(self.install_backing_and_take(class, backing))
+        })
+    }
+
     fn available_buffer(self: &Arc<Self>, level: usize, class: Option<usize>) -> Option<Buffer> {
         if let Some(class) = class {
             // Reuse returns from this thread, but a cold thread should not
@@ -457,6 +477,45 @@ mod tests {
         let reused = pool.allocate(SIZE_64MIB).unwrap();
         assert_eq!(reused[SIZE_64MIB - 1], 42);
         assert_eq!(pool.allocated_memory(), SIZE_64MIB);
+    }
+
+    #[test]
+    fn resident_allocations_reuse_installed_backing_without_growth() {
+        let pool = test_pool_with_max(2 * SIZE_64MIB);
+        for size in [0, 1, SIZE_1MIB, SIZE_64MIB + 1] {
+            assert!(pool.try_allocate_resident(size).is_none());
+        }
+        assert_eq!(pool.allocated_memory(), 0);
+        let root = pool.allocate(SIZE_64MIB).unwrap();
+        assert!(pool.try_allocate_resident(1).is_none());
+        drop(root);
+        assert!(pool.try_allocate_spare(1).is_none());
+        let chunk = pool.try_allocate_resident(1).unwrap();
+        assert_eq!(chunk.len(), SLAB_CLASS_SIZES[0]);
+        let buddy = pool.try_allocate_resident(SIZE_1MIB).unwrap();
+        assert_eq!(buddy.len(), SIZE_1MIB);
+        assert_eq!(pool.allocated_memory(), SIZE_64MIB);
+    }
+
+    #[test]
+    fn resident_allocations_back_off_while_a_waiter_needs_the_slab() {
+        use std::task::{Context, Poll, Waker};
+
+        let pool = test_pool_with_max(SIZE_64MIB);
+        let chunk = pool.allocate(1).unwrap();
+        let mut waiting = pin!(pool.async_allocate(SIZE_64MIB));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        // An unused chunk could keep this slab alive after the last holder
+        // drops it. Leave its backing available for the whole-block waiter.
+        assert!(pool.slab_free_counts()[0] > 0);
+        assert!(pool.try_allocate_resident(1).is_none());
+        drop(chunk);
+        let Poll::Ready(Ok(block)) = waiting.as_mut().poll(&mut cx) else {
+            panic!("the waiter should have received the whole block");
+        };
+        drop(block);
+        assert!(pool.try_allocate_resident(1).is_some());
     }
 
     #[test]

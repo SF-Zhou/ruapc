@@ -10,35 +10,20 @@ use crate::{MsgMeta, Result};
 use crate::Buffer;
 
 /// Encoded request or response bytes.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Payload(Storage);
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 enum Storage {
-    /// Empty payload (no data).
-    #[default]
-    Empty,
-    /// Short owned bytes stored directly in the payload.
-    Inline(InlinePayload),
-    /// A shared byte slice.
-    Shared(Bytes),
-    /// A buffer and the byte offset where the payload starts.
-    #[cfg(feature = "rdma")]
-    Registered { buffer: Buffer, start: usize },
-    /// Disjoint owned pieces of one encoded payload.
+    /// A view into a received frame, a pool buffer or ordinary owned bytes.
+    Contiguous(Bytes),
+    /// At least two nonempty pieces in wire order.
     Segmented(Box<SegmentedPayload>),
 }
 
-/// Short owned bytes whose storage fits within the other payload variants.
-#[derive(Debug)]
-struct InlinePayload {
-    bytes: [u8; 32],
-    len: u8,
-}
-
-impl InlinePayload {
-    fn as_slice(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
+impl Default for Payload {
+    fn default() -> Self {
+        Self::empty()
     }
 }
 
@@ -50,37 +35,10 @@ struct SegmentedPayload {
     len: usize,
 }
 
-enum View<'a> {
-    Contiguous(&'a [u8]),
-    Segmented(&'a [Bytes]),
-}
-
 impl Payload {
     /// Creates an empty payload.
     pub const fn empty() -> Self {
-        Self(Storage::Empty)
-    }
-
-    /// Move the body of a complete IPC frame out of its receive batch. Keeping
-    /// short values inline lets the reader reclaim storage as soon as it drains.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn take_frame(buf: &mut BytesMut, body: std::ops::Range<usize>) -> Self {
-        let len = body.len();
-        if len > 32 {
-            buf.advance(body.start);
-            return Self::from(buf.split_to(len).freeze());
-        }
-        if len == 0 {
-            buf.advance(body.end);
-            return Self::empty();
-        }
-        let mut bytes = [0; 32];
-        bytes[..len].copy_from_slice(&buf[body.clone()]);
-        buf.advance(body.end);
-        Self(Storage::Inline(InlinePayload {
-            bytes,
-            len: len as u8,
-        }))
+        Self(Storage::Contiguous(Bytes::new()))
     }
 
     /// Takes ownership of the segments in wire order. A single nonempty
@@ -162,11 +120,7 @@ impl Payload {
     #[inline]
     pub fn len(&self) -> usize {
         match &self.0 {
-            Storage::Empty => 0,
-            Storage::Inline(p) => usize::from(p.len),
-            Storage::Shared(bytes) => bytes.len(),
-            #[cfg(feature = "rdma")]
-            Storage::Registered { buffer, start } => buffer.len() - start,
+            Storage::Contiguous(bytes) => bytes.len(),
             Storage::Segmented(body) => body.len,
         }
     }
@@ -185,57 +139,41 @@ impl Payload {
         self.len() == 0
     }
 
-    fn view(&self) -> View<'_> {
-        match &self.0 {
-            Storage::Empty => View::Contiguous(&[]),
-            Storage::Inline(p) => View::Contiguous(p.as_slice()),
-            Storage::Shared(bytes) => View::Contiguous(bytes),
-            #[cfg(feature = "rdma")]
-            Storage::Registered { buffer, start } => View::Contiguous(&buffer[*start..]),
-            Storage::Segmented(body) => View::Segmented(body.parts.as_slice()),
-        }
-    }
-
     /// Borrows the payload as a single slice when its storage is contiguous.
     #[inline]
     pub fn contiguous(&self) -> Option<&[u8]> {
-        match self.view() {
-            View::Contiguous(bytes) => Some(bytes),
-            View::Segmented(_) => None,
+        match &self.0 {
+            Storage::Contiguous(bytes) => Some(bytes),
+            Storage::Segmented(_) => None,
         }
     }
 
     /// Iterates over the payload's byte slices in wire order without copying.
     pub fn segments(&self) -> impl Iterator<Item = &[u8]> {
-        let (single, parts): (_, &[Bytes]) = match self.view() {
-            View::Contiguous(bytes) => ((!bytes.is_empty()).then_some(bytes), &[]),
-            View::Segmented(parts) => (None, parts),
+        let parts = match &self.0 {
+            Storage::Contiguous(bytes) if bytes.is_empty() => &[][..],
+            Storage::Contiguous(bytes) => std::slice::from_ref(bytes),
+            Storage::Segmented(body) => body.parts.as_slice(),
         };
-        single.into_iter().chain(parts.iter().map(Bytes::as_ref))
+        parts.iter().map(Bytes::as_ref)
     }
 
-    /// Transfers each segment into owned bytes. Shared and registered segments
-    /// keep their backing storage. An inline payload copies its bytes out.
+    /// Transfers each nonempty segment into owned bytes without copying.
     pub fn into_segments(self) -> Vec<Bytes> {
         match self.0 {
+            Storage::Contiguous(bytes) if bytes.is_empty() => Vec::new(),
+            Storage::Contiguous(bytes) => vec![bytes],
             Storage::Segmented(body) => body.parts.collect(),
-            #[cfg(feature = "rdma")]
-            Storage::Registered { buffer, start } => vec![Bytes::from_owner(buffer).slice(start..)],
-            Storage::Inline(p) => vec![Bytes::copy_from_slice(p.as_slice())],
-            Storage::Shared(bytes) => vec![bytes],
-            Storage::Empty => Vec::new(),
         }
     }
 
-    /// Consumes the payload and returns contiguous bytes. For segmented input
-    /// this allocates its logical length and copies each segment once.
+    /// Consumes the payload and returns contiguous bytes. A shared slice
+    /// keeps its backing storage, including any pool buffer, until the last
+    /// view drops. Segmented input allocates its logical length and copies
+    /// each segment once.
     pub fn into_bytes(self) -> Bytes {
         match self.0 {
-            Storage::Empty => Bytes::new(),
-            Storage::Inline(p) => Bytes::copy_from_slice(p.as_slice()),
-            Storage::Shared(bytes) => bytes,
-            #[cfg(feature = "rdma")]
-            Storage::Registered { buffer, start } => Bytes::copy_from_slice(&buffer[start..]),
+            Storage::Contiguous(bytes) => bytes,
             Storage::Segmented(body) => {
                 let mut joined = BytesMut::with_capacity(body.len);
                 for part in body.parts {
@@ -254,21 +192,9 @@ impl Payload {
     #[inline]
     pub fn advance(&mut self, offset: usize) {
         match &mut self.0 {
-            Storage::Empty => assert_eq!(offset, 0, "offset exceeds payload length"),
-            Storage::Inline(p) => {
-                let len = usize::from(p.len);
-                p.bytes.copy_within(offset..len, 0);
-                p.len = (len - offset) as u8;
-            }
-            Storage::Shared(bytes) => bytes.advance(offset),
-            #[cfg(feature = "rdma")]
-            Storage::Registered { buffer, start } => {
-                assert!(
-                    offset <= buffer.len() - *start,
-                    "offset exceeds payload length"
-                );
-                *start += offset;
-            }
+            // Advancing to the end must keep the owner. A zero-byte view
+            // can still hold a queued frame's recovery permit.
+            Storage::Contiguous(bytes) => bytes.advance(offset),
             Storage::Segmented(body) => {
                 assert!(offset <= body.len, "offset exceeds payload length");
                 if offset == 0 {
@@ -286,7 +212,7 @@ impl Payload {
                     body.parts.next();
                 }
                 if body.parts.len() < 2 {
-                    self.0 = body.parts.next().map_or(Storage::Empty, Storage::Shared);
+                    *self = Self::from(body.parts.next().unwrap_or_default());
                 }
             }
         }
@@ -299,13 +225,14 @@ impl Payload {
     ///
     /// Returns an error if deserialization fails.
     pub fn deserialize<P: for<'c> Deserialize<'c>>(&self, meta: &MsgMeta) -> Result<P> {
-        match self.view() {
-            View::Contiguous(bytes) => {
+        match &self.0 {
+            Storage::Contiguous(bytes) => {
                 ruapc_wire::deserialize_payload(bytes, meta.payload_format())
             }
-            View::Segmented(parts) => {
-                ruapc_wire::deserialize_payload_segments(parts, meta.payload_format())
-            }
+            Storage::Segmented(body) => ruapc_wire::deserialize_payload_segments(
+                body.parts.as_slice(),
+                meta.payload_format(),
+            ),
         }
         .map_err(Into::into)
     }
@@ -314,9 +241,11 @@ impl Payload {
         &self,
         resolve: impl FnOnce(&str) -> crate::MethodName,
     ) -> Result<(MsgMeta, usize)> {
-        match self.view() {
-            View::Contiguous(bytes) => ruapc_wire::parse_body_with(bytes, resolve),
-            View::Segmented(parts) => ruapc_wire::parse_body_segments_with(parts, resolve),
+        match &self.0 {
+            Storage::Contiguous(bytes) => ruapc_wire::parse_body_with(bytes, resolve),
+            Storage::Segmented(body) => {
+                ruapc_wire::parse_body_segments_with(body.parts.as_slice(), resolve)
+            }
         }
         .map_err(Into::into)
     }
@@ -324,9 +253,11 @@ impl Payload {
 
 impl EncodePayload for &Payload {
     fn encode_payload(self, format: PayloadFormat, writer: impl Write) -> CodecResult<()> {
-        match self.view() {
-            View::Contiguous(bytes) => EncodedPayload(bytes).encode_payload(format, writer),
-            View::Segmented(parts) => EncodedSegments(parts).encode_payload(format, writer),
+        match &self.0 {
+            Storage::Contiguous(bytes) => EncodedPayload(bytes).encode_payload(format, writer),
+            Storage::Segmented(body) => {
+                EncodedSegments(body.parts.as_slice()).encode_payload(format, writer)
+            }
         }
     }
 }
@@ -334,7 +265,7 @@ impl EncodePayload for &Payload {
 impl From<Bytes> for Payload {
     #[inline]
     fn from(value: Bytes) -> Self {
-        Self(Storage::Shared(value))
+        Self(Storage::Contiguous(value))
     }
 }
 
@@ -356,10 +287,7 @@ impl From<Payload> for Bytes {
 impl From<Buffer> for Payload {
     #[inline]
     fn from(value: Buffer) -> Self {
-        Self(Storage::Registered {
-            buffer: value,
-            start: 0,
-        })
+        Self::from(Bytes::from_owner(value))
     }
 }
 
@@ -376,25 +304,25 @@ mod tests {
         MsgMeta::request(Default::default(), 0, PayloadFormat::MessagePack)
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn short_ipc_payloads_detach_from_the_batch_at_the_storage_boundary() {
-        for len in [0, 1, 17, 31, 32, 33] {
-            let data: Vec<u8> = (0..len as u8).collect();
-            let mut buf = BytesMut::from(&b"head"[..]);
-            buf.extend_from_slice(&data);
-            buf.extend_from_slice(b"next");
-            let mut p = Payload::take_frame(&mut buf, 4..4 + len);
-            assert_eq!(buf.as_ref(), b"next");
-            assert_eq!(p.contiguous(), Some(data.as_slice()));
-            assert_eq!(p.len(), len);
-            assert_eq!(p.is_empty(), len == 0);
+    fn advancing_contiguous_payloads_preserves_the_owner_even_for_empty_views() {
+        for len in [0, 1, 31, 32, 33, 64, 4096] {
+            let backing = std::sync::Arc::<[u8]>::from(vec![7u8; len + 16]);
+            let mut payload = Payload::from(Bytes::from_owner(backing.clone()));
+            payload.advance(16);
+            assert_eq!(payload.len(), len);
             if len != 0 {
-                assert_eq!(matches!(p.0, Storage::Inline(_)), len <= 32);
-                p.advance(1);
-                assert_eq!(p.contiguous(), Some(&data[1..]));
-                assert_eq!(p.into_bytes().as_ref(), &data[1..]);
+                assert_eq!(
+                    payload.contiguous().unwrap().as_ptr(),
+                    backing[16..].as_ptr()
+                );
+                payload.advance(len);
             }
+            let bytes = payload.into_bytes();
+            assert!(bytes.is_empty());
+            assert_eq!(std::sync::Arc::strong_count(&backing), 2);
+            drop(bytes);
+            assert_eq!(std::sync::Arc::strong_count(&backing), 1);
         }
     }
 
@@ -470,8 +398,6 @@ mod tests {
             Bytes::from_static(b"a"),
             Bytes::from_static(b"bc"),
         ]));
-        #[cfg(target_os = "linux")]
-        check(Payload::take_frame(&mut BytesMut::from(&b"abc"[..]), 0..3));
         #[cfg(feature = "rdma")]
         {
             let pool = ruapc_bufpool::BufferPoolBuilder::new(Vec::new()).build();
@@ -520,6 +446,31 @@ mod tests {
         let p = Payload::from(Bytes::from_static(b"deref"));
         let ptr = p.contiguous().unwrap().as_ptr();
         assert_eq!(p.into_bytes().as_ptr(), ptr);
+    }
+
+    #[cfg(feature = "rdma")]
+    #[test]
+    fn advanced_pool_payload_keeps_the_buffer_until_the_last_view_drops() {
+        let pool = ruapc_bufpool::BufferPoolBuilder::new(Vec::new()).build();
+        let owner = std::sync::Arc::downgrade(&pool);
+        let mut buffer = pool.allocate(6).unwrap();
+        buffer.set_len(6);
+        buffer.copy_from_slice(b"abcdef");
+        let suffix = buffer[3..].as_ptr();
+        drop(pool);
+
+        let mut payload = Payload::from(buffer);
+        payload.advance(1);
+        payload.advance(2);
+        let bytes = payload.into_bytes();
+        assert_eq!(bytes.as_ptr(), suffix);
+        assert_eq!(bytes.as_ref(), b"def");
+        let tail = bytes.slice(1..);
+        drop(bytes);
+        assert!(owner.upgrade().is_some());
+        assert_eq!(tail.as_ref(), b"ef");
+        drop(tail);
+        assert!(owner.upgrade().is_none());
     }
 
     #[test]

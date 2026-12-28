@@ -72,10 +72,6 @@ impl FlowControl {
         self.recv.completed += 1;
     }
 
-    pub(super) fn receive_posted(&mut self) {
-        self.receive_posted_n(1);
-    }
-
     pub(super) fn receive_posted_n(&mut self, count: usize) {
         self.recv.submitted += count as u64;
     }
@@ -168,8 +164,10 @@ impl FlowControl {
     /// `keepalive` clears the idle timer only once autonomous sends are
     /// released; data and ACK thresholds still publish pending deltas, which
     /// cannot exist before the peer sends.
-    pub(super) fn due_ack(&self, now: Instant, keepalive: bool) -> Option<u32> {
-        let data = self.pending_data();
+    /// Under receive pressure leave DATA pending but keep ACK credits
+    /// moving in both directions, including on a full DATA window.
+    pub(super) fn due_ack(&self, now: Instant, keepalive: bool, data_ready: bool) -> Option<u32> {
+        let data = if data_ready { self.pending_data() } else { 0 };
         let acks = self.recv.ack_received - self.recv.ack_acked;
         if data >= self.ack_threshold
             // Returning every lone ACK would start an endless exchange.
@@ -232,6 +230,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn receive_pressure_holds_data_credits_without_blocking_peer_acks() {
+        let now = Instant::now();
+        let mut flow = FlowControl::new(4, 8, now);
+        for _ in 0..4 {
+            flow.received_data();
+        }
+        assert_eq!(flow.due_ack(now, true, false), None);
+        flow.received_ack();
+        flow.received_ack();
+        let ack = flow.due_ack(now, true, false).unwrap();
+        assert_eq!(ack, 2 << 16);
+        flow.mark_acked(ack, now);
+        assert_eq!(flow.due_ack(now + ACK_KEEPALIVE, true, false), Some(0));
+        assert_eq!(flow.due_ack(now, true, true), Some(4));
+        flow.mark_acked(4, now);
+        assert_eq!(flow.due_ack(now, true, true), None);
+    }
+
+    #[test]
     fn queued_send_warnings_start_at_the_first_blocked_attempt() {
         let start = Instant::now();
         let mut flow = FlowControl::new(4, 0, start);
@@ -276,15 +293,15 @@ mod tests {
             let mut flow = FlowControl::new(window, 0, now);
             for _ in 0..(window / 2).max(1) - 1 {
                 flow.received_data();
-                assert_eq!(flow.due_ack(now, true), None);
+                assert_eq!(flow.due_ack(now, true, true), None);
             }
             flow.received_data();
             let ack = flow
-                .due_ack(now, true)
+                .due_ack(now, true, true)
                 .expect("ACK must precede window exhaustion");
             flow.mark_acked(ack, now);
-            assert_eq!(flow.due_ack(now, true), None);
-            assert_eq!(flow.due_ack(now + ACK_KEEPALIVE, true), Some(0));
+            assert_eq!(flow.due_ack(now, true, true), None);
+            assert_eq!(flow.due_ack(now + ACK_KEEPALIVE, true, true), Some(0));
         }
     }
 
@@ -293,8 +310,8 @@ mod tests {
         let now = Instant::now();
         let flow = FlowControl::new(4, 4, now);
         // Allow physical setup to finish before sending any keepalives.
-        assert_eq!(flow.due_ack(now + ACK_KEEPALIVE, false), None);
-        assert_eq!(flow.due_ack(now + ACK_KEEPALIVE, true), Some(0));
+        assert_eq!(flow.due_ack(now + ACK_KEEPALIVE, false, true), None);
+        assert_eq!(flow.due_ack(now + ACK_KEEPALIVE, true, true), Some(0));
     }
 
     #[test]
@@ -306,7 +323,7 @@ mod tests {
         }
         // Physical setup can send data before publication. Its credit must
         // be published even while the idle keepalive remains gated.
-        assert_eq!(flow.due_ack(now, false), Some(2));
+        assert_eq!(flow.due_ack(now, false, true), Some(2));
     }
 
     #[test]
@@ -320,7 +337,7 @@ mod tests {
         receiver.peer_ack(0);
 
         assert!(receiver.can_submit_ack(1 << 16));
-        assert_eq!(receiver.due_ack(now, true), None);
+        assert_eq!(receiver.due_ack(now, true, true), None);
         assert!(sender.can_submit_ack(1 << 16));
         assert!(!sender.can_submit_ack(0));
     }
@@ -333,13 +350,13 @@ mod tests {
         client.ack_posted(true);
         client.ack_completed();
         server.received_ack();
-        assert_eq!(server.due_ack(now, true), None);
+        assert_eq!(server.due_ack(now, true, true), None);
 
         // The first data message must return its window credit immediately,
         // carrying the pending keepalive confirmation in the same ACK.
         server.received_data();
         let ack = server
-            .due_ack(now, true)
+            .due_ack(now, true, true)
             .expect("the one-entry window is full");
         assert_eq!(ack, (1 << 16) | 1);
         assert!(server.can_submit_ack(ack));
@@ -348,7 +365,7 @@ mod tests {
         client.data_completed();
         client.peer_ack(ack);
         assert_eq!(client.finished_data(), 1);
-        assert_eq!(server.due_ack(now, true), None);
+        assert_eq!(server.due_ack(now, true, true), None);
         assert!(
             client.can_submit_ack(0),
             "keepalive credit was not restored"
@@ -385,7 +402,7 @@ mod tests {
     }
 
     fn post_due(flow: &mut FlowControl, now: Instant) -> Option<u32> {
-        let imm = flow.due_ack(now, true)?;
+        let imm = flow.due_ack(now, true, true)?;
         if !flow.can_submit_ack(imm) {
             return None;
         }
@@ -401,7 +418,7 @@ mod tests {
         let mut flow = FlowControl::new(2, 4, now);
         assert_eq!(post_due(&mut flow, now + ACK_KEEPALIVE), Some(0));
         let next = now + ACK_KEEPALIVE * 2;
-        assert_eq!(flow.due_ack(next, true), Some(0));
+        assert_eq!(flow.due_ack(next, true, true), Some(0));
         assert_eq!(post_due(&mut flow, next), None);
         assert!(!flow.should_warn_blocked_ack(next));
         assert!(!flow.should_warn_blocked_ack(next + STALL_DELAY));
@@ -410,9 +427,9 @@ mod tests {
         // now send its confirmation using the last peer credit.
         let crossed = next + STALL_DELAY;
         flow.received_ack();
-        assert_eq!(flow.due_ack(crossed, false), None);
+        assert_eq!(flow.due_ack(crossed, false, true), None);
         assert_eq!(post_due(&mut flow, crossed), Some(1 << 16));
-        assert_eq!(flow.due_ack(crossed, true), None);
+        assert_eq!(flow.due_ack(crossed, true, true), None);
     }
 
     #[test]
@@ -567,10 +584,10 @@ mod tests {
         let mut flow = FlowControl::new(u32::MAX, 0, now);
         flow.recv.data_received = ACK_COUNTER_MAX + 7;
         flow.recv.ack_received = ACK_COUNTER_MAX + 11;
-        let first = flow.due_ack(now, true).unwrap();
+        let first = flow.due_ack(now, true, true).unwrap();
         assert_eq!(first, u32::MAX);
         flow.mark_acked(first, now);
-        let second = flow.due_ack(now + ACK_KEEPALIVE, true).unwrap();
+        let second = flow.due_ack(now + ACK_KEEPALIVE, true, true).unwrap();
         assert_eq!(second, (11 << 16) | 7);
         flow.mark_acked(second, now + ACK_KEEPALIVE);
         assert_eq!(flow.pending_data(), 0);

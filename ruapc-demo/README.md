@@ -141,6 +141,10 @@ cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 \
 cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 \
   --bench --coroutines 1 --payload-size 16 --secs 10 --warmup-secs 2
 
+# Alternate sizes within each worker, including payloads on both sides of 32 bytes
+cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 \
+  --bench --use-msgpack --coroutines 256 --payload-size 16,32,64,128 --secs 10 --warmup-secs 2
+
 # Target 20,000 requests per second with up to 32 simultaneous calls
 cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 \
   --bench --offered-rps 20000 --coroutines 32 --payload-size 16 --secs 10 --warmup-secs 2
@@ -172,8 +176,12 @@ histogram. Check their count alongside throughput and latency under overload.
 Pacing yields to Tokio near each deadline and costs CPU. Compare paced runs
 at the same rate and concurrency.
 
-Echo uses `--value` for individual calls and stress, and a generated string of
-`--payload-size` bytes for bench. Read/write use `--buffer-size` per coroutine.
+Echo uses `--value` for individual calls and stress. In bench mode,
+`--payload-size` takes a byte count or a comma-separated list. Each worker
+prepares its strings before warmup and cycles through the list, starting at
+its worker index modulo the list length. Repeat a size to give it more
+turns. The reported throughput and percentiles cover the whole mix.
+Read/write use `--buffer-size` per coroutine.
 Load workers verify echo contents or CRC32C on every call. The default one-shot
 echo/greet command only prints responses. Read/write MiB/s counts successful
 logical payload bytes. See the [measurement guide](../docs/benchmark.md#demo-measurements)

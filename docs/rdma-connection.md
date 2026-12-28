@@ -73,6 +73,15 @@ signals in order.
 Ties rotate. A verified idle path with the lowest possible rank can win
 without examining the remaining members.
 
+Ordinary replies apply the same ranking to the QP that received the request
+first. On that QP alone, the responder discounts SEND utilization when a SEND
+credit is free and no ingress slot is occupied or reserved. Batched ACKs and
+selective completions can otherwise make an idle link appear busy. READ
+pressure and all higher-priority costs still count. Only a minimum rank
+allows immediate reuse. Other ties follow the usual rotation.
+Explicit ingress preferences for managed traffic and path retirement
+still take priority while the ingress QP is healthy.
+
 For the time estimate, the sender counts bytes held by outstanding
 body deliveries. The reader estimates bytes in active READ plans while its READ
 queue is occupied. The slower of the local rate and the remote port
