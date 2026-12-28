@@ -162,6 +162,7 @@ jobs:
         ibv_devinfo -d rxe_0 -v
         # Both core suites include doctests and use the ioctl/sysfs GID backend.
         cargo test -p ruapc-rdma --no-default-features
+        cargo test -p ruapc-demo --no-default-features --features rdma --example recovery
         cargo test -p ruapc --features rdma
         cargo test -p ruapc --no-default-features --features rdma
         # llvm-cov omits doctests. Exercise them with the extended GID backend too.
