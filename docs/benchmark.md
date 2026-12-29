@@ -18,11 +18,12 @@ The `ruapc` CLI, `ruapcd` and the [demo client and server](#demo-measurements)
 use [`tikv-jemallocator`](https://crates.io/crates/tikv-jemallocator).
 The libraries leave allocator selection to the application.
 
-Build these binaries with `--no-default-features` to use the system allocator
-and disable metrics. Select `jemalloc`, `metrics` and `rdma` independently with
-`--features`. For example, use `--no-default-features --features rdma` for
-`ruapcd` with the system allocator and no metrics. Cargo benchmark harnesses
-always use jemalloc, even with `--no-default-features`.
+`--no-default-features` disables both jemalloc and metrics. The
+[two-host release benchmark](benchmark-results.md#reproduce-the-measurements)
+uses `--no-default-features --features rdma,jemalloc` to keep jemalloc
+enabled in the server, client and `ruapcd` while disabling metrics.
+Cargo benchmark harnesses always use jemalloc, even with
+`--no-default-features`.
 
 With the default jemalloc features, runtime options use
 `_RJEM_MALLOC_CONF`, for example `_RJEM_MALLOC_CONF=narenas:1`.
