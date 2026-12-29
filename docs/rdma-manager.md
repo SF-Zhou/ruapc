@@ -277,6 +277,13 @@ map the same pages. Private slot tables and buffers consume additional memory.
 The [two-host benchmarks](benchmark-results.md) use this CPU split to compare
 one client process with and without `ruapcd` for both echo and remote memory.
 
+If the SDK saturates its cores while the daemon has headroom, try moving two
+cores to the application on the same NUMA node. In the example above, run
+the daemon on CPUs 0–17 with 14 Tokio workers and four pollers, and the
+application on CPUs 18–27 with ten workers. Compare throughput and p99 at
+the same concurrency. Each [IPC lane](#data-flow-and-resource-sizing) has
+an independent receive task, so busy lanes can use the extra workers.
+
 For latency-sensitive traffic with spare cores, try
 `--poll-spin-us 500 --dispatch-spin-us 500` on the demo server and direct
 client. For managed clients, set `rdma.polling.poll_spin_us` and
@@ -460,11 +467,10 @@ The active set shrinks as pressure falls. The SDK
 allocates each lane's private request slots on first use. A waiting slot holds
 the task waker and the deadline for that reply.
 
-Lane zero has its own receive task. The SDK distributes the remaining
-lanes across one additional task per four lanes, rounding up and capping
-the number of additional tasks at the Tokio worker count. For example,
-twelve lanes use four tasks on eight Tokio workers and two tasks on one.
-All lanes keep listening for disconnects and late completions.
+Each lane has one SDK receive task on the existing Tokio runtime, up to
+16 tasks per state. Tokio can schedule ready lanes independently. After
+processing a bounded batch, a reader yields so the calls it woke can run.
+Idle lanes stay armed for disconnects and late completions.
 Responses, cancellation, probes and nested calls follow their parent lane.
 All lanes of a state share application, request and reply storage.
 Scheduling accounts are shared across states of one process. Each SDK
