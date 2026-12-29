@@ -1,13 +1,14 @@
 # Two-host benchmark results
 
-On 2026-12-25 (UTC) we measured RuaPC 0.2.0-alpha.11 at
-[`f8ac4c8`](https://github.com/SF-Zhou/ruapc/commit/f8ac4c8588ea3ddf46ef5b03148fe14e2c3e9013)
-on two physical hosts over 200 Gb/s Ethernet. We disabled `metrics` in the
-server, client and `ruapcd`.
+On 2026-12-29 (UTC) we measured RuaPC 0.2.0-alpha.12 at
+[`bbb34a1`](https://github.com/SF-Zhou/ruapc/commit/bbb34a1a4d17bce43c6ed90d2e2e6b285a57dd67)
+on two physical hosts over 200 Gb/s Ethernet. The server, client and
+`ruapcd` used [jemalloc](benchmark.md#allocator) with `metrics` disabled.
 
-With one call at a time, a 16 B echo over direct RDMA took **19.9 µs at p50**.
-At 256 concurrent calls, the client completed **2.83 million RPC/s**
-directly and **2.54 million RPC/s** through `ruapcd`. Both modes delivered
+With one call at a time, a 16 B echo took **16.4 µs at p50** over direct
+RDMA and **18.9 µs** through `ruapcd`.
+At 256 concurrent calls, the client completed **3.13 million RPC/s**
+directly and **2.69 million RPC/s** through `ruapcd`. Both modes delivered
 about **190 Gb/s** in the verified 1 MiB read and write tests, close to
 the default port limit.
 
@@ -24,16 +25,20 @@ coroutines the rate counts completed RPCs across the whole client process.
 
 | Coroutines | Transport | RPC/s | Range (RPC/s) | p50 (µs) | p99 (µs) | p99 range (µs) |
 |---:|---|---:|---:|---:|---:|---:|
-| 1 | TCP | 32,301 | 31,987–32,313 | 30.8 | 34.1 | 33.7–34.4 |
-| 1 | WebSocket | 21,503 | 21,415–21,579 | 46.4 | 54.5 | 54.2–54.6 |
-| 1 | HTTP/2 | 25,496 | 25,276–25,841 | 38.9 | 42.9 | 41.8–44.0 |
-| 1 | Direct RDMA | 47,781 | 46,242–48,471 | 19.9 | 29.2 | 28.8–30.2 |
-| 1 | RDMA via `ruapcd` | 42,411 | 42,371–42,603 | 23.7 | 31.9 | 31.9–31.9 |
-| 256 | TCP | 457,518 | 436,554–461,036 | 523.0 | 972.3 | 960.0–1,017.9 |
-| 256 | WebSocket | 418,832 | 416,449–426,681 | 572.9 | 1,060.9 | 1,050.6–1,080.3 |
-| 256 | HTTP/2 | 362,585 | 361,958–366,498 | 663.0 | 1,254.4 | 1,224.7–1,254.4 |
-| 256 | Direct RDMA | 2,831,270 | 2,824,244–2,832,669 | 87.6 | 160.6 | 160.5–160.9 |
-| 256 | RDMA via `ruapcd` | 2,544,837 | 2,544,391–2,555,923 | 98.7 | 161.3 | 160.5–162.0 |
+| 1 | TCP | 31,673 | 31,408–32,583 | 31.4 | 34.9 | 33.7–35.0 |
+| 1 | WebSocket | 21,621 | 21,425–21,680 | 46.1 | 54.4 | 54.2–54.6 |
+| 1 | HTTP/2 | 26,111 | 22,903–26,260 | 38.0 | 42.2 | 41.9–108.2 |
+| 1 | Direct RDMA | 56,810 | 56,683–57,105 | 16.4 | 27.4 | 26.6–27.5 |
+| 1 | RDMA via `ruapcd` | 49,783 | 49,114–51,015 | 18.9 | 30.5 | 29.6–32.1 |
+| 256 | TCP | 820,112 | 788,003–823,269 | 282.4 | 588.3 | 581.1–604.7 |
+| 256 | WebSocket | 599,910 | 587,426–600,148 | 390.7 | 825.3 | 809.0–826.4 |
+| 256 | HTTP/2 | 412,967 | 406,047–413,128 | 576.0 | 1,094.7 | 1,093.6–1,106.9 |
+| 256 | Direct RDMA | 3,128,200 | 3,119,569–3,134,295 | 79.4 | 143.6 | 143.6–143.9 |
+| 256 | RDMA via `ruapcd` | 2,686,531 | 2,685,708–2,713,824 | 93.7 | 151.3 | 149.9–151.9 |
+
+With one outstanding call, HTTP/2 p99 reached 108.2 µs in the third run.
+That run also had the lowest HTTP/2 rate at this concurrency. All three
+runs passed reply verification.
 
 ## 1 MiB remote memory
 
@@ -48,16 +53,16 @@ allocation, write pattern generation and per-call checks.
 
 | Operation | Transport | MiB/s | Range (MiB/s) | p50 (µs) | p99 (µs) | p99 range (µs) |
 |---|---|---:|---:|---:|---:|---:|
-| Read | TCP | 4,134.6 | 4,010.3–4,161.6 | 3,868.7 | 4,345.9 | 4,313.1–4,464.6 |
-| Read | WebSocket | 2,488.4 | 2,440.6–2,585.0 | 6,352.9 | 10,723.3 | 10,305.5–10,838.0 |
-| Read | HTTP/2 | 1,790.5 | 1,764.9–1,830.3 | 8,921.1 | 10,149.9 | 9,928.7–10,395.6 |
-| Read | Direct RDMA | 22,643.1 | 22,642.8–22,646.4 | 699.4 | 915.5 | 846.8–979.5 |
-| Read | RDMA via `ruapcd` | 22,646.6 | 22,646.4–22,647.2 | 700.4 | 905.7 | 898.0–921.6 |
-| Write | TCP | 3,892.0 | 3,833.9–4,082.6 | 4,108.3 | 4,616.2 | 4,509.7–4,706.3 |
-| Write | WebSocket | 2,776.2 | 2,751.8–2,796.0 | 5,705.7 | 6,266.9 | 6,250.5–7,278.6 |
-| Write | HTTP/2 | 1,923.6 | 1,849.3–1,949.4 | 8,286.2 | 10,321.9 | 10,125.3–10,625.0 |
-| Write | Direct RDMA | 22,646.3 | 22,646.3–22,646.6 | 699.4 | 985.1 | 973.8–986.1 |
-| Write | RDMA via `ruapcd` | 22,646.7 | 22,646.5–22,646.8 | 699.9 | 984.6 | 974.3–1,018.9 |
+| Read | TCP | 4,235.3 | 4,042.6–4,302.6 | 3,774.5 | 4,268.0 | 4,184.1–4,444.2 |
+| Read | WebSocket | 2,616.7 | 2,615.7–2,635.3 | 6,033.4 | 9,986.0 | 9,969.7–10,313.7 |
+| Read | HTTP/2 | 1,732.3 | 1,723.1–1,774.6 | 9,207.8 | 10,395.6 | 10,133.5–10,485.8 |
+| Read | Direct RDMA | 22,646.5 | 22,646.4–22,646.6 | 698.9 | 935.4 | 910.3–945.2 |
+| Read | RDMA via `ruapcd` | 22,646.3 | 22,646.1–22,646.5 | 700.4 | 914.4 | 905.2–932.9 |
+| Write | TCP | 3,978.6 | 3,727.0–4,231.8 | 4,010.0 | 4,714.5 | 4,276.2–4,804.6 |
+| Write | WebSocket | 2,718.9 | 2,629.6–2,902.2 | 5,787.6 | 6,524.9 | 6,086.7–7,450.6 |
+| Write | HTTP/2 | 2,141.5 | 2,116.4–2,175.1 | 7,483.4 | 8,601.6 | 8,585.2–8,749.1 |
+| Write | Direct RDMA | 22,646.7 | 22,646.4–22,646.9 | 698.9 | 989.7 | 980.0–1,006.6 |
+| Write | RDMA via `ruapcd` | 22,646.5 | 22,646.3–22,646.9 | 699.4 | 995.8 | 993.3–1,001.0 |
 
 MiB/s counts the application payload once per successful call. Both RDMA
 operations use READ at the receiving end. The [default port limit](rdma-capacity.md#nic-limits)
@@ -66,17 +71,21 @@ about 22,650 MiB/s here. We did not measure uncapped throughput.
 
 ## Measurement checks
 
+Before sampling, we ran each binary with `--build-features` and
+`_RJEM_MALLOC_CONF=stats_print:true` on its test host. All three printed
+jemalloc statistics. We left `_RJEM_MALLOC_CONF` unset during the runs.
+
 After two seconds of warmup, each client issued measured calls for five
 seconds. The [measured duration](../ruapc-demo/README.md#load-testing)
 includes time to finish outstanding calls.
 
-All 60 clients passed warmup and verified **103,376,731 measured calls
+All 60 clients passed warmup and verified **119,000,942 measured calls
 with zero failures**. We matched all 96 queue pairs (QPs) to server
 activations by `attempt_id`, four per RDMA sample.
 
 When a direct client or `ruapcd` exits, its QPs become invalid. A subsequent
 server send can exhaust its retries. The server logged one expected
-`IBV_WC_RETRY_EXC_ERR` per QP, 13–18 seconds after the corresponding
+`IBV_WC_RETRY_EXC_ERR` per QP, 15.7–17.9 seconds after the corresponding
 client reported its results. There were no other warnings or errors.
 
 ## Test setup
@@ -91,7 +100,8 @@ client reported its results. There were no other warnings or errors.
 | Benchmark setting | Configuration |
 |---|---|
 | Placement | CPUs 0–27 on each host, one hardware thread on each of 28 physical cores, memory bound to the NIC's NUMA node 0 |
-| Build | Rust 1.100.1, release profile, system allocator, `--no-default-features --features rdma` |
+| Build | Rust 1.101.0, release profile, `--no-default-features --features rdma,jemalloc` |
+| Allocator | jemalloc 5.4.0 via `tikv-jemallocator` 0.8.0, default runtime settings |
 | Server, stream clients and direct RDMA client | 22 Tokio workers each. The unified server stayed up throughout the run. |
 | Managed client | One application on CPUs 20–27 with 8 Tokio workers. [`ruapcd`](rdma-manager.md#tuning-small-rpcs) on CPUs 0–19 with 16 Tokio workers, 8 data workers and 12 IPC lanes. |
 
@@ -114,17 +124,27 @@ ignored `Cargo.lock` from another version. Install the
 and build once from the workspace root. If you have the original `Cargo.lock`,
 copy it there first. A fresh resolution can change dependencies.
 The lockfile SHA-256 for this build was
-`c956eed61737c7739b146286c2329cc984cb53666edce3d4deec9ad83b7d226b`.
+`6a4c80349d1d83dca856249f10dce8b85121499be7ab3569a352ac671fe304aa`.
 
 ```bash
+set -euo pipefail
 test -f Cargo.lock || cargo generate-lockfile
 cargo build --locked --release -p ruapc -p ruapc-demo \
-  --no-default-features --features rdma --bins
+  --no-default-features --features rdma,jemalloc --bins
 sha256sum Cargo.lock
 for bin in server client ruapcd; do
-  "target/release/$bin" --build-features
+  features=$("target/release/$bin" --build-features)
+  printf '%s\n' "$bin" "$features"
+  package=ruapc-demo
+  if [[ $bin == ruapcd ]]; then package=ruapc; fi
+  grep -Fxq "$package/jemalloc" <<<"$features"
+  grep -Fxq "$package/rdma" <<<"$features"
+  [[ $features != */metrics* ]]
 done
 ```
+
+The check uses each binary's own package features because the demo
+binaries select their allocator independently of the linked `ruapc` library.
 
 Both hosts need Bash, `numactl` and enough locked memory for RDMA. Copy
 `target/release/server` to the server host. Copy `client` and `ruapcd` from
@@ -217,7 +237,8 @@ done
 
 ## Refresh this report
 
-- Before each release, run all 60 samples on the candidate revision.
+- Before each release, verify jemalloc is enabled and metrics are disabled
+  in all three binaries. Run all 60 samples on the candidate revision.
   Record the build features, lockfile hash and placement. Keep the workloads,
   warmup, concurrency and transport order consistent across releases.
 - Keep raw logs and build inputs in a private directory outside version control.

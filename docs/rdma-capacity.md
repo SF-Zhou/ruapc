@@ -201,7 +201,7 @@ in addition to these transport budgets. For example, decoding a single
 65 MiB MessagePack string from 4 MiB blocks can hold the encoded body, a
 65 MiB or larger temporary allocation and the owned 65 MiB string at the
 same time. Concurrent decodes can each reach this peak.
-See the [codec memory probe](benchmark.md#large-messagepack-string) to
+See the [codec memory probe](benchmark.md#large-messagepack-strings) to
 measure the effect with the allocator and build you deploy.
 
 On a host with enough registered memory for both endpoints, run the

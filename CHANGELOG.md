@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.2.0-alpha.12] - 2026-12-29
+
+Upgrade the RDMA server and all initiators, including `ruapcd`, together
+for bootstrap v9 (previously v6). The Linux SDK and `ruapcd` must both use
+local protocol `RUAIPC19`. Review access to RPC schemas and daemon diagnostics
+before deploying. Both are now available to connected peers by default.
+
 ### Added
 
 - The [`ruapc` CLI](docs/cli.md) discovers services over TCP, WebSocket,
@@ -19,10 +26,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - `ruapc::fetch_openapi` retrieves a peer's OpenAPI document over RPC,
   including TCP-only connections.
 - `ruapc::call_json` calls methods by name over TCP, WebSocket, HTTP/2,
-  direct RDMA or `ruapcd` with a JSON request.
-  It preserves the original JSON result envelope in `JsonReply::body`.
-  Use `ruapc::JsonMethod` to validate and store a name once for repeated calls.
+  direct RDMA or `ruapcd`. Pass a borrowed `Serialize + JsonSchema` value
+  such as `&serde_json::json!({"id": 42})`. A `String` sends a JSON string.
+  Check `JsonReply::is_ok` for success and read `body` for the original JSON
+  result envelope, including any remote error. Use `ruapc::JsonMethod` to
+  validate and store a name once for repeated calls.
 - `Router::is_valid_method_name` checks wire names without registering a method.
+- The [demo client](ruapc-demo/README.md#load-testing) accepts a list of
+  echo sizes such as `--payload-size 16,64,1024` and a retry limit with
+  `--max-retries N`. The [two-host recovery test](ruapc-demo/README.md#two-host-rdma-recovery)
+  checks direct and managed RDMA under mixed workloads and can measure
+  the impact of path loss on a second peer.
 
 ### Changed
 
@@ -30,51 +44,54 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   [`jemalloc`](docs/benchmark.md#allocator) by default for `ruapc`, `ruapcd`,
   `client` and `server`. Library builds also compile jemalloc but leave the
   application's global allocator unchanged.
-- **Breaking** `call_json` now borrows a request implementing
-  `serde::Serialize` and `schemars::JsonSchema`. Pass
-  `&serde_json::json!({"id": 42})` for an object. Parse previously encoded
-  JSON before calling, since a `String` now sends a JSON string.
-  `JsonReply` drops `framework_error`. Check `is_ok` for success and read
-  `body` for the full result, including any remote error.
 - **Breaking** Replace `ruapcctl` with `ruapc admin` in Linux diagnostic
   scripts. Run `ruapc admin health --ruapcd /run/ruapc/manager.sock`
-  on the daemon's control socket. Remove the separate admin socket
-  configuration. [Diagnostics](docs/rdma-manager.md#read-only-diagnostics)
-  are available by default to all processes with socket access and to
-  connected RDMA peers. Use `ruapcd` only in trusted environments.
+  on the daemon's control socket. Remove `--admin-sock` from `ruapcd`.
+  In the demo client, replace `--rdma-manager-sock` with `--ruapcd`.
+  All processes with socket access and connected RDMA peers can read
+  [diagnostics](docs/rdma-manager.md#read-only-diagnostics) for all clients.
+  Use `ruapcd` only in trusted environments.
 - **Breaking** Every default router now registers
   [`SchemaService/openapi`](docs/builtin-services.md#schema-discovery).
   Rename any application method using that wire name before upgrading.
   RPC peers can read the full document, including client callback schemas,
   even when HTTP is disabled.
-- Network and IPC payloads share a contiguous byte view. A pool-backed
-  `Payload::into_bytes()` now retains its buffer until the last view drops.
+- **Breaking** `Payload` now has private storage. Replace enum variants with
+  `Payload::empty()`, `From` or `Payload::from_segments`. Replace `as_slice()`
+  and slice dereferences with `contiguous()` for an optional slice or
+  `segments()` for all parts in order. `into_bytes()` joins segmented data
+  and retains a contiguous pool buffer until the last view drops.
 - **Breaking** `ruapc_wire::frame::encode_with_reservation` now accepts
   `impl EncodePayload` and returns `BytesMut`. Pass a shared reference to a
   serializable value or use `EncodedPayload` for pre-encoded bytes. Call
   `.freeze()` for `Bytes`. The simpler `frame::encode` still returns `Bytes`.
-- Ordinary RDMA replies can reuse a [ready ingress QP](docs/rdma-connection.md).
+- **Breaking** In [`ruapc_wire::ipc`](ruapc-wire/README.md#local-manager-ipc),
+  initialize `Memory::body` to an empty vector for inline payloads. Replace
+  the `offset` field of `Descriptor::RxReply` with `slot` and handle
+  `Descriptor::RxGroup` for replies spanning multiple blocks.
+- **Breaking** Handle `ErrorKind::RdmaSessionGone` in exhaustive matches,
+  including builds without the `rdma` feature.
 - Raise the per-call [attachment limits](docs/remote-memory.md#spaces-and-copy-operations)
   from 64 to 1024 buffers for each of the read and write spaces.
 - **Breaking** On 64-bit hosts, direct and managed RDMA support encoded
-  requests, replies and callbacks up to 4 GiB inclusive. Upgrade RDMA peers
-  together for bootstrap v9 and the Linux SDK with `ruapcd` for `RUAIPC19`. Replace
-  `rdma.connection.max_large_msg_size` with `max_body_bytes` and size the
-  registered pool for the intended concurrency. See the [RDMA limits](docs/rdma-connection.md#parameter-negotiation-and-validation).
+  requests, replies and callbacks up to 4 GiB inclusive. Replace
+  `rdma.connection.max_large_msg_size` with `max_body_bytes`, which counts
+  only encoded payload bytes. Both this field and `max_inflight_large_bytes`
+  use `u64`. The inline frame limit is now `MAX_INLINE_FRAME_SIZE`. Review
+  the [RDMA limits](docs/rdma-connection.md#parameter-negotiation-and-validation)
+  and size the registered pool for the intended concurrency.
 - Large requests, responses and callbacks use the path-bound RPCs
   `RdmaDelivery/deliver` and `RdmaDelivery/validate`. The delivery receipt
   settles the transfer independently of the business response. Refusal before
   READ fails the call and leaves the QP usable. Linux SDKs and daemons can
   exchange registered block vectors through local descriptors for large bodies
   within their shared-memory quotas.
-- **Breaking** `Payload` owns its storage privately. Construct it with
-  `Payload::empty()`, `From` or `Payload::from_segments`. Use `contiguous()`
-  and `segments()` for borrowed access, or `into_bytes()` for owned contiguous bytes.
 - Built-in transports stream MessagePack maps and sequences with unknown
   lengths into the send buffers, including structs that use `#[serde(flatten)]`.
 - RDMA receives reuse their slot under pool pressure. The poller can lend
   up to one ring of registered buffers to dispatch without growing the pool.
   Requests and ordinary replies rank paths from the same load signals.
+  Replies can reuse a [ready ingress QP](docs/rdma-connection.md#routing-within-a-session).
 - Prefer the same idle dispatch worker across a session's QPs for single
   receive buffers. Check the queue in short bursts while spinning.
 - Recheck an empty shared-memory ring in short bursts during active polling
@@ -82,6 +99,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Return `HandlerPanic` even if dropping the handler's panic payload
+  triggers a second panic.
 - Project inline unit and nullable types into OpenAPI 3.0 so `()` requests
   describe JSON `null` and `Option<T>` schemas can be converted at startup.
 - Enforce the negotiated RDMA SEND size and the 1024 read-attachment limit
@@ -93,8 +112,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Recover RDMA coverage without keeping extra QPs after a NIC returns.
   A capacity failure on one route no longer blocks other feasible replacements.
 - Retire a lost RDMA session when the acceptor explicitly rejects its token.
-  Exhaustive matches on `ErrorKind` must handle the new `RdmaSessionGone` variant.
-- Check stalled outbound paths over the bootstrap transport so a confirmed
+- Check path membership over the bootstrap transport for stalled outbound
+  paths, missing replies and missing body delivery receipts. Confirmed
   remote loss can trigger repair before hardware retries expire.
 
 ## [0.2.0-alpha.11] - 2026-12-25
