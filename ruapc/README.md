@@ -78,8 +78,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The macro implements `EchoService` for `Client` and `ClientWithBuffers`. Import
-the trait to call its methods. Both peers use the wire name `EchoService/echo`.
+The macro implements `EchoService` for `Client`, `ClientRequest` and
+`ClientWithBuffers`. Import the trait to call its methods. Both peers use the wire name `EchoService/echo`.
 To rename the trait without changing the wire name, set
 `#[ruapc::service(name = "EchoService")]` on the renamed trait.
 
@@ -91,6 +91,21 @@ for naming and signature rules.
 
 `Context` holds shared runtime state and the selected endpoint. Reuse it or
 call `with_endpoint` to share connection pools. `Client` holds call settings.
+
+For [RPC middleware](https://github.com/SF-Zhou/ruapc/blob/main/docs/middleware.md),
+use `Client::default().with_middleware(check)` or register the service with
+`Arc::new(Echo).ruapc_export(router.with_middleware(check))`. Pass an async
+function taking `&mut ruapc::Call<'_>` and returning `ruapc::Result<()>` for
+an admission check. Implement `ruapc::Middleware` to run code before and
+after `next.run(call).await`.
+
+Use `client.with_metadata(fields).echo(&ctx, &req).await` to supply
+request fields. The first layer sees them through `call.metadata()`.
+Client layers can edit them with `call.outgoing_metadata_mut()`.
+Handlers read them with `ctx.metadata()`. Server layers can pass typed
+local data to handlers through `ctx.extensions()`. For nested calls, use
+[`Propagate`](https://github.com/SF-Zhou/ruapc/blob/main/docs/middleware.md#nested-and-reverse-calls)
+to forward selected fields.
 
 ## Transports and listeners
 
@@ -123,9 +138,12 @@ Parse a string with `"http://127.0.0.1:8000".parse::<Endpoint>()?` to select HTT
 RuaPC's typed HTTP client uses a persistent HTTP/2 stream with reverse RPC
 support. With HTTP enabled on the quick start server, send a unary JSON
 request to `POST /EchoService/echo` with `{"message":"Rua!"}` to get `{"Ok":"Rua!"}`.
-Unary HTTP cannot carry reverse RPCs or buffer attachments. HTTP mode also
-serves `/openapi.json` and `/rapidoc`. `SocketPoolConfig::http_base_path`
-prefixes these routes.
+Unary HTTP imports `Authorization` as [request metadata](https://github.com/SF-Zhou/ruapc/blob/main/docs/builtin-services.md#unary-http-request-metadata)
+by default. Set `SocketPoolConfig::http_metadata_headers` to select the
+headers to import, or use an empty list to disable imports.
+Unary HTTP cannot carry reverse RPCs or buffer
+attachments. HTTP mode also serves `/openapi.json` and `/rapidoc`.
+`SocketPoolConfig::http_base_path` prefixes these routes.
 
 Endpoint strings use numeric IP addresses and ports. A comma-separated group,
 such as `tcp://127.0.0.1:8000,127.0.0.1:8001`, provides alternative addresses for

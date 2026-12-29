@@ -26,16 +26,17 @@ labels. Use the counter for completed calls per second and the fraction of
 calls that fail. Use the histogram for latency distributions.
 
 On the client, timing starts when the call future is first polled. It includes
-connection acquisition, retries before transport acceptance, and decoding the
-response. Local recovery of attached write buffers takes place outside this
-interval. An unfinished call counts as `cancelled` when its future is dropped.
+[middleware](middleware.md), connection acquisition, retries before transport
+acceptance and response decoding. Local recovery of attached write buffers
+takes place outside this interval. An unfinished call counts as `cancelled`
+when its future is dropped.
 
 Generated server handlers measure from dispatch through the response handoff
-attempt, including scheduling, decoding, execution and encoding. The status
-reflects encoding and reported handoff errors. It cannot confirm delivery
-to the caller. Overload, expiry at dispatch and unknown framed methods
-are recorded immediately. Expiry during scheduling
-or decoding also records `timeout` and skips the handler. Unary HTTP
+attempt, including scheduling, middleware, decoding, execution and encoding.
+The status reflects encoding and reported handoff errors. It cannot confirm
+delivery to the caller. Overload, expiry at dispatch and unknown framed
+methods are recorded immediately. Expiry during scheduling, middleware
+admission or decoding also records `timeout` and skips the handler. Unary HTTP
 requests rejected before RPC dispatch contribute no samples. Custom
 `Router::add_method` callbacks manage their own execution and reporting.
 
@@ -60,9 +61,11 @@ IDs, request IDs, and error text.
 | `application_error` | An error returned by a service in its declared error type |
 | `timeout` | An RPC or transfer deadline expired |
 | `overloaded` | A limit on handler capacity, stream replies, message bytes, managed admission or RDMA bandwidth waits was reached |
-| `handler_panic` | A service handler panicked |
+| `handler_panic` | A panic escaped server middleware, decoding or a service handler |
 | `method_not_found` | The server received an unregistered framed method |
 | `invalid_argument` | The framework rejected an invalid argument, call context, or copy operation |
+| `unauthenticated` | The RPC was rejected because credentials were missing or invalid |
+| `permission_denied` | The RPC was rejected because the caller lacked permission |
 | `codec_error` | Serialization, deserialization, or message parsing failed |
 | `connection_error` | TCP or WebSocket setup failed, an HTTP upgrade failed, or a connection closed or was absent |
 | `transport_error` | A send, receive, HTTP/2 stream setup or RDMA operation failed |

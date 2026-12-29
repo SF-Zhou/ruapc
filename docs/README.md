@@ -11,6 +11,8 @@ Add `--features rdma` to include direct RDMA APIs.
 
 | Task | Guide |
 |---|---|
+| Check requests, share local extensions and propagate metadata | [RPC middleware](middleware.md) |
+| Send application metadata with a unary JSON POST | [Unary HTTP request metadata](builtin-services.md#unary-http-request-metadata) |
 | Address one server through multiple equivalent addresses | [Server endpoints](endpoints.md) |
 | Explore services, export OpenAPI, call and benchmark methods | [RuaPC CLI](cli.md) |
 | Configure RDMA paths and diagnose connection failures | [Connection lifecycle](rdma-connection.md) |

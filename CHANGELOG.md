@@ -6,6 +6,45 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- [RPC middleware](docs/middleware.md) for generated services, typed clients
+  and dynamic JSON calls. Use `with_middleware` on a client or on the router
+  passed to `ruapc_export`. Import `OutcomeExt` to inspect `result.status()`
+  after the next layer returns.
+- [Request metadata and typed extensions](docs/middleware.md#metadata-and-extensions).
+  Use `client.with_metadata(fields)` or client middleware to attach bounded
+  binary fields to one RPC. `Propagate` checks keys at construction and
+  forwards selected fields on nested calls. Local extensions let server
+  middleware share values with a handler.
+- Metadata keys accept the lowercase HTTP token character set.
+  [Unary HTTP](docs/builtin-services.md#unary-http-request-metadata)
+  imports only the headers in `SocketPoolConfig::http_metadata_headers`.
+  The default selects `Authorization`. An empty list disables imports.
+- `ErrorKind::Unauthenticated` and `ErrorKind::PermissionDenied` for
+  authentication and authorization failures.
+- [CLI request metadata](docs/cli.md#request-metadata) for `call` and `bench`
+  through repeatable `--metadata KEY=VALUE` and `--metadata-file PATH`.
+- An optional [Echo middleware benchmark](docs/benchmark.md#echo-middleware)
+  in `ruapc-demo` for client layers, metadata and extensions.
+
+### Changed
+
+- Upgrade the Linux SDK and `ruapcd` together for local protocol `RUAIPC20`.
+  Submission descriptors carry per-request metadata. Shared requests
+  reserve header space based on the size of the encoded map.
+- The wire codec reuses the encoded application fields across ordinary
+  requests, attempts and daemon forwarding. It rejects trailing bytes
+  inside a message's declared metadata section.
+- `Client` and `ClientWithBuffers` now have a defaulted middleware type.
+  Add `middleware: ()` to exhaustive client literals or use
+  `..Client::default()`. Serialized client settings keep their existing fields.
+  Dynamic JSON requests must implement `Sync`. Replace `JsonReply::is_ok`
+  field access with `reply.is_ok()` or match `reply.status` to distinguish
+  application and remote framework errors.
+- `ruapc_export` now accepts either `&mut Router` or `Routes`. When reusing
+  a parameter of type `&mut Router`, pass `&mut *router` to reborrow it.
+
 ## [0.2.0-alpha.12] - 2026-12-29
 
 Upgrade the RDMA server and all initiators, including `ruapcd`, together

@@ -36,6 +36,7 @@ READ deadlines and connection failure policy.
 |---|---|
 | `client` | Settings, attachments, connection acquisition, retries and response decoding |
 | `core` | Contexts, listeners, method registration and handler admission |
+| `middleware` | Static composition, per-call metadata and cancellation of inner futures |
 | `managed` | Linux [virtual queues](docs/rdma-manager.md#virtual-queues), request planning, shared workers, process scheduling, RX delivery and callback routing |
 | `msg` | Owned messages and payloads, delegating codecs to `ruapc-wire` |
 | `sockets` | Concrete transports, connection queues, maps and closure |
@@ -55,9 +56,20 @@ on the same router that handles reverse memory and RDMA RPCs.
 ### Services and routing
 
 The [service macro](ruapc-macro/src/lib.rs) generates registration and
-implements the declared trait for `Client` and `ClientWithBuffers`. The
-response type selects decoding and buffer recovery. Handlers and clients
-share the same signature, including aliases.
+implements the declared trait for `Client`, `ClientRequest` and
+`ClientWithBuffers`. A request borrows the client and holds initial
+metadata. Only the buffer wrapper tracks write destination checkout.
+The response type selects decoding and buffer recovery. Handlers and
+clients share the same signature, including aliases.
+
+[RPC middleware](docs/middleware.md) is part of the client type and the
+generated method registration. The router stores the same kind of service
+closure with or without layers. Each export shares its service and middleware
+through one handle. Each layer reborrows the same `Call`. Its continuation
+checks that the call still belongs to this invocation before running the
+next layer or the operation. The client freezes outgoing metadata before
+the first attempt. The handler borrows the server context after middleware
+has populated its local [typed extensions](ruapc/src/middleware/extensions.rs).
 
 `Router` owns one [method directory](docs/builtin-services.md#discovery-and-dispatch)
 for built-in and application methods. It delegates schema generation and
@@ -66,8 +78,10 @@ names. A framed request borrows the name during decoding and looks up both
 the handler and a shared `MethodName`. The context keeps that handle after
 the frame is released. Unknown names stay local to the message.
 
-`Context::with_endpoint` shares `State` and preserves the deadline while
-clearing incoming metadata. Pools key connections by the
+`Context::with_endpoint` shares `State` and preserves the deadline. It clears
+visible incoming fields and extensions, retaining a metadata snapshot for
+[explicit propagation](docs/middleware.md#nested-and-reverse-calls).
+Pools key connections by the
 [complete endpoint](docs/endpoints.md#identity-and-caller-obligations).
 
 - **Streams.** `sockets/connect.rs` caches a stream and address history or
@@ -113,9 +127,10 @@ clearing incoming metadata. Pools key connections by the
    within their original deadline. Ambiguous in-flight calls are never replayed.
 6. **Dispatch.** `core/dispatch.rs` atomically reserves a slot when
    `max_inflight_requests` is nonzero. Generated handlers check expiry at
-   admission, on first poll and after decoding. They contain method panics
-   and drop the decoded request before waiting for a reply slot. Running
-   handlers can stop cooperatively via `Context::is_expired()`. Stream
+   admission, on first poll, after middleware admission and after decoding.
+   They contain middleware and method panics and drop the decoded request
+   before waiting for a reply slot. Running handlers can stop cooperatively
+   via `Context::is_expired()`. Stream
    replies wait for queue capacity only until the handler deadline.
 7. **Complete.** A network response must match both message ID and binding
    (stream, RDMA session or control QP). Closure, cancellation and expiry
@@ -151,12 +166,20 @@ gauges still track running handlers when metrics are enabled.
 as named-field MessagePack. Compatible fields use `#[serde(default)]` and
 omit empty or default values where appropriate. `MsgMeta::payload_format()`
 selects the payload codec. Typed clients default to MessagePack and can opt
-into JSON.
+into JSON. The wire crate owns [application metadata](ruapc-wire/src/app_metadata.rs)
+and enforces its limits on insertion and decoding. The core re-exports
+`AppMetadata` as `ruapc::Metadata`. An empty map leaves the plain header
+encoding unchanged. The [packed representation](ruapc-wire/src/app_metadata/packed.rs)
+keeps sorted key offsets beside the MessagePack bytes. The SDK, daemon and
+ordinary request encoder can copy the map without serializing each field
+again. The [manager protocol](docs/rdma-manager.md#virtual-queues) uses
+its encoded length to locate the payload in shared storage.
 
-For `ReplyKind::Application`, the client decodes the declared result,
-including handler errors. For `ReplyKind::FrameworkError`, it decodes
-`Result<Rsp, ruapc::Error>` and converts errors to the declared type via
-`From<ruapc::Error>`. Clients do not infer framework errors from unmarked replies.
+For `ReplyKind::Application`, the typed client decodes the declared result,
+including handler errors. A `ReplyKind::FrameworkError` reply must carry
+`Err(ruapc::Error)`. Typed clients convert the error via `From<ruapc::Error>`.
+Both typed and dynamic JSON calls reject an `Ok` payload with this flag as
+`DeserializeFailed`. Clients do not infer framework errors from unmarked replies.
 
 [`SendMsg`](ruapc-wire/src/encode.rs) writes directly into transport storage
 and backfills lengths. [`parse_body`](ruapc-wire/src/message.rs) validates
