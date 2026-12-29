@@ -1,8 +1,8 @@
 //! Emit code from validated service declarations.
 //!
 //! Generated calls use the same statically dispatched contract traits for plain
-//! and buffer-carrying responses. No runtime dispatch or allocations are added
-//! by the macro beyond the router's existing per-method handler registration.
+//! and buffer-carrying responses. Each service registration shares a single
+//! handle across its methods. Middleware futures are statically dispatched.
 
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -29,6 +29,30 @@ pub(crate) fn service(service: Service) -> syn::Result<TokenStream> {
         .collect();
     let registrations = methods.iter().map(|method| registration(method, &krate));
 
+    // A Send future may require Sync for a shorter reborrow of the client or
+    // its buffers. Keep the supertrait bound independent of that lifetime.
+    let borrowed = |client: TokenStream| {
+        (
+            quote!(#client<'_, __RuaPcMiddleware>),
+            quote!(for<'__ruapc> #client<'__ruapc, __RuaPcMiddleware>),
+        )
+    };
+    let client_impls = [
+        (quote!(#krate::Client<__RuaPcMiddleware>), quote!(Self)),
+        borrowed(quote!(#krate::ClientRequest)),
+        borrowed(quote!(#krate::ClientWithBuffers)),
+    ]
+    .into_iter()
+    .map(|(client, target)| {
+        let bounds = (!supertraits.is_empty()).then(|| quote!(where #target: #supertraits));
+        quote! {
+            #(#conditions)*
+            impl<__RuaPcMiddleware: #krate::Middleware> #ident for #client #bounds {
+                #(#client_methods)*
+            }
+        }
+    });
+
     Ok(quote! {
         #(#attrs)*
         #visibility trait #ident #bounds {
@@ -37,27 +61,22 @@ pub(crate) fn service(service: Service) -> syn::Result<TokenStream> {
 
             #(#declarations)*
 
-            /// Register this service's handlers on the router.
-            fn ruapc_export(
+            /// Pass `&mut router` to inherit the router's middleware or
+            /// `router.with_middleware(layer)` to add a service-specific layer.
+            fn ruapc_export<'__ruapc, __RuaPcMiddleware: #krate::Middleware + 'static>(
                 self: ::std::sync::Arc<Self>,
-                router: &mut #krate::Router,
+                router: impl ::core::convert::Into<#krate::Routes<'__ruapc, __RuaPcMiddleware>>,
             )
             where
                 Self: 'static + ::core::marker::Send + ::core::marker::Sync,
             {
+                let (__ruapc_router, __ruapc_service) =
+                    #krate::Routes::bind(::core::convert::Into::into(router), self);
                 #(#registrations)*
             }
         }
 
-        #(#conditions)*
-        impl #ident for #krate::Client {
-            #(#client_methods)*
-        }
-
-        #(#conditions)*
-        impl #ident for #krate::ClientWithBuffers<'_> {
-            #(#client_methods)*
-        }
+        #(#client_impls)*
     })
 }
 
@@ -99,11 +118,9 @@ fn client_method(method: &Method, krate: &TokenStream) -> TokenStream {
     quote! {
         #(#attrs)*
         #signature {
-            async move {
-                <#response as #krate::ResponseContract>::call(
-                    self, #ctx, #req, #krate::__method_name!(#wire_name),
-                ).await
-            }
+            <#response as #krate::ResponseContract>::call(
+                self, #ctx, #req, #krate::__method_name!(#wire_name),
+            )
         }
     }
 }
@@ -118,29 +135,34 @@ fn registration(method: &Method, krate: &TokenStream) -> TokenStream {
     quote! {
         #(#conditions)*
         {
-            let this = self.clone();
-            router.add_method::<#request, #response>(#name, ::std::boxed::Box::new(move |ctx, payload| {
-                let this = this.clone();
-                #krate::spawn_handler_with_status(ctx, #wire_name, payload, move |mut ctx, payload| async move {
-                    if let Some(status) = ctx.expired_dispatch_status() {
-                        return status;
-                    }
-                    let request = payload.deserialize(ctx.msg_meta());
-                    ::core::mem::drop(payload);
-                    if let Some(status) = ctx.expired_dispatch_status() {
-                        return status;
-                    }
-                    let outcome = match request {
-                        Ok(req) => #krate::catch_handler_panic(async { this.#ident(&ctx, &req).await }).await,
-                        Err(err) => Err(err),
-                    };
-                    match outcome {
-                        Ok(result) => ctx.send_rsp_for_dispatch(result).await,
-                        Err(err) => ctx.send_err_rsp_for_dispatch(err).await,
+            let service = ::std::sync::Arc::clone(&__ruapc_service);
+            let dispatch = move |ctx, payload| {
+                #krate::spawn_handler_with_status(ctx, #wire_name, payload, |mut ctx, payload| {
+                    let service = ::std::sync::Arc::clone(&service);
+                    async move {
+                        if let Some(status) = ctx.expired_dispatch_status() {
+                            return status;
+                        }
+                        let (this, middleware) = &*service;
+                        let outcome = ctx.invoke_for_dispatch(
+                            middleware, payload, &**this, Self::#ident,
+                        ).await;
+                        match outcome {
+                            Ok(result) => ctx.send_rsp_for_dispatch(result).await,
+                            Err(err) => {
+                                if let Some(status) = ctx.expired_dispatch_status() {
+                                    return status;
+                                }
+                                ctx.send_err_rsp_for_dispatch(err).await
+                            }
+                        }
                     }
                 });
                 Ok(())
-            }));
+            };
+            __ruapc_router.add_service_method::<#request, #response>(
+                #name, ::std::boxed::Box::new(dispatch),
+            );
         }
     }
 }

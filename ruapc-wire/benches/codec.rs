@@ -5,9 +5,9 @@
 //! `RUAPC_CODEC_BENCH_ITERS` measured operations (default 100,000).
 //! `RUAPC_CODEC_BENCH_FILTER` optionally selects a case-name substring.
 //!
-//! Fixtures and correctness checks are outside timing. Encoding allocates its
-//! final frame on every operation, including any growth. Message decoding
-//! clones a pre-encoded body, parses borrowed bytes, and advances the owned
+//! Fixtures and correctness checks are outside timing. Message encoding
+//! allocates and grows the final frame per operation. Message decoding clones
+//! a pre-encoded body, parses borrowed bytes, and advances the owned
 //! byte view to the payload. It includes metadata/payload allocations and
 //! their destruction; it excludes stream-header parsing. Chunk decoding creates
 //! a fresh decoder each time: whole frames share input storage, split headers
@@ -16,6 +16,8 @@
 //! copying their bytes. Every case includes destruction of its outputs.
 //! RDMA decoding measures one four-frame aggregate per operation, without
 //! parsing RPC metadata, collecting frames or posting work.
+//! Metadata codecs reuse header buffers and omit the payload. Request decoding
+//! reuses a resolved method handle. Linux also measures IPC Submit descriptors.
 //! Times are wall time per operation, not latency distributions or RPC timings.
 
 use std::{
@@ -24,9 +26,12 @@ use std::{
     time::Instant,
 };
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use ruapc_bufpool::{MemoryKey, RemoteBufferInfo};
-use ruapc_wire::{CodecError, MsgMeta, PayloadFormat, deserialize_payload, frame, parse_body};
+use ruapc_wire::{
+    AppMetadata, CodecError, EncodedPayload, MsgMeta, PayloadFormat, deserialize_payload, frame,
+    parse_body, parse_body_with,
+};
 
 // Measurements pin jemalloc as the process allocator so samples are comparable
 // across hosts; see docs/benchmark.md#allocator.
@@ -137,6 +142,129 @@ fn benchmark_messages(config: &Config) -> usize {
             });
         }
     }
+    cases
+}
+
+fn build_metadata(keys: &[String], value: &[u8]) -> AppMetadata {
+    let mut fields = AppMetadata::new();
+    for key in keys {
+        fields.insert(key, value).unwrap();
+    }
+    fields
+}
+
+fn benchmark_metadata(config: &Config) -> usize {
+    let mut cases = 0;
+    let mut keys = vec!["trace-id".to_owned()];
+    keys.extend((1..16).map(|i| format!("field-{i:02}")));
+    for (name, count, size) in [
+        ("empty", 0, 0),
+        ("trace-id", 1, 16),
+        ("4x16B", 4, 16),
+        ("16x16B", 16, 16),
+        ("1x4096B", 1, 4096),
+    ] {
+        let keys = &keys[..count];
+        let value = vec![0xab; size];
+        let mut meta = MsgMeta::request(
+            arcstr::literal!("Echo/echo"),
+            42,
+            PayloadFormat::MessagePack,
+        )
+        .with_timeout_ms(1_500);
+        meta.metadata = build_metadata(keys, &value);
+        assert_eq!(meta.metadata.len(), count);
+        assert_eq!(
+            meta.metadata.get("trace-id"),
+            (count > 0).then_some(&value[..])
+        );
+
+        let mut body = BytesMut::new();
+        meta.serialize_to(EncodedPayload(&[]), &mut body).unwrap();
+        let (decoded, offset) = parse_body_with(&body, |name| {
+            assert_eq!(name, meta.method.as_str());
+            meta.method.clone()
+        })
+        .unwrap();
+        assert_eq!(decoded, meta);
+        assert_eq!(offset, body.len());
+        drop(decoded);
+
+        cases += config.measure(&format!("metadata/build/{name}"), || {
+            let fields = build_metadata(black_box(keys), black_box(&value));
+            drop(black_box(fields));
+        });
+        cases += config.measure(&format!("metadata/get/{name}"), || {
+            let fields = black_box(&meta.metadata);
+            let _ = black_box(fields.get(black_box("trace-id")));
+        });
+        cases += config.measure(&format!("metadata/request-encode/{name}"), || {
+            black_box(&meta)
+                .serialize_to(EncodedPayload(&[]), black_box(&mut body))
+                .unwrap();
+            black_box(&body[..]);
+        });
+        cases += config.measure(&format!("metadata/request-decode/{name}"), || {
+            let parsed = parse_body_with(black_box(&body), |_| meta.method.clone()).unwrap();
+            drop(black_box(parsed));
+        });
+        #[cfg(target_os = "linux")]
+        {
+            cases += benchmark_submit(config, name, &meta.metadata);
+        }
+    }
+    cases
+}
+
+#[cfg(target_os = "linux")]
+fn benchmark_submit(config: &Config, name: &str, fields: &AppMetadata) -> usize {
+    use ruapc_wire::ipc::{Descriptor, Submission, parse_frame};
+
+    // The IPC stream parser accepts both named controls and binary descriptors.
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    enum Control {
+        Named,
+        #[serde(skip)]
+        Fixed(Descriptor),
+    }
+
+    impl From<Descriptor> for Control {
+        fn from(item: Descriptor) -> Self {
+            Self::Fixed(item)
+        }
+    }
+
+    let descriptor = Descriptor::Submit {
+        template: 1,
+        request: Submission {
+            id: 42,
+            connect_by: 1_500_000,
+            parent_deadline: None,
+            shared: None,
+            memory: None,
+            metadata: fields.clone(),
+        },
+    };
+    let len = descriptor.header_len().unwrap();
+    let mut scratch = vec![0; len];
+    let mut input = BytesMut::from(descriptor.encode(0, &mut scratch).unwrap());
+    assert_eq!(
+        parse_frame::<Control>(&mut input).unwrap().unwrap(),
+        (Control::Fixed(descriptor.clone()), len..len)
+    );
+
+    let mut cases = config.measure(&format!("metadata/submit-encode/{name}"), || {
+        let header = black_box(&descriptor)
+            .encode(0, black_box(&mut scratch))
+            .unwrap();
+        black_box(header);
+    });
+    cases += config.measure(&format!("metadata/submit-decode/{name}"), || {
+        let parsed = parse_frame::<Control>(black_box(&mut input))
+            .unwrap()
+            .unwrap();
+        drop(black_box(parsed));
+    });
     cases
 }
 
@@ -280,12 +408,14 @@ pub fn main() {
         size_of::<RemoteBufferInfo>(),
     );
     println!(
-        "Encode includes final-frame allocation/growth/drop; message decode includes owned decoding/drop."
+        "Message encode includes final-frame allocation/growth/drop. Message decode includes owned decoding/drop."
     );
+    println!("Metadata codecs reuse header buffers and omit the payload.");
     println!(
         "Chunk cases create a decoder per operation; only fragmented storage is allocated. RDMA op = four frames."
     );
     let cases = benchmark_messages(&config)
+        + benchmark_metadata(&config)
         + benchmark_regions(&config)
         + benchmark_chunks(&config)
         + benchmark_rdma(&config);

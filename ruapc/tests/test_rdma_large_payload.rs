@@ -407,7 +407,7 @@ async fn dynamic_json_uses_inline_and_multi_block_rdma_with_a_typed_client() {
         let reply = ruapc::call_json(&client, &ctx, "LargePayloadService/echo", &request)
             .await
             .unwrap();
-        assert!(reply.is_ok);
+        assert!(reply.is_ok());
         assert_eq!(
             serde_json::from_str::<Result<Blob>>(&reply.body)
                 .unwrap()
@@ -423,7 +423,7 @@ async fn dynamic_json_uses_inline_and_multi_block_rdma_with_a_typed_client() {
     )
     .await
     .unwrap();
-    assert!(!missing.is_ok);
+    assert!(!missing.is_ok());
     let error = serde_json::from_str::<Result<()>>(&missing.body)
         .unwrap()
         .unwrap_err();

@@ -9,10 +9,11 @@ use serde::{Serialize, de::IgnoredAny};
 
 use super::ReadAttachment;
 #[cfg(feature = "metrics")]
-use crate::CallStatus;
+use crate::OutcomeExt;
+use crate::middleware::run_client;
 use crate::{
-    Client, Context, Error, ErrorKind, Message, MethodName, PayloadFormat, Result, Router,
-    core::ContextEndpoint,
+    Call, Client, ClientRequest, Context, Error, ErrorKind, Message, MethodName, Middleware,
+    PayloadFormat, Result, Router, Status, core::ContextEndpoint,
 };
 
 /// The complete JSON result of a dynamic RPC, including remote errors.
@@ -20,8 +21,8 @@ use crate::{
 pub struct JsonReply {
     /// Original `{"Ok":...}` or `{"Err":...}` envelope, without re-encoding.
     pub body: String,
-    /// True for an `Ok` envelope, false for both application and framework errors.
-    pub is_ok: bool,
+    /// Classification from the reply metadata and the envelope variant.
+    pub status: Status,
 }
 
 /// A validated wire name for repeated [JSON calls](call_json).
@@ -50,13 +51,13 @@ impl JsonMethod {
     }
 
     /// Calls the method with the same request and reply semantics as [`call_json`].
-    pub async fn call(
+    pub async fn call<'a, M: Middleware + 'a>(
         &self,
-        client: &Client,
+        client: impl Into<ClientRequest<'a, M>>,
         ctx: &Context,
-        request: &(impl Serialize + JsonSchema),
+        request: &(impl Serialize + JsonSchema + Sync),
     ) -> Result<JsonReply> {
-        invoke(ctx, exchange(client, ctx, &self.0, request)).await
+        invoke(ctx, || exchange(client.into(), ctx, &self.0, request)).await
     }
 }
 
@@ -87,20 +88,25 @@ impl JsonMethod {
 /// # Ok(())
 /// # }
 /// ```
-pub async fn call_json(
-    client: &Client,
+pub async fn call_json<'a, M: Middleware + 'a>(
+    client: impl Into<ClientRequest<'a, M>>,
     ctx: &Context,
     method: &str,
-    request: &(impl Serialize + JsonSchema),
+    request: &(impl Serialize + JsonSchema + Sync),
 ) -> Result<JsonReply> {
-    invoke(ctx, async {
+    invoke(ctx, || async move {
         let method = JsonMethod::new(method)?;
-        exchange(client, ctx, &method.0, request).await
+        exchange(client.into(), ctx, &method.0, request).await
     })
     .await
 }
 
-async fn invoke(ctx: &Context, rpc: impl Future<Output = Result<Message>>) -> Result<JsonReply> {
+// Build the exchange only after admission. Passing its future by value
+// would reserve space for it both as an argument and across the await.
+async fn invoke<F: Future<Output = Result<JsonReply>>>(
+    ctx: &Context,
+    rpc: impl FnOnce() -> F,
+) -> Result<JsonReply> {
     // Caller-supplied method names must not grow the metrics cache without bound.
     #[cfg(feature = "metrics")]
     let metrics = ctx
@@ -111,21 +117,21 @@ async fn invoke(ctx: &Context, rpc: impl Future<Output = Result<Message>>) -> Re
     let result = if ctx.is_expired() {
         Err(ErrorKind::Timeout.into())
     } else {
-        rpc.await.and_then(JsonReply::decode)
+        rpc().await
     };
     #[cfg(feature = "metrics")]
-    metrics.finish(match &result {
-        Err(error) => CallStatus::from(&error.kind),
-        Ok((_, Some(kind))) => CallStatus::from(kind),
-        Ok((reply, None)) if reply.is_ok => CallStatus::Ok,
-        Ok(_) => CallStatus::ApplicationError,
-    });
-    result.map(|(reply, _)| reply)
+    metrics.finish(result.status().into());
+    result
 }
 
 impl JsonReply {
-    // Keep the remote framework error kind only for client metrics.
-    fn decode(message: Message) -> Result<(Self, Option<ErrorKind>)> {
+    /// True for an `Ok` response.
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        matches!(self.status, Status::Success)
+    }
+
+    fn decode(message: Message) -> Result<Self> {
         if message.meta.payload_format() != PayloadFormat::Json {
             return Err(Error::new(
                 ErrorKind::DeserializeFailed,
@@ -140,46 +146,62 @@ impl JsonReply {
                 format!("invalid JSON RPC reply: {err}"),
             )
         };
-        let (is_ok, kind) = if message.meta.is_framework_error() {
+        let status = if message.meta.is_framework_error() {
             #[derive(serde::Deserialize)]
             enum FrameworkReply {
                 Err(Error),
             }
             let FrameworkReply::Err(error) = serde_json::from_str(&body).map_err(invalid)?;
-            (false, Some(error.kind))
+            Status::FrameworkError(error.kind)
         } else {
             let reply = serde_json::from_str::<std::result::Result<IgnoredAny, IgnoredAny>>(&body)
                 .map_err(invalid)?;
-            (reply.is_ok(), None)
+            if reply.is_ok() {
+                Status::Success
+            } else {
+                Status::ApplicationError
+            }
         };
-        Ok((Self { body, is_ok }, kind))
+        Ok(Self { body, status })
     }
 }
 
 async fn exchange(
-    client: &Client,
+    ClientRequest { client, metadata }: ClientRequest<'_, impl Middleware>,
     ctx: &Context,
     method: &MethodName,
-    request: &(impl Serialize + JsonSchema),
-) -> Result<Message> {
-    let client = Client {
-        use_msgpack: false,
-        ..client.clone()
-    };
-    match &ctx.endpoint {
-        ContextEndpoint::Endpoint(_) => {}
-        ContextEndpoint::Connected(socket) if socket.stream_channel().is_some() => {}
-        ContextEndpoint::Invalid => return Err(ErrorKind::NotConnected.into()),
-        _ => {
-            return Err(Error::new(
-                ErrorKind::InvalidArgument,
-                "call_json requires an outbound endpoint or a framed stream".into(),
-            ));
+    request: &(impl Serialize + JsonSchema + Sync),
+) -> Result<JsonReply> {
+    let mut call = Call::client(ctx, method, PayloadFormat::Json, metadata);
+    run_client(&client.middleware, &mut call, |metadata| async move {
+        let client = Client {
+            use_msgpack: false,
+            ..client.settings()
+        };
+        match &ctx.endpoint {
+            ContextEndpoint::Endpoint(_) => {}
+            ContextEndpoint::Connected(socket) if socket.stream_channel().is_some() => {}
+            ContextEndpoint::Invalid => return Err(ErrorKind::NotConnected.into()),
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "call_json requires an outbound endpoint or a framed stream".into(),
+                ));
+            }
         }
-    }
-    client
-        .request_response(ctx, request, ReadAttachment::new(None, None), None, method)
-        .await
+        let response = client
+            .request_response(
+                ctx,
+                request,
+                ReadAttachment::default(),
+                None,
+                method,
+                metadata,
+            )
+            .await?;
+        JsonReply::decode(response)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -196,30 +218,31 @@ mod tests {
     #[test]
     fn envelopes_preserve_exact_json_and_classify_errors_by_metadata() {
         let timeout = r#"{"Err":{"kind":"Timeout","msg":"expired"}}"#;
-        for (source, body, is_ok, kind) in [
+        for (source, body, status) in [
             (
                 Application,
                 r#"{"Ok": 340282366920938463463374607431768211455}"#,
-                true,
-                None,
+                Status::Success,
             ),
             (
                 Application,
                 r#"{"Err":{"Rejected":{"code":42}}}"#,
-                false,
-                None,
+                Status::ApplicationError,
             ),
-            (Application, timeout, false, None),
-            (FrameworkError, timeout, false, Some(ErrorKind::Timeout)),
+            (Application, timeout, Status::ApplicationError),
+            (
+                FrameworkError,
+                timeout,
+                Status::FrameworkError(ErrorKind::Timeout),
+            ),
         ] {
             let message = Message::new(
                 MsgMeta::response(1, Json, source),
                 Bytes::from_static(body.as_bytes()).into(),
             );
-            let (reply, metric_kind) = JsonReply::decode(message).unwrap();
+            let reply = JsonReply::decode(message).unwrap();
             assert_eq!(reply.body, body);
-            assert_eq!(reply.is_ok, is_ok);
-            assert_eq!(metric_kind, kind);
+            assert_eq!(reply.status, status);
         }
     }
 

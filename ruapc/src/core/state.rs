@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use tokio_util::sync::DropGuard;
 
 use super::router::Method;
@@ -193,7 +193,7 @@ impl State {
     pub(crate) fn handle_frame_in_batch(
         self: &Arc<Self>,
         socket: &Socket,
-        body: Bytes,
+        mut body: Bytes,
         received_at: Option<Instant>,
         #[cfg(all(feature = "rdma", target_os = "linux"))] batch: Option<
             &mut crate::managed::ReplyBatch,
@@ -204,7 +204,7 @@ impl State {
         #[cfg(feature = "rdma")]
         let frame_len = ruapc_wire::frame::HEADER_LEN + body.len();
         let mut method = None;
-        let msg = Message::parse_with(body.into(), |name| {
+        let (meta, offset) = ruapc_wire::parse_body_with(&body, |name| {
             if let Some((key, handler)) = self.router.resolve(name) {
                 method = Some(handler);
                 key
@@ -212,6 +212,8 @@ impl State {
                 name.into()
             }
         })?;
+        body.advance(offset);
+        let msg = Message::new(meta, body.into());
         // Intercept the two physical-path RPCs only on an inline network frame.
         // Their IDs belong to the QP's delivery table, never the business waiter.
         #[cfg(feature = "rdma")]

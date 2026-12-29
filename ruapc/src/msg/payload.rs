@@ -237,14 +237,11 @@ impl Payload {
         .map_err(Into::into)
     }
 
-    pub(super) fn parse_meta(
-        &self,
-        resolve: impl FnOnce(&str) -> crate::MethodName,
-    ) -> Result<(MsgMeta, usize)> {
+    pub(super) fn parse_meta(&self) -> Result<(MsgMeta, usize)> {
         match &self.0 {
-            Storage::Contiguous(bytes) => ruapc_wire::parse_body_with(bytes, resolve),
+            Storage::Contiguous(bytes) => ruapc_wire::parse_body(bytes),
             Storage::Segmented(body) => {
-                ruapc_wire::parse_body_segments_with(body.parts.as_slice(), resolve)
+                ruapc_wire::parse_body_segments_with(body.parts.as_slice(), |name| name.into())
             }
         }
         .map_err(Into::into)

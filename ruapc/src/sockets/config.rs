@@ -84,6 +84,13 @@ pub struct SocketPoolConfig {
     /// Base path for HTTP RPC, streaming, and documentation endpoints.
     /// Empty or `/` serves HTTP endpoints at the root.
     pub http_base_path: String,
+    /// Headers to expose as [request metadata](crate::Metadata) on
+    /// unary HTTP POSTs. Defaults to `["authorization"]`. An empty list
+    /// disables all header imports. Names are case-insensitive and
+    /// must be valid metadata keys after lowercasing. `x-ruapc-*` is reserved.
+    /// A configured list replaces the default. The timeout header is
+    /// processed independently.
+    pub http_metadata_headers: Vec<String>,
     /// Direct RDMA settings. With the `rdma` feature, [`Self::default`] enables
     /// direct RDMA. Deserialization treats a missing field or JSON `null` as
     /// `None`. Use `"rdma": {}` for the default RDMA settings in JSON.
@@ -132,6 +139,7 @@ impl SocketPoolConfig {
             rdma_manager_watchdog_ms: 30_000,
             max_inflight_requests: 0,
             http_base_path: String::new(),
+            http_metadata_headers: vec!["authorization".into()],
             #[cfg(feature = "rdma")]
             rdma: None,
         }
@@ -205,6 +213,19 @@ mod tests {
         assert!(config.http_base_path.is_empty());
         #[cfg(feature = "rdma")]
         assert_eq!(config.rdma, Some(RdmaSocketPoolConfig::default()));
+    }
+
+    #[test]
+    fn http_metadata_headers_default_and_explicit_empty_list_roundtrip() {
+        let mut config: SocketPoolConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.http_metadata_headers, ["authorization"]);
+        config.http_metadata_headers.clear();
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["http_metadata_headers"], serde_json::json!([]));
+        assert_eq!(
+            serde_json::from_value::<SocketPoolConfig>(json).unwrap(),
+            config
+        );
     }
 
     #[test]

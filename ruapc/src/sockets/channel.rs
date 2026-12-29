@@ -856,7 +856,7 @@ mod tests {
         // Exhausting the handler allowance cannot prevent control replies.
         let ctx = Context::server_ctx(&base.state, &socket, request_meta(1));
         let state = ctx.state.clone();
-        crate::spawn_handler(
+        crate::core::spawn_handler(
             ctx,
             "Test/saturated",
             crate::Payload::empty(),

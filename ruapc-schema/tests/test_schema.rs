@@ -111,6 +111,37 @@ fn methods_with_matching_schema_names_keep_distinct_request_definitions() {
 }
 
 #[test]
+fn rpc_errors_with_the_same_name_keep_distinct_definitions() {
+    mod app {
+        #[derive(schemars::JsonSchema, serde::Serialize)]
+        pub struct Error {
+            reason: String,
+        }
+    }
+    #[derive(JsonSchema, Serialize)]
+    struct Error {
+        kind: String,
+    }
+
+    let mut registry = SchemaRegistry::default();
+    let method = registry.register_rpc::<(), Result<u32, app::Error>, Error>();
+    let doc = registry.build([("Svc/get", &method)].into_iter()).unwrap();
+    let doc = serde_json::to_value(doc).unwrap();
+    let response = &doc["paths"]["/Svc/get"]["post"]["responses"]["200"]["content"]["application/json"]
+        ["schema"];
+    let resolve = |schema: &Value| {
+        let reference = schema["$ref"].as_str().unwrap();
+        doc.pointer(reference.strip_prefix('#').unwrap()).unwrap()
+    };
+    let declared = resolve(&response["anyOf"][0]);
+    let application = resolve(&declared["oneOf"][1]["properties"]["Err"]);
+    let framework = resolve(&response["anyOf"][1]["properties"]["Err"]);
+    assert_eq!(application["required"], json!(["reason"]));
+    assert_eq!(framework["required"], json!(["kind"]));
+    assert_local_references_resolve(&doc);
+}
+
+#[test]
 fn openapi_keeps_response_envelopes_and_definitions_across_rebuilds() {
     let mut registry = SchemaRegistry::default();
     let first = registry.register::<Request, Result<Response, String>>();

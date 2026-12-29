@@ -5,6 +5,7 @@
 mod admin;
 mod bench;
 mod example;
+mod metadata;
 mod native;
 mod schema;
 
@@ -80,8 +81,8 @@ enum Action {
         group(ArgGroup::new("body").args(["data", "file", "text", "field"])),
         after_help = r#"Examples
   ruapc tcp://localhost:8000/EchoService/echo call --text hello
-  ruapc ws://localhost:8000/Users/get call -d '{"id":42}'
-  ruapc http://localhost:8000/api/Users/get call --file request.json
+  ruapc ws://localhost:8000/Users/get call -d '{"id":42}' --metadata tenant=demo
+  ruapc http://localhost:8000/api/Users/get call --file request.json --metadata-file credentials.json
 
 Omit the request to send null."#
     )]
@@ -100,7 +101,7 @@ Omit the request to send null."#
         override_usage = "ruapc <URL> bench [OPTIONS] (-d <JSON> | --file <PATH>)",
         group(ArgGroup::new("body").args(["data", "file"]).required(true)),
         after_help = r#"Examples
-  ruapc tcp://localhost:8000/Users/get bench -d '{"id":42}' -c 16 -n 1000
+  ruapc tcp://localhost:8000/Users/get bench -d '{"id":42}' -c 16 -n 1000 --metadata tenant=demo
   ruapc tcp://localhost:8000/EchoService/echo bench -d '"0123456789abcdef"' -c 256
   ruapc tcp+rdma://192.0.2.10:8000/Users/get bench --file request.json --warmup 2 --duration 10
 
@@ -203,33 +204,52 @@ struct Request {
     /// Read one JSON value from a file or - for stdin.
     #[arg(long, value_name = "PATH")]
     file: Option<String>,
+    /// Add string metadata. Repeat for distinct lowercase keys. Use --metadata-file for secrets.
+    #[arg(long, value_name = "KEY=VALUE")]
+    metadata: Vec<String>,
+    /// Read a JSON object of string values from a file or - for stdin. Duplicate keys are rejected.
+    #[arg(long, value_name = "PATH")]
+    metadata_file: Option<String>,
 }
 
-fn request_body(data: Option<String>, file: Option<&str>) -> Result<Box<RawValue>> {
-    let path = match data.as_deref() {
-        Some("-") => Some("-"),
-        Some(value) => value.strip_prefix('@'),
-        None => file,
-    };
-    let inline = path.is_none();
-    let body = match path {
-        Some("") => return Err("expected a file path, e.g. --file request.json".into()),
-        Some(path) => read_file(path)?,
-        None => data.unwrap_or_else(|| "null".into()),
-    };
-    if body.len() > MAX_MSG_SIZE {
-        return Err(format!("request exceeds {MAX_MSG_SIZE} bytes").into());
+struct PreparedRequest {
+    body: Box<RawValue>,
+    metadata: ruapc::Metadata,
+}
+
+impl Request {
+    fn prepare(self) -> Result<PreparedRequest> {
+        let path = match self.data.as_deref() {
+            Some("-") => Some("-"),
+            Some(value) => value.strip_prefix('@'),
+            None => self.file.as_deref(),
+        };
+        if path == Some("-") && self.metadata_file.as_deref() == Some("-") {
+            return Err("request and --metadata-file cannot both read stdin".into());
+        }
+        let metadata = metadata::load(self.metadata, self.metadata_file.as_deref())?;
+        let inline = path.is_none();
+        let body = match path {
+            Some("") => return Err("expected a file path, e.g. --file request.json".into()),
+            Some(path) => read_file(path)?,
+            None => self.data.unwrap_or_else(|| "null".into()),
+        };
+        if body.len() > MAX_MSG_SIZE {
+            return Err(format!("request exceeds {MAX_MSG_SIZE} bytes").into());
+        }
+        // Validate once, before connecting. RawValue preserves wide integers
+        // and lets every iteration reuse the same serialized JSON.
+        let hint = match body.trim() {
+            "" => ". Expected one JSON value",
+            s if !inline || s.starts_with(['{', '[', '"']) => "",
+            s if s.starts_with("--") => ". Expected a JSON value after --data",
+            s if s.ends_with(".json") => ". Use --file PATH to read a JSON file",
+            _ => r#". Quote JSON strings, e.g. -d '"hello"'"#,
+        };
+        let body = RawValue::from_string(body)
+            .map_err(|err| format!("invalid JSON request: {err}{hint}"))?;
+        Ok(PreparedRequest { body, metadata })
     }
-    // Validate once, before connecting. RawValue preserves wide integers
-    // and lets every iteration reuse the same serialized JSON.
-    let hint = match body.trim() {
-        "" => ". Expected one JSON value",
-        s if !inline || s.starts_with(['{', '[', '"']) => "",
-        s if s.starts_with("--") => ". Expected a JSON value after --data",
-        s if s.ends_with(".json") => ". Use --file PATH to read a JSON file",
-        _ => r#". Quote JSON strings, e.g. -d '"hello"'"#,
-    };
-    RawValue::from_string(body).map_err(|err| format!("invalid JSON request: {err}{hint}").into())
 }
 
 impl Cli {
@@ -313,31 +333,29 @@ impl Cli {
         let method = method.ok_or(METHOD_REQUIRED)?;
         match action {
             Action::Call {
-                request,
+                mut request,
                 text,
                 field,
             } => {
                 let method = ruapc::JsonMethod::new(method)?;
-                let data = if let Some(text) = text {
-                    Some(serde_json::to_string(&text)?)
+                if let Some(text) = text {
+                    request.data = Some(serde_json::to_string(&text)?);
                 } else if !field.is_empty() {
-                    Some(object_body(&field)?)
-                } else {
-                    request.data
-                };
-                let body = request_body(data, request.file.as_deref())?;
-                let reply = prepare.await?.call(&method, &body).await?;
+                    request.data = Some(object_body(&field)?);
+                }
+                let request = request.prepare()?;
+                let reply = prepare.await?.call(&method, &request).await?;
                 writeln!(io::stdout().lock(), "{}", reply.body.trim())?;
-                Ok(if reply.is_ok {
+                Ok(if reply.is_ok() {
                     ExitCode::SUCCESS
                 } else {
                     ExitCode::from(3)
                 })
             }
             Action::Bench { request, options } => {
-                let body = request_body(request.data, request.file.as_deref())?;
+                let request = request.prepare()?;
                 let peer = prepare.await?;
-                options.run(peer, method.to_owned(), body).await
+                options.run(peer, method.to_owned(), request).await
             }
         }
     }

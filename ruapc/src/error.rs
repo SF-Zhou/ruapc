@@ -90,6 +90,10 @@ pub enum ErrorKind {
     /// The RDMA acceptor no longer recognizes the session token in a join.
     /// This concerns connection setup and never authorizes replay of an RPC.
     RdmaSessionGone,
+    /// The request lacks valid credentials.
+    Unauthenticated,
+    /// The caller lacks permission to perform the requested operation.
+    PermissionDenied,
     /// Unknown or unclassified error with a custom message.
     #[serde(untagged)]
     Unknown(String),

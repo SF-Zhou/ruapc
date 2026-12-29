@@ -121,9 +121,17 @@ device. The [RPC harnesses](#rpc-harnesses) exercise the runtime's owned
 |---|---|
 | `encode/{msgpack,json}/{16,4096}B` | Metadata and string payload serialized into a complete stream frame; includes final allocation, growth and destruction |
 | `decode/{msgpack,json}/{16,4096}B` | Pre-encoded body cloned, metadata parsed and string payload decoded; includes owned allocations and destruction, excludes stream-header parsing |
+| `metadata/{build,get}/<fixture>` | Build and drop a fresh `AppMetadata` from prepared keys and values, or borrow the value of `trace-id` from a prepared map. |
+| `metadata/{request-encode,request-decode}/<fixture>` | Write a length-prefixed request header with `MsgMeta::serialize_to`, or parse it with `parse_body_with` using a shared method handle. |
+| `metadata/{submit-encode,submit-decode}/<fixture>` | On Linux, write a binary IPC `Descriptor::Submit` or parse it with `ipc::parse_frame`. |
 | `regions/{encode,decode}/{0+0B,1+4096B,16+65536B}` | Encode or decode a 16 B MessagePack string with the indicated read region count and total write length. Decoding includes read region allocation and destruction. |
 | `chunks/{whole,header_split,body_split}/4096B` | A fresh decoder per operation. Whole frames reuse the input. A split header buffers only the header and reuses the body. A split body requires copying the body for assembly. |
 | `frame/decode/4_frames` | Four aggregated ordinary frames delivered to a `black_box` callback; excludes metadata parsing, verbs and RPC dispatch |
+
+The `metadata/` cases cover `empty` (a lookup miss), `trace-id` (one 16 B
+value), `4x16B` and `16x16B` (including the trace ID), and `1x4096B`
+(one 4096 B value). Header codecs reuse buffers, omit payloads and include
+destruction of decoded values. They exclude route lookup and IPC ring I/O.
 
 Fixtures and correctness checks are outside timing. Results report amortized
 wall time in `ns/op`.
@@ -135,10 +143,11 @@ headers stored alongside nonempty region arrays.
 |---|---|
 | `RUAPC_CODEC_BENCH_ITERS` | Positive operation count per case; default 100000 |
 | `RUAPC_CODEC_BENCH_WARMUP` | Warmup operations per case; default 1000, zero allowed |
-| `RUAPC_CODEC_BENCH_FILTER` | Case-name substring; unset runs all 18 cases |
+| `RUAPC_CODEC_BENCH_FILTER` | Case-name substring. Unset runs all 48 cases on Linux or 38 elsewhere. |
 
 For example, use `RUAPC_CODEC_BENCH_FILTER=chunks` to isolate stream decoding.
 Use `RUAPC_CODEC_BENCH_FILTER=regions` to compare region metadata workloads.
+Use `RUAPC_CODEC_BENCH_FILTER=metadata/` to isolate application metadata.
 Repeat the process for each sample and keep the same feature configuration when
 comparing versions.
 
@@ -396,6 +405,54 @@ for a response before sending another request. For an independent arrival
 schedule, see the demo's [`--offered-rps` mode](../ruapc-demo/README.md#load-testing).
 Use equivalent payloads, encoding, concurrency and runtime settings when
 comparing workloads.
+
+### Echo middleware
+
+Build the optional `middleware-bench` feature into both demo binaries.
+The client selects a statically composed chain once before launching the
+workers. This comparison is separate from the [release measurements](benchmark-results.md).
+
+```bash
+cargo build --release -p ruapc-demo --bins --no-default-features \
+  --features jemalloc,middleware-bench
+```
+
+Start `target/release/server 0.0.0.0:8000` on the server host. On the
+client host, replace the example address with the server address and use
+the same client binary for all five cases.
+
+```bash
+endpoint=tcp://192.0.2.10:8000
+run_echo() {
+  target/release/client "$endpoint" --bench --use-msgpack --rpc echo \
+    --payload-size 16 --coroutines 256 --secs 7 --warmup-secs 2 \
+    --echo-middleware "$1"
+}
+for mode in plain one two extensions; do run_echo "$mode"; done
+```
+
+| Mode | Client work per call | Server flag |
+|---|---|---|
+| `plain` | No middleware | None |
+| `one` | Check the method and payload format in one layer | None |
+| `two` | Run the same check in two consecutive layers | None |
+| `extensions` | Insert and read a local 16-byte value in one layer | None |
+| `metadata` | Insert a 16-byte `trace-id` into the outgoing fields | `--verify-echo-metadata` |
+
+For the last case, restart the server with `--verify-echo-metadata` and
+run `run_echo metadata` in the same client shell. The server checks the
+exact value on every Echo request. All five modes open a connection before
+warmup by sending the same probe without the field. The metadata case
+requires the verifier's specific rejection. The other modes require a
+matching Echo reply. Only the metadata case includes the cost of sending
+the field and checking it on the server.
+The 16-byte Echo payload stays the same in every case.
+
+For direct RDMA or [managed RDMA](../ruapc-demo/README.md#running-a-client-through-ruapcd),
+add `rdma` to the demo build features and use the corresponding endpoint
+and transport options on both hosts. Keep CPU placement, worker counts
+and transport settings fixed across modes. Rotate the order across rounds
+and compare successful calls per second and latency percentiles.
 
 ## CPU and NUMA placement
 

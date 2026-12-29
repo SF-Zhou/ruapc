@@ -1,6 +1,6 @@
 use clap::Parser;
 use hdrhistogram::Histogram;
-use ruapc::{Buffer, Client, Context, Endpoint, Error, ErrorKind, Result};
+use ruapc::{Buffer, Client, Context, Endpoint, Error, ErrorKind, Middleware, Result};
 use ruapc_demo::{
     EchoService, GreetService, MemBenchService, ReadCrcReq, Request, WriteCrcReq,
     app::{PoolOptions, RuntimeOptions},
@@ -66,6 +66,11 @@ struct Args {
     #[arg(long)]
     bench: bool,
 
+    /// Select a statically composed MessagePack Echo benchmark.
+    #[cfg(feature = "middleware-bench")]
+    #[arg(long, value_enum, requires_all = ["bench", "use_msgpack"])]
+    echo_middleware: Option<EchoMiddleware>,
+
     /// Seconds to issue calls, including warmup. In-flight calls may finish later.
     #[arg(long, default_value = "60", value_parser = clap::value_parser!(u64).range(1..))]
     secs: u64,
@@ -103,6 +108,13 @@ struct Args {
 
 impl Args {
     fn validate(&self) -> Result<()> {
+        #[cfg(feature = "middleware-bench")]
+        if self.echo_middleware.is_some() && self.rpc != Rpc::Echo {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "--echo-middleware requires --rpc echo".into(),
+            ));
+        }
         let message = if self.bench && self.secs <= self.warmup_secs {
             "--secs must be larger than --warmup-secs in bench mode"
         } else if self
@@ -139,6 +151,21 @@ impl Args {
     }
 }
 
+#[cfg(feature = "middleware-bench")]
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+enum EchoMiddleware {
+    /// No middleware.
+    Plain,
+    /// Check the method and payload format once.
+    One,
+    /// Run two independent checks of the method and payload format.
+    Two,
+    /// Send a 16-byte trace-id. Start the server with --verify-echo-metadata.
+    Metadata,
+    /// Insert and retrieve a 16-byte value in the local extensions.
+    Extensions,
+}
+
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 enum Rpc {
     /// Plain payload echo.
@@ -154,8 +181,8 @@ enum Rpc {
 // Each worker owns one operation; prepared buffers are reused across calls.
 // Read sources remain immutable, and failed writes recover buffers only
 // after RuaPC has released their ownership.
-struct Workload<'a> {
-    client: &'a Client,
+struct Workload<'a, M> {
+    client: &'a Client<M>,
     operation: Operation,
 }
 
@@ -205,8 +232,8 @@ enum Operation {
     WriteLent(Buffer),
 }
 
-impl<'a> Workload<'a> {
-    fn create(client: &'a Client, ctx: &Context, args: &Args, worker: usize) -> Result<Self> {
+impl<'a, M: Middleware> Workload<'a, M> {
+    fn create(client: &'a Client<M>, ctx: &Context, args: &Args, worker: usize) -> Result<Self> {
         let buffer_size = args.buffer_size;
         let operation = match args.rpc {
             Rpc::Echo => Operation::Echo(EchoInputs::new(args, worker)),
@@ -382,7 +409,11 @@ impl Schedule {
     }
 }
 
-async fn load_test(args: Args, ctx: Context) -> Result<()> {
+async fn load_test<M: Middleware + Clone + 'static>(
+    args: Args,
+    ctx: Context,
+    client: Client<M>,
+) -> Result<()> {
     if args.bench && args.rpc == Rpc::Echo {
         tracing::info!("echo payload sizes (bytes): {:?}", args.payload_size);
     }
@@ -401,11 +432,8 @@ async fn load_test(args: Args, ctx: Context) -> Result<()> {
             ready.clone(),
             start.clone(),
         );
+        let client = client.clone();
         tasks.spawn(async move {
-            let client = Client {
-                timeout: Duration::from_secs(5),
-                ..args.client()
-            };
             let mut op = Workload::create(&client, &ctx, &args, seed)?;
             let mut latencies = args.bench.then(histogram);
             let mut schedule = args.offered_rps.map(|rate| Schedule {
@@ -550,10 +578,33 @@ fn main() -> Result<()> {
 
 async fn async_main(args: Args) -> Result<()> {
     let ctx = args.context()?;
+    let mut client = args.client();
     if args.bench || args.stress {
-        return load_test(args, ctx).await;
+        client.timeout = Duration::from_secs(5);
+        #[cfg(feature = "middleware-bench")]
+        if let Some(mode) = args.echo_middleware {
+            use ruapc_demo::middleware_bench::{attach_trace, check, extensions, probe};
+
+            tracing::info!("Echo middleware: {mode:?}");
+            probe(&client, &ctx, matches!(mode, EchoMiddleware::Metadata)).await?;
+            // Specialize the worker loop once, outside the measured path.
+            return match mode {
+                EchoMiddleware::Plain => load_test(args, ctx, client).await,
+                EchoMiddleware::One => load_test(args, ctx, client.with_middleware(check)).await,
+                EchoMiddleware::Two => {
+                    let client = client.with_middleware(check).with_middleware(check);
+                    load_test(args, ctx, client).await
+                }
+                EchoMiddleware::Metadata => {
+                    load_test(args, ctx, client.with_middleware(attach_trace)).await
+                }
+                EchoMiddleware::Extensions => {
+                    load_test(args, ctx, client.with_middleware(extensions)).await
+                }
+            };
+        }
+        return load_test(args, ctx, client).await;
     }
-    let client = args.client();
     match args.rpc {
         Rpc::Echo => {
             let request = Request(args.value);

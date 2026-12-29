@@ -37,6 +37,7 @@ rdma = [
     "dep:tracing-subscriber",
     "rustix/thread",
     "rustix/event",
+    "smallvec/write",
 ]
 # Forward ruapc-rdma's optional libibverbs GID query backend through the core
 # crate. Enabling it also enables RDMA.
@@ -76,6 +77,7 @@ rmp-serde.workspace = true
 schemars = { workspace = true, features = ["raw_value"] }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
+smallvec.workspace = true
 socket2.workspace = true
 thin-vec.workspace = true
 thread_local.workspace = true

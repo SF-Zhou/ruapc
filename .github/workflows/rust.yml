@@ -153,7 +153,7 @@ jobs:
       if: matrix.suite == 'RDMA tests'
       run: |
         cargo test -p ruapc-demo --no-default-features
-        cargo test -p ruapc-demo --no-default-features --features ruapc/rdma --test test_endpoint --test test_client_cli
+        cargo test -p ruapc-demo --no-default-features --features ruapc/rdma,middleware-bench --test test_endpoint --test test_client_cli
 
     - name: Test direct RDMA with and without metrics
       if: matrix.suite == 'RDMA tests'

@@ -306,6 +306,129 @@ async fn request_examples_can_be_reused_for_calls_and_benchmarks() {
 }
 
 #[tokio::test]
+async fn call_and_bench_send_metadata_to_protected_methods() {
+    async fn authorize(call: &mut ruapc::Call<'_>) -> ruapc::Result<()> {
+        let fields = call.metadata();
+        if fields.get_str("authorization")? != Some("Bearer secret")
+            || fields.get_str("tenant")? != Some("a=b")
+            || fields.get_str("empty")? != Some("")
+        {
+            return Err(ErrorKind::Unauthenticated.into());
+        }
+        Ok(())
+    }
+
+    let mut router = Router::default();
+    let service = Arc::new(Service::default());
+    service
+        .clone()
+        .ruapc_export(router.with_middleware(authorize));
+    let server = Server::create(router, &SocketPoolConfig::stream_only()).unwrap();
+    let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let url = format!("tcp://{addr}/Lookup/echo");
+    let denied = run(&[&url, "call", "--text", "hello"], b"", 3).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&denied).unwrap(),
+        json!({"Err": Error::from(ErrorKind::Unauthenticated)})
+    );
+
+    let credentials = br#"{"authorization":"Bearer secret"}"#;
+    let path = std::env::temp_dir().join(format!("ruapc-metadata-{}.json", std::process::id()));
+    fs::File::create_new(&path)
+        .unwrap()
+        .write_all(credentials)
+        .unwrap();
+    let fields = [
+        "--metadata",
+        "tenant=a=b",
+        "--metadata",
+        "empty=",
+        "--metadata-file",
+    ];
+    let mut call = vec![url.as_str(), "call", "--text", "hello"];
+    call.extend(fields);
+    call.push(path.to_str().unwrap());
+    let reply = run(&call, b"", 0).await;
+    fs::remove_file(path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply).unwrap(),
+        json!({"Ok": "hello"})
+    );
+
+    // Non-seekable input is consumed once and shared across workers.
+    let mut bench = vec![
+        url.as_str(),
+        "bench",
+        "-d",
+        ECHO_JSON,
+        "-c",
+        "2",
+        "-n",
+        "5",
+        "--json",
+    ];
+    bench.extend(fields);
+    bench.push("-");
+    let raw = run(&bench, credentials, 0).await;
+    assert!(!String::from_utf8_lossy(&raw).contains("secret"));
+    let report: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(report["ok"], 5);
+    assert_eq!(report["request_bytes"], ECHO_JSON.len());
+    assert_eq!(service.echoes.load(Ordering::Relaxed), 6);
+    server.stop();
+    server.join().await;
+}
+
+#[tokio::test]
+async fn invalid_metadata_is_rejected_before_connecting_without_echoing_values() {
+    let url = "tcp://127.0.0.1:1/Lookup/echo";
+    let oversized = format!("x=secret{}", "x".repeat(ruapc::Metadata::MAX_VALUE_LEN));
+    for (args, input, hint) in [
+        (&["--metadata", "secret"][..], "", "KEY=VALUE"),
+        (&["--metadata", "Bad=secret"], "", "metadata key"),
+        (&["--metadata", &oversized], "", "size limit"),
+        (
+            &["--metadata", "x=secret", "--metadata", "x=2"],
+            "",
+            "duplicate",
+        ),
+        (
+            &["--metadata-file", "-"],
+            r#"{"x":"secret","\u0078":"2"}"#,
+            "duplicate",
+        ),
+        (
+            &["--metadata", "x=1", "--metadata-file", "-"],
+            r#"{"x":"secret"}"#,
+            "duplicate",
+        ),
+        (&["--metadata-file", "-"], r#""secret""#, "JSON object"),
+        (
+            &["--metadata-file", "-"],
+            r#"{"x":"secret","y":1}"#,
+            "JSON object",
+        ),
+        (
+            &["--metadata-file", "-"],
+            r#"{"x":"secret"}{}"#,
+            "metadata-file",
+        ),
+    ] {
+        let mut call = vec![url, "call"];
+        call.extend_from_slice(args);
+        let message = run(&call, input.as_bytes(), 1).await;
+        let message = String::from_utf8_lossy(&message);
+        assert!(message.contains(hint), "{message}");
+        assert!(!message.contains("secret"));
+    }
+    for (flag, value) in [("-d", "-"), ("-d", "@-"), ("--file", "-")] {
+        let args = [url, "bench", flag, value, "--metadata-file", "-"];
+        let message = run(&args, b"", 1).await;
+        assert!(String::from_utf8_lossy(&message).contains("stdin"));
+    }
+}
+
+#[tokio::test]
 async fn fields_match_the_registered_service() {
     let (server, url) = serve_http().await;
     let result = run_with_url(

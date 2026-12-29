@@ -12,7 +12,7 @@ pub(super) use ruapc_wire::ipc::{Descriptor, Submission};
 use ruapc_wire::{MethodName, PayloadFormat, ReplyHeader, ReplyKind};
 use serde::{Deserialize, Serialize};
 
-pub(super) const HELLO: &[u8; 8] = b"RUAIPC19";
+pub(super) const HELLO: &[u8; 8] = b"RUAIPC20";
 /// A successful callback READ has an empty inline response. Failures use Control::Failed.
 pub(super) const READ_ACK: ReplyHeader =
     ReplyHeader::new(PayloadFormat::MessagePack, ReplyKind::Application);
@@ -29,11 +29,27 @@ pub(super) const SHARE_SEND_REPLY_AT: usize = 64 * 1024;
 pub(super) const MAX_STAGING: usize = (u32::MAX as usize).saturating_add(1 + (64 << 20));
 pub(super) const STAGING_IDLE: Duration = Duration::from_secs(30);
 // The daemon chooses the QP and writes the frame header after publication.
-pub(crate) const HEADROOM: usize = 256;
+pub(super) const HEADROOM: usize = 256;
+
+// Both processes derive the same payload offset from the immutable map.
+// Keep the existing reservation for small maps. Beyond it allow 128 bytes
+// for framing, the method and the widest ordinary routing fields. A longer
+// method or attachments can still use the copying fallback.
+pub(crate) fn request_headroom(metadata: &crate::Metadata) -> usize {
+    HEADROOM.max(128 + metadata.encoded_len())
+}
+
 // A few bytes of framing can push a large request into a 4x larger slab.
 // Keep a short overflow in the ring for the final rendezvous region.
 pub(super) const MIN_SPLIT: usize = 256 << 10;
-pub(super) const MAX_TAIL: usize = 4096;
+const BASE_TAIL: usize = 4096;
+
+// Move the extra prefix bytes to the tail allowance. This preserves
+// the payload size at which a large slab must be promoted (even for a
+// length-prefixed value filling a slab). At most 12,160 bytes per call.
+pub(super) fn tail_limit(headroom: usize) -> usize {
+    BASE_TAIL + (headroom - HEADROOM)
+}
 
 // Charge at least one slot, limiting both outstanding work and
 // the aggregate serialized payload retained by the data workers.
@@ -54,7 +70,7 @@ pub(super) fn request_slots(bytes: usize) -> u32 {
 // measured by its serializer. The claim verifies membership and exact lengths.
 #[cfg(any(feature = "rdma", test))]
 pub(super) fn request_len(
-    shared: Option<&Region>,
+    shared: Option<(&Region, &crate::Metadata)>,
     body: &[Region],
     inline: usize,
 ) -> Result<usize> {
@@ -75,20 +91,21 @@ pub(super) fn request_len(
         }
         return usize::try_from(full.len() as u64 * chunk + last.len).map_err(invalid);
     }
-    let Some(region) = shared else {
+    let Some((region, metadata)) = shared else {
         return (inline as u64 <= ruapc_wire::MAX_BODY_BYTES)
             .then_some(inline)
             .ok_or_else(|| invalid("request exceeds the maximum encoded body length"));
     };
-    if inline > MAX_TAIL
+    let headroom = request_headroom(metadata);
+    if inline > tail_limit(headroom)
         || (inline != 0 && region.len < MIN_SPLIT as u64)
         || region.grant == 0
-        || region.len <= HEADROOM as u64
+        || region.len <= headroom as u64
         || region.len > ruapc_wire::frame::MAX_MSG_SIZE as u64
     {
         return Err(invalid("invalid shared payload descriptor"));
     }
-    let len = region.len as usize - HEADROOM + inline;
+    let len = region.len as usize - headroom + inline;
     if len > ruapc_wire::frame::MAX_MSG_SIZE {
         return Err(invalid("shared payload exceeds IPC limit"));
     }
@@ -293,7 +310,11 @@ mod tests {
         );
         for (shared, regions, inline) in [
             (None, vec![block], 0),
-            (Some(&block), vec![block, tail], 0),
+            (
+                Some((&block, &crate::Metadata::new())),
+                vec![block, tail],
+                0,
+            ),
             (None, vec![block, tail], 1),
             (None, vec![tail, block], 0),
             (None, vec![block, Region { grant: 8, ..tail }], 0),
@@ -341,11 +362,12 @@ mod tests {
             len: MIN_SPLIT as u64,
             grant: 4,
         };
-        let slots =
-            |region: &Region, inline| request_len(Some(region), &[], inline).map(request_slots);
+        let slots = |region: &Region, inline| {
+            request_len(Some((region, &crate::Metadata::new())), &[], inline).map(request_slots)
+        };
         assert_eq!(slots(&region, HEADROOM).unwrap(), 4);
         assert_eq!(slots(&region, HEADROOM + 1).unwrap(), 5);
-        assert!(slots(&region, MAX_TAIL + 1).is_err());
+        assert!(slots(&region, BASE_TAIL + 1).is_err());
         region.len = 4096;
         assert!(slots(&region, 1).is_err());
         region.grant = 0;
@@ -357,6 +379,37 @@ mod tests {
         }
         region.len = ruapc_wire::frame::MAX_MSG_SIZE as u64;
         assert!(slots(&region, HEADROOM + 1).is_err());
+    }
+
+    #[test]
+    fn the_map_determines_both_the_prefix_and_the_split_limit() {
+        let mut metadata = crate::Metadata::new();
+        metadata.insert("a", [0; 123]).unwrap();
+        assert_eq!(metadata.encoded_len(), 128);
+        assert_eq!(request_headroom(&metadata), HEADROOM);
+        metadata.insert("a", [0; 124]).unwrap();
+        assert_eq!(request_headroom(&metadata), HEADROOM + 1);
+        let metadata = crate::managed::full_metadata();
+        let prefix = request_headroom(&metadata);
+        let tail = tail_limit(prefix);
+        assert_eq!((prefix, tail), (8320, 12160));
+        let length = |len: usize, inline| {
+            let region = Region {
+                arena: 1,
+                offset: 0,
+                len: len as u64,
+                grant: 42,
+            };
+            request_len(Some((&region, &metadata)), &[], inline)
+        };
+        assert!(length(prefix, 0).is_err());
+        assert_eq!(length(prefix + 1, 0).unwrap(), 1);
+        assert!(length(MIN_SPLIT - 1, 1).is_err());
+        assert_eq!(
+            length(MIN_SPLIT, tail).unwrap(),
+            MIN_SPLIT + BASE_TAIL - HEADROOM
+        );
+        assert!(length(MIN_SPLIT, tail + 1).is_err());
     }
 
     #[test]

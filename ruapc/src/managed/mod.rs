@@ -21,7 +21,7 @@ mod watchdog;
 pub(crate) use client::{CallbackRoute, Manager, RecoveryRoute};
 pub(crate) use grant::Grant;
 #[cfg(feature = "rdma")]
-pub(crate) use protocol::HEADROOM;
+pub(crate) use protocol::request_headroom;
 #[cfg(feature = "rdma")]
 mod daemon;
 #[cfg(feature = "rdma")]
@@ -33,6 +33,15 @@ pub use daemon::serve_with_diagnostics;
 pub(crate) use daemon::{
     Attachments, Completion, Completions, Forward, Peer, Receipt, ReplyBatch, ReplyDestination,
 };
+
+#[cfg(test)]
+pub(crate) fn full_metadata() -> crate::Metadata {
+    let mut map = crate::Metadata::new();
+    map.insert("a", [0xff; 4096]).unwrap();
+    map.insert("b", [0; 4085]).unwrap();
+    assert_eq!(map.encoded_len(), crate::Metadata::MAX_ENCODED_LEN);
+    map
+}
 
 #[cfg(all(feature = "rdma", feature = "test-support"))]
 #[doc(hidden)]

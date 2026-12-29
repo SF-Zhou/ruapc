@@ -78,8 +78,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The macro implements `EchoService` for `Client` and `ClientWithBuffers`. Import
-the trait to call its methods. Both peers use the wire name `EchoService/echo`.
+The macro implements `EchoService` for `Client`, `ClientRequest` and
+`ClientWithBuffers`. Import the trait to call its methods. Both peers use the wire name `EchoService/echo`.
 To rename the trait without changing the wire name, set
 `#[ruapc::service(name = "EchoService")]` on the renamed trait.
 
@@ -91,6 +91,24 @@ for naming and signature rules.
 
 `Context` holds shared runtime state and the selected endpoint. Reuse it or
 call `with_endpoint` to share connection pools. `Client` holds call settings.
+
+For [RPC middleware](https://github.com/SF-Zhou/ruapc/blob/main/docs/middleware.md),
+use `Client::default().with_middleware(check)` for outgoing calls or
+`Router::new(check)` for all generated methods, including built-in RPCs.
+To share a layer across selected services, create a group with
+`let mut group = router.with_middleware(limit);` and pass `&mut group`
+to each `ruapc_export`. Pass an async function taking
+`&mut ruapc::Call<'_>` and returning `ruapc::Result<()>` for an admission
+check. Implement `ruapc::Middleware` to run code before and after
+`next.run(call).await`.
+
+Use `client.with_metadata(fields).echo(&ctx, &req).await` to supply
+request fields. The first layer sees them through `call.metadata()`.
+Client layers can edit them with `call.outgoing_metadata_mut()`.
+Handlers read them with `ctx.metadata()`. Server layers can pass typed
+local data to handlers through `ctx.extensions()`. For nested calls, use
+[`Propagate`](https://github.com/SF-Zhou/ruapc/blob/main/docs/middleware.md#nested-and-reverse-calls)
+to forward selected fields.
 
 ## Transports and listeners
 
@@ -123,9 +141,12 @@ Parse a string with `"http://127.0.0.1:8000".parse::<Endpoint>()?` to select HTT
 RuaPC's typed HTTP client uses a persistent HTTP/2 stream with reverse RPC
 support. With HTTP enabled on the quick start server, send a unary JSON
 request to `POST /EchoService/echo` with `{"message":"Rua!"}` to get `{"Ok":"Rua!"}`.
-Unary HTTP cannot carry reverse RPCs or buffer attachments. HTTP mode also
-serves `/openapi.json` and `/rapidoc`. `SocketPoolConfig::http_base_path`
-prefixes these routes.
+Unary HTTP imports `Authorization` as [request metadata](https://github.com/SF-Zhou/ruapc/blob/main/docs/builtin-services.md#unary-http-request-metadata)
+by default. Set `SocketPoolConfig::http_metadata_headers` to select the
+headers to import, or use an empty list to disable imports.
+Unary HTTP cannot carry reverse RPCs or buffer
+attachments. HTTP mode also serves `/openapi.json` and `/rapidoc`.
+`SocketPoolConfig::http_base_path` prefixes these routes.
 
 Endpoint strings use numeric IP addresses and ports. A comma-separated group,
 such as `tcp://127.0.0.1:8000,127.0.0.1:8001`, provides alternative addresses for
@@ -183,8 +204,8 @@ with the `rdma` feature. On Linux, pass `--ruapcd PATH` to use
 To discover available methods, call `ruapc::fetch_openapi(client, ctx).await?`.
 It returns the peer's OpenAPI document as a JSON string, even over TCP alone.
 The built-in [schema service](https://github.com/SF-Zhou/ruapc/blob/main/docs/builtin-services.md#schema-discovery)
-exposes the complete document to RPC peers, including callers over reverse
-connections.
+exposes the complete document to RPC peers by default, including callers
+over reverse connections.
 
 Use `ruapc::call_json` with a known wire name and a `serde_json::Value`
 or another type implementing `serde::Serialize` and `schemars::JsonSchema`.
@@ -196,7 +217,7 @@ typed calls unchanged.
 async fn example(client: &ruapc::Client, ctx: &ruapc::Context) -> ruapc::Result<()> {
     let request = serde_json::json!({"message": "Rua!"});
     let reply = ruapc::call_json(client, ctx, "EchoService/echo", &request).await?;
-    assert!(reply.is_ok);
+    assert!(reply.is_ok());
     assert_eq!(reply.body, r#"{"Ok":"Rua!"}"#);
     Ok(())
 }
@@ -211,8 +232,9 @@ For repeated calls, validate the name once with
 Reuse `method.call(client, ctx, &request).await?` across requests.
 The method stores only the wire name and performs no schema lookup.
 
-`reply.body` contains the original JSON result. `reply.is_ok` is true for
-an `Ok` response and false for both application and remote framework errors.
+`reply.body` contains the original JSON result. `reply.is_ok()` checks for
+success. Match `reply.status` to distinguish `Status::ApplicationError`
+from `Status::FrameworkError(kind)`.
 A local, transport or reply decoding failure returns `Err`. Use the typed
 API for RDMA callbacks or buffer attachments.
 

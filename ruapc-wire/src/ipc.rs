@@ -22,6 +22,7 @@ const MAX_CONTROL: usize = 1 << 20;
 /// Maximum wire size of an ordinary manager frame, including control and payload.
 pub const MAX_FRAME: usize = PREFIX + MAX_CONTROL + BODY_CHUNK_SIZE;
 
+#[inline]
 fn check(control: usize, payload: usize) -> CodecResult<()> {
     if control == 0 || control > MAX_CONTROL || payload > BODY_CHUNK_SIZE {
         return Err(CodecError::new(
@@ -134,6 +135,7 @@ mod tests {
     fn fragmented_and_concatenated_forwarded_calls_preserve_parent_id() {
         let mut meta = MsgMeta::request("Callback/run".into(), 1, PayloadFormat::MessagePack);
         meta.parent_msgid = Some(NonZeroU64::MAX);
+        meta.metadata.insert("opaque", [0, 0xff]).unwrap();
         let bytes = [header(&meta, 4).unwrap().as_ref(), b"body"].concat();
         for split in 0..bytes.len() {
             let mut buf = BytesMut::from(&bytes[..split]);

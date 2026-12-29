@@ -24,7 +24,6 @@ use crate::{
     core::ContextEndpoint,
     remote_memory::{ReadSource, WriteTarget, WriteTargetOwner, transfer::PreparedRead},
 };
-use futures_util::{StreamExt, stream::FuturesUnordered};
 use ruapc_bufpool::managed::{ArenaOptions, WriteGrant, recv_stream, ring, rx, send_pidfd};
 use rustix::{
     net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType},
@@ -221,24 +220,6 @@ impl LaneRotation {
             return 0;
         }
         self.cursors[count - 1].fetch_add(1, Ordering::Relaxed) % count
-    }
-}
-
-// Keep lane zero's serial wakeup direct. Spread the other lanes over a
-// bounded number of tasks. Idle lanes stay armed on their own sockets
-// and the ready queue only visits lanes that received a notification.
-fn spawn_readers<F: Future<Output = ()> + Send + 'static>(
-    mut readers: impl ExactSizeIterator<Item = F>,
-    threads: usize,
-) {
-    tokio::spawn(readers.next().expect("at least one lane"));
-    let count = readers.len().div_ceil(4).min(threads);
-    let groups: Vec<_> = (0..count).map(|_| FuturesUnordered::new()).collect();
-    for (i, reader) in readers.enumerate() {
-        groups[i % count].push(reader);
-    }
-    for mut lanes in groups {
-        tokio::spawn(async move { while lanes.next().await.is_some() {} });
     }
 }
 
@@ -456,10 +437,13 @@ impl Manager {
         }
         let streams = std::mem::take(&mut *self.streams.lock().unwrap());
         assert_eq!(streams.len(), self.links.len());
-        let readers = self.links.iter().cloned().zip(streams).map(|(link, stream)| {
+        // A reader wakes the RPCs that received replies in its batch. Let
+        // Tokio schedule each lane independently so one hot reader cannot
+        // serialize another lane's wakeups. MAX_LANES bounds the task count.
+        for (link, stream) in self.links.iter().cloned().zip(streams) {
             let stop = self.stop.clone();
             let state = state.clone();
-            async move {
+            tokio::spawn(async move {
                 tokio::select! {
                     biased;
                     () = stop.cancelled() => {}
@@ -473,12 +457,8 @@ impl Manager {
                         }
                     }
                 }
-            }
-        });
-        spawn_readers(
-            readers,
-            tokio::runtime::Handle::current().metrics().num_workers(),
-        );
+            });
+        }
         Ok(())
     }
 
@@ -497,7 +477,7 @@ impl Manager {
         req: &impl Serialize,
         attachment: ReadAttachment<'_>,
         write_target: Option<&Arc<WriteTarget>>,
-        method: &MethodName,
+        (method, metadata): (&MethodName, crate::Metadata),
     ) -> Result<Message> {
         let start = ClockSample::now();
         let connect = start.instant + client.connect_timeout;
@@ -533,6 +513,7 @@ impl Manager {
         let (len, body) = request::encode(
             req,
             format,
+            &metadata,
             &link.staging,
             &link.reclaimer,
             link.tx.body_budget(),
@@ -552,6 +533,7 @@ impl Manager {
             })
         });
         let mut request = Submission {
+            metadata,
             id,
             shared: None,
             memory,
@@ -1004,13 +986,17 @@ mod tests {
     }
 
     fn test_link(tx: Sender) -> (Arc<Link>, Arc<rx::Pool>) {
+        test_link_at(0, tx)
+    }
+
+    fn test_link_at(lane: usize, tx: Sender) -> (Arc<Link>, Arc<rx::Pool>) {
         use crate::managed::ids::ID_ALIGN;
         use ruapc_bufpool::managed::ArenaBudget;
         let (a, b) = UnixStream::pair().unwrap();
         let reader = std::thread::spawn(move || rx::Reader::accept(&b).unwrap());
         let pool = rx::Pool::offer(&a, vec![], 1 << 20, ArenaBudget::new(1 << 20)).unwrap();
         let link = Arc::new(Link {
-            lane: 0,
+            lane,
             templates: Default::default(),
             rx: reader.join().unwrap(),
             staging: Staging::new(
@@ -1046,6 +1032,7 @@ mod tests {
                 Op(Descriptor::Submit {
                     template: 0,
                     request: Submission {
+                        metadata: Default::default(),
                         id,
                         shared: None,
                         memory: None,
@@ -1086,11 +1073,15 @@ mod tests {
     }
 
     fn test_manager(link: Arc<Link>) -> Manager {
+        test_manager_with_lanes(Box::new([link]), Vec::new())
+    }
+
+    fn test_manager_with_lanes(links: Box<[Arc<Link>]>, streams: Vec<Stream>) -> Manager {
         Manager {
             watchdog: None,
-            links: Box::new([link]),
-            streams: Default::default(),
-            rotation: LaneRotation::new(1),
+            rotation: LaneRotation::new(links.len()),
+            links,
+            streams: Mutex::new(streams),
             slots: Admission::default(),
             stop: CancellationToken::new(),
             growth: UnixStream::pair().unwrap().0,
@@ -1381,39 +1372,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grouped_readers_notice_eof_even_on_dormant_lanes() {
+    async fn dormant_lane_readers_exit_on_eof_or_manager_drop() {
         use crate::managed::stream::test_sender;
-        use std::time::Duration;
 
         let metrics = tokio::runtime::Handle::current().metrics();
-        let initial = metrics.num_alive_tasks();
-        for (lanes, threads, tasks) in [(1, 1, 1), (12, 1, 2), (12, 8, 4)] {
-            let mut peers = Vec::new();
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let readers = (0..lanes).map(|id| {
-                let (_, stream, peer, _) = test_sender();
+        let baseline = metrics.num_alive_tasks();
+        let mut peers = Vec::new();
+        let mut streams = Vec::new();
+        let links = (0..ring::MAX_LANES)
+            .map(|lane| {
+                let (tx, stream, peer, _) = test_sender();
+                streams.push(stream);
                 peers.push(peer);
-                let tx = tx.clone();
-                async move {
-                    let err = stream.run(true, |_, _| unreachable!()).await.unwrap_err();
-                    tx.send((id, err.kind)).unwrap();
-                }
-            });
-            spawn_readers(readers, threads);
-            assert_eq!(metrics.num_alive_tasks(), initial + tasks);
-            tokio::time::timeout(Duration::from_secs(3), async {
-                tokio::task::yield_now().await;
-                for id in (0..lanes).rev() {
-                    drop(peers.pop().unwrap());
-                    assert_eq!(rx.recv().await, Some((id, ErrorKind::ConnectionClosed)));
-                }
-                while metrics.num_alive_tasks() != initial {
+                test_link_at(lane, tx).0
+            })
+            .collect();
+        let manager = test_manager_with_lanes(links, streams);
+        // The test links already own grant reclamation tasks.
+        let before_readers = metrics.num_alive_tasks();
+        // No live State, so EOF ends only the affected reader in this test.
+        manager.start(Weak::new()).unwrap();
+        assert_eq!(metrics.num_alive_tasks(), before_readers + peers.len());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::task::yield_now().await;
+            while peers.len() > ring::MAX_LANES / 2 {
+                drop(peers.pop().unwrap());
+                let link = &manager.links[peers.len()];
+                while Arc::strong_count(link) != 1 {
                     tokio::task::yield_now().await;
                 }
-            })
-            .await
-            .unwrap();
-        }
+                assert_eq!(metrics.num_alive_tasks(), before_readers + peers.len());
+            }
+            // The remaining peers stay connected throughout shutdown.
+            drop(manager);
+            while metrics.num_alive_tasks() != baseline {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

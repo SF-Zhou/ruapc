@@ -5,7 +5,7 @@ use std::time::Duration;
 use ruapc::{Client, Context, Endpoint, SocketPoolConfig, Transport};
 use tokio::net::lookup_host;
 
-use super::{Network, Result};
+use super::{Network, PreparedRequest, Result};
 
 fn url_parts(url: &str) -> Result<(&str, &str)> {
     if url.contains(['?', '#']) {
@@ -267,9 +267,10 @@ impl Peer {
     pub(super) async fn call(
         &self,
         method: &ruapc::JsonMethod,
-        body: &serde_json::value::RawValue,
+        request: &PreparedRequest,
     ) -> Result<ruapc::JsonReply> {
-        self.rpc_result(method.call(&self.client, &self.ctx, &body).await)
+        let client = self.client.with_metadata(request.metadata.clone());
+        self.rpc_result(method.call(client, &self.ctx, &request.body).await)
     }
 }
 

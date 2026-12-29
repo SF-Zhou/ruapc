@@ -135,7 +135,7 @@ pub async fn serve_with_diagnostics(
         workers,
     });
     // A local handler takes precedence over forwarding to the caller's SDK.
-    let mut router = crate::Router::transport_only();
+    let mut router = crate::Router::transport_only(());
     daemon.clone().ruapc_export(&mut router);
     let base = Context::create_with_router(router, config)?;
     if base.state.rdma_devices.is_empty() {
@@ -793,6 +793,7 @@ mod tests {
         let submit = |id| {
             let call = Call {
                 request: Submission {
+                    metadata: Default::default(),
                     id,
                     shared: None,
                     memory: None,

@@ -309,13 +309,13 @@ mod tests {
     async fn old_ipc_is_rejected_before_sending_the_growth_descriptor() {
         let ctx = Context::create(&SocketPoolConfig::stream_only()).unwrap();
         let (mut client, daemon) = UnixStream::pair().unwrap();
-        client.write_all(b"RUAIPC18").unwrap();
+        client.write_all(b"RUAIPC19").unwrap();
         client.shutdown(Shutdown::Write).unwrap();
 
         daemon.set_nonblocking(true).unwrap();
         let daemon = tokio::net::UnixStream::from_std(daemon).unwrap();
         let Err(error) = accept_sdk(daemon, &ctx).await else {
-            panic!("accepted an SDK without segmented IPC framing");
+            panic!("accepted an SDK using a fixed request prefix");
         };
         assert_eq!(error.kind, ErrorKind::InvalidArgument);
         assert_eq!(

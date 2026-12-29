@@ -38,7 +38,7 @@ Build the server and daemon with `--features rdma` and the
 [RDMA prerequisites](../ruapc-rdma/README.md#requirements-and-discovery). The Linux SDK
 needs only the ordinary `ruapc` dependency, with no device or libibverbs.
 Upgrade the SDK and daemon together. The daemon checks the local protocol
-(`RUAIPC19`) before passing file descriptors or allocating shared buffers.
+(`RUAIPC20`) before passing file descriptors or allocating shared buffers.
 [Application callbacks](#reverse-calls) require a server that sends
 `MsgMeta.parent_msgid` so the daemon can route them to the originating SDK.
 
@@ -277,6 +277,13 @@ map the same pages. Private slot tables and buffers consume additional memory.
 The [two-host benchmarks](benchmark-results.md) use this CPU split to compare
 one client process with and without `ruapcd` for both echo and remote memory.
 
+If the SDK saturates its cores while the daemon has headroom, try moving two
+cores to the application on the same NUMA node. In the example above, run
+the daemon on CPUs 0–17 with 14 Tokio workers and four pollers, and the
+application on CPUs 18–27 with ten workers. Compare throughput and p99 at
+the same concurrency. Each [IPC lane](#data-flow-and-resource-sizing) has
+an independent receive task, so busy lanes can use the extra workers.
+
 For latency-sensitive traffic with spare cores, try
 `--poll-spin-us 500 --dispatch-spin-us 500` on the demo server and direct
 client. For managed clients, set `rdma.polling.poll_spin_us` and
@@ -460,11 +467,10 @@ The active set shrinks as pressure falls. The SDK
 allocates each lane's private request slots on first use. A waiting slot holds
 the task waker and the deadline for that reply.
 
-Lane zero has its own receive task. The SDK distributes the remaining
-lanes across one additional task per four lanes, rounding up and capping
-the number of additional tasks at the Tokio worker count. For example,
-twelve lanes use four tasks on eight Tokio workers and two tasks on one.
-All lanes keep listening for disconnects and late completions.
+Each lane has one SDK receive task on the existing Tokio runtime, up to
+16 tasks per state. Tokio can schedule ready lanes independently. After
+processing a bounded batch, a reader yields so the calls it woke can run.
+Idle lanes stay armed for disconnects and late completions.
 Responses, cancellation, probes and nested calls follow their parent lane.
 All lanes of a state share application, request and reply storage.
 Scheduling accounts are shared across states of one process. Each SDK
@@ -479,8 +485,10 @@ response timeout, retry count and payload codec. The first submission follows
 the definition on the same FIFO. Each lane has 256 template positions. A
 collision, more than 16 addresses, a method longer than 256 bytes or a reverse
 call uses a full named MessagePack control. Both forms carry the request
-size information, deadlines and optional memory descriptors. The fixed
-descriptor decoder checks the read and write counts independently against
+size information, deadlines, optional memory descriptors and
+[application metadata](middleware.md#metadata-and-extensions). Each
+submission owns its fields. The template never caches their values.
+The descriptor decoder checks the read and write counts independently against
 the [per-space limit](remote-memory.md#spaces-and-copy-operations) before
 allocation. For a full control the daemon checks them after decoding,
 before admission.
@@ -494,7 +502,8 @@ use the named `Control::Failed` message.
 |---|---:|---|
 | Submit | 32 | Template index, ID, inline length and monotonic connection and parent deadlines |
 | Shared request grant on Submit | +32 | Arena, offset, length and grant generation |
-| Memory extension | +16 plus 32 per region | Read and write region counts, charge in bytes, read regions then write regions |
+| Memory extension | +16 plus 32 per region | Region counts and charge in bytes, followed by read, write and body regions |
+| Application metadata | +2 plus map size when present | After all regions, a big-endian byte count and the MessagePack map |
 | READ validation | 32 | ID, token and monotonic deadline |
 | Validation result | 16 | Token and result |
 | Close pending READ | 16 | ID |
@@ -503,8 +512,11 @@ use the named `Control::Failed` message.
 | RX reply | 32 | ID, `ReplyHeader`, publication generation, offset and payload length |
 | Cancel | 16 | ID |
 
-When both extensions are present, the shared request grant sits between
-the send charge and the region lists.
+When a submission includes a shared grant and memory regions, the grant
+sits between the send charge and the region lists. The optional metadata
+map follows both. The fixed descriptor requires strictly increasing keys
+and the shortest MessagePack headers. The daemon validates the complete
+map before admission and can copy its bytes directly into each RPC frame.
 
 A sender publishes the header and optional bytes together when space is
 available. A full ring queues the frame locally. Subsequent frames, including
@@ -573,9 +585,20 @@ it sends the bytes on the ring. At 4 KiB it tries to move the prefix into
 an available shared buffer and write subsequent bytes there directly. A large serializer write
 can go straight into shared storage. Incremental growth can copy previously
 written bytes. The ring carries a descriptor with arena ID, offset, logical
-length and grant generation. It can also carry up to 4 KiB of trailing
-bytes when a request just exceeds an allocation class of 256 KiB or larger.
-This avoids rounding a 1 MiB body plus framing to a 4 MiB buffer.
+length and grant generation.
+
+The SDK and daemon derive the same reserved prefix from the encoded
+application map length `m`, using zero for an absent map. They reserve
+`max(256, 128 + m)` bytes before the payload. A small map fits the
+256-byte reservation. The largest map needs 8,320 bytes of prefix space.
+Retries use the same offset even when the message ID or deadline changes.
+
+For allocation classes of 256 KiB and larger, a short tail can travel
+on the ring. Its allowance is 4 KiB plus the prefix bytes beyond 256,
+at most 12,160 bytes. This keeps the payload threshold for moving to the
+next allocation class independent of the map size. For example, a 1 MiB
+body can still use a 1 MiB slab with the remaining bytes on the ring.
+Smaller classes may grow to fit the prefix and payload together.
 
 When an encoded request exceeds 4 MiB, the SDK continues the same
 serialization into 4 MiB shared staging blocks. It grants the complete
@@ -604,7 +627,8 @@ or ring body credit. If the SDK cannot reserve a ticket for a shared callback
 reply, it immediately reports overload so the daemon can release the callback.
 
 With a ready session, the daemon can group up to 16 adjacent requests
-using the same template and storage mode. Calls with memory extensions
+using the same template and storage mode. Each frame carries its own
+application metadata, even within a group. Calls with memory extensions
 go through a worker. Calls with a parent deadline go alone. Setting
 `rdma.connection.msg_aggregation` to false disables grouping. No request
 waits for a batch to fill.
@@ -612,8 +636,9 @@ waits for a batch to fill.
 - **Inline requests.** The daemon appends the frames directly into one
   registered buffer, up to 4 KiB or the negotiated SEND limit.
 - **Shared requests.** The daemon claims each buffer separately and writes
-  the frame header and metadata into 256 bytes reserved before the payload.
-  It excludes unused space from the SEND. A single submission can carry
+  the frame header and metadata into the reserved prefix. A long method
+  name or attachment list can still require a worker to copy the body.
+  The daemon excludes unused prefix space from the SEND. A single submission can carry
   up to 64 KiB of request data if the frame fits the negotiated SEND limit.
   Multiple buffers can be
   [gathered into one SEND](rdma-capacity.md#pending-business-sends) up to

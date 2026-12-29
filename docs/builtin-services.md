@@ -1,8 +1,10 @@
 # Built-in RPC services
 
-`Router::default()` registers `SchemaService` and `MemoryService` in every
-build and `RdmaService` with the `rdma` feature. Built-in methods return
-`Result<T, ruapc::Error>`. A `()` request is JSON `null` or MessagePack `nil`.
+Both `Router::default()` and `Router::new(middleware)` register `SchemaService`
+and `MemoryService` in every build and `RdmaService` with the `rdma` feature.
+`Router::new` applies [middleware](middleware.md) to these services.
+Built-in methods return `Result<T, ruapc::Error>`. A `()` request is JSON
+`null` or MessagePack `nil`.
 `ruapcd` also registers [`RuapcdService`](rdma-manager.md#read-only-diagnostics)
 on its transport router.
 
@@ -24,7 +26,8 @@ method. Server and context creation build the [OpenAPI document](../ruapc-schema
 from this directory. Built-in and generated application handlers share
 `max_inflight_requests` and per-method metrics. Allow enough slots for
 nested calls and reverse memory RPCs.
-Custom `Router::add_method` callbacks manage their own execution and reporting.
+Use `Router::default()` to register raw callbacks with `Router::add_method`.
+They manage their own execution and reporting.
 
 [HTTP listeners](endpoints.md#listener-modes) serve `/openapi.json` and
 `/rapidoc`, and route unary JSON POSTs at `/Service/method`. The router
@@ -48,11 +51,60 @@ request body. A JSON response encoding failure returns HTTP 500.
 On framed transports, each [`RUA!` frame](../DESIGN.md#frame-layouts)
 must be smaller than 64 MiB including headers and metadata.
 
-Generated handlers normally return HTTP 200 with the JSON `Result<T, E>`
-declared in OpenAPI. Request decoding failures and handler panics also
-produce HTTP 200, but the `Err` contains a `ruapc::Error` even for custom `E`.
+Generated handlers return HTTP 200 with the declared JSON `Result<T, E>`.
+Request decoding failures, handler panics and
+[middleware](middleware.md) rejections, including `Unauthenticated` and
+`PermissionDenied`, also produce HTTP 200. Their `Err` contains a
+`ruapc::Error` even for custom `E`. When the error schemas differ, OpenAPI
+uses `anyOf` for the declared result and the framework `Err` envelope.
+Both alternatives may match the same JSON. A raw `Router::add_method`
+registration describes only its supplied response type.
 Unary HTTP carries no framework-error flag. Typed clients use that flag
 to convert framework errors to `E`.
+
+### Unary HTTP request metadata
+
+On a unary JSON POST, server middleware reads [application fields](middleware.md#metadata-and-extensions)
+through `call.metadata()`. The handler sees the same fields through
+`ctx.metadata()`. Only headers listed in `SocketPoolConfig::http_metadata_headers`
+enter metadata. The list applies to all unary methods on the listener.
+
+| Configuration | Headers imported into metadata |
+|---|---|
+| Field omitted | Only `Authorization`. For example, `Authorization: Bearer example` becomes `authorization` with value `Bearer example`. |
+| `[]` | None. Each unary request has empty application metadata. |
+| `["X-API-Key", "Traceparent"]` | Only `x-api-key` and `traceparent`. The list replaces the default. |
+
+To accept all three headers, include each name explicitly.
+
+```rust
+use ruapc::{ListenMode, SocketPoolConfig};
+
+let config = SocketPoolConfig {
+    listen_mode: ListenMode::HTTP,
+    http_metadata_headers: vec![
+        "Authorization".into(),
+        "X-API-Key".into(),
+        "Traceparent".into(),
+    ],
+    ..SocketPoolConfig::stream_only()
+};
+```
+
+The server lowercases names at startup and rejects duplicates, invalid
+metadata keys and names starting with `x-ruapc-`. Each selected header
+keeps its full lowercase name. Unlisted headers are ignored.
+
+Values retain the bytes accepted by the HTTP parser, including any
+authentication scheme. RuaPC does not split commas, decode credentials or
+authenticate callers. Middleware must validate credentials before storing a
+verified identity in [local extensions](middleware.md#metadata-and-extensions).
+Native RPC clients can supply the same metadata keys.
+
+Repeated selected headers and exceeded metadata limits return HTTP 400
+before body collection and RPC dispatch. The timeout header below applies
+even when the list is empty. Framed HTTP/2 calls carry each request's
+metadata inside the RPC stream, independently of this setting.
 
 ### Unary HTTP response timeout
 
@@ -85,12 +137,17 @@ The wire method `SchemaService/openapi` accepts `()` and returns
 `GET /openapi.json`, including built-ins, application services and the
 configured HTTP base path. The base path does not change wire names.
 
-**Exposure.** Every RPC peer can fetch the complete document without
-authentication. This includes reverse calls to a client router over an
-established bidirectional connection. With `ruapcd`, [reverse discovery](rdma-manager.md#reverse-calls)
-requires a live parent request and returns that SDK's document. Review
-schema descriptions and examples for sensitive data. Disabling HTTP
-leaves RPC discovery available.
+**Exposure.** By default every RPC peer can fetch the complete document,
+including through a reverse call to a client router on an established
+connection. With `ruapcd`, [reverse discovery](rdma-manager.md#reverse-calls)
+requires a live parent request and returns that SDK's document.
+
+[Router middleware](middleware.md) on the receiving peer can restrict
+`SchemaService/openapi`. To supply credentials, call
+`fetch_openapi(client.with_metadata(fields), &ctx).await?`. Protect HTTP GET
+access to `/openapi.json` and `/rapidoc` separately. Disabling HTTP leaves
+RPC discovery available. Review schema descriptions and examples for
+sensitive data.
 
 ## Remote memory: `MemoryService`
 

@@ -16,7 +16,6 @@ use std::{
 
 use hdrhistogram::Histogram;
 use serde::Serialize;
-use serde_json::value::RawValue;
 use thread_local::ThreadLocal;
 use tokio::{
     sync::{Barrier, Notify},
@@ -24,7 +23,7 @@ use tokio::{
     time,
 };
 
-use super::{Result, native::Peer};
+use super::{PreparedRequest, Result, native::Peer};
 
 #[derive(clap::Args)]
 #[command(next_help_heading = "Load")]
@@ -68,7 +67,7 @@ struct Run {
     remaining: Option<AtomicU64>,
     peer: Peer,
     method: String,
-    body: Box<RawValue>,
+    request: PreparedRequest,
 }
 
 impl Run {
@@ -116,7 +115,7 @@ impl Run {
         let method = ruapc::JsonMethod::new(&self.method)?;
         // Client already bounds connection and response waits. A second
         // Tokio timer per RPC makes workers contend on the timer queue.
-        let call = || self.peer.call(&method, &self.body);
+        let call = || self.peer.call(&method, &self.request);
         if !self.warmup.is_zero() {
             self.ready.wait().await;
             let start = self.warmup_start.get_or_init(Instant::now);
@@ -212,7 +211,7 @@ impl Samples {
         latency: Option<Duration>,
     ) -> Result<()> {
         let error = match result {
-            Ok(reply) if reply.is_ok => {
+            Ok(reply) if reply.is_ok() => {
                 if let Some(elapsed) = latency {
                     self.latency.record(elapsed.as_nanos() as u64)?;
                 }
@@ -360,7 +359,7 @@ impl Options {
         self,
         peer: Peer,
         method: String,
-        body: Box<RawValue>,
+        request: PreparedRequest,
     ) -> Result<ExitCode> {
         let mut run = Arc::new(Run {
             ready: Barrier::new(self.concurrency as usize),
@@ -377,13 +376,13 @@ impl Options {
             remaining: self.requests.map(|n| AtomicU64::new(n.get())),
             peer,
             method,
-            body,
+            request,
         });
         let (total, elapsed) = run.collect(self.concurrency).await?;
         let elapsed_secs = elapsed.as_secs_f64();
         let ok = total.latency.len();
         let method = run.method.as_str();
-        let request_bytes = run.body.get().len();
+        let request_bytes = run.request.body.get().len();
         let report = Report {
             method,
             request_bytes,
@@ -437,7 +436,7 @@ mod tests {
         let slots = [Mutex::<Samples>::default(), Mutex::default()];
         let success = || {
             Ok(ruapc::JsonReply {
-                is_ok: true,
+                status: ruapc::Status::Success,
                 body: String::new(),
             })
         };

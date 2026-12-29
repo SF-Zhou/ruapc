@@ -11,7 +11,8 @@ use ruapc_wire::RdmaBinding;
 #[cfg(feature = "metrics")]
 use crate::metrics::MetricTransport;
 use crate::{
-    CallStatus, Endpoint, Error, ErrorKind, Result, Router, Socket, SocketPoolConfig, State,
+    CallStatus, Endpoint, Error, ErrorKind, Extensions, Metadata, Result, Router, Socket,
+    SocketPoolConfig, State,
     http::HttpSocket,
     msg::{MsgMeta, ReplyKind},
     sockets::ChannelConnection,
@@ -89,6 +90,10 @@ pub struct Context {
     pub state: Arc<State>,
     pub(crate) endpoint: ContextEndpoint,
     pub(super) msg_meta: MsgMeta,
+    pub(crate) extensions: Extensions,
+    // Endpoint changes clear all public incoming fields. Retain a snapshot
+    // only as a source for the explicit Propagate allowlist.
+    parent_metadata: Metadata,
     /// Deadline of the request being handled, derived from the client's
     /// `timeout_ms` budget on arrival. `None` for client-created contexts.
     pub(crate) deadline: Option<std::time::Instant>,
@@ -108,13 +113,15 @@ impl Context {
     ///
     /// Register services on `router` before calling this. Runtime requirements
     /// and initialization errors are the same as [`create`](Self::create).
-    pub fn create_with_router(router: Router, config: &SocketPoolConfig) -> Result<Self> {
-        let (state, drop_guard) = State::create(router, config)?;
+    pub fn create_with_router<M>(router: Router<M>, config: &SocketPoolConfig) -> Result<Self> {
+        let (state, drop_guard) = State::create(router.into_runtime(), config)?;
         Ok(Self {
             state,
             endpoint: ContextEndpoint::Invalid,
             drop_guard: Some(Arc::new(drop_guard)),
             msg_meta: MsgMeta::default(),
+            extensions: Extensions::new(),
+            parent_metadata: Metadata::new(),
             deadline: None,
         })
     }
@@ -127,6 +134,8 @@ impl Context {
             endpoint: ContextEndpoint::Endpoint(endpoint),
             drop_guard: None,
             msg_meta: MsgMeta::default(),
+            extensions: Extensions::new(),
+            parent_metadata: Metadata::new(),
             deadline: None,
         }
     }
@@ -134,7 +143,8 @@ impl Context {
     /// Shares state while selecting a destination and resetting message metadata.
     ///
     /// The deadline (if any) is inherited: nested RPCs issued while handling
-    /// a request keep the caller's remaining time budget. All addresses in
+    /// a request keep the caller's remaining time budget. [`crate::Propagate`]
+    /// can copy selected application fields from the parent. All addresses in
     /// `endpoint` identify the same server; the connection pool selects an
     /// address without changing the logical destination.
     #[must_use]
@@ -144,6 +154,8 @@ impl Context {
             endpoint: ContextEndpoint::Endpoint(endpoint),
             drop_guard: self.drop_guard.clone(),
             msg_meta: MsgMeta::default(),
+            extensions: Extensions::new(),
+            parent_metadata: self.propagation_source().clone(),
             deadline: self.deadline,
         }
     }
@@ -165,6 +177,28 @@ impl Context {
     #[must_use]
     pub fn msg_meta(&self) -> &MsgMeta {
         &self.msg_meta
+    }
+
+    /// Application fields received with this request. Client-created
+    /// contexts and contexts returned by [`Self::with_endpoint`] have none.
+    #[must_use]
+    pub fn metadata(&self) -> &Metadata {
+        &self.msg_meta.metadata
+    }
+
+    /// Typed local data installed by middleware for the current handler.
+    /// Clones share a snapshot. A new endpoint starts with an empty set.
+    #[must_use]
+    pub fn extensions(&self) -> &Extensions {
+        &self.extensions
+    }
+
+    pub(crate) fn propagation_source(&self) -> &Metadata {
+        if self.parent_metadata.is_empty() {
+            self.metadata()
+        } else {
+            &self.parent_metadata
+        }
     }
 
     /// Deadline derived from the incoming time budget; client-created contexts
@@ -296,6 +330,8 @@ impl Context {
             state,
             endpoint,
             msg_meta,
+            extensions: Extensions::new(),
+            parent_metadata: Metadata::new(),
             deadline,
             drop_guard: None,
         }
@@ -616,6 +652,44 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn endpoint_changes_isolate_local_state_and_only_forward_selected_fields() {
+        use crate::{Call, Metadata, PayloadFormat, Propagate, middleware::run_client};
+
+        let mut parent = client_context();
+        parent.extensions.insert(42_u32);
+        parent.msg_meta.metadata.insert("trace", [0, 255]).unwrap();
+        parent
+            .msg_meta
+            .metadata
+            .insert("private", "secret")
+            .unwrap();
+        parent.msg_meta.metadata.insert("override", "old").unwrap();
+        let ep: Endpoint = "tcp://127.0.0.1:8000".parse().unwrap();
+        let child = parent.with_endpoint(ep.clone()).with_endpoint(ep);
+        assert!(child.extensions().is_empty());
+        assert!(child.metadata().is_empty());
+        assert_eq!(child.msg_meta(), &MsgMeta::default());
+        let current = || Call::client(&child, "Child/run", PayloadFormat::Json, Metadata::new());
+        let send = |metadata: Metadata| async move { Ok(Ok::<_, ()>(metadata)) };
+        let empty = run_client(&(), &mut current(), send)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(empty.is_empty());
+        let mut fields = Metadata::new();
+        fields.insert("override", "new").unwrap();
+        let mut call = Call::client(&child, "Child/run", PayloadFormat::Json, fields);
+        let copy = Propagate::new(["trace", "override", "missing"]);
+        let tags = run_client(&copy, &mut call, send).await.unwrap().unwrap();
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags.get("trace"), Some([0, 255].as_slice()));
+        assert_eq!(tags.get_str("override").unwrap(), Some("new"));
+        assert_eq!(parent.metadata().get_str("override").unwrap(), Some("old"));
+        assert!(child.metadata().is_empty());
+        assert_eq!(parent.extensions().get::<u32>(), Some(&42));
     }
 
     #[tokio::test]

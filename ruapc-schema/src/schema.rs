@@ -24,6 +24,16 @@ pub struct MethodSchema {
     pub response_schema: Schema,
 }
 
+/// The declared result of a generated method, including type aliases.
+pub trait RpcResult: JsonSchema {
+    /// Error returned by the application handler.
+    type Error: JsonSchema;
+}
+
+impl<T: JsonSchema, E: JsonSchema> RpcResult for Result<T, E> {
+    type Error = E;
+}
+
 /// Generates method schemas and their referenced definitions.
 ///
 /// Register schemas while constructing a method directory, then pass its
@@ -54,6 +64,29 @@ impl SchemaRegistry {
             request_schema: generator.subschema_for::<Req>(),
             response_schema: generator.subschema_for::<Rsp>(),
         }
+    }
+
+    /// Includes framework failures in a generated method's HTTP 200 response.
+    /// `F` is the error type sent when the framework rejects a call.
+    pub fn register_rpc<Req: JsonSchema, Rsp: RpcResult, F: JsonSchema>(&mut self) -> MethodSchema {
+        let mut method = self.register::<Req, Rsp>();
+        if Rsp::Error::schema_id() != F::schema_id() {
+            // A custom error can accept the same JSON as F. Both alternatives
+            // may match, and only the declared result may carry an Ok value.
+            let error = self.generator.get_mut().unwrap().subschema_for::<F>();
+            method.response_schema = schemars::json_schema!({
+                "anyOf": [
+                    method.response_schema,
+                    {
+                        "type": "object",
+                        "properties": { "Err": error },
+                        "required": ["Err"],
+                        "additionalProperties": false
+                    }
+                ]
+            });
+        }
+        method
     }
 
     /// Builds an OpenAPI 3.0 document for the supplied methods.

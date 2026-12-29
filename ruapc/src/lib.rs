@@ -3,6 +3,9 @@
 //! Define an async trait with [`service`], implement it, and register the
 //! implementation in a [`Router`]. A [`Server`] hosts that router; generated
 //! methods on [`Client`] use a [`Context`] and [`Endpoint`] to reach it.
+//! Add [`Middleware`] to outgoing calls with [`Client::with_middleware`],
+//! to all generated RPCs with [`Router::new`], or to selected services
+//! with [`Router::with_middleware`].
 //!
 //! ## Configuration
 //!
@@ -80,19 +83,24 @@ mod msg;
 pub use msg::{Message, MsgMeta, Payload, PayloadFormat, ReplyHeader, ReplyKind};
 #[doc(hidden)]
 pub use ruapc_wire::__method_name;
-pub use ruapc_wire::MethodName;
+pub use ruapc_wire::{AppMetadata as Metadata, MethodName};
+
+mod middleware;
+pub use middleware::{
+    Call, Extensions, Middleware, Next, Outcome, OutcomeExt, Propagate, Side, Status,
+};
 
 mod client;
 #[cfg(target_os = "linux")]
 pub mod managed;
-pub use client::{Client, ClientWithBuffers, JsonMethod, JsonReply, call_json};
+pub use client::{Client, ClientRequest, ClientWithBuffers, JsonMethod, JsonReply, call_json};
 
 mod core;
 #[doc(hidden)]
 pub use client::{RawCall, ResponseContract};
-pub use core::{Context, Listener, MethodSchema, Router, Server, State, fetch_openapi};
 #[doc(hidden)]
-pub use core::{catch_handler_panic, spawn_handler, spawn_handler_with_status};
+pub use core::spawn_handler_with_status;
+pub use core::{Context, Listener, MethodSchema, Router, Routes, Server, State, fetch_openapi};
 
 mod remote_memory;
 pub use remote_memory::{
@@ -144,3 +152,7 @@ struct ReadmeDoctests;
 #[cfg(doctest)]
 #[doc = include_str!("../../README.md")]
 struct RootReadmeDoctests;
+
+#[cfg(doctest)]
+#[doc = include_str!("../../docs/middleware.md")]
+struct MiddlewareDoctests;

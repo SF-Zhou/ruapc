@@ -155,7 +155,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`#[service]` implements `TransformService` for both `Client` and
+`#[service]` implements `TransformService` for `Client`, `ClientRequest` and
 `ClientWithBuffers`. Import the trait wherever you call `uppercase`.
 Each `base.with_endpoint(...)` selects a transport and server address group
 while sharing the same pools. The handler uses its incoming `Context` for

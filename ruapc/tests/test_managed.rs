@@ -54,6 +54,106 @@ fn word(ctx: &Context, n: u64) -> Buffer {
     buffer
 }
 
+#[service]
+trait MetadataRoute {
+    async fn hops(&self, ctx: &Context, req: &(u8, String)) -> Result<Vec<String>>;
+}
+
+// Large enough to exercise the variable prefix of a staged request.
+const BINARY_TAG: [u8; 384] = [0xff; 384];
+
+async fn tag_hop(call: &mut Call<'_>) -> Result<()> {
+    let hop = match call.context().metadata().get_str("hop")? {
+        None => "request",
+        Some("request") => "callback",
+        Some("callback") => "nested",
+        _ => unreachable!(),
+    };
+    let metadata = call.outgoing_metadata_mut().unwrap();
+    metadata.insert("hop", hop)?;
+    metadata.insert("binary+tag", BINARY_TAG)?;
+    Ok(())
+}
+
+impl MetadataRoute for () {
+    async fn hops(&self, ctx: &Context, (remaining, body): &(u8, String)) -> Result<Vec<String>> {
+        if let Some(label) = ctx.metadata().get_str("label")? {
+            assert_eq!(ctx.metadata().len(), 1);
+            return Ok(vec![label.to_owned()]);
+        }
+        let tag = ctx.metadata().get_str("hop")?.unwrap_or_default();
+        if tag.is_empty() {
+            assert!(ctx.metadata().is_empty());
+        } else {
+            assert_eq!(
+                ctx.metadata().get("binary+tag"),
+                Some(BINARY_TAG.as_slice())
+            );
+        }
+        let mut hops = vec![tag.to_owned()];
+        if *remaining != 0 {
+            let next = (remaining - 1, body.clone());
+            let rpc = client().with_middleware(tag_hop);
+            hops.extend(rpc.hops(ctx, &next).await?);
+        }
+        Ok(hops)
+    }
+}
+
+#[tokio::test]
+async fn metadata_stays_with_each_managed_request_and_callback() {
+    let mut config = config();
+    config.rdma_manager_lanes = 1;
+    let daemon = Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &config).await;
+    let router = || {
+        let mut router = Router::default();
+        MetadataRoute::ruapc_export(Arc::new(()), &mut router);
+        router
+    };
+    let server = Server::create(router(), &config).unwrap();
+    let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let mut sdk = daemon.client_config();
+    sdk.rdma_manager_lanes = 1;
+    let ctx = Context::create_with_router(router(), &sdk)
+        .unwrap()
+        .with_endpoint(Endpoint::rdma(Transport::TCP, [addr]).unwrap());
+
+    // Warm the same method's template. Interleave tagged inline, staged
+    // and remote bodies on this one SDK lane.
+    let plain = client();
+    let tagged = client().with_middleware(tag_hop);
+    let empty = (0, String::new());
+    assert_eq!(plain.hops(&ctx, &empty).await.unwrap(), [""]);
+
+    // Different fields must coexist on the same lane and template, even
+    // when the daemon packs adjacent requests into one SEND.
+    for size in [16, 8 << 10] {
+        let request = (0, "x".repeat(size));
+        join_all((0..32).map(async |i| {
+            if i % 3 == 0 {
+                assert_eq!(plain.hops(&ctx, &request).await.unwrap(), [""]);
+            } else {
+                let mut metadata = Metadata::new();
+                metadata.insert("label", i.to_string()).unwrap();
+                let rpc = plain.with_metadata(metadata);
+                assert_eq!(rpc.hops(&ctx, &request).await.unwrap(), [i.to_string()]);
+            }
+        }))
+        .await;
+    }
+    for size in [1, 8 << 10, 80 << 10] {
+        let request = (2, "x".repeat(size));
+        assert_eq!(
+            tagged.hops(&ctx, &request).await.unwrap(),
+            ["request", "callback", "nested"]
+        );
+        assert_eq!(plain.hops(&ctx, &empty).await.unwrap(), [""]);
+    }
+    drop(ctx);
+    server.stop();
+    server.join().await;
+}
+
 #[tokio::test]
 async fn managed_json_preserves_raw_payloads_and_remote_error_kinds() {
     let mut config = config();
@@ -103,7 +203,7 @@ async fn managed_json_preserves_raw_payloads_and_remote_error_kinds() {
         let request = format!("[{}{}]", " ".repeat(padding), u128::MAX);
         let raw: &serde_json::value::RawValue = serde_json::from_str(&request).unwrap();
         let reply = call_json(&rpc, &ctx, "Raw/inspect", &raw).await.unwrap();
-        assert!(reply.is_ok);
+        assert!(reply.is_ok());
         assert_eq!(
             serde_json::from_str::<Result<String>>(&reply.body).unwrap(),
             Ok(request)
@@ -113,7 +213,7 @@ async fn managed_json_preserves_raw_payloads_and_remote_error_kinds() {
     let application = call_json(&rpc, &ctx, "Raw/inspect", &serde_json::json!(0))
         .await
         .unwrap();
-    assert!(!application.is_ok);
+    assert_eq!(application.status, Status::ApplicationError);
     assert_eq!(
         serde_json::from_str::<Result<String>>(&application.body).unwrap(),
         Err(ErrorKind::InvalidArgument.into())
@@ -121,7 +221,10 @@ async fn managed_json_preserves_raw_payloads_and_remote_error_kinds() {
     let missing = call_json(&rpc, &ctx, "Raw/missing", &serde_json::Value::Null)
         .await
         .unwrap();
-    assert!(!missing.is_ok);
+    assert_eq!(
+        missing.status,
+        Status::FrameworkError(ErrorKind::InvalidArgument)
+    );
     let error = serde_json::from_str::<Result<()>>(&missing.body)
         .unwrap()
         .unwrap_err();
@@ -156,13 +259,23 @@ impl Origin for OriginService {
         Ok(req.clone())
     }
     async fn memory(&self, ctx: &Context, req: &u64) -> Result<u64> {
-        let source = [word(ctx, *req)];
+        let source = word(ctx, *req);
         let mut target = [word(ctx, 0), word(ctx, u64::MAX)];
-        client()
-            .with_read_buffers(&source)
-            .with_write_buffers_mut(&mut target)
-            .revise(ctx, &ctx.msg_meta().msgid)
-            .await?;
+        let mut metadata = Metadata::new();
+        metadata.insert("word", req.to_le_bytes())?;
+        let rpc = client();
+        // Both attachment orders must preserve the metadata and restore the lent slots.
+        let request = if req.is_multiple_of(2) {
+            rpc.with_metadata(metadata)
+                .with_read_buffer(&source)
+                .with_write_buffers_mut(&mut target)
+        } else {
+            rpc.with_read_buffer(&source)
+                .with_write_buffers_mut(&mut target)
+                .with_metadata(metadata)
+        };
+        request.revise(ctx, &ctx.msg_meta().msgid).await?;
+        drop(request);
         assert_eq!(target[0].as_slice(), target[1].as_slice());
         Ok(u64::from_le_bytes(target[0].as_slice().try_into().unwrap()))
     }
@@ -190,6 +303,7 @@ impl Reverse for Local {
         assert_eq!(region.key, Default::default());
         assert_eq!(region.len, 8);
         let mut bytes = ctx.remote_read_all().await?;
+        assert_eq!(ctx.metadata().get("word"), Some(bytes[0].as_slice()));
         let n = u64::from_le_bytes(bytes[0].as_slice().try_into().unwrap());
         bytes[0].copy_from_slice(&(n + self.0).to_le_bytes());
         // The clone and original must write to the same callback target.

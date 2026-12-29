@@ -84,13 +84,13 @@ async fn dynamic_json_and_typed_messagepack_share_a_stream_client() {
         let reply = call_json(&client, &ctx, "Foo/hello", &serde_json::json!("world"))
             .await
             .unwrap();
-        assert!(reply.is_ok);
+        assert!(reply.is_ok());
         assert_eq!(reply.body, r#"{"Ok":"hello world!"}"#);
         let repeated = hello
             .call(&client, &ctx, &serde_json::json!("world"))
             .await
             .unwrap();
-        assert!(repeated.is_ok);
+        assert!(repeated.is_ok());
         assert_eq!(repeated.body, reply.body);
         // An owned Rust string is a JSON string even when it looks like an object.
         let text = r#"{"id":42}"#.to_owned();
@@ -104,7 +104,7 @@ async fn dynamic_json_and_typed_messagepack_share_a_stream_client() {
         let missing = call_json(&client, &ctx, "Foo/missing", &serde_json::Value::Null)
             .await
             .unwrap();
-        assert!(!missing.is_ok);
+        assert!(!missing.is_ok());
         let error = serde_json::from_str::<ruapc::Result<()>>(&missing.body)
             .unwrap()
             .unwrap_err();

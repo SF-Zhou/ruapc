@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use ruapc::{BufferReply, Client, ClientWithBuffers, Context, Error};
+use ruapc::{BufferReply, Client, ClientRequest, ClientWithBuffers, Context, Error};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -64,20 +64,27 @@ async fn download<S: Download>(service: &S, ctx: &Context) -> AliasedReply {
 
 #[allow(dead_code)]
 async fn shared_contract(client: &Client, attached: &ClientWithBuffers<'_>, ctx: &Context) {
-    // The same generic call works for local handlers and both remote clients.
+    // The same generic call works for local handlers and every remote client.
+    let request = client.with_metadata(ruapc::Metadata::new());
     let _: AliasedReply = download(&Handler, ctx).await;
     let _: AliasedReply = download(client, ctx).await;
+    let _: AliasedReply = download(&request, ctx).await;
     let _: AliasedReply = download(attached, ctx).await;
 
     // Direct and qualified client calls also keep the exact declared type.
     let _: Result<BufferReply<u32>, CustomError> = client.download(ctx, &()).await;
     let _: AliasedReply = Download::download(attached, ctx, &()).await;
     let _: PlainReply = client.plain(ctx, &()).await;
+    let _: PlainReply = request.plain(ctx, &()).await;
     let _: PlainReply = attached.plain(ctx, &()).await;
 }
 
 fn main() {
     assert_eq!(<Client as Download>::NAME, <Handler as Download>::NAME);
+    assert_eq!(
+        <ClientRequest<'_> as Download>::NAME,
+        <Handler as Download>::NAME,
+    );
     assert_eq!(
         <ClientWithBuffers<'_> as Download>::NAME,
         <Handler as Download>::NAME,

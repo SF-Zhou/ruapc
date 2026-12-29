@@ -8,7 +8,7 @@ use ruapc_bufpool::managed::Region;
 use serde::de::DeserializeOwned;
 
 use super::{PREFIX, check, complete, parse_control, take_payload};
-use crate::{CodecErrorKind, CodecResult, ReplyHeader};
+use crate::{AppMetadata, CodecErrorKind, CodecResult, ReplyHeader};
 
 const SUBMIT: u8 = 0x80;
 const REPLY: u8 = 0x81;
@@ -19,6 +19,7 @@ const PROBE: u8 = 0x84;
 const CONFIRM: u8 = 0x85;
 const CLOSE_READ: u8 = 0x86;
 const MEMORY: u8 = 4;
+const METADATA: u8 = 8;
 const DEADLINE: u8 = 1;
 const SHARED: u8 = 2;
 const RX_REPLY: u8 = 0x87;
@@ -61,6 +62,9 @@ pub struct Submission {
     pub shared: Option<Region>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Box<Memory>>,
+    /// Application fields for this submission only, independent of the template.
+    #[serde(default, skip_serializing_if = "AppMetadata::is_empty")]
+    pub metadata: AppMetadata,
 }
 
 /// Per-call data on a manager ring. Descriptor fields never contain virtual
@@ -121,13 +125,22 @@ fn get_region(src: &mut &[u8]) -> Region {
 
 impl Descriptor {
     /// Number of bytes required for this header, excluding inline payload.
+    #[inline]
     pub fn header_len(&self) -> CodecResult<usize> {
         Ok(match self {
             Self::Submit {
-                request: Submission { shared, memory, .. },
+                request:
+                    Submission {
+                        shared,
+                        memory,
+                        metadata,
+                        ..
+                    },
                 ..
             } => {
-                let fixed = 32 + usize::from(shared.is_some()) * REGION_BYTES;
+                let fixed = 32
+                    + usize::from(shared.is_some()) * REGION_BYTES
+                    + metadata.field_size(size_of::<u16>());
                 match memory {
                     None => fixed,
                     Some(m) => fixed + extension(m.read.len(), m.write.len(), m.body.len())?,
@@ -164,6 +177,7 @@ impl Descriptor {
                         parent_deadline: deadline,
                         shared,
                         ref memory,
+                        ref metadata,
                     },
             } => {
                 dst.put_u64(id);
@@ -186,6 +200,12 @@ impl Descriptor {
                     for &region in m.read.iter().chain(&m.write).chain(&m.body) {
                         put_region(&mut dst, region);
                     }
+                }
+                if !metadata.is_empty() {
+                    options |= METADATA;
+                    let bytes = metadata.encoded();
+                    dst.put_u16(bytes.len() as u16);
+                    dst.put_slice(bytes);
                 }
                 (SUBMIT, options, template)
             }
@@ -295,8 +315,9 @@ where
     let template = prefix.get_u16();
     let payload = prefix.get_u32() as usize;
     let mut counts = None;
+    let mut metadata_len = 0;
     let head = match op {
-        SUBMIT if options & !(DEADLINE | SHARED | MEMORY) == 0 => {
+        SUBMIT if options & !(DEADLINE | SHARED | MEMORY | METADATA) == 0 => {
             let regions = usize::from(options & SHARED != 0);
             let mut size = 32 + regions * REGION_BYTES;
             if options & MEMORY != 0 {
@@ -314,6 +335,17 @@ where
                 size += extension(read, write, body)?;
                 counts = Some((read, write, body));
             }
+            if options & METADATA != 0 {
+                check(size - PREFIX + size_of::<u16>(), payload)?;
+                let Some(mut length) = input.get(size..size + size_of::<u16>()) else {
+                    return Ok(None);
+                };
+                let len = usize::from(length.get_u16());
+                if !(1..=AppMetadata::MAX_ENCODED_LEN).contains(&len) {
+                    return Err(CodecErrorKind::InvalidFrame.into());
+                }
+                metadata_len = size_of::<u16>() + len;
+            }
             size
         }
         REPLY if template == 0 => 16,
@@ -326,8 +358,9 @@ where
         CANCEL | CLOSE_READ if template == 0 && options == 0 && payload == 0 => 16,
         _ => return Err(CodecErrorKind::InvalidFrame.into()),
     };
-    check(head - PREFIX, payload)?;
-    if !complete(input, head + payload) {
+    let payload_start = head + metadata_len;
+    check(payload_start - PREFIX, payload)?;
+    if !complete(input, payload_start + payload) {
         return Ok(None);
     }
 
@@ -341,6 +374,13 @@ where
             if options & DEADLINE == 0 && deadline != 0 {
                 return Err(CodecErrorKind::InvalidFrame.into());
             }
+            // Validate the extension before allocating any memory-region lists.
+            let metadata = if metadata_len != 0 {
+                let bytes = &input[head + size_of::<u16>()..payload_start];
+                AppMetadata::decode_canonical(bytes).ok_or(CodecErrorKind::InvalidFrame)?
+            } else {
+                AppMetadata::new()
+            };
             let spaces = counts.map(|(r, w, b)| {
                 src.advance(8);
                 (r, w, b, src.get_u64())
@@ -350,6 +390,7 @@ where
                 request: Submission {
                     id,
                     connect_by,
+                    metadata,
                     parent_deadline: (options & DEADLINE != 0).then_some(deadline),
                     shared: (options & SHARED != 0).then(|| get_region(&mut src)),
                     memory: spaces.map(|(r, w, b, charge)| {
@@ -412,7 +453,7 @@ where
         _ => unreachable!("validated descriptor opcode"),
     };
     debug_assert!(src.is_empty());
-    Ok(Some((item.into(), head..head + payload)))
+    Ok(Some((item.into(), payload_start..payload_start + payload)))
 }
 
 #[cfg(test)]
@@ -445,11 +486,13 @@ mod tests {
                 parent_deadline: Some(0),
                 shared,
                 memory: None,
+                metadata: AppMetadata::new(),
             },
         }
     }
 
     fn roundtrip(item: Descriptor, head_len: usize, data: &[u8]) {
+        assert_eq!(item.header_len().unwrap(), head_len);
         let mut scratch = vec![0xff; head_len];
         let header = item.encode(data.len(), &mut scratch).unwrap();
         assert_eq!(header.len(), head_len);
@@ -469,6 +512,187 @@ mod tests {
             assert_eq!(decoded, named);
             assert!(body.is_empty() && buf.is_empty());
         }
+    }
+
+    #[test]
+    fn metadata_is_per_submission_and_omitted_completely_when_empty() {
+        let plain = submit(None);
+        let mut tagged = plain.clone();
+        let Descriptor::Submit { request, .. } = &mut tagged else {
+            unreachable!()
+        };
+        request.metadata.insert("trace", [0xff; 16]).unwrap();
+        let map = rmp_serde::to_vec_named(&request.metadata).unwrap();
+        let mut scratch = [0; INLINE_DESCRIPTOR];
+        let head = tagged.encode(3, &mut scratch).unwrap();
+        assert_eq!(head[1], DEADLINE | METADATA);
+        assert_eq!(&head[32..34], &(map.len() as u16).to_be_bytes());
+        assert_eq!(&head[34..], map);
+        let mut bytes = BytesMut::from(head);
+        bytes.extend_from_slice(b"one");
+        let head = plain.encode(3, &mut scratch).unwrap();
+        assert_eq!(head.len(), 32);
+        assert_eq!(head[1], DEADLINE);
+        assert_eq!(head[0], SUBMIT);
+        assert_eq!(&head[2..], &bytes[2..32]);
+        bytes.extend_from_slice(head);
+        bytes.extend_from_slice(b"two");
+        let (op, body) = decode_frame::<Control>(&mut bytes).unwrap().unwrap();
+        assert_eq!(op, Control::Fixed(tagged.clone()));
+        assert_eq!(body, b"one"[..]);
+        let (op, body) = decode_frame::<Control>(&mut bytes).unwrap().unwrap();
+        assert_eq!(op, Control::Fixed(plain));
+        assert_eq!(body, b"two"[..]);
+        assert!(bytes.is_empty());
+        roundtrip(tagged, 34 + map.len(), b"one");
+    }
+
+    #[test]
+    fn metadata_follows_all_regions_and_preserves_the_inline_tail() {
+        let region = Region {
+            arena: 3,
+            offset: 7,
+            len: 12,
+            grant: 19,
+        };
+        let mut item = submit(Some(region));
+        let Descriptor::Submit { request, .. } = &mut item else {
+            unreachable!()
+        };
+        request.memory = Some(Box::new(Memory {
+            read: vec![region],
+            write: vec![region, region],
+            charge: 7,
+            body: Vec::new(),
+        }));
+        request.metadata.insert("b+tag~v1", "two").unwrap();
+        request.metadata.insert("a", [0, 255]).unwrap();
+        let map = rmp_serde::to_vec_named(&request.metadata).unwrap();
+        let length = 32 + 16 + 4 * REGION_BYTES + 2 + map.len();
+        let mut scratch = vec![0; length];
+        assert!(item.encode(0, &mut scratch[..length - 1]).is_err());
+        let head = item.encode(0, &mut scratch).unwrap();
+        assert_eq!(head[1], DEADLINE | SHARED | MEMORY | METADATA);
+        assert!(head.ends_with(&map));
+        roundtrip(item, length, b"tail");
+    }
+
+    #[test]
+    fn segmented_submission_admits_only_after_the_complete_metadata_map() {
+        use crate::ipc::{Body, BodyDecoder, segmented_header};
+
+        let mut item = submit(None);
+        let Descriptor::Submit { request, .. } = &mut item else {
+            unreachable!()
+        };
+        request.metadata.insert("trace", [0, 255]).unwrap();
+        let mut scratch = [0; INLINE_DESCRIPTOR];
+        let len = BODY_CHUNK_SIZE + 1;
+        let header = segmented_header(item.encode(0, &mut scratch).unwrap(), len).unwrap();
+        let expected = Control::Fixed(item);
+        let mut decoder = BodyDecoder::<Control, ()>::default();
+        let mut input = BytesMut::new();
+        for byte in &header[..header.len() - 1] {
+            input.put_u8(*byte);
+            assert!(
+                decoder
+                    .next_frame(&mut input, |_, _| panic!("early admission"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        input.put_u8(*header.last().unwrap());
+        input.resize(input.len() + len, 0x5a);
+        let (decoded, Body::Segmented(parts, ())) = decoder
+            .next_frame(&mut input, |op, bytes| {
+                assert_eq!(op, &expected);
+                assert_eq!(bytes, len);
+                Ok(Some(()))
+            })
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected a segmented body")
+        };
+        assert_eq!(decoded, expected);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].len(), BODY_CHUNK_SIZE);
+        assert_eq!(&parts[1][..], &[0x5a]);
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn invalid_metadata_is_rejected_without_consuming_the_next_frame() {
+        let mut scratch = [0; INLINE_DESCRIPTOR];
+        let mut prefix = BytesMut::from(submit(None).encode(0, &mut scratch).unwrap());
+        prefix[1] |= METADATA;
+        let next = Descriptor::Cancel { id: 8 }
+            .encode(0, &mut scratch)
+            .unwrap();
+        let mut oversized = b"\x81\xa1k\xc5\x10\x01".to_vec();
+        oversized.resize(oversized.len() + AppMetadata::MAX_VALUE_LEN + 1, 1);
+        for bytes in [
+            &b""[..],
+            b"\x80",                           // Empty metadata must be omitted.
+            b"\x81\xa1k\xc4\x01",              // Truncated value in a complete field.
+            b"\x81\xa1k\xc4\x00\xc0",          // Trailing value.
+            b"\x81\xa1k\xc4\x00\xc5",          // Partial trailing marker.
+            b"\xde\x00\x01\xa1k\xc4\x00",      // Non-minimal map header.
+            b"\x81\xa1k\xc5\x00\x00",          // Non-minimal binary header.
+            b"\x81\xa1A\xc4\x00",              // Invalid key.
+            b"\x82\xa1k\xc4\x00\xa1k\xc4\x00", // Duplicate.
+            b"\x82\xa1z\xc4\x00\xa1a\xc4\x00", // Unsorted.
+            b"\x81\xd9\x01k\xc4\x00",          // Non-minimal key length.
+            b"\x81\xa1k\xa1x",                 // A string instead of binary.
+            &oversized,
+        ] {
+            let mut input = prefix.clone();
+            input.put_u16(bytes.len() as u16);
+            input.extend_from_slice(bytes);
+            input.extend_from_slice(next);
+            let before = input.clone();
+            assert_eq!(
+                decode_frame::<Control>(&mut input).unwrap_err().kind,
+                CodecErrorKind::InvalidFrame
+            );
+            assert_eq!(input, before);
+        }
+        // No body or map bytes are needed to reject an invalid declared size.
+        let mut oversized = prefix.clone();
+        oversized.put_u16(AppMetadata::MAX_ENCODED_LEN as u16 + 1);
+        assert_eq!(
+            parse_frame::<Control>(&mut oversized).unwrap_err().kind,
+            CodecErrorKind::InvalidFrame
+        );
+        prefix[4..8].copy_from_slice(&(BODY_CHUNK_SIZE as u32 + 1).to_be_bytes());
+        assert!(parse_frame::<Control>(&mut prefix).is_err());
+    }
+
+    #[test]
+    fn named_submissions_default_and_roundtrip_the_same_map() {
+        let Descriptor::Submit { mut request, .. } = submit(None) else {
+            unreachable!()
+        };
+        let legacy = serde_json::json!({
+            "id": request.id,
+            "connect_by": request.connect_by,
+            "parent_deadline": 0,
+        });
+        let encoded = rmp_serde::to_vec_named(&request).unwrap();
+        assert_eq!(
+            rmp_serde::from_slice::<serde_json::Value>(&encoded).unwrap(),
+            legacy
+        );
+        assert_eq!(
+            rmp_serde::from_slice::<Submission>(&encoded).unwrap(),
+            request
+        );
+        request.metadata.insert("key", [0, 0xff]).unwrap();
+        let encoded = rmp_serde::to_vec_named(&request).unwrap();
+        assert_eq!(
+            rmp_serde::from_slice::<Submission>(&encoded).unwrap(),
+            request
+        );
     }
 
     #[test]
@@ -654,8 +878,14 @@ mod tests {
             read: regions,
             charge: 1 << 32,
         }));
-        let mut scratch = vec![0; item.header_len().unwrap()];
+        request.metadata.insert("a", [0; 4096]).unwrap();
+        request.metadata.insert("b", [0; 4085]).unwrap();
+        let len = 32 + 16 + 3 * IPC_REGIONS * REGION_BYTES + 2 + AppMetadata::MAX_ENCODED_LEN;
+        assert_eq!(item.header_len().unwrap(), len);
+        assert!(len - PREFIX <= crate::ipc::MAX_CONTROL);
+        let mut scratch = vec![0; len];
         let head = item.encode(0, &mut scratch).unwrap();
+        assert_eq!(head.len(), len);
         let split = head.len() - 1;
         let mut input = BytesMut::from(&head[..split]);
         assert!(decode_frame::<Control>(&mut input).unwrap().is_none());

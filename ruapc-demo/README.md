@@ -148,6 +148,8 @@ remote completion and recovered bytes are invalid as transfer results. See
 Choose one load mode. `--stress` reports periodic QPS including failures
 and a separate failure count. `--bench` reports latency for successful calls
 in microseconds (mean, min, max and percentiles).
+The optional [Echo middleware comparison](../docs/benchmark.md#echo-middleware)
+covers zero, one and two client layers, request metadata and local extensions.
 
 ```bash
 # Fixed-concurrency load with no warmup

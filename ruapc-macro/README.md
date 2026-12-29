@@ -2,7 +2,7 @@
 
 The [`ruapc`](https://crates.io/crates/ruapc) crate re-exports this macro
 as `#[ruapc::service]`. Apply it to an async trait to generate router
-registration and implementations of the trait for `Client` and
+registration and implementations of the trait for `Client`, `ClientRequest` and
 `ClientWithBuffers`.
 
 See the [quick start](https://github.com/SF-Zhou/ruapc/blob/main/ruapc/README.md#quick-start)

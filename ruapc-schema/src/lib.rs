@@ -11,4 +11,4 @@
 
 mod schema;
 
-pub use schema::{MethodSchema, SchemaRegistry};
+pub use schema::{MethodSchema, RpcResult, SchemaRegistry};
