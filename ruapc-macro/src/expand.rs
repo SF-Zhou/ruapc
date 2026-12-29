@@ -160,7 +160,9 @@ fn registration(method: &Method, krate: &TokenStream) -> TokenStream {
                 });
                 Ok(())
             };
-            __ruapc_router.add_method::<#request, #response>(#name, ::std::boxed::Box::new(dispatch));
+            __ruapc_router.add_service_method::<#request, #response>(
+                #name, ::std::boxed::Box::new(dispatch),
+            );
         }
     }
 }

@@ -14,6 +14,7 @@ use ruapc::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 enum AppError {
@@ -175,6 +176,77 @@ async fn gate(call: &mut Call<'_>) -> ruapc::Result<()> {
         "Store.v1/reset" => panic!("middleware panic"),
         _ => Ok(()),
     }
+}
+
+#[tokio::test]
+async fn unary_openapi_covers_application_results_and_middleware_rejections() {
+    async fn authorize(call: &mut Call<'_>) -> ruapc::Result<()> {
+        if call.metadata().get("authorization").is_none() {
+            return Err(ErrorKind::Unauthenticated.into());
+        }
+        Ok(())
+    }
+
+    let mut router = Router::default();
+    Arc::new(Service::default()).ruapc_export(router.with_middleware(authorize));
+    router.add_method::<u32, Result<u32, AppError>>("Raw/get", Box::new(|_, _| Ok(())));
+    let (server, _, addr) = start(router).await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let doc: Value = http
+        .get(format!("http://{addr}/openapi.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let response = |path: &str| {
+        &doc["paths"][path]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+    };
+    let resolve = |schema: &Value| {
+        let reference = schema["$ref"].as_str().unwrap();
+        doc.pointer(reference.strip_prefix('#').unwrap()).unwrap()
+    };
+    let schema = response("/Store.v1/get");
+    assert_eq!(schema, response("/Store.v1/download"));
+    let variants = schema["anyOf"].as_array().unwrap();
+    assert_eq!(variants.len(), 2);
+    // A raw route declares exactly the application result. A built-in method
+    // already uses the framework error and needs no second alternative.
+    assert_eq!(&variants[0], response("/Raw/get"));
+    let declared = &resolve(&variants[0])["oneOf"];
+    assert_eq!(declared[0]["required"], json!(["Ok"]));
+    assert_eq!(declared[1]["required"], json!(["Err"]));
+    let builtin = resolve(response("/SchemaService/openapi"));
+    let error = &builtin["oneOf"][1]["properties"]["Err"];
+    assert!(resolve(error)["properties"]["kind"].is_object());
+    assert_eq!(
+        variants[1],
+        json!({
+            "type": "object", "required": ["Err"], "additionalProperties": false,
+            "properties": {"Err": error}
+        })
+    );
+
+    for (id, authorized, expected) in [
+        (9, true, json!({"Ok": 9})),
+        (0, true, json!({"Err": "Empty"})),
+        (
+            9,
+            false,
+            json!({"Err": Error::from(ErrorKind::Unauthenticated)}),
+        ),
+    ] {
+        let mut post = http.post(format!("http://{addr}/Store.v1/get")).json(&id);
+        if authorized {
+            post = post.bearer_auth("test");
+        }
+        let reply = post.send().await.unwrap();
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.json::<Value>().await.unwrap(), expected);
+    }
+    server.stop();
+    server.join().await;
 }
 
 #[tokio::test]

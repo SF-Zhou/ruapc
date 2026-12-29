@@ -7,7 +7,7 @@ use openapiv3::OpenAPI;
 use schemars::JsonSchema;
 
 pub use ruapc_schema::MethodSchema;
-use ruapc_schema::SchemaRegistry;
+use ruapc_schema::{RpcResult, SchemaRegistry};
 
 #[cfg(feature = "metrics")]
 use crate::CallStatus;
@@ -206,8 +206,8 @@ impl Router {
 
     /// Registers a method and its request/response schemas.
     ///
-    /// Normally called by [`#[service]`](crate::service). `name` is the wire name
-    /// `Service/method`; `func` receives the context and undecoded payload.
+    /// `name` is the wire name `Service/method`. The callback receives the
+    /// context and undecoded payload. OpenAPI describes exactly `Rsp`.
     /// Custom callbacks manage scheduling, admission, replies and lifecycle
     /// metrics. Returning `Err` from the callback sends no reply by itself.
     ///
@@ -222,7 +222,25 @@ impl Router {
         Req: JsonSchema,
         Rsp: JsonSchema,
     {
-        let name = name.into();
+        self.register(name.into(), func, SchemaRegistry::register::<Req, Rsp>);
+    }
+
+    /// Register a generated handler that can also return framework errors.
+    #[doc(hidden)]
+    pub fn add_service_method<Req: JsonSchema, Rsp: RpcResult>(
+        &mut self,
+        name: MethodName,
+        func: Func,
+    ) {
+        self.register(name, func, SchemaRegistry::register_rpc::<Req, Rsp, Error>);
+    }
+
+    fn register(
+        &mut self,
+        name: MethodName,
+        func: Func,
+        schema: impl FnOnce(&mut SchemaRegistry) -> MethodSchema,
+    ) {
         assert!(
             Self::is_valid_method_name(&name),
             "RPC method `{name}` must have the form `Service/method`. \
@@ -236,7 +254,7 @@ impl Router {
         self.methods.insert(
             name,
             Method {
-                schema: self.schemas.register::<Req, Rsp>(),
+                schema: schema(&mut self.schemas),
                 func,
             },
         );
