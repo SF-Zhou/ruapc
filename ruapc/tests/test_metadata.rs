@@ -1,0 +1,280 @@
+use std::{net::SocketAddr, sync::Arc};
+
+use ruapc::{
+    Call, Client, Context, ErrorKind, JsonMethod, ListenMode, Metadata, Middleware, Next, Outcome,
+    Propagate, Result, Router, Server, Side, SocketPoolConfig, call_json,
+};
+
+const TRACE: &[u8] = b"\0trace\xff";
+
+// Local values do not need Clone or Serde implementations.
+struct Credentials(&'static str);
+struct Principal(String);
+struct Checked;
+
+impl Middleware for Credentials {
+    async fn handle<N: Next>(&self, call: &mut Call<'_>, next: N) -> Outcome<N> {
+        assert_eq!(call.side(), Side::Client);
+        assert!(call.msg_meta().is_none());
+        assert!(call.metadata().is_empty());
+        assert!(call.extensions().is_empty());
+        call.outgoing_metadata_mut()
+            .unwrap()
+            .insert("account", self.0)?;
+        call.extensions_mut().insert(Credentials(self.0));
+        let result = next.run(call).await;
+        assert!(call.outgoing_metadata_mut().is_none());
+        assert_eq!(call.metadata().get("trace"), Some(TRACE));
+        assert!(call.extensions().contains::<Checked>());
+        result
+    }
+}
+
+async fn check_client(call: &mut Call<'_>) -> Result<()> {
+    let account = call.extensions().get::<Credentials>().unwrap().0;
+    assert_eq!(call.metadata().get_str("account")?, Some(account));
+    assert!(call.context().extensions().is_empty());
+    call.outgoing_metadata_mut()
+        .unwrap()
+        .insert("trace", TRACE)?;
+    call.extensions_mut().insert(Checked);
+    Ok(())
+}
+
+fn client(account: &'static str) -> Client<impl Middleware> {
+    Client::default()
+        .with_middleware(Credentials(account))
+        .with_middleware(check_client)
+}
+
+async fn authenticate(call: &mut Call<'_>) -> Result<()> {
+    assert_eq!(call.side(), Side::Server);
+    assert!(call.extensions().is_empty());
+    assert!(call.outgoing_metadata_mut().is_none());
+    let meta = call.msg_meta().unwrap();
+    assert_ne!(meta.msgid, 0);
+    assert_eq!(meta.method.as_str(), call.method());
+    assert_eq!(&meta.metadata, call.metadata());
+    let account = call
+        .metadata()
+        .get_str("account")?
+        .ok_or(ErrorKind::Unauthenticated)?;
+    let principal = Principal(account.to_owned());
+    call.extensions_mut().insert(principal);
+    Ok(())
+}
+
+async fn authorize(call: &mut Call<'_>) -> Result<()> {
+    let principal = call.context().extensions().get::<Principal>().unwrap();
+    if principal.0 == "blocked" {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct IdentityReply {
+    account: String,
+    trace: Vec<u8>,
+}
+
+impl IdentityReply {
+    fn new(account: &str, trace: &[u8]) -> Self {
+        Self {
+            account: account.to_owned(),
+            trace: trace.to_vec(),
+        }
+    }
+}
+
+#[ruapc::service]
+trait Identity {
+    async fn who(&self, ctx: &Context, callback: &bool) -> Result<IdentityReply>;
+}
+
+#[ruapc::service]
+trait Audit {
+    async fn check(&self, ctx: &Context, req: &()) -> Result<()>;
+}
+
+async fn check_reverse(call: &mut Call<'_>) -> Result<()> {
+    assert_eq!(call.side(), Side::Client);
+    assert!(call.msg_meta().is_none());
+    assert!(call.context().metadata().contains_key("account"));
+    assert!(call.context().extensions().contains::<Principal>());
+    assert!(call.metadata().is_empty());
+    assert!(call.extensions().is_empty());
+    Ok(())
+}
+
+impl Audit for () {
+    async fn check(&self, ctx: &Context, _: &()) -> Result<()> {
+        assert_eq!(ctx.metadata().len(), 1);
+        assert_eq!(ctx.metadata().get("trace"), Some(TRACE));
+        assert!(ctx.extensions().is_empty());
+        Ok(())
+    }
+}
+
+impl Identity for () {
+    async fn who(&self, ctx: &Context, callback: &bool) -> Result<IdentityReply> {
+        let account = &ctx.extensions().get::<Principal>().unwrap().0;
+        assert_eq!(ctx.metadata().get_str("account")?, Some(account.as_str()));
+        if *callback {
+            Client::default()
+                .with_middleware(check_reverse)
+                .with_middleware(Propagate::new(["trace"]))
+                .check(ctx, &())
+                .await?;
+        }
+        Ok(IdentityReply::new(
+            account,
+            ctx.metadata().get("trace").unwrap(),
+        ))
+    }
+}
+
+async fn start(config: &SocketPoolConfig) -> (Server, SocketAddr) {
+    let mut router = Router::default();
+    Identity::ruapc_export(
+        Arc::new(()),
+        router
+            .with_middleware(authenticate)
+            .with_middleware(authorize),
+    );
+    let server = Server::create(router, config).unwrap();
+    let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    (server, addr)
+}
+
+#[tokio::test]
+async fn concurrent_calls_and_callbacks_have_independent_metadata_and_extensions() {
+    let config = SocketPoolConfig {
+        listen_mode: ListenMode::UNIFIED,
+        ..Default::default()
+    };
+    let (server, addr) = start(&config).await;
+    let mut callbacks = Router::default();
+    Audit::ruapc_export(Arc::new(()), &mut callbacks);
+    let base = Context::create_with_router(callbacks, &config).unwrap();
+    let alice = client("alice");
+    let mut bob = client("bob");
+    bob.use_msgpack = false;
+    for scheme in [
+        "tcp",
+        "ws",
+        "http",
+        #[cfg(feature = "rdma")]
+        "tcp+rdma",
+    ] {
+        let ctx = base.with_endpoint(format!("{scheme}://{addr}").parse().unwrap());
+        let (a, b) = tokio::join!(alice.who(&ctx, &true), bob.who(&ctx, &false));
+        assert_eq!(a.unwrap(), IdentityReply::new("alice", TRACE));
+        assert_eq!(b.unwrap(), IdentityReply::new("bob", TRACE));
+        let reply = call_json(&alice, &ctx, "Identity/who", &false)
+            .await
+            .unwrap();
+        assert!(reply.is_ok());
+        let json: Result<IdentityReply> = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(json.unwrap(), IdentityReply::new("alice", TRACE));
+        assert!(ctx.metadata().is_empty());
+        assert!(ctx.extensions().is_empty());
+    }
+    server.stop();
+    server.join().await;
+}
+
+#[tokio::test]
+async fn explicit_fields_are_per_call_and_visible_to_the_first_layer() {
+    fn fields(account: &str) -> Metadata {
+        let mut metadata = Metadata::new();
+        metadata.insert("account", account).unwrap();
+        metadata.insert("trace", TRACE).unwrap();
+        metadata
+    }
+
+    let config = SocketPoolConfig::stream_only();
+    let (server, addr) = start(&config).await;
+    let ctx = Context::create(&config)
+        .unwrap()
+        .with_endpoint(format!("tcp://{addr}").parse().unwrap());
+    let client = Client::default();
+    let alice = client.with_metadata(fields("alice"));
+    let (typed, dynamic, plain) = tokio::join!(
+        alice.who(&ctx, &false),
+        call_json(
+            client.with_metadata(fields("bob")),
+            &ctx,
+            "Identity/who",
+            &false
+        ),
+        client.who(&ctx, &false)
+    );
+    assert_eq!(typed.unwrap(), IdentityReply::new("alice", TRACE));
+    let decoded: Result<IdentityReply> = serde_json::from_str(&dynamic.unwrap().body).unwrap();
+    assert_eq!(decoded.unwrap(), IdentityReply::new("bob", TRACE));
+    assert_eq!(plain.unwrap_err().kind, ErrorKind::Unauthenticated);
+
+    async fn stamp(call: &mut Call<'_>) -> Result<()> {
+        assert_eq!(call.metadata().get_str("account")?, Some("alice"));
+        assert_eq!(call.metadata().get("trace"), Some(TRACE));
+        call.outgoing_metadata_mut()
+            .unwrap()
+            .insert("trace", "edited")?;
+        Ok(())
+    }
+
+    let client = client.with_middleware(stamp);
+    let alice = client.with_metadata(fields("alice"));
+    let who = JsonMethod::new("Identity/who").unwrap();
+    let (typed, dynamic) = tokio::join!(alice.who(&ctx, &false), who.call(&alice, &ctx, &false));
+    let expected = IdentityReply::new("alice", b"edited");
+    assert_eq!(typed.unwrap(), expected);
+    let decoded: Result<IdentityReply> = serde_json::from_str(&dynamic.unwrap().body).unwrap();
+    assert_eq!(decoded.unwrap(), expected);
+    assert_eq!(alice.who(&ctx, &false).await.unwrap(), expected);
+    server.stop();
+    server.join().await;
+}
+
+#[tokio::test]
+async fn authentication_and_authorization_rejections_are_distinct() {
+    #[cfg(feature = "metrics")]
+    let recorder = ruapc::test_utils::TestRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _recording = metrics::set_default_local_recorder(&recorder);
+    let config = SocketPoolConfig::stream_only();
+    let (server, addr) = start(&config).await;
+    let ctx = Context::create(&config)
+        .unwrap()
+        .with_endpoint(format!("tcp://{addr}").parse().unwrap());
+    assert_eq!(
+        Client::default().who(&ctx, &false).await.unwrap_err().kind,
+        ErrorKind::Unauthenticated
+    );
+    assert_eq!(
+        client("blocked").who(&ctx, &false).await.unwrap_err().kind,
+        ErrorKind::PermissionDenied
+    );
+    #[cfg(feature = "metrics")]
+    {
+        use ruapc::test_utils::DebugValue;
+        let snapshot = recorder.snapshot();
+        for metric in ["ruapc.client.calls.total", "ruapc.server.calls.total"] {
+            for status in ["unauthenticated", "permission_denied"] {
+                assert!(
+                    snapshot.iter().any(|(key, _, _, value)| {
+                        key.name() == metric
+                            && key
+                                .labels()
+                                .any(|label| label.key() == "status" && label.value() == status)
+                            && matches!(value, DebugValue::Counter(1))
+                    }),
+                    "missing {metric} for {status}"
+                );
+            }
+        }
+    }
+    server.stop();
+    server.join().await;
+}

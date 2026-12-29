@@ -313,6 +313,26 @@ mod tests {
         assert!(client.use_msgpack);
     }
 
+    #[test]
+    fn debug_shows_only_call_settings_for_every_middleware_type() {
+        async fn check(_: &mut crate::Call<'_>) -> Result<()> {
+            Ok(())
+        }
+
+        let client = Client::default();
+        let settings = format!("{client:?}");
+        assert_eq!(
+            settings,
+            "Client { timeout: 1s, connect_timeout: 5s, use_msgpack: true, max_retries: 2 }"
+        );
+        let stateful = client.with_middleware(crate::Propagate::new(["private-key"]));
+        assert_eq!(format!("{stateful:?}"), settings);
+        // Function items do not implement Debug.
+        let layered = stateful.with_middleware(check);
+        assert_eq!(format!("{layered:?}"), settings);
+        assert_eq!(format!("{layered:#?}"), format!("{:#?}", Client::default()));
+    }
+
     #[tokio::test]
     async fn test_ruapc_request_invalid_endpoint_returns_err() {
         use crate::{ErrorKind, SocketPoolConfig};

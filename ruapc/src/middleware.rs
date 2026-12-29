@@ -315,6 +315,93 @@ impl<F: for<'a, 'b> Check<&'a mut Call<'b>> + Send + Sync> Middleware for F {
     }
 }
 
+/// Forward only the listed fields from a parent RPC to this outbound request.
+/// An explicit value already supplied by an outer layer takes precedence.
+///
+/// ```
+/// use ruapc::{Client, Propagate};
+///
+/// const TRACE: Propagate<2> = Propagate::new(["traceparent", "tracestate"]);
+/// let client = Client::default().with_middleware(TRACE);
+/// ```
+#[derive(Clone, Debug)]
+pub struct Propagate<const N: usize> {
+    keys: [&'static str; N],
+}
+
+impl<const N: usize> Propagate<N> {
+    /// Choose which parent fields may cross the next RPC boundary.
+    /// Use a constant to validate the keys at compile time.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any key fails [`Metadata::is_valid_key`]. Use [`Self::try_new`]
+    /// to handle invalid keys at runtime.
+    ///
+    /// ```compile_fail,E0080
+    /// use ruapc::Propagate;
+    /// const INVALID: Propagate<1> = Propagate::new(["Authorization"]);
+    /// ```
+    #[must_use]
+    #[track_caller]
+    pub const fn new(keys: [&'static str; N]) -> Self {
+        match Self::checked(keys) {
+            Ok(layer) => layer,
+            Err(_) => panic!("invalid or reserved propagation key"),
+        }
+    }
+
+    /// Returns [`ErrorKind::InvalidArgument`] for the first invalid metadata key.
+    pub fn try_new(keys: [&'static str; N]) -> Result<Self> {
+        Self::checked(keys).map_err(|key| {
+            crate::Error::new(
+                ErrorKind::InvalidArgument,
+                format!("invalid or reserved propagation key {key:?}"),
+            )
+        })
+    }
+
+    const fn checked(keys: [&'static str; N]) -> std::result::Result<Self, &'static str> {
+        let mut i = 0;
+        while i < N {
+            if !Metadata::is_valid_key(keys[i]) {
+                return Err(keys[i]);
+            }
+            i += 1;
+        }
+        Ok(Self { keys })
+    }
+}
+
+impl<const K: usize> Middleware for Propagate<K> {
+    async fn handle<N: Next>(&self, call: &mut Call<'_>, next: N) -> Outcome<N> {
+        if let Inner::Client {
+            context,
+            metadata,
+            frozen: false,
+            ..
+        } = &mut call.inner
+        {
+            let source = context.propagation_source();
+            if metadata.is_empty()
+                && source.len() <= K
+                && source.iter().all(|(key, _)| self.keys.contains(&key))
+            {
+                *metadata = source.clone();
+            } else {
+                for &key in &self.keys {
+                    if !metadata.contains_key(key)
+                        && let Some(value) = source.get(key)
+                    {
+                        metadata.insert(key, value)?;
+                    }
+                }
+            }
+        }
+        next.run(call).await
+    }
+}
+
 struct SendRequest<F> {
     address: usize,
     send: F,
@@ -376,6 +463,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn propagation_keys_follow_metadata_rules_at_construction() {
+        const TRACE: Propagate<2> = Propagate::new(["traceparent", "trace.id!"]);
+        assert_eq!(Propagate::try_new(TRACE.keys).unwrap().keys, TRACE.keys);
+        assert!(Propagate::try_new([]).is_ok());
+        for key in ["Authorization", "ruapc-id", "", "a b"] {
+            let error = Propagate::try_new(["valid", key]).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidArgument);
+            assert!(error.msg.contains(&format!("{key:?}")));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid or reserved propagation key")]
+    fn invalid_propagation_key_panics_before_the_first_rpc() {
+        let _ = Propagate::new(["ruapc-private"]);
+    }
 
     #[tokio::test]
     async fn dropping_an_unpolled_continuation_leaves_metadata_editable() {
