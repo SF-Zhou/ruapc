@@ -165,6 +165,15 @@ before traffic or disable instrumentation with `default-features = false`.
 
 ## Call a method by name
 
+The [`ruapc` CLI](https://github.com/SF-Zhou/ruapc/blob/main/docs/cli.md)
+can discover and call services over TCP, WebSocket, HTTP/2
+and RDMA. For the quick start service running on TCP port 8000, inspect
+the server with `ruapc tcp://127.0.0.1:8000` and call the echo method with
+`ruapc tcp://127.0.0.1:8000/EchoService/echo call -f message=Rua`.
+For `+rdma` addresses the CLI defaults to [direct RDMA](https://github.com/SF-Zhou/ruapc/blob/main/docs/cli.md#direct-rdma)
+with the `rdma` feature. On Linux, pass `--ruapcd PATH` to use
+`ruapcd` with either build.
+
 To discover available methods, call `ruapc::fetch_openapi(client, ctx).await?`.
 It returns the peer's OpenAPI document as a JSON string, even over TCP alone.
 The built-in [schema service](https://github.com/SF-Zhou/ruapc/blob/main/docs/builtin-services.md#schema-discovery)

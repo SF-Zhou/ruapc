@@ -60,7 +60,14 @@ still try equivalent addresses within that attempt.
 
 The built-in [schema service](../docs/builtin-services.md#schema-discovery)
 exposes the complete OpenAPI document to RPC peers, even with
-`--listen-mode tcp`. Use `ruapc::fetch_openapi` from a Rust client.
+`--listen-mode tcp`. Use `ruapc::fetch_openapi` from a Rust client or try
+the [`ruapc` CLI](../docs/cli.md) against the same server.
+
+```bash
+cargo run -p ruapc -- tcp://127.0.0.1:8000
+cargo run -p ruapc -- tcp://127.0.0.1:8000/EchoService/echo
+cargo run -p ruapc -- tcp://127.0.0.1:8000/EchoService/echo call --text hello
+```
 
 ## HTTP and OpenAPI
 

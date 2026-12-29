@@ -12,6 +12,7 @@ Add `--features rdma` to include direct RDMA APIs.
 | Task | Guide |
 |---|---|
 | Address one server through multiple equivalent addresses | [Server endpoints](endpoints.md) |
+| Explore services, export OpenAPI, call methods | [RuaPC CLI](cli.md) |
 | Configure RDMA paths and diagnose connection failures | [Connection lifecycle](rdma-connection.md) |
 | Share RDMA resources across Linux client processes and containers | [Client communication manager](rdma-manager.md) |
 | Run examples, HTTP calls or verified load tests | [Demo](../ruapc-demo/README.md) |

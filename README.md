@@ -233,6 +233,16 @@ The [demo quick start](ruapc-demo/README.md#quick-start) runs a service host and
 typed client in separate processes. The same guide covers HTTP calls, interactive
 API documentation, remote-memory workloads and load testing.
 
+With the demo server running, use the [`ruapc` CLI](docs/cli.md) to explore
+the service and send a JSON string.
+
+```bash
+cargo run -p ruapc -- tcp://localhost:8000
+cargo run -p ruapc -- tcp://localhost:8000/EchoService/echo
+cargo run -p ruapc -- tcp://localhost:8000/EchoService/echo call --text hello
+# {"Ok":"hello"}
+```
+
 ## Further reading
 
 - [Documentation index](docs/README.md)

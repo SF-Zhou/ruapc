@@ -1,5 +1,6 @@
 [package]
 name = "ruapc"
+default-run = "ruapc"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -68,6 +69,7 @@ metrics = { workspace = true, optional = true }
 metrics-exporter-summary = { workspace = true, optional = true }
 metrics-summary-sink-remote = { workspace = true, optional = true }
 openapiv3.workspace = true
+percent-encoding.workspace = true
 rmp-serde.workspace = true
 schemars = { workspace = true, features = ["raw_value"] }
 serde = { workspace = true, features = ["rc"] }

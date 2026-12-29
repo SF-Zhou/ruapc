@@ -14,7 +14,8 @@ The [service macro](../ruapc-macro/src/lib.rs) checks the service name at
 compile time, using `name` if set or the trait name otherwise. For example,
 `#[ruapc::service(name = "Control.v1")]` maps `ping` to `Control.v1/ping`.
 [`Router::add_method`](../ruapc/src/core/router.rs) panics on invalid or
-duplicate wire names at registration.
+duplicate wire names at registration. Use `Router::is_valid_method_name` to
+check syntax and `Router::has_method` to check registration.
 
 `Router::method_names()` and `Router::method_schemas()` list every registered
 method. Server and context creation build the [OpenAPI document](../ruapc-schema/README.md)
@@ -65,6 +66,10 @@ expires, the HTTP exchange ends with a transport error. A running handler can
 check `Context::is_expired()` to stop cooperatively.
 
 ## Schema discovery
+
+The [`ruapc` CLI](cli.md#inspect-schemas) groups methods by service and
+builds request examples from a live listener. Use `ruapc URL --schema`
+to print the full server document or one method's schemas.
 
 Use `ruapc::fetch_openapi(&client, &ctx).await?` to retrieve the peer's
 OpenAPI document over the selected RPC transport. A TCP-only listener

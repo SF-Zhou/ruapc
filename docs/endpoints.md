@@ -59,10 +59,12 @@ http+rdma://192.0.2.10:8000,192.0.2.11:8000
 tcp://[2001:db8::10]:8000,[2001:db8::11]:8000
 ```
 
-RuaPC rejects hostnames, paths, empty entries, additional schemes in the
-list and bare `rdma://`. Scheme names are case-insensitive. Construction
-sorts and deduplicates addresses, so input order conveys no preference.
-Use one address per URL with `curl` or a browser.
+The `Endpoint` parser rejects hostnames, paths, empty entries, additional
+schemes in the list and bare `rdma://`. Scheme names are case-insensitive.
+Construction sorts and deduplicates addresses, so input order conveys no
+preference. The [`ruapc` CLI](cli.md#choose-a-transport) can also resolve
+a single hostname and extract a base path for `http://` or direct
+`http+rdma://` connections. Use one address per URL with `curl` or a browser.
 
 ## Storage and interchange
 
