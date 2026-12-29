@@ -1,8 +1,11 @@
 //! RPC service declarations, router registration, and client implementations.
 //!
 //! `#[service]` generates `ruapc_export` and implements the declared service trait
-//! for `ruapc::Client` and `ruapc::ClientWithBuffers`. Both use the same method
-//! signatures and return types as the service implementation.
+//! for `ruapc::Client`, `ruapc::ClientRequest` and `ruapc::ClientWithBuffers`.
+//! All three support statically composed middleware and use the same method
+//! signatures and return types as the service implementation. Register a
+//! service with `handler.ruapc_export(router.with_middleware(layer))` to wrap
+//! its methods. Plain `handler.ruapc_export(&mut router)` uses no middleware.
 //!
 //! ```rust
 //! use ruapc::{Context, Result};
@@ -45,7 +48,8 @@
 //! where clauses, default bodies, and unsafe traits or methods are unsupported.
 //! Return types may be `Result<T, E>` or aliases, including `ruapc::Result<T>`.
 //! The request, application response and error types need Serde and
-//! `schemars::JsonSchema`. Custom errors also implement `std::error::Error`
+//! `schemars::JsonSchema`. Requests must be `Send + Sync`, and responses
+//! and errors must be `Send`. Custom errors also implement `std::error::Error`
 //! and `From<ruapc::Error>`. Typed clients use this conversion for local
 //! failures and replies marked as framework errors, including overload,
 //! request decoding failures and handler panics. They deserialize errors

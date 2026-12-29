@@ -1,6 +1,13 @@
 //! One classification for middleware, dynamic replies and client metrics.
 
-use crate::{ErrorKind, JsonReply, Result};
+use crate::{ErrorKind, JsonReply, Next, Result};
+
+/// Result of running the remaining layers and their operation.
+///
+/// Use [`OutcomeExt::status`] to inspect the result without knowing the
+/// application's types. Return `Err(error)` to reject a call. A complete
+/// dynamic JSON envelope remains a reply even for a remote framework error.
+pub type Outcome<N> = Result<<N as Next>::Reply>;
 
 /// Outcome of a logical RPC. [`JsonReply`] owns the framework error kind.
 /// Middleware borrows it through [`OutcomeExt::status`].
@@ -26,7 +33,7 @@ impl<K> Status<K> {
     }
 }
 
-/// Inspect a call result while preserving the original reply or failure.
+/// Inspect an [`Outcome`] while preserving the original reply or failure.
 pub trait OutcomeExt {
     /// Classifies typed and dynamic replies using the same rules. A remote
     /// framework error is identified by the protocol, never by its JSON shape.
@@ -43,6 +50,7 @@ impl<R: Classify> OutcomeExt for Result<R> {
 }
 
 // Only the runtime knows how a terminal operation represents its reply.
+// The bound on Next::Reply makes status() available in generic layers.
 pub trait Classify {
     fn classify(&self) -> Status<&ErrorKind>;
 }

@@ -196,15 +196,15 @@ pub(crate) async fn read(
         request_id: transfer.ctx.msg_meta().msgid,
     };
     let target = WriteTargetOwner::new(WriteTarget::expecting(transfer.local, &transfer.ops));
-    let result = Client::default()
-        .ruapc_request::<_, (), Error>(
-            transfer.ctx,
-            &request,
-            ReadAttachment::new(None, None),
-            Some(&target),
-            crate::__method_name!(READ_INLINE),
-        )
-        .await;
+    let result = crate::ClientRequest::execute::<_, (), Error>(
+        &Client::default(),
+        transfer.ctx,
+        &request,
+        ReadAttachment::default(),
+        Some(&target),
+        crate::__method_name!(READ_INLINE),
+    )
+    .await;
     // A stream connection never lends the set to a READ: sealing returns it.
     let buffers = target.seal_now();
     // A successful reply requires every byte of the local scatter plan.
@@ -234,15 +234,15 @@ pub(super) async fn write_via_read(
         request_id: ctx.msg_meta().msgid,
         ops: batch.ops().to_vec(),
     };
-    Client::default()
-        .ruapc_request(
-            ctx,
-            &request,
-            ReadAttachment::new(Some(source), Some(batch.byte_count())),
-            None,
-            crate::__method_name!(READ_INTO_TARGET),
-        )
-        .await
+    crate::ClientRequest::execute(
+        &Client::default(),
+        ctx,
+        &request,
+        ReadAttachment::new(Some(source), Some(batch.byte_count())),
+        None,
+        crate::__method_name!(READ_INTO_TARGET),
+    )
+    .await
 }
 
 #[cfg(test)]

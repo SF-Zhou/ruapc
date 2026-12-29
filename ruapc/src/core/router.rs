@@ -14,7 +14,7 @@ use crate::CallStatus;
 #[cfg(feature = "rdma")]
 use crate::rdma::RdmaService;
 use crate::{
-    Client, Context, MethodName, Payload,
+    ClientRequest, Context, MethodName, Middleware, Payload,
     error::{Error, ErrorKind, Result},
     remote_memory::MemoryService,
 };
@@ -61,8 +61,11 @@ impl SchemaService for () {
 /// # Ok(())
 /// # }
 /// ```
-pub async fn fetch_openapi(client: &Client, ctx: &Context) -> Result<String> {
-    client.openapi(ctx, &()).await
+pub async fn fetch_openapi<'a, M: Middleware + 'a>(
+    client: impl Into<ClientRequest<'a, M>>,
+    ctx: &Context,
+) -> Result<String> {
+    client.into().openapi(ctx, &()).await
 }
 
 /// Service registry, request dispatch and method schemas.
@@ -94,6 +97,42 @@ pub struct Router {
     pub openapi: OpenAPI,
 }
 
+/// Middleware for a single generated service registration.
+///
+/// Pass this value to `ruapc_export`. All methods in that export share the
+/// same middleware. Other services on the router keep their own policies.
+#[must_use = "pass these routes to ruapc_export to register the service"]
+pub struct Routes<'a, M> {
+    router: &'a mut Router,
+    middleware: M,
+}
+
+impl<'a> From<&'a mut Router> for Routes<'a, ()> {
+    fn from(router: &'a mut Router) -> Self {
+        Self {
+            router,
+            middleware: (),
+        }
+    }
+}
+
+impl<'a, M: Middleware> Routes<'a, M> {
+    /// Adds an inner layer. The first layer is the first to receive the
+    /// request and the last to see the result.
+    pub fn with_middleware<N: Middleware>(self, middleware: N) -> Routes<'a, (M, N)> {
+        Routes {
+            router: self.router,
+            middleware: (self.middleware, middleware),
+        }
+    }
+
+    /// Bind once at registration so a request clones a single shared handle.
+    #[doc(hidden)]
+    pub fn bind<S: ?Sized>(self, service: Arc<S>) -> (&'a mut Router, Arc<(Arc<S>, M)>) {
+        (self.router, Arc::new((service, self.middleware)))
+    }
+}
+
 impl Default for Router {
     fn default() -> Self {
         let mut router = Self::transport_only();
@@ -103,6 +142,19 @@ impl Default for Router {
 }
 
 impl Router {
+    /// Applies middleware to the service exported through the returned routes.
+    ///
+    /// For example, `service.ruapc_export(router.with_middleware(auth))` wraps
+    /// every method of that service. Pass `&mut router` directly for a service
+    /// without middleware. Built-in and previously registered methods are
+    /// unaffected.
+    pub fn with_middleware<M: Middleware>(&mut self, middleware: M) -> Routes<'_, M> {
+        Routes {
+            router: self,
+            middleware,
+        }
+    }
+
     /// The shared RDMA daemon handles memory and transport operations locally.
     /// Discovery belongs to the SDK router that owns the parent request.
     pub(crate) fn transport_only() -> Self {

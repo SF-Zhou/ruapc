@@ -3,18 +3,118 @@
 //! [`spawn_handler_with_status`] rejects requests when stream replies are
 //! saturated or the shared handler cap is reached. It drops expired requests
 //! before spawning and records per-method outcomes when metrics are enabled.
-//! Generated tasks check expiry again on first poll and after decoding.
+//! Generated tasks check expiry again on first poll, after middleware
+//! admission and after decoding.
 //! Running handlers can check [`Context::is_expired`] to stop cooperatively.
 
 use std::{sync::atomic::Ordering, time::Instant};
 
 use futures_util::FutureExt as _;
 
-use crate::{CallStatus, Context, Error, ErrorKind, Payload, State};
+use super::panic_guard::catch_handler_panic;
+use crate::{Call, CallStatus, Context, Error, ErrorKind, Middleware, Payload, State};
 
-/// Spawns a request handler with dispatch policies applied.
-#[doc(hidden)]
-pub fn spawn_handler<F, Fut>(ctx: Context, method: &'static str, payload: Payload, f: F)
+// Name one borrow of a generated method. Each invocation may return a
+// different future type depending on how long it borrows the handler,
+// request and context. The method item itself is zero-sized.
+pub trait Invoke<'a, S: ?Sized, Req> {
+    type Output;
+    fn invoke(
+        self,
+        service: &'a S,
+        ctx: &'a Context,
+        req: &'a Req,
+    ) -> impl Future<Output = Self::Output> + Send;
+}
+
+impl<'a, S: ?Sized + 'a, Req: 'a, F, Fut> Invoke<'a, S, Req> for F
+where
+    F: FnOnce(&'a S, &'a Context, &'a Req) -> Fut,
+    Fut: Future + Send,
+{
+    type Output = Fut::Output;
+    fn invoke(
+        self,
+        service: &'a S,
+        ctx: &'a Context,
+        req: &'a Req,
+    ) -> impl Future<Output = Self::Output> + Send {
+        self(service, ctx, req)
+    }
+}
+
+struct Dispatch<'a, S: ?Sized, Req, F> {
+    service: &'a S,
+    payload: Payload,
+    invoke: F,
+    request: std::marker::PhantomData<fn(Req)>,
+    check_deadline: bool,
+}
+
+impl<S, Req, F, T, E> crate::Next for Dispatch<'_, S, Req, F>
+where
+    S: ?Sized + Sync + 'static,
+    Req: serde::de::DeserializeOwned + Send + Sync + 'static,
+    F: for<'a> Invoke<'a, S, Req, Output = Result<T, E>> + Send,
+    T: Send,
+    E: Send,
+{
+    type Reply = Result<T, E>;
+
+    async fn run(self, call: &mut Call<'_>) -> crate::Outcome<Self> {
+        let ctx = call.context();
+        // Without middleware, the first-poll check just ran.
+        if self.check_deadline && ctx.is_expired() {
+            return Err(ErrorKind::Timeout.into());
+        }
+        let request = self.payload.deserialize(ctx.msg_meta());
+        drop(self.payload);
+        if ctx.is_expired() {
+            return Err(ErrorKind::Timeout.into());
+        }
+        let request = request?;
+        Ok(self.invoke.invoke(self.service, ctx, &request).await)
+    }
+}
+
+impl Context {
+    /// Defer borrowing the handler context until every admitting middleware
+    /// has had a chance to populate its extensions.
+    #[doc(hidden)]
+    pub fn invoke_for_dispatch<M, S, Req, F, T, E>(
+        &mut self,
+        middleware: &M,
+        payload: Payload,
+        service: &S,
+        invoke: F,
+    ) -> impl Future<Output = crate::Result<Result<T, E>>> + Send
+    where
+        M: Middleware,
+        S: ?Sized + Sync + 'static,
+        Req: serde::de::DeserializeOwned + Send + Sync + 'static,
+        F: for<'a> Invoke<'a, S, Req, Output = Result<T, E>> + Send,
+        T: Send,
+        E: Send,
+    {
+        // Include construction of the first middleware future in the guard.
+        catch_handler_panic(async move {
+            let mut call = Call::server(self);
+            let next = Dispatch {
+                service,
+                payload,
+                invoke,
+                request: std::marker::PhantomData::<fn(Req)>,
+                check_deadline: !M::IS_IDENTITY,
+            };
+            call.apply(middleware, next).await
+        })
+        .map(Result::flatten)
+    }
+}
+
+/// Run a test handler under the same admission and deadline checks as a service.
+#[cfg(test)]
+pub(crate) fn spawn_handler<F, Fut>(ctx: Context, method: &'static str, payload: Payload, f: F)
 where
     F: FnOnce(Context, Payload) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
@@ -37,6 +137,7 @@ where
 ///
 /// Hidden from docs: this is macro plumbing, not a public API.
 #[doc(hidden)]
+#[inline]
 pub fn spawn_handler_with_status<F, Fut>(ctx: Context, method: &'static str, payload: Payload, f: F)
 where
     F: FnOnce(Context, Payload) -> Fut,
@@ -81,8 +182,9 @@ where
         .server_method(method)
         .start_at(transport, start);
     // The generated future checks expiry on its first poll and after decode.
-    // Build it once so the task need not store another context and payload.
-    tokio::spawn(f(ctx, payload).map(move |_status| {
+    // Resolve the runtime before constructing the large handler future. Passing
+    // the future through tokio::spawn's runtime lookup adds several moves.
+    tokio::runtime::Handle::current().spawn(f(ctx, payload).map(move |_status| {
         #[cfg(feature = "metrics")]
         method_call.finish(_status);
         drop(guard);
@@ -364,6 +466,34 @@ mod tests {
         let reply = queue.recv().await.unwrap();
         assert_eq!(Sent::decode(reply).message().meta.msgid, 2);
         assert_eq!(state.server_inflight.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn expiry_in_middleware_skips_handler_and_releases_admission() {
+        async fn wait(call: &mut Call<'_>) -> crate::Result<()> {
+            assert_eq!(
+                call.context().state.server_inflight.load(Ordering::Relaxed),
+                1
+            );
+            tokio::time::sleep_until(call.context().deadline().unwrap().into()).await;
+            Ok(())
+        }
+
+        #[cfg(feature = "metrics")]
+        let recorder = TestRecorder::new();
+        #[cfg(feature = "metrics")]
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let ran = Arc::new(AtomicBool::new(false));
+        let mut router = crate::Router::default();
+        ran.clone().ruapc_export(router.with_middleware(wait));
+        let (ctx, mut queue) = stream_ctx(&limited_config(1), 50);
+        let state = ctx.state.clone();
+        router.dispatch(ctx, bytes::Bytes::from_static(b"0").into());
+        assert!(queue.recv().await.is_none());
+        assert!(!ran.load(Ordering::Relaxed));
+        assert_eq!(state.server_inflight.load(Ordering::Relaxed), 0);
+        #[cfg(feature = "metrics")]
+        assert_completion(&recorder, "timeout");
     }
 
     #[tokio::test]

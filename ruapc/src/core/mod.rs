@@ -8,7 +8,7 @@ mod server;
 pub use server::Server;
 
 mod router;
-pub use router::{MethodSchema, Router, fetch_openapi};
+pub use router::{MethodSchema, Router, Routes, fetch_openapi};
 
 mod state;
 pub use state::State;
@@ -17,7 +17,8 @@ mod listener;
 pub use listener::Listener;
 
 mod panic_guard;
-pub use panic_guard::catch_handler_panic;
 
 mod dispatch;
-pub use dispatch::{spawn_handler, spawn_handler_with_status};
+#[cfg(test)]
+pub(crate) use dispatch::spawn_handler;
+pub use dispatch::spawn_handler_with_status;

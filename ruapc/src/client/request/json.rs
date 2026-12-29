@@ -10,9 +10,10 @@ use serde::{Serialize, de::IgnoredAny};
 use super::ReadAttachment;
 #[cfg(feature = "metrics")]
 use crate::OutcomeExt;
+use crate::middleware::run_client;
 use crate::{
-    Client, Context, Error, ErrorKind, Message, MethodName, PayloadFormat, Result, Router, Status,
-    core::ContextEndpoint,
+    Call, Client, ClientRequest, Context, Error, ErrorKind, Message, MethodName, Middleware,
+    PayloadFormat, Result, Router, Status, core::ContextEndpoint,
 };
 
 /// The complete JSON result of a dynamic RPC, including remote errors.
@@ -50,13 +51,13 @@ impl JsonMethod {
     }
 
     /// Calls the method with the same request and reply semantics as [`call_json`].
-    pub async fn call(
+    pub async fn call<'a, M: Middleware + 'a>(
         &self,
-        client: &Client,
+        client: impl Into<ClientRequest<'a, M>>,
         ctx: &Context,
-        request: &(impl Serialize + JsonSchema),
+        request: &(impl Serialize + JsonSchema + Sync),
     ) -> Result<JsonReply> {
-        invoke(ctx, exchange(client, ctx, &self.0, request)).await
+        invoke(ctx, || exchange(client.into(), ctx, &self.0, request)).await
     }
 }
 
@@ -87,20 +88,25 @@ impl JsonMethod {
 /// # Ok(())
 /// # }
 /// ```
-pub async fn call_json(
-    client: &Client,
+pub async fn call_json<'a, M: Middleware + 'a>(
+    client: impl Into<ClientRequest<'a, M>>,
     ctx: &Context,
     method: &str,
-    request: &(impl Serialize + JsonSchema),
+    request: &(impl Serialize + JsonSchema + Sync),
 ) -> Result<JsonReply> {
-    invoke(ctx, async {
+    invoke(ctx, || async move {
         let method = JsonMethod::new(method)?;
-        exchange(client, ctx, &method.0, request).await
+        exchange(client.into(), ctx, &method.0, request).await
     })
     .await
 }
 
-async fn invoke(ctx: &Context, rpc: impl Future<Output = Result<Message>>) -> Result<JsonReply> {
+// Build the exchange only after admission. Passing its future by value
+// would reserve space for it both as an argument and across the await.
+async fn invoke<F: Future<Output = Result<JsonReply>>>(
+    ctx: &Context,
+    rpc: impl FnOnce() -> F,
+) -> Result<JsonReply> {
     // Caller-supplied method names must not grow the metrics cache without bound.
     #[cfg(feature = "metrics")]
     let metrics = ctx
@@ -111,7 +117,7 @@ async fn invoke(ctx: &Context, rpc: impl Future<Output = Result<Message>>) -> Re
     let result = if ctx.is_expired() {
         Err(ErrorKind::Timeout.into())
     } else {
-        rpc.await.and_then(JsonReply::decode)
+        rpc().await
     };
     #[cfg(feature = "metrics")]
     metrics.finish(result.status().into());
@@ -161,29 +167,41 @@ impl JsonReply {
 }
 
 async fn exchange(
-    client: &Client,
+    ClientRequest { client, metadata }: ClientRequest<'_, impl Middleware>,
     ctx: &Context,
     method: &MethodName,
-    request: &(impl Serialize + JsonSchema),
-) -> Result<Message> {
-    let client = Client {
-        use_msgpack: false,
-        ..client.clone()
-    };
-    match &ctx.endpoint {
-        ContextEndpoint::Endpoint(_) => {}
-        ContextEndpoint::Connected(socket) if socket.stream_channel().is_some() => {}
-        ContextEndpoint::Invalid => return Err(ErrorKind::NotConnected.into()),
-        _ => {
-            return Err(Error::new(
-                ErrorKind::InvalidArgument,
-                "call_json requires an outbound endpoint or a framed stream".into(),
-            ));
+    request: &(impl Serialize + JsonSchema + Sync),
+) -> Result<JsonReply> {
+    let mut call = Call::client(ctx, method, PayloadFormat::Json, metadata);
+    run_client(&client.middleware, &mut call, |metadata| async move {
+        let client = Client {
+            use_msgpack: false,
+            ..client.settings()
+        };
+        match &ctx.endpoint {
+            ContextEndpoint::Endpoint(_) => {}
+            ContextEndpoint::Connected(socket) if socket.stream_channel().is_some() => {}
+            ContextEndpoint::Invalid => return Err(ErrorKind::NotConnected.into()),
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "call_json requires an outbound endpoint or a framed stream".into(),
+                ));
+            }
         }
-    }
-    client
-        .request_response(ctx, request, ReadAttachment::new(None, None), None, method)
-        .await
+        let response = client
+            .request_response(
+                ctx,
+                request,
+                ReadAttachment::default(),
+                None,
+                method,
+                metadata,
+            )
+            .await?;
+        JsonReply::decode(response)
+    })
+    .await
 }
 
 #[cfg(test)]

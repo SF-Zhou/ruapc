@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use ruapc::{
-    Client, Context, Endpoint, ListenMode, Router, Server, SocketPoolConfig, call_json,
-    fetch_openapi,
+    Call, Client, Context, Endpoint, ErrorKind, ListenMode, Metadata, Router, Server,
+    SocketPoolConfig, call_json, fetch_openapi,
 };
 use serde_json::Value;
 
@@ -64,6 +64,27 @@ async fn check_discovery(
         .unwrap()
         .unwrap();
     assert_eq!(json, raw);
+
+    async fn require_scope(call: &mut Call<'_>) -> ruapc::Result<()> {
+        assert_eq!(call.method(), "SchemaService/openapi");
+        // Consume the local scope so the next call needs a fresh snapshot.
+        let scope = call.outgoing_metadata_mut().unwrap().remove("scope");
+        if scope.as_deref() != Some(b"schema") {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
+    let guarded = Client::default().with_middleware(require_scope);
+    let mut fields = Metadata::new();
+    fields.insert("scope", "schema").unwrap();
+    let request = guarded.with_metadata(fields);
+    assert_eq!(fetch_openapi(&request, &ctx).await.unwrap(), json);
+    assert_eq!(
+        fetch_openapi(&guarded, &ctx).await.unwrap_err().kind,
+        ErrorKind::PermissionDenied
+    );
+    assert_eq!(fetch_openapi(request, &ctx).await.unwrap(), json);
 
     // Through ruapcd both SDK contexts share a daemon and the same remote peer.
     let other = make_client("Second/callback");

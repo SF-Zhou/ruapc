@@ -5,6 +5,7 @@ mod json;
 pub use json::{JsonMethod, JsonReply, call_json};
 
 use body::{Direct, Prepared, RequestBody, SendPath};
+use futures_util::FutureExt as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "rdma")]
@@ -14,7 +15,7 @@ use std::{pin::pin, sync::Arc};
 #[cfg(any(feature = "rdma", target_os = "linux"))]
 use crate::core::ContextEndpoint;
 use crate::{
-    Buffer, Context, Message, MethodName, Receiver,
+    Buffer, Call, Context, Message, MethodName, Middleware, Receiver,
     error::{Error, ErrorKind},
     msg::{MsgMeta, PayloadFormat},
     remote_memory::{ReadSource, ReadSourceService, WriteTarget},
@@ -35,9 +36,9 @@ use super::attempt::{
     AttemptCycle, AttemptFailure, AttemptOptions, acquire_for_attempt, capped_deadline,
 };
 
-use super::Client;
+use super::{Client, ClientRequest};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct ReadAttachment<'a> {
     pub(crate) source: Option<&'a ReadSource<'a>>,
     pub(crate) charge_bytes: u64,
@@ -57,27 +58,21 @@ impl<'a> ReadAttachment<'a> {
     }
 }
 
-impl Client {
-    /// When a response awaited from now on is due: this client's timeout,
-    /// capped by the remaining budget of the request that `ctx` handles.
-    pub(crate) fn response_deadline(&self, ctx: &Context) -> std::time::Instant {
-        capped_deadline(std::time::Instant::now(), self.timeout, ctx.deadline)
-    }
-
+impl<M: Middleware> ClientRequest<'_, M> {
     /// Executes one logical call, including pre-wire retries and metrics.
     /// The caller keeps `write_target` and recovers its buffers afterwards.
-    pub(crate) async fn ruapc_request<Req, Rsp, E>(
-        &self,
+    pub(crate) async fn execute<Req, Rsp, E>(
+        source: impl Into<Self>,
         ctx: &Context,
         req: &Req,
         read_attachment: ReadAttachment<'_>,
         write_target: Option<&Arc<WriteTarget>>,
         method_name: MethodName,
-    ) -> std::result::Result<Rsp, E>
+    ) -> Result<Rsp, E>
     where
-        Req: Serialize + JsonSchema,
-        Rsp: for<'c> Deserialize<'c> + JsonSchema,
-        E: std::error::Error + From<Error> + for<'c> Deserialize<'c>,
+        Req: Serialize + JsonSchema + Sync,
+        Rsp: for<'c> Deserialize<'c> + JsonSchema + Send,
+        E: std::error::Error + From<Error> + for<'c> Deserialize<'c> + Send,
     {
         #[cfg(feature = "metrics")]
         let metrics = {
@@ -87,14 +82,43 @@ impl Client {
                 .client_method(&method_name)
                 .start_at(ctx.metric_transport(), start)
         };
-        let response = self
-            .request_response(ctx, req, read_attachment, write_target, &method_name)
-            .await;
+        // Keep only the borrowed client or request until the first poll.
+        let Self { client, metadata } = source.into();
+        let settings = &client.settings();
+        let method = &method_name;
+        let send = move |metadata| {
+            settings
+                .request_response(ctx, req, read_attachment, write_target, method, metadata)
+                .map(|response| response.and_then(decode_response))
+        };
+        // Skip Call construction and the middleware future on the empty chain.
+        // request_response checks the deadline before touching the transport.
+        let result = if M::IS_IDENTITY {
+            send(metadata).await
+        } else if ctx.is_expired() {
+            Err(ErrorKind::Timeout.into())
+        } else {
+            let mut call = Call::client(
+                ctx,
+                method,
+                PayloadFormat::from_use_msgpack(client.use_msgpack),
+                metadata,
+            );
+            crate::middleware::run_client(&client.middleware, &mut call, send).await
+        };
         finish_response(
-            response.and_then(decode_response),
+            result,
             #[cfg(feature = "metrics")]
             metrics,
         )
+    }
+}
+
+impl Client {
+    /// When a response awaited from now on is due: this client's timeout,
+    /// capped by the remaining budget of the request that `ctx` handles.
+    pub(crate) fn response_deadline(&self, ctx: &Context) -> std::time::Instant {
+        capped_deadline(std::time::Instant::now(), self.timeout, ctx.deadline)
     }
 
     async fn request_response<Req>(
@@ -104,6 +128,7 @@ impl Client {
         read_attachment: ReadAttachment<'_>,
         write_target: Option<&Arc<WriteTarget>>,
         method_name: &MethodName,
+        metadata: crate::Metadata,
     ) -> Result<Message, Error>
     where
         Req: Serialize + JsonSchema,
@@ -127,7 +152,6 @@ impl Client {
             _ => None,
         };
 
-        let metadata = crate::Metadata::new();
         #[cfg(target_os = "linux")]
         if let Some(manager) = &ctx.state.manager
             && (matches!(&ctx.endpoint, ContextEndpoint::Endpoint(ep) if ep.transport() == crate::Transport::RDMA)
@@ -180,7 +204,7 @@ impl Client {
             .start_at(ctx.metric_transport(), std::time::Instant::now());
         let body = Direct {
             request,
-            read: ReadAttachment::new(None, None),
+            read: ReadAttachment::default(),
             metadata: &crate::Metadata::default(),
         };
         // A drain may redirect an unsent refresh. After acceptance, even
@@ -462,6 +486,8 @@ impl Client {
     }
 }
 
+// Keep framework failures distinct until middleware and metrics have both
+// seen the outcome. Convert into the declared error type exactly once.
 fn decode_response<Rsp, E>(response: Message) -> crate::Result<Result<Rsp, E>>
 where
     Rsp: for<'de> Deserialize<'de>,
@@ -650,7 +676,8 @@ mod tests {
         buffer.copy_from_slice(b"read");
         let route = {
             let source = ReadSource::new(std::slice::from_ref(&buffer));
-            let mut request = Box::pin(client.ruapc_request::<(), (), Error>(
+            let mut request = Box::pin(crate::ClientRequest::execute::<(), (), Error>(
+                &client,
                 &ctx,
                 &(),
                 ReadAttachment::new(Some(&source), None),
@@ -712,7 +739,8 @@ mod tests {
         buffer.copy_from_slice(b"read");
         {
             let source = ReadSource::new(std::slice::from_ref(&buffer));
-            let mut request = Box::pin(client.ruapc_request::<(), (), Error>(
+            let mut request = Box::pin(crate::ClientRequest::execute::<(), (), Error>(
+                &client,
                 &ctx,
                 &(),
                 ReadAttachment::new(Some(&source), None),
@@ -844,22 +872,32 @@ mod tests {
         buffer.copy_from_slice(b"read");
         let buffers = [buffer];
         let source = ReadSource::new(&buffers);
+        let calls = AtomicUsize::new(0);
         let client = Client {
             max_retries: 2,
             ..Default::default()
-        };
-        let error = client
-            .ruapc_request::<(), (), Error>(
-                &ctx,
-                &(),
-                ReadAttachment::new(Some(&source), None),
-                None,
-                "Test/rejected".into(),
-            )
-            .await
-            .unwrap_err();
+        }
+        .with_middleware(|call: &mut Call<'_>| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            call.outgoing_metadata_mut()
+                .unwrap()
+                .insert("tag", "once")
+                .unwrap();
+            async { Ok(()) }
+        });
+        let error = crate::ClientRequest::execute::<(), (), Error>(
+            &client,
+            &ctx,
+            &(),
+            ReadAttachment::new(Some(&source), None),
+            None,
+            "Test/rejected".into(),
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(error.kind, ErrorKind::ConnectionClosed);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(ctx.state.waiter.pending_count(), 0);
         assert_eq!(
             send_attempts(&ctx),
@@ -885,10 +923,11 @@ mod tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            client.ruapc_request::<(), (), Error>(
+            crate::ClientRequest::execute::<(), (), Error>(
+                &client,
                 &ctx,
                 &(),
-                ReadAttachment::new(None, None),
+                ReadAttachment::default(),
                 None,
                 "Test/queue_timeout".into(),
             ),
@@ -914,7 +953,7 @@ mod tests {
         #[derive(JsonSchema)]
         struct CloseAtDeadline<'a> {
             #[schemars(skip)]
-            on_serialize: &'a dyn Fn(),
+            on_serialize: &'a (dyn Fn() + Sync),
         }
 
         impl Serialize for CloseAtDeadline<'_> {
@@ -932,9 +971,9 @@ mod tests {
         let ContextEndpoint::Connected(Socket::TCP(socket)) = &ctx.endpoint else {
             unreachable!();
         };
-        let serializations = std::cell::Cell::new(0);
+        let serializations = AtomicUsize::new(0);
         let close_at_deadline = || {
-            serializations.set(serializations.get() + 1);
+            serializations.fetch_add(1, Ordering::Relaxed);
             let deadline = ctx
                 .state
                 .waiter
@@ -951,19 +990,19 @@ mod tests {
             max_retries: 10,
             ..Default::default()
         };
-        let error = client
-            .ruapc_request::<_, (), Error>(
-                &ctx,
-                &payload,
-                ReadAttachment::new(None, None),
-                None,
-                "Test/close_at_deadline".into(),
-            )
-            .await
-            .unwrap_err();
+        let error = crate::ClientRequest::execute::<_, (), Error>(
+            &client,
+            &ctx,
+            &payload,
+            ReadAttachment::default(),
+            None,
+            "Test/close_at_deadline".into(),
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(error.kind, ErrorKind::Timeout);
-        assert_eq!(serializations.get(), 1);
+        assert_eq!(serializations.load(Ordering::Relaxed), 1);
         assert_eq!(ctx.state.waiter.pending_count(), 0);
         assert!(
             queue.try_recv().is_err(),
@@ -980,19 +1019,26 @@ mod tests {
     async fn dynamic_json_preserves_bytes_and_does_not_replay_an_accepted_request() {
         use crate::sockets::test_util::Sent;
 
+        async fn tag(call: &mut Call<'_>) -> crate::Result<()> {
+            call.outgoing_metadata_mut().unwrap().insert("tag", "raw")?;
+            Ok(())
+        }
+
         let (sender, mut queue) = tokio::sync::mpsc::channel(1);
         let mut ctx = connected_context(sender);
         ctx.deadline = Some(std::time::Instant::now() + Duration::from_secs(5));
         let client = Client {
             timeout: Duration::from_secs(60),
             ..Client::default()
-        };
+        }
+        .with_middleware(tag);
         let body = r#"{ "id": 340282366920938463463374607431768211455, "v": 1.00e2 }"#;
         let raw: &serde_json::value::RawValue = serde_json::from_str(body).unwrap();
         let mut request = Box::pin(call_json(&client, &ctx, "Test/raw", &raw));
         assert!(futures_util::poll!(request.as_mut()).is_pending());
         let sent = Sent::decode(queue.try_recv().unwrap()).message();
         assert_eq!(sent.meta.method.as_str(), "Test/raw");
+        assert_eq!(sent.meta.metadata.get("tag"), Some(b"raw".as_slice()));
         assert_eq!(sent.meta.payload_format(), PayloadFormat::Json);
         assert!((1..=5000).contains(&sent.meta.timeout_ms));
         assert_eq!(sent.payload.contiguous().unwrap(), body.as_bytes());
@@ -1013,10 +1059,11 @@ mod tests {
             max_retries: 10,
             ..Default::default()
         };
-        let mut request = Box::pin(client.ruapc_request::<(), (), Error>(
+        let mut request = Box::pin(crate::ClientRequest::execute::<(), (), Error>(
+            &client,
             &ctx,
             &(),
-            ReadAttachment::new(None, None),
+            ReadAttachment::default(),
             None,
             "Test/accepted".into(),
         ));
@@ -1057,10 +1104,11 @@ mod tests {
             .unwrap();
         let ctx = connected_context(sender);
         let client = Client::default();
-        let mut request = Box::pin(client.ruapc_request::<(), (), Error>(
+        let mut request = Box::pin(crate::ClientRequest::execute::<(), (), Error>(
+            &client,
             &ctx,
             &(),
-            ReadAttachment::new(None, None),
+            ReadAttachment::default(),
             None,
             "Test/cancel_admission".into(),
         ));
@@ -1090,10 +1138,11 @@ mod tests {
         );
         let recorder = TestRecorder::new();
         let client = Client::default();
-        let mut request = Box::pin(client.ruapc_request::<(), (), Error>(
+        let mut request = Box::pin(crate::ClientRequest::execute::<(), (), Error>(
+            &client,
             &ctx,
             &(),
-            ReadAttachment::new(None, None),
+            ReadAttachment::default(),
             None,
             "Test/pending".into(),
         ));

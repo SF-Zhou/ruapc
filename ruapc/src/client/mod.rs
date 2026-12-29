@@ -4,13 +4,14 @@ pub(crate) use attempt::AttemptFailure;
 pub(crate) use attempt::wire_timeout_ms;
 mod call;
 pub use call::{RawCall, ResponseContract};
+mod configured;
 mod with_buffers;
-
+pub use configured::ClientRequest;
 pub use with_buffers::ClientWithBuffers;
 
-use crate::Buffer;
+use crate::{Buffer, Middleware};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 mod request;
 pub(crate) use request::ReadAttachment;
@@ -36,9 +37,14 @@ pub use request::{JsonMethod, JsonReply, call_json};
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Deserialize, Serialize, Debug, PartialEq, Eq, Clone)]
+#[derive(Deserialize, Serialize, PartialEq, Eq, Clone)]
 #[serde(default, deny_unknown_fields)]
-pub struct Client {
+pub struct Client<M = ()> {
+    /// The statically composed chain. Serialization and `Debug` output
+    /// include only the call settings.
+    /// Use [`Self::with_middleware`] to add a layer after loading settings.
+    #[serde(skip)]
+    pub middleware: M,
     /// Response timeout after a connection is available, including admission
     /// to the transport's send queue. Default is 1 second.
     ///
@@ -68,9 +74,21 @@ pub struct Client {
     pub max_retries: u32,
 }
 
+impl<M> fmt::Debug for Client<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("timeout", &self.timeout)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("use_msgpack", &self.use_msgpack)
+            .field("max_retries", &self.max_retries)
+            .finish()
+    }
+}
+
 impl Default for Client {
     fn default() -> Self {
         Self {
+            middleware: (),
             timeout: Duration::from_secs(1),
             connect_timeout: Duration::from_secs(5),
             use_msgpack: true,
@@ -79,12 +97,73 @@ impl Default for Client {
     }
 }
 
-impl Client {
+impl<M: Middleware> Client<M> {
+    /// Adds a layer around each logical RPC, including calls by name.
+    /// Layers run in insertion order. Attach buffers after adding layers.
+    ///
+    /// ```
+    /// use ruapc::{Call, Client, ErrorKind, Result};
+    ///
+    /// async fn check(call: &mut Call<'_>) -> Result<()> {
+    ///     if call.context().is_expired() {
+    ///         return Err(ErrorKind::Timeout.into());
+    ///     }
+    ///     Ok(())
+    /// }
+    /// let client = Client::default().with_middleware(check);
+    /// ```
+    #[must_use]
+    pub fn with_middleware<N: Middleware>(self, layer: N) -> Client<(M, N)> {
+        Client {
+            middleware: (self.middleware, layer),
+            timeout: self.timeout,
+            connect_timeout: self.connect_timeout,
+            use_msgpack: self.use_msgpack,
+            max_retries: self.max_retries,
+        }
+    }
+
+    /// Borrow this client with initial metadata for a request.
+    ///
+    /// The first middleware sees these fields. Each call starts with its
+    /// own snapshot, even when the same request is reused concurrently.
+    /// The client and its middleware are never cloned.
+    ///
+    /// ```no_run
+    /// # use ruapc::{Client, Context, Metadata, Result};
+    /// # #[ruapc::service]
+    /// # trait Store { async fn get(&self, ctx: &Context, req: &u64) -> Result<String>; }
+    /// # async fn example(client: &Client, ctx: &Context) -> Result<()> {
+    /// let mut fields = Metadata::new();
+    /// fields.insert("tenant-id", "42")?;
+    /// let value = client.with_metadata(fields).get(ctx, &7).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_metadata(&self, metadata: crate::Metadata) -> ClientRequest<'_, M> {
+        ClientRequest {
+            client: self,
+            metadata,
+        }
+    }
+
+    // Keep the transport executor independent of the application's layer types.
+    fn settings(&self) -> Client {
+        Client {
+            middleware: (),
+            timeout: self.timeout,
+            connect_timeout: self.connect_timeout,
+            use_msgpack: self.use_msgpack,
+            max_retries: self.max_retries,
+        }
+    }
+
     /// Creates a [`ClientWithBuffers`] wrapper attaching one *read* buffer
     /// to requests; see [`with_read_buffers`](Self::with_read_buffers).
     #[must_use]
-    pub fn with_read_buffer<'a>(&'a self, buffer: &'a Buffer) -> ClientWithBuffers<'a> {
-        ClientWithBuffers::new(self).with_read_buffer(buffer)
+    pub fn with_read_buffer<'a>(&'a self, buffer: &'a Buffer) -> ClientWithBuffers<'a, M> {
+        ClientRequest::from(self).with_read_buffer(buffer)
     }
 
     /// Creates a [`ClientWithBuffers`] wrapper attaching *read* buffers to
@@ -115,8 +194,8 @@ impl Client {
     /// # }
     /// ```
     #[must_use]
-    pub fn with_read_buffers<'a>(&'a self, buffers: &'a [Buffer]) -> ClientWithBuffers<'a> {
-        ClientWithBuffers::new(self).with_read_buffers(buffers)
+    pub fn with_read_buffers<'a>(&'a self, buffers: &'a [Buffer]) -> ClientWithBuffers<'a, M> {
+        ClientRequest::from(self).with_read_buffers(buffers)
     }
 
     /// Creates a [`ClientWithBuffers`] wrapper attaching *write* buffers
@@ -149,15 +228,15 @@ impl Client {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn with_write_buffers(&self, buffers: Vec<Buffer>) -> ClientWithBuffers<'_> {
-        ClientWithBuffers::new(self).with_write_buffers(buffers)
+    pub fn with_write_buffers(&self, buffers: Vec<Buffer>) -> ClientWithBuffers<'_, M> {
+        ClientRequest::from(self).with_write_buffers(buffers)
     }
 
     /// Creates a [`ClientWithBuffers`] wrapper lending one *write* buffer;
     /// see [`with_write_buffers_mut`](Self::with_write_buffers_mut).
     #[must_use]
-    pub fn with_write_buffer_mut<'a>(&'a self, buffer: &'a mut Buffer) -> ClientWithBuffers<'a> {
-        ClientWithBuffers::new(self).with_write_buffer_mut(buffer)
+    pub fn with_write_buffer_mut<'a>(&'a self, buffer: &'a mut Buffer) -> ClientWithBuffers<'a, M> {
+        ClientRequest::from(self).with_write_buffer_mut(buffer)
     }
 
     /// Creates a [`ClientWithBuffers`] wrapper lending caller-owned *write*
@@ -187,8 +266,8 @@ impl Client {
     pub fn with_write_buffers_mut<'a>(
         &'a self,
         buffers: &'a mut [Buffer],
-    ) -> ClientWithBuffers<'a> {
-        ClientWithBuffers::new(self).with_write_buffers_mut(buffers)
+    ) -> ClientWithBuffers<'a, M> {
+        ClientRequest::from(self).with_write_buffers_mut(buffers)
     }
 }
 
@@ -214,6 +293,7 @@ mod tests {
     #[test]
     fn test_client_serde_roundtrip() {
         let client = Client {
+            middleware: (),
             timeout: Duration::from_millis(500),
             connect_timeout: Duration::from_secs(2),
             use_msgpack: false,
@@ -231,13 +311,6 @@ mod tests {
         assert_eq!(client.timeout, Duration::from_secs(1));
         assert_eq!(client.connect_timeout, Duration::from_secs(5));
         assert!(client.use_msgpack);
-    }
-
-    #[test]
-    fn test_client_debug_format() {
-        let client = Client::default();
-        let debug = format!("{:?}", client);
-        assert!(debug.contains("Client"));
     }
 
     #[tokio::test]

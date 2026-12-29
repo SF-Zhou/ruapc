@@ -1405,12 +1405,12 @@ mod lifecycle_tests {
     use crate::{
         Client, Context, Endpoint, Payload, PayloadFormat, Receiver, ReplyKind, Router, Server,
         SocketPoolConfig, Transport,
+        core::spawn_handler,
         rdma::{
             DevicePollers, PollerConfig, RdmaBandwidthLimiter, RdmaConnectionConfig, RdmaNicInfo,
             RdmaPathInfo, RdmaQueuePairConfig, RdmaSocketConfig, SendPermit,
             test_utils::{make_rdma_devices, small_rdma_config},
         },
-        spawn_handler,
     };
     use ruapc_rdma::{CompletionQueue, QueuePair};
     use std::sync::atomic::Ordering;

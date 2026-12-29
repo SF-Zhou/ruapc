@@ -1,6 +1,5 @@
-//! A well-formed service compiles: the trait keeps its methods, the router
-//! registration and the generated `Client` / `ClientWithBuffers` impls all
-//! type-check.
+//! A well-formed service retains its methods and supports router registration
+//! and all generated client implementations.
 
 use std::sync::Arc;
 
@@ -33,5 +32,6 @@ fn main() {
     // Handlers and clients implement exactly the declared trait.
     assert_impls_greeter::<GreeterImpl>();
     assert_impls_greeter::<ruapc::Client>();
+    assert_impls_greeter::<ruapc::ClientRequest<'static>>();
     assert_impls_greeter::<ruapc::ClientWithBuffers<'static>>();
 }

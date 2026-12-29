@@ -144,6 +144,7 @@ impl Peer {
             ctx.deadline = Some(ctx.deadline.map_or(by, |d| d.min(by)));
         }
         let client = Client {
+            middleware: (),
             connect_timeout: Deadline(connect_by).remaining(),
             timeout,
             max_retries,

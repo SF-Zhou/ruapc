@@ -11,8 +11,8 @@ use ruapc_wire::RdmaBinding;
 #[cfg(feature = "metrics")]
 use crate::metrics::MetricTransport;
 use crate::{
-    CallStatus, Endpoint, Error, ErrorKind, Metadata, Result, Router, Socket, SocketPoolConfig,
-    State,
+    CallStatus, Endpoint, Error, ErrorKind, Extensions, Metadata, Result, Router, Socket,
+    SocketPoolConfig, State,
     http::HttpSocket,
     msg::{MsgMeta, ReplyKind},
     sockets::ChannelConnection,
@@ -90,6 +90,7 @@ pub struct Context {
     pub state: Arc<State>,
     pub(crate) endpoint: ContextEndpoint,
     pub(super) msg_meta: MsgMeta,
+    pub(crate) extensions: Extensions,
     /// Deadline of the request being handled, derived from the client's
     /// `timeout_ms` budget on arrival. `None` for client-created contexts.
     pub(crate) deadline: Option<std::time::Instant>,
@@ -116,6 +117,7 @@ impl Context {
             endpoint: ContextEndpoint::Invalid,
             drop_guard: Some(Arc::new(drop_guard)),
             msg_meta: MsgMeta::default(),
+            extensions: Extensions::new(),
             deadline: None,
         })
     }
@@ -128,6 +130,7 @@ impl Context {
             endpoint: ContextEndpoint::Endpoint(endpoint),
             drop_guard: None,
             msg_meta: MsgMeta::default(),
+            extensions: Extensions::new(),
             deadline: None,
         }
     }
@@ -145,6 +148,7 @@ impl Context {
             endpoint: ContextEndpoint::Endpoint(endpoint),
             drop_guard: self.drop_guard.clone(),
             msg_meta: MsgMeta::default(),
+            extensions: Extensions::new(),
             deadline: self.deadline,
         }
     }
@@ -173,6 +177,13 @@ impl Context {
     #[must_use]
     pub fn metadata(&self) -> &Metadata {
         &self.msg_meta.metadata
+    }
+
+    /// Typed local data installed by middleware for the current handler.
+    /// Clones share a snapshot. A new endpoint starts with an empty set.
+    #[must_use]
+    pub fn extensions(&self) -> &Extensions {
+        &self.extensions
     }
 
     /// Deadline derived from the incoming time budget; client-created contexts
@@ -304,6 +315,7 @@ impl Context {
             state,
             endpoint,
             msg_meta,
+            extensions: Extensions::new(),
             deadline,
             drop_guard: None,
         }

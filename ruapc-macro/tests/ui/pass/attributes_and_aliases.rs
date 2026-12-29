@@ -12,6 +12,13 @@ struct Send;
 #[allow(dead_code)]
 struct Box;
 
+// A service may require a property that only some client types implement.
+trait Allowed {}
+impl Allowed for Handler {}
+impl Allowed for ruapc::Client {}
+impl Allowed for ruapc::ClientRequest<'_> {}
+impl Allowed for ruapc::ClientWithBuffers<'_> {}
+
 #[ruapc::service]
 #[cfg(any())]
 trait DisabledService {
@@ -26,7 +33,7 @@ trait NestedDisabledService {
 
 #[ruapc::service]
 /// Trait attributes and supertraits survive expansion.
-trait ConditionalService: ::core::marker::Send + Sync {
+trait ConditionalService: ::core::marker::Send + Sync + Allowed {
     #[cfg(any())]
     async fn missing(&self, ctx: &MissingContext, req: &MissingRequest) -> MissingResponse;
 
@@ -50,6 +57,7 @@ fn assert_service<T: ConditionalService>() {}
 fn main() {
     assert_service::<Handler>();
     assert_service::<ruapc::Client>();
+    assert_service::<ruapc::ClientRequest<'static>>();
     assert_service::<ruapc::ClientWithBuffers<'static>>();
     let mut router = ruapc::Router::default();
     Arc::new(Handler).ruapc_export(&mut router);
