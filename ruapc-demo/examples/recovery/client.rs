@@ -38,10 +38,10 @@ pub(super) struct Options {
     /// Run a second, healthy echo peer on the same client.
     #[arg(long)]
     isolation: bool,
-    /// Launch a private daemon and sample its read-only admin socket.
+    /// Launch a private daemon and sample its diagnostics.
     #[cfg(target_os = "linux")]
-    #[arg(long)]
-    ruapcd: Option<String>,
+    #[arg(long, value_name = "PATH")]
+    ruapcd_bin: Option<String>,
     #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(4..=256))]
     workers: u16,
     #[arg(long, default_value_t = 1 << 20)]
@@ -492,8 +492,8 @@ pub(super) async fn run(opts: Options) -> Result<()> {
     }
     let network = config(opts.device);
     #[cfg(target_os = "linux")]
-    let daemon = match &opts.ruapcd {
-        Some(path) => Some(Daemon::with_admin(path, &network).await),
+    let daemon = match &opts.ruapcd_bin {
+        Some(path) => Some(Daemon::start(path, &network).await),
         None => None,
     };
     #[cfg(target_os = "linux")]

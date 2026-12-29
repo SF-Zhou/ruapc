@@ -2,6 +2,7 @@
 #![cfg(target_os = "linux")]
 
 use futures_util::future::join_all;
+use ruapc::managed::diagnostics::RuapcdService;
 use ruapc::managed::test_utils::{Daemon, config, hold_target_reads, shared_replies};
 use ruapc::*;
 use std::{
@@ -51,6 +52,84 @@ fn word(ctx: &Context, n: u64) -> Buffer {
     buffer.set_len(8);
     buffer.copy_from_slice(&n.to_le_bytes());
     buffer
+}
+
+#[tokio::test]
+async fn managed_json_preserves_raw_payloads_and_remote_error_kinds() {
+    let mut config = config();
+    config.rdma_manager_lanes = 1;
+    let daemon = Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &config).await;
+    let mut router = Router::default();
+    let (sender, _retained) = tokio::sync::mpsc::channel(1);
+    Arc::new(OriginService(sender)).ruapc_export(&mut router);
+    // Return the original request text to detect quoting, reformatting or
+    // loss of precision before the handler receives it.
+    router.add_method::<u128, Result<String>>(
+        "Raw/inspect",
+        Box::new(|mut ctx, payload| {
+            let bytes = payload.into_bytes();
+            let result: Result<String> = if bytes.as_ref() == b"0" {
+                Err(ErrorKind::InvalidArgument.into())
+            } else {
+                Ok(String::from_utf8(bytes.into()).unwrap())
+            };
+            tokio::spawn(async move { ctx.send_rsp(result).await });
+            Ok(())
+        }),
+    );
+    let server = Server::create(router, &config).unwrap();
+    let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let ctx = Context::create(&daemon.client_config())
+        .unwrap()
+        .with_endpoint(Endpoint::rdma(Transport::TCP, [addr]).unwrap());
+    // Alternate codecs for the same method on the same IPC lane.
+    let rpc = client();
+    let body = Body {
+        text: "echo".into(),
+    };
+    assert_eq!(rpc.echo(&ctx, &body).await.unwrap(), body);
+    let reply = call_json(
+        &rpc,
+        &ctx,
+        "Origin/echo",
+        &serde_json::json!({"text":"echo"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.body, r#"{"Ok":{"text":"echo"}}"#);
+    assert_eq!(rpc.echo(&ctx, &body).await.unwrap(), body);
+
+    for padding in [1, 80 << 10, ruapc_wire::BODY_CHUNK_SIZE + 1] {
+        let request = format!("[{}{}]", " ".repeat(padding), u128::MAX);
+        let raw: &serde_json::value::RawValue = serde_json::from_str(&request).unwrap();
+        let reply = call_json(&rpc, &ctx, "Raw/inspect", &raw).await.unwrap();
+        assert!(reply.is_ok);
+        assert_eq!(
+            serde_json::from_str::<Result<String>>(&reply.body).unwrap(),
+            Ok(request)
+        );
+    }
+    assert!(shared_replies(&ctx) > 0);
+    let application = call_json(&rpc, &ctx, "Raw/inspect", &serde_json::json!(0))
+        .await
+        .unwrap();
+    assert!(!application.is_ok);
+    assert_eq!(
+        serde_json::from_str::<Result<String>>(&application.body).unwrap(),
+        Err(ErrorKind::InvalidArgument.into())
+    );
+    let missing = call_json(&rpc, &ctx, "Raw/missing", &serde_json::Value::Null)
+        .await
+        .unwrap();
+    assert!(!missing.is_ok);
+    let error = serde_json::from_str::<Result<()>>(&missing.body)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidArgument);
+    assert!(error.msg.contains("Raw/missing"));
+    drop(ctx);
+    server.stop();
+    server.join().await;
 }
 
 struct OriginService(tokio::sync::mpsc::Sender<Context>);
@@ -399,13 +478,18 @@ async fn callbacks_route_to_the_parent_across_clients_and_nested_calls() {
         parent: stale.msg_meta().msgid,
         value: 0,
     };
-    let (rejected, discovery, current) = tokio::join!(
+    // Daemon methods stay available on the same session without an SDK route.
+    let (rejected, discovery, report, current) = tokio::join!(
         rpc.identify(&stale, &stale_call),
         fetch_openapi(&rpc, &stale),
+        json.snapshot(&stale, &()),
         rpc.roundtrip(&two, &0),
     );
     assert_eq!(rejected.unwrap_err().kind, ErrorKind::InvalidArgument);
     assert_eq!(discovery.unwrap_err().kind, ErrorKind::InvalidArgument);
+    let report = report.unwrap();
+    assert_eq!(report.pid, daemon.child.id());
+    assert_eq!(report.clients.len(), 2);
     assert_eq!(current, Ok(201));
     drop(stale);
     // Enough outstanding submissions to activate all three lanes. Each

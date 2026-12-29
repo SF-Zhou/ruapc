@@ -48,8 +48,10 @@ framed methods share the server label `_OTHER`. Dynamic `ruapc::call_json`
 calls share the client label `_DYNAMIC` so arbitrary wire names cannot grow
 the client metrics cache. `transport` is `TCP`, `WS`,
 `HTTP` (unary or streaming), `RDMA`, or `unknown` when the client has no
-destination. These labels exclude addresses, connection IDs, request IDs, and
-error text.
+destination. Local `RuapcdService/snapshot` calls over the Unix socket
+use the TCP framing channel and share its `TCP` label. Reverse calls over
+RDMA retain the `RDMA` label. These labels exclude addresses, connection
+IDs, request IDs, and error text.
 
 | `status` | Outcome |
 |---|---|
@@ -76,21 +78,19 @@ the client, it receives `ErrorKind::InvalidArgument`.
 
 The SDK's recorder covers the client RPC. Applications embedding
 `ruapc::managed::serve` install their own recorder in the daemon process.
-The bundled `ruapcd` can [export to a collector](#collector-export) with or
-without [the admin socket](rdma-manager.md#read-only-diagnostics).
-
-With `metrics` enabled, query cumulative manager and RDMA READ series
-through the admin socket, independently of collector export.
+With the default `metrics` feature, the bundled `ruapcd` reports
+cumulative manager and RDMA READ series through its control socket,
+independently of [collector export](#collector-export).
 
 ```bash
-ruapcctl --sock /run/ruapc/admin.sock metrics --json
+ruapc admin metrics --ruapcd /run/ruapc/manager.sock --json
 ```
 
 The same rows appear under `metrics` in the `stats --json` view. Each
 `value` is a counter or histogram sum. Histograms also report `count`.
 Duration sums use **nanoseconds in JSON** and **seconds in text**.
 
-The [admin snapshot](rdma-manager.md#read-only-diagnostics) reports
+The [diagnostic snapshot](rdma-manager.md#read-only-diagnostics) reports
 resources and per-SDK admissions separately. Group clients by `account`
 for process scheduling and use `id` for an SDK connection. Per-SDK counts
 disappear on disconnect.
@@ -145,9 +145,9 @@ Applications using RuaPC as a library still install their own recorder.
 | `METRICS_COLLECTOR_TOKEN` | Raw bearer token without the `Bearer ` prefix |
 
 If either value is missing or blank, or local configuration validation fails,
-the process logs a warning and continues without export. The daemon can still
-serve local metrics on `--admin-sock`. HTTP and TCP send the token in clear
-text. Use HTTPS for encrypted transport.
+the process logs a warning and continues without export. Daemon snapshots
+still include metrics. HTTP and TCP send the token in clear text. Use
+HTTPS for encrypted transport.
 
 Each source includes the OS hostname, instance `pid-<pid>` and an application
 name identifying the process.

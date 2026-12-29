@@ -45,6 +45,13 @@ READ deadlines and connection failure policy.
 | `task` | Background-task supervision and response waiters |
 | `metrics`, `metrics_export` | Cached handles and request accounting in the library, collector setup for the bundled binaries |
 
+The [`ruapc` CLI](docs/cli.md) in `ruapc/src/bin/ruapc` uses `fetch_openapi`
+and `call_json` for TCP, WebSocket, HTTP/2, direct RDMA and managed RDMA.
+All `bench` tasks share one SDK context. The Linux `admin` command calls
+[`RuapcdService/snapshot`](docs/rdma-manager.md#read-only-diagnostics)
+over the daemon's Unix control socket. The daemon registers this service
+on the same router that handles reverse memory and RDMA RPCs.
+
 ### Services and routing
 
 The [service macro](ruapc-macro/src/lib.rs) generates registration and

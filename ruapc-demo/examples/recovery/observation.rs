@@ -54,16 +54,7 @@ impl View {
 
     #[cfg(target_os = "linux")]
     pub async fn managed(sock: &std::path::Path, peers: &Peers) -> Result<Self> {
-        use ruapc::managed::admin::{MAX_REPORT, Snapshot};
-        use tokio::{io::AsyncReadExt, net::UnixStream};
-
-        let mut bytes = Vec::new();
-        let socket = UnixStream::connect(sock.with_file_name("admin.sock")).await?;
-        socket.take(MAX_REPORT + 1).read_to_end(&mut bytes).await?;
-        if bytes.len() as u64 > MAX_REPORT {
-            return Err("oversized daemon snapshot".into());
-        }
-        let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+        let snapshot = ruapc::managed::diagnostics::snapshot(sock).await?;
         let [sdk] = snapshot.clients.as_slice() else {
             return Err("expected exactly one SDK on the private daemon".into());
         };

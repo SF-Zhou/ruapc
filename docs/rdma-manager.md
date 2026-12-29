@@ -1,8 +1,9 @@
 # Sharing a client RDMA pool on Linux
 
 Use one `ruapcd` for a group of **mutually trusted** applications on one
-Linux host. The ordinary server accepts its normal RDMA connections. Only
-the client side needs a daemon.
+Linux host. Connect only to trusted RDMA peers. They can also query
+[daemon diagnostics](#read-only-diagnostics). Only the client side needs
+a daemon.
 
 ```text
 client A ── shared rings + data arenas ──┐
@@ -42,7 +43,7 @@ Upgrade the SDK and daemon together. The daemon checks the local protocol
 `MsgMeta.parent_msgid` so the daemon can route them to the originating SDK.
 
 ```bash
-cargo build --release -p ruapc --features rdma --bin ruapcd --bin ruapcctl
+cargo build --release -p ruapc --features rdma --bin ruapcd --bin ruapc
 install -d -m 0700 /run/ruapc
 printf '%s\n' '{"buffer_pool_memory":1073741824,"rdma":{"path":{"device_filter":["mlx5_0"]}}}' > /run/ruapc/config.json
 target/release/ruapcd --sock /run/ruapc/manager.sock --config /run/ruapc/config.json
@@ -55,7 +56,8 @@ default RDMA settings when supplying a file. Omitting the file selects
 configuration fails startup. `TOKIO_WORKER_THREADS` selects the daemon's
 runtime worker count. Tune this separately from CQ polling.
 To send metrics to a collector, set the [collector environment variables](metrics.md#collector-export)
-before starting the daemon. Export works independently of `--admin-sock`.
+before starting the daemon. Export works independently of
+[read-only diagnostics](#read-only-diagnostics).
 
 ```rust
 use ruapc::{Context, Result, SocketPoolConfig};
@@ -134,7 +136,7 @@ Allow for daemon page tables, registration resources and its own
 [locked memory allowance](https://docs.kernel.org/infiniband/user_verbs.html)
 for concurrent registrations across **all** clients and devices. Pinning
 the same data on two devices can charge `RLIMIT_MEMLOCK` twice. The
-top-level `application_bytes` field in the [admin snapshot](#read-only-diagnostics)
+top-level `application_bytes` field in the [diagnostic snapshot](#read-only-diagnostics)
 counts each registered data block once, including blocks still held after
 disconnect. It measures capacity independently of the cgroup charge and pin count.
 
@@ -163,11 +165,12 @@ Two daemon settings bound setup work before any RPC can be submitted.
 | Setting | Default | Scope |
 |---|---:|---|
 | `rdma_manager_max_clients` | 256 | SDK states, including handshakes and connections still releasing their lanes and arena thread |
-| `rdma_manager_max_handshakes` | 32 | Concurrent handshakes across the daemon |
+| `rdma_manager_max_handshakes` | 32 | Concurrent handshakes and local diagnostic queries |
 
 Both limits must be positive. Each state counts separately even when
-several states share one process scheduling account. A handshake uses
-the same thread that will serve the state's arena requests. The daemon
+several states share one process scheduling account. After identifying an
+SDK connection, the daemon acquires a client slot and finishes the handshake
+on the thread that will serve the state's arena requests. The daemon
 does not queue work waiting for a free connection slot.
 
 Allow one descriptor per lane, two for arena growth, one for an optional
@@ -175,7 +178,7 @@ pidfd and one for an enabled watchdog per connected state, plus temporary
 descriptors during setup.
 When `/proc/self/fd` is accessible the daemon checks the current soft
 `RLIMIT_NOFILE` against open descriptors and pending handshake demand.
-It aims to leave at least 16 descriptors for accepting connections, admin
+It aims to leave at least 16 descriptors for accepting connections, diagnostic
 queries, arena growth and path repair. This is a capacity estimate. Other
 threads may open descriptors concurrently and the limit may change.
 
@@ -189,28 +192,37 @@ the basis of an overload error alone.
 
 ### Read-only diagnostics
 
-To enable diagnostics, add `--admin-sock /run/ruapc/admin.sock` to the
-daemon command above. Use a separate socket in a private directory. Keep
-it out of application containers when only the operator needs access.
-The socket has mode `0600` and exposes process IDs, endpoints and resource
-usage. Each connection receives one JSON snapshot, limited to 8 MiB.
-Queries use no SDK slots or QPs.
+`ruapcd` exposes `RuapcdService/snapshot` by default. Processes
+with access to the control socket and connected RDMA peers can inspect all
+clients' process IDs, endpoints and resource usage. With the default
+`metrics` feature, the snapshot also includes per-client admission counts
+and daemon metrics. Keep the socket (mode `0600`) in a private directory.
 
-The Linux client `ruapcctl` only reads the admin socket. Build it on an
-operator host without libibverbs using
-`cargo build --release -p ruapc --bin ruapcctl`.
+The method accepts `()` and shares the daemon's router and handler capacity
+with [reverse RPCs](#reverse-calls). Queries can fail under load. Each
+local query uses standard RuaPC frames on a fresh control connection
+without registering an SDK client or opening a QP.
+
+On Linux, build [`ruapc admin`](cli.md#inspect-a-linux-daemon) without
+libibverbs using `cargo build --release -p ruapc --bin ruapc`. Pass the
+daemon's control socket with `--ruapcd` or set `RUAPC_RUAPCD` to reuse
+it across commands. The default view is `stats`.
 
 ```bash
-target/release/ruapcctl --sock /run/ruapc/admin.sock health
-target/release/ruapcctl --sock /run/ruapc/admin.sock clients --sample-ms 1000
-target/release/ruapcctl --sock /run/ruapc/admin.sock devices --sample-ms 1000
-target/release/ruapcctl --sock /run/ruapc/admin.sock connections
-target/release/ruapcctl --sock /run/ruapc/admin.sock stats --json
+target/release/ruapc admin health --ruapcd /run/ruapc/manager.sock
+export RUAPC_RUAPCD=/run/ruapc/manager.sock
+target/release/ruapc admin clients --sample-ms 1000
+target/release/ruapc admin devices --sample-ms 1000
+target/release/ruapc admin connections
+target/release/ruapc admin stats --json
 ```
+
+In a Tokio runtime, use the same socket path with
+`ruapc::managed::diagnostics::snapshot(&path).await?` for the full report.
 
 - `health` exits unsuccessfully if the daemon fails to respond or the
   [watchdog](#worker-watchdog) lacks a recent successful worker probe.
-  With the watchdog disabled it checks only the local socket. Check remote
+  With the watchdog disabled it checks only the local RPC. Check remote
   reachability separately.
 - `clients` identifies each SDK state by ID within the daemon instance.
   States in one process share an `ACCOUNT`. PIDs use the daemon's PID
@@ -834,7 +846,8 @@ deadline and the callback deadline derived from the wire timeout.
 A private callback token lets that client reply, run nested calls and issue
 remote transfers on the original session. No extra session or service-name
 registry is required. The normal router applies admission, deadlines and
-panic handling. Built-in memory and transport methods stay in the daemon.
+panic handling. The daemon handles built-in memory and transport methods
+and [diagnostics](#read-only-diagnostics) itself.
 After parent removal, a new callback cannot be routed to that client.
 
 [Schema discovery](builtin-services.md#schema-discovery) follows the same

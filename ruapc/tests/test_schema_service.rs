@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use ruapc::{
-    Client, Context, Endpoint, ListenMode, Router, Server, SocketPoolConfig, Transport, call_json,
+    Client, Context, Endpoint, ListenMode, Router, Server, SocketPoolConfig, call_json,
     fetch_openapi,
 };
 use serde_json::Value;
@@ -31,7 +31,6 @@ async fn check_discovery(
     let server = Server::create(router, server_config).unwrap();
     let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let endpoint: Endpoint = format!("{scheme}://{addr}").parse().unwrap();
-    let transport = endpoint.transport();
     // Distinct callback names make a daemon's or another client's document detectable.
     let make_client = |method: &'static str| {
         let mut router = Router::default();
@@ -57,16 +56,14 @@ async fn check_discovery(
         assert!(schema["paths"][path]["post"].is_object(), "{path}");
     }
 
-    if transport != Transport::RDMA {
-        let reply = call_json(&client, &ctx, "SchemaService/openapi", "null")
-            .await
-            .unwrap();
-        assert!(reply.is_ok, "{reply:?}");
-        let raw = serde_json::from_str::<ruapc::Result<String>>(&reply.body)
-            .unwrap()
-            .unwrap();
-        assert_eq!(json, raw);
-    }
+    let reply = call_json(&client, &ctx, "SchemaService/openapi", &Value::Null)
+        .await
+        .unwrap();
+    assert!(reply.is_ok, "{reply:?}");
+    let raw = serde_json::from_str::<ruapc::Result<String>>(&reply.body)
+        .unwrap()
+        .unwrap();
+    assert_eq!(json, raw);
 
     // Through ruapcd both SDK contexts share a daemon and the same remote peer.
     let other = make_client("Second/callback");

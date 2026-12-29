@@ -13,10 +13,16 @@ The Cargo harnesses below isolate RPC and component costs.
 
 ## Process allocator
 
-Every Cargo benchmark installs
-[`tikv-jemallocator`](https://crates.io/crates/tikv-jemallocator) as its
-global allocator. The [demo binaries](#demo-measurements) use the system
-allocator. The libraries leave allocator selection to the application.
+The `ruapc` and `ruapc-demo` packages each enable `jemalloc` by default.
+The `ruapc` CLI, `ruapcd` and the [demo client and server](#demo-measurements)
+use [`tikv-jemallocator`](https://crates.io/crates/tikv-jemallocator).
+The libraries leave allocator selection to the application.
+
+Build these binaries with `--no-default-features` to use the system allocator
+and disable metrics. Select `jemalloc`, `metrics` and `rdma` independently with
+`--features`. For example, use `--no-default-features --features rdma` for
+`ruapcd` with the system allocator and no metrics. Cargo benchmark harnesses
+always use jemalloc, even with `--no-default-features`.
 
 With the default jemalloc features, runtime options use
 `_RJEM_MALLOC_CONF`, for example `_RJEM_MALLOC_CONF=narenas:1`.

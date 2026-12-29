@@ -1,5 +1,5 @@
-//! SDK admission happens before starting any per-State work. An accepted
-//! socket is either refused immediately or owns both permits during setup.
+//! Bound pending handshakes on the shared socket. Only an SDK handshake
+//! needs a client permit, held through the final lane and arena cleanup.
 use super::{SocketPoolConfig, invalid};
 use crate::Result;
 use rustix::process::{Resource, getrlimit};
@@ -23,7 +23,7 @@ pub(super) struct Connections {
 }
 
 pub(super) struct Opening {
-    pub client: Arc<OwnedSemaphorePermit>,
+    pub clients: Arc<Semaphore>,
     pub handshake: OwnedSemaphorePermit,
     pending: usize,
 }
@@ -91,10 +91,9 @@ impl Connections {
     }
 
     pub fn try_open(&self) -> Option<Opening> {
-        let client = self.clients.clone().try_acquire_owned().ok()?;
         let handshake = self.handshakes.clone().try_acquire_owned().ok()?;
         Some(Opening {
-            client: Arc::new(client),
+            clients: self.clients.clone(),
             handshake,
             pending: self.max_handshakes - self.handshakes.available_permits(),
         })

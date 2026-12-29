@@ -16,8 +16,9 @@ transports, see the [project README](https://github.com/SF-Zhou/ruapc#example).
 
 ## Quick start
 
-Use Rust 1.100 or later. The default build needs a C compiler for the
-metrics exporter's TLS dependency. TCP, WebSocket and HTTP need no RDMA
+Use Rust 1.100 or later. The default build needs a C compiler for jemalloc
+and the metrics exporter's TLS dependency. Building jemalloc also requires
+`sh` and `make`. TCP, WebSocket and HTTP need no RDMA
 libraries. Add these dependencies to your application's `Cargo.toml`.
 
 ```toml
@@ -163,7 +164,21 @@ before traffic or disable instrumentation with `default-features = false`.
 `ruapcd` and the demo binaries also support
 [collector export](https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md#collector-export).
 
+The default [`jemalloc` feature](https://github.com/SF-Zhou/ruapc/blob/main/docs/benchmark.md#allocator)
+sets the global allocator only in the `ruapc` and `ruapcd` binaries.
+Library users also compile jemalloc. To skip that native build while keeping
+metrics, set `default-features = false` and `features = ["metrics"]`.
+
 ## Call a method by name
+
+The [`ruapc` CLI](https://github.com/SF-Zhou/ruapc/blob/main/docs/cli.md)
+can discover, call and benchmark services over TCP, WebSocket, HTTP/2
+and RDMA. For the quick start service running on TCP port 8000, inspect
+the server with `ruapc tcp://127.0.0.1:8000` and call the echo method with
+`ruapc tcp://127.0.0.1:8000/EchoService/echo call -f message=Rua`.
+For `+rdma` addresses the CLI defaults to [direct RDMA](https://github.com/SF-Zhou/ruapc/blob/main/docs/cli.md#direct-rdma)
+with the `rdma` feature. On Linux, pass `--ruapcd PATH` to use
+`ruapcd` with either build.
 
 To discover available methods, call `ruapc::fetch_openapi(client, ctx).await?`.
 It returns the peer's OpenAPI document as a JSON string, even over TCP alone.
@@ -171,25 +186,35 @@ The built-in [schema service](https://github.com/SF-Zhou/ruapc/blob/main/docs/bu
 exposes the complete document to RPC peers, including callers over reverse
 connections.
 
-Use `ruapc::call_json` with a known wire name and a single JSON value when
-you do not have the service trait. It works over TCP, WebSocket and HTTP/2.
-The client keeps its timeout and retry settings. This call always uses JSON
-and leaves the codec for typed calls unchanged.
+Use `ruapc::call_json` with a known wire name and a `serde_json::Value`
+or another type implementing `serde::Serialize` and `schemars::JsonSchema`.
+It works over TCP, WebSocket, HTTP/2, direct RDMA and RDMA through `ruapcd`.
+It keeps the client's timeout and retry settings and leaves the codec for
+typed calls unchanged.
 
 ```rust
 async fn example(client: &ruapc::Client, ctx: &ruapc::Context) -> ruapc::Result<()> {
-    let request = r#"{"message":"Rua!"}"#;
-    let reply = ruapc::call_json(client, ctx, "EchoService/echo", request).await?;
+    let request = serde_json::json!({"message": "Rua!"});
+    let reply = ruapc::call_json(client, ctx, "EchoService/echo", &request).await?;
     assert!(reply.is_ok);
     assert_eq!(reply.body, r#"{"Ok":"Rua!"}"#);
     Ok(())
 }
 ```
 
-`reply.body` contains the original JSON result, including any application
-error. A remote runtime error also sets `reply.framework_error`. A local,
-transport or reply decoding failure returns `Err`. Use the typed API for
-buffer attachments or RDMA.
+A `String` serializes as a JSON string. For an existing JSON document,
+parse it into a `serde_json::Value` first. Use `Box<serde_json::value::RawValue>`
+to preserve large integers and the original spelling of numbers.
+
+For repeated calls, validate the name once with
+`let method = ruapc::JsonMethod::new("EchoService/echo")?;`.
+Reuse `method.call(client, ctx, &request).await?` across requests.
+The method stores only the wire name and performs no schema lookup.
+
+`reply.body` contains the original JSON result. `reply.is_ok` is true for
+an `Ok` response and false for both application and remote framework errors.
+A local, transport or reply decoding failure returns `Err`. Use the typed
+API for RDMA callbacks or buffer attachments.
 
 ## Remote memory
 
@@ -216,13 +241,16 @@ for source validation, cancellation and ownership guarantees.
 Linux applications can use a local
 [client communication manager](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-manager.md)
 by setting `SocketPoolConfig::rdma_manager_sock` to its Unix socket path.
-This works with the default client build. Use matching SDK and daemon versions.
+This works with the default client build. Use matching SDK and daemon versions
+and share the manager only with trusted clients and RDMA peers.
 Each client `State` owns an application pool. The manager registers it and
 owns the devices and sessions. Losing the established manager connection
 terminates the client process.
 
 Enable the `rdma` feature for direct RDMA clients, RDMA servers and
-`ruapcd`. The Linux diagnostics client `ruapcctl` builds without this feature.
+`ruapcd`. On Linux, `ruapc admin` can query
+[daemon diagnostics](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-manager.md#read-only-diagnostics)
+over the daemon's control socket without this feature.
 
 ```toml
 ruapc = { version = "0.2.0-alpha.11", features = ["rdma"] }

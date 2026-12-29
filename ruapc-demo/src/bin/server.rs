@@ -13,6 +13,10 @@ use ruapc_demo::{
     crc32c_of, fill_pattern,
 };
 
+#[cfg(feature = "jemalloc")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[derive(Parser, Debug)]
 #[command(version, about = "Serve the RuaPC example services")]
 struct Args {

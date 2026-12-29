@@ -8,15 +8,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- The [`ruapc` CLI](docs/cli.md) discovers services over TCP, WebSocket,
+  HTTP/2 and RDMA. Use `ruapc URL` to inspect a server or method. Add
+  `--schema` to print the full schema or `--example` to generate a request.
+  Append `call` or `bench` to a method URL to invoke it once or measure
+  throughput and latency. Add `--progress` to `bench` for per-second QPS,
+  latency percentiles and failures on stderr. RDMA defaults to direct
+  connections with optional `--rdma-config PATH`. Use `--ruapcd PATH`
+  for managed RDMA.
 - `ruapc::fetch_openapi` retrieves a peer's OpenAPI document over RPC,
   including TCP-only connections.
-- `ruapc::call_json` calls a method by name over TCP, WebSocket or HTTP/2.
-  It preserves the JSON result envelope and distinguishes remote framework
-  errors from application errors.
+- `ruapc::call_json` calls methods by name over TCP, WebSocket, HTTP/2,
+  direct RDMA or `ruapcd` with a JSON request.
+  It preserves the original JSON result envelope in `JsonReply::body`.
+  Use `ruapc::JsonMethod` to validate and store a name once for repeated calls.
 - `Router::is_valid_method_name` checks wire names without registering a method.
 
 ### Changed
 
+- The `ruapc` and `ruapc-demo` packages now enable
+  [`jemalloc`](docs/benchmark.md#allocator) by default for `ruapc`, `ruapcd`,
+  `client` and `server`. Library builds also compile jemalloc but leave the
+  application's global allocator unchanged.
+- **Breaking** `call_json` now borrows a request implementing
+  `serde::Serialize` and `schemars::JsonSchema`. Pass
+  `&serde_json::json!({"id": 42})` for an object. Parse previously encoded
+  JSON before calling, since a `String` now sends a JSON string.
+  `JsonReply` drops `framework_error`. Check `is_ok` for success and read
+  `body` for the full result, including any remote error.
+- **Breaking** Replace `ruapcctl` with `ruapc admin` in Linux diagnostic
+  scripts. Run `ruapc admin health --ruapcd /run/ruapc/manager.sock`
+  on the daemon's control socket. Remove the separate admin socket
+  configuration. [Diagnostics](docs/rdma-manager.md#read-only-diagnostics)
+  are available by default to all processes with socket access and to
+  connected RDMA peers. Use `ruapcd` only in trusted environments.
 - **Breaking** Every default router now registers
   [`SchemaService/openapi`](docs/builtin-services.md#schema-discovery).
   Rename any application method using that wire name before upgrading.

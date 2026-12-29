@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 /// A string payload, encoded as a JSON string or a MessagePack string.
 #[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+#[schemars(example = &"hello")]
 pub struct Request(pub String);
 
 #[ruapc::service]

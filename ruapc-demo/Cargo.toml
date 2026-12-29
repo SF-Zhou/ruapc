@@ -10,7 +10,8 @@ description.workspace = true
 license.workspace = true
 
 [features]
-default = ["metrics"]
+default = ["jemalloc", "metrics"]
+jemalloc = ["dep:tikv-jemallocator"]
 metrics = ["ruapc/metrics", "dep:metrics-exporter-summary", "dep:metrics-summary-protocol"]
 rdma = ["ruapc/rdma"]
 # Internal fixtures enabled by the self dev-dependency for integration tests.
@@ -27,6 +28,7 @@ metrics-exporter-summary = { workspace = true, optional = true }
 metrics-summary-protocol = { workspace = true, optional = true }
 schemars.workspace = true
 serde.workspace = true
+tikv-jemallocator = { workspace = true, optional = true }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

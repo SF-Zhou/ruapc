@@ -193,7 +193,7 @@ sample() (
         sleep 0.02
       done
       [[ -S $log.sock ]]
-      route=(--rdma-manager-sock "$log.sock") ;;
+      route=(--ruapcd "$log.sock") ;;
   esac
   numactl -C "$cpus" -m 0 ./client "$scheme://$addr" "${route[@]}" \
     --worker-threads "$workers" --pool-mem-mb 1024 --bench --use-msgpack \

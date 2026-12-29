@@ -1,7 +1,6 @@
-//! The bundled daemon installs this recorder only with --admin-sock.
 //! Store fixed-size summaries for known device and scheduling series. Do
 //! not retain method names, request identifiers or samples in the recorder.
-use crate::managed::admin::Series;
+use crate::managed::diagnostics::Series;
 use metrics::{
     Counter, CounterFn, Gauge, Histogram, HistogramFn, Key, KeyName, Metadata, Recorder,
     SharedString, Unit, atomics::AtomicU64,
@@ -42,7 +41,7 @@ struct TrackedHistogram {
 
 impl HistogramFn for TrackedHistogram {
     fn record(&self, value: f64) {
-        // Only the admin snapshot converts seconds to integer nanoseconds.
+        // Only the diagnostics snapshot converts seconds to integer nanoseconds.
         let sample = if self.seconds { value * 1e9 } else { value };
         self.local.count.fetch_add(1, Relaxed);
         self.local.sum.fetch_add(sample.round() as u64, Relaxed);
@@ -61,7 +60,7 @@ pub struct Diagnostics {
     registry: Arc<Mutex<Registry>>,
 }
 
-pub(super) struct AdminRecorder<R> {
+pub(super) struct DiagnosticsRecorder<R> {
     pub(super) local: Diagnostics,
     pub(super) exporter: R,
 }
@@ -100,7 +99,7 @@ impl Diagnostics {
     }
 }
 
-impl<R: Recorder> Recorder for AdminRecorder<R> {
+impl<R: Recorder> Recorder for DiagnosticsRecorder<R> {
     fn describe_counter(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
         self.exporter.describe_counter(key, unit, description);
     }
@@ -168,14 +167,14 @@ pub(in crate::managed::daemon) struct Handles {
 }
 
 #[test]
-fn admin_filters_and_converts_only_its_own_samples() {
+fn recorder_filters_and_converts_only_its_own_samples() {
     use crate::test_utils::{DebugValue, TestRecorder};
 
     const SECONDS: &str = "ruapc.managed.drain.duration.seconds";
     const REQUESTS: &str = "ruapc.managed.requests.total";
     const ACTIVE: &str = "ruapc.connections.active";
     let exporter = TestRecorder::new();
-    let (config, recorder) = super::Config::with_exporter("admin.sock".into(), exporter.clone());
+    let (config, recorder) = super::Config::with_exporter(exporter.clone());
     metrics::with_local_recorder(&recorder, || {
         metrics::histogram!(SECONDS).record(0.25);
         let requests = metrics::counter!(REQUESTS);
@@ -205,10 +204,10 @@ fn admin_filters_and_converts_only_its_own_samples() {
 }
 
 #[test]
-fn admin_collects_local_samples_without_an_exporter() {
+fn recorder_collects_local_samples_without_an_exporter() {
     const FRAMES: &str = "ruapc.managed.drain.frames";
     const BYTES: &str = "ruapc.rdma.read.bytes.total";
-    let (config, recorder) = super::Config::with_recorder("admin.sock".into());
+    let (config, recorder) = super::Config::with_recorder();
     metrics::with_local_recorder(&recorder, || {
         metrics::counter!(BYTES, "device" => "test0").increment(1024);
         metrics::histogram!(FRAMES).record(3.0);
@@ -225,14 +224,14 @@ fn admin_collects_local_samples_without_an_exporter() {
 }
 
 #[test]
-fn admin_forwards_untracked_metrics_and_their_descriptions() {
+fn recorder_forwards_untracked_metrics_and_their_descriptions() {
     use crate::test_utils::{DebugValue, TestRecorder};
 
     const CALLS: &str = "ruapc.client.calls.total";
     const ACTIVE: &str = "ruapc.client.calls.inflight";
     const DURATION: &str = "ruapc.client.call.duration.seconds";
     let exporter = TestRecorder::new();
-    let (config, recorder) = super::Config::with_exporter("admin.sock".into(), exporter.clone());
+    let (config, recorder) = super::Config::with_exporter(exporter.clone());
     metrics::with_local_recorder(&recorder, || {
         metrics::describe_counter!(CALLS, Unit::Count, "Completed calls");
         metrics::describe_gauge!(ACTIVE, Unit::Count, "Active calls");

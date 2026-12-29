@@ -2,7 +2,7 @@
 
 This unpublished crate demonstrates service registration, typed calls and
 echo/read/write workloads. Run the commands below from the workspace root.
-The [default build](../ruapc/README.md#quick-start) needs a C compiler.
+The [default build](../ruapc/README.md#quick-start) needs a C compiler, `sh` and `make`.
 TCP, WebSocket and HTTP need neither RDMA libraries nor a device.
 
 | Binary | Purpose |
@@ -10,7 +10,8 @@ TCP, WebSocket and HTTP need neither RDMA libraries nor a device.
 | `server` | Hosts `EchoService`, `GreetService` and `MemBenchService`. |
 | `client` | Makes individual calls or runs verified workloads at fixed concurrency or a scheduled arrival rate. |
 
-Both binaries enable `metrics` by default. Set the [collector environment
+Both binaries enable [`jemalloc`](../docs/benchmark.md#allocator) and
+`metrics` by default. Set the [collector environment
 variables](../docs/metrics.md#collector-export) in each process you want to
 monitor. With export enabled, even a one-shot client waits up to two seconds
 to send its final batch.
@@ -60,7 +61,14 @@ still try equivalent addresses within that attempt.
 
 The built-in [schema service](../docs/builtin-services.md#schema-discovery)
 exposes the complete OpenAPI document to RPC peers, even with
-`--listen-mode tcp`. Use `ruapc::fetch_openapi` from a Rust client.
+`--listen-mode tcp`. Use `ruapc::fetch_openapi` from a Rust client or try
+the [`ruapc` CLI](../docs/cli.md) against the same server.
+
+```bash
+cargo run -p ruapc -- tcp://127.0.0.1:8000
+cargo run -p ruapc -- tcp://127.0.0.1:8000/EchoService/echo
+cargo run -p ruapc -- tcp://127.0.0.1:8000/EchoService/echo call --text hello
+```
 
 ## HTTP and OpenAPI
 
@@ -208,8 +216,8 @@ cargo run -p ruapc-demo --bin client -- --help
 
 Server and client share `--worker-threads` (0 uses Tokio's default) and
 `--pool-mem-mb` (MiB, 0 uses the library default of 256 MiB).
-`RUST_LOG` controls tracing, with `info` as the fallback. The examples use
-the system allocator. Size the pool for all workers' attachments plus transport
+`RUST_LOG` controls tracing, with `info` as the fallback.
+Size the pool for all workers' attachments plus transport
 and server transfer buffers, accounting for the pool's
 [size classes and backing blocks](../ruapc-bufpool/README.md#allocation).
 Workload preparation fails if its buffers cannot be allocated.
@@ -299,7 +307,7 @@ cargo run --release -p ruapc --features rdma --bin ruapcd -- \
   --sock "$HOME"/.ruapc-demo/control.sock --config "$HOME"/.ruapc-demo/daemon.json
 ```
 
-In another terminal, pass `--rdma-manager-sock` to the default Linux client.
+In another terminal, pass `--ruapcd` to the default Linux client.
 It needs no libibverbs. This sets `SocketPoolConfig::rdma_manager_sock` and
 uses the managed buffer pool even for plain TCP, WebSocket and HTTP calls,
 which still use their local sockets. For `http+rdma://` with a prefix, set
@@ -307,7 +315,7 @@ which still use their local sockets. For `http+rdma://` with a prefix, set
 
 ```bash
 cargo run --release -p ruapc-demo --bin client -- tcp+rdma://127.0.0.1:8000 \
-  --rdma-manager-sock "$HOME"/.ruapc-demo/control.sock --rpc write-lent --buffer-size 1048576
+  --ruapcd "$HOME"/.ruapc-demo/control.sock --rpc write-lent --buffer-size 1048576
 ```
 
 Add `--pool-mem-mb 10240 --pool-preallocate` to allocate and register a
@@ -534,7 +542,7 @@ the run.
 
 Use [soak_manager.py](benchmarks/soak_manager.py) with the
 [release build above](#comparing-direct-and-managed-rdma). It needs
-`ruapcctl` and a `ruapcd` built with the default `metrics` feature.
+the `ruapc` CLI and a `ruapcd` built with the default `metrics` feature.
 Choose a fresh output directory and reserve seven CPU groups on the same
 NUMA node (28 consecutive CPUs at the defaults). This example runs for a
 day. Allow time for process startup and cleanup between waves.

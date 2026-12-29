@@ -1,5 +1,6 @@
 [package]
 name = "ruapc"
+default-run = "ruapc"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -16,7 +17,8 @@ all-features = true
 apt_packages = ["libibverbs-dev", "libclang-dev", "clang", "pkg-config"]
 
 [features]
-default = ["metrics"]
+default = ["jemalloc", "metrics"]
+jemalloc = ["dep:tikv-jemallocator"]
 metrics = [
     "dep:metrics",
     "dep:metrics-exporter-summary",
@@ -58,6 +60,7 @@ clap.workspace = true
 dashmap.workspace = true
 foldhash.workspace = true
 getrandom = { workspace = true, optional = true }
+hdrhistogram.workspace = true
 http-body-util.workspace = true
 humantime-serde.workspace = true
 hyper.workspace = true
@@ -68,12 +71,15 @@ metrics = { workspace = true, optional = true }
 metrics-exporter-summary = { workspace = true, optional = true }
 metrics-summary-sink-remote = { workspace = true, optional = true }
 openapiv3.workspace = true
+percent-encoding.workspace = true
 rmp-serde.workspace = true
-schemars.workspace = true
+schemars = { workspace = true, features = ["raw_value"] }
 serde = { workspace = true, features = ["rc"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 socket2.workspace = true
 thin-vec.workspace = true
+thread_local.workspace = true
+tikv-jemallocator = { workspace = true, optional = true }
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

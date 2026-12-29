@@ -41,9 +41,9 @@ The request carries only a byte count. The handler uses `remote_read` to pull
 the input, transforms the received bytes in place, then uses `remote_write`
 to fill the client's output buffer before replying.
 
-Use Rust 1.100 or later and a C compiler for the default build. For a minimal
-TCP service, see the [quick start](ruapc/README.md#quick-start). For this
-example, add the following to your application's `Cargo.toml`.
+The default build needs Rust 1.100 or later, a C compiler, `sh` and `make`.
+For a minimal TCP service, see the [quick start](ruapc/README.md#quick-start).
+For this example, add the following to your application's `Cargo.toml`.
 
 ```toml
 [features]
@@ -232,6 +232,16 @@ registers. Only the daemon and server need direct RDMA support.
 The [demo quick start](ruapc-demo/README.md#quick-start) runs a service host and
 typed client in separate processes. The same guide covers HTTP calls, interactive
 API documentation, remote-memory workloads and load testing.
+
+With the demo server running, use the [`ruapc` CLI](docs/cli.md) to explore
+the service and send a JSON string.
+
+```bash
+cargo run -p ruapc -- tcp://localhost:8000
+cargo run -p ruapc -- tcp://localhost:8000/EchoService/echo
+cargo run -p ruapc -- tcp://localhost:8000/EchoService/echo call --text hello
+# {"Ok":"hello"}
+```
 
 ## Further reading
 
