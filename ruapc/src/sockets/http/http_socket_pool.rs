@@ -81,10 +81,7 @@ impl HttpSocketPool {
         http.http1().keep_alive(true);
         Ok(Self {
             socket_map: ConnectionMap::default(),
-            service: Arc::new(HttpService::new(
-                config.normalized_http_base_path()?,
-                config.listen_mode,
-            )),
+            service: Arc::new(HttpService::new(config)?),
             http,
             task_supervisor,
         })

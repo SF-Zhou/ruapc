@@ -278,3 +278,104 @@ async fn authentication_and_authorization_rejections_are_distinct() {
     server.stop();
     server.join().await;
 }
+
+#[tokio::test]
+async fn unary_http_imports_only_configured_header_names() {
+    struct ExpectedTenant(Option<&'static str>);
+
+    impl Audit for ExpectedTenant {
+        async fn check(&self, ctx: &Context, _: &()) -> Result<()> {
+            assert_eq!(ctx.metadata().get_str("x-tenant")?, self.0);
+            assert_eq!(ctx.metadata().len(), usize::from(self.0.is_some()));
+            Ok(())
+        }
+    }
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (headers, tenant) in [(vec!["x-tenant".into()], Some("west")), (vec![], None)] {
+        let config = SocketPoolConfig {
+            listen_mode: ListenMode::HTTP,
+            http_metadata_headers: headers,
+            ..SocketPoolConfig::stream_only()
+        };
+        let mut router = Router::default();
+        Audit::ruapc_export(Arc::new(ExpectedTenant(tenant)), &mut router);
+        let server = Server::create(router, &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let response = http
+            .post(format!("http://{addr}/Audit/check"))
+            .header("X-Tenant", "west")
+            .header("Authorization", "Bearer ignored")
+            .header("X-RuaPC-Meta-X-Tenant", "ignored")
+            .header("X-RuaPC-Meta-Trace", "ignored")
+            .json(&())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        response.json::<Result<()>>().await.unwrap().unwrap();
+        server.stop();
+        server.join().await;
+    }
+}
+
+#[tokio::test]
+async fn unary_http_and_native_rpc_share_bearer_authentication() {
+    const BEARER: &str = "Bearer Test-Token";
+
+    async fn verify_bearer(call: &mut Call<'_>) -> Result<()> {
+        if call.metadata().get("authorization") != Some(BEARER.as_bytes()) {
+            return Err(ErrorKind::Unauthenticated.into());
+        }
+        call.extensions_mut().insert(Principal("alice".into()));
+        Ok(())
+    }
+
+    struct ProtectedAudit;
+    impl Audit for ProtectedAudit {
+        async fn check(&self, ctx: &Context, _: &()) -> Result<()> {
+            assert!(ctx.metadata().get("authorization") == Some(BEARER.as_bytes()));
+            assert_eq!(ctx.extensions().get::<Principal>().unwrap().0, "alice");
+            Ok(())
+        }
+    }
+
+    let config = SocketPoolConfig {
+        listen_mode: ListenMode::TCP | ListenMode::HTTP,
+        ..SocketPoolConfig::stream_only()
+    };
+    let mut router = Router::default();
+    Audit::ruapc_export(
+        Arc::new(ProtectedAudit),
+        router.with_middleware(verify_bearer),
+    );
+    let server = Server::create(router, &config).unwrap();
+    let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let ctx = Context::create(&config)
+        .unwrap()
+        .with_endpoint(format!("tcp://{addr}").parse().unwrap());
+
+    let client = Client::default();
+    for (credential, expected) in [
+        (Some(BEARER), Ok(())),
+        (None, Err(ErrorKind::Unauthenticated)),
+        (Some("Bearer invalid"), Err(ErrorKind::Unauthenticated)),
+    ] {
+        let mut request = http.post(format!("http://{addr}/Audit/check")).json(&());
+        let mut fields = Metadata::new();
+        if let Some(value) = credential {
+            request = request.header("Authorization", value);
+            fields.insert("authorization", value).unwrap();
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let unary = response.json::<Result<()>>().await.unwrap();
+        assert_eq!(unary.map_err(|e| e.kind), expected);
+
+        let native = client.with_metadata(fields).check(&ctx, &()).await;
+        assert_eq!(native.map_err(|e| e.kind), expected);
+    }
+    server.stop();
+    server.join().await;
+}

@@ -8,19 +8,24 @@ use std::{
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Either, Full};
-use hyper::{HeaderMap, Request, Response, StatusCode, Version, body::Incoming};
+use hyper::{
+    HeaderMap, Request, Response, StatusCode, Version, body::Incoming, header::HeaderName,
+};
 
 use super::{
     HttpSocketPool,
     http_socket::{ChannelBody, HttpSocket},
 };
 use crate::{
-    Error, ErrorKind, ListenMode, Message, MsgMeta, PayloadFormat, RawStream, Result, Socket,
-    State, TaskSupervisorHandle, msg::frame::MAX_MSG_SIZE, sockets::ws::web_socket_config,
+    Error, ErrorKind, ListenMode, Message, Metadata, MsgMeta, PayloadFormat, RawStream, Result,
+    Socket, SocketPoolConfig, State, TaskSupervisorHandle, msg::frame::MAX_MSG_SIZE,
+    sockets::ws::web_socket_config,
 };
 
 const UNARY_TIMEOUT_HEADER: &str = "x-ruapc-timeout-ms";
 const DEFAULT_UNARY_TIMEOUT_MS: u32 = 30_000;
+
+type HttpResponse = Response<Either<Full<Bytes>, ChannelBody>>;
 
 /// Immutable routing configuration shared by all connections in this pool.
 /// Only the HTML depends solely on this configuration; OpenAPI is read from
@@ -28,16 +33,41 @@ const DEFAULT_UNARY_TIMEOUT_MS: u32 = 30_000;
 pub(super) struct HttpService {
     base_path: String,
     listen_mode: ListenMode,
+    metadata_headers: Vec<HeaderName>,
     rapidoc: OnceLock<Bytes>,
 }
 
 impl HttpService {
-    pub(super) fn new(base_path: String, listen_mode: ListenMode) -> Self {
-        Self {
-            base_path,
-            listen_mode,
-            rapidoc: OnceLock::new(),
+    pub(super) fn new(config: &SocketPoolConfig) -> Result<Self> {
+        let mut metadata_headers = Vec::with_capacity(config.http_metadata_headers.len());
+        for name in &config.http_metadata_headers {
+            let key = HeaderName::try_from(name)
+                .ok()
+                .filter(|key| {
+                    !key.as_str().starts_with("x-ruapc-") && Metadata::is_valid_key(key.as_str())
+                })
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InvalidArgument,
+                        format!("invalid or reserved http_metadata_headers entry {name:?}"),
+                    )
+                })?;
+            metadata_headers.push(key);
         }
+        // Insert in wire order so the packed map only grows at its end.
+        metadata_headers.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        if let Some(pair) = metadata_headers.windows(2).find(|w| w[0] == w[1]) {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!("duplicate http_metadata_headers entry {:?}", pair[0]),
+            ));
+        }
+        Ok(Self {
+            base_path: config.normalized_http_base_path()?,
+            listen_mode: config.listen_mode,
+            metadata_headers,
+            rapidoc: OnceLock::new(),
+        })
     }
 
     pub(super) fn base_path(&self) -> &str {
@@ -50,7 +80,7 @@ impl HttpService {
         state: Arc<State>,
         addr: SocketAddr,
         supervisor: TaskSupervisorHandle,
-    ) -> Result<Response<Either<Full<Bytes>, ChannelBody>>> {
+    ) -> Result<HttpResponse> {
         if hyper_tungstenite::is_upgrade_request(&req) {
             if !self.listen_mode.contains(ListenMode::WS) {
                 return Ok(Self::not_found());
@@ -58,10 +88,7 @@ impl HttpService {
             // hyper_tungstenite checks the upgrade headers. Match the
             // dedicated WebSocket listener's request-line checks as well.
             if req.method() != hyper::Method::GET || req.version() != Version::HTTP_11 {
-                return Ok(Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .body(Either::Left(Full::new(Bytes::new())))
-                    .unwrap());
+                return Ok(Self::error_response(StatusCode::BAD_REQUEST, ""));
             }
             let ws_config = web_socket_config();
             let (response, websocket) = hyper_tungstenite::upgrade(&mut req, Some(ws_config))
@@ -93,10 +120,10 @@ impl HttpService {
         // Handle /_rpc: bidirectional streaming for reverse RPC.
         if req.method() == hyper::Method::POST && path == "/_rpc" {
             if req.version() != Version::HTTP_2 {
-                return Ok(Response::builder()
-                    .status(StatusCode::HTTP_VERSION_NOT_SUPPORTED)
-                    .body(Either::Left(Full::new(Bytes::new())))
-                    .unwrap());
+                return Ok(Self::error_response(
+                    StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+                    "",
+                ));
             }
             return HttpSocketPool::handle_rpc_stream(req, state, addr, &supervisor);
         }
@@ -145,12 +172,16 @@ impl HttpService {
             return Ok(Self::not_found());
         };
         let Some(timeout_ms) = unary_timeout_ms(req.headers()) else {
-            return Ok(Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Either::Left(Full::new(Bytes::from_static(
-                    b"X-RuaPC-Timeout-Ms must be a single integer from 1 to 4294967295",
-                ))))
-                .unwrap());
+            return Ok(Self::error_response(
+                StatusCode::BAD_REQUEST,
+                "X-RuaPC-Timeout-Ms must be a single integer from 1 to 4294967295",
+            ));
+        };
+        let Some(metadata) = self.unary_metadata(req.headers()) else {
+            return Ok(Self::error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid, repeated or oversized request metadata header",
+            ));
         };
 
         // Cap the request body at the wire-format message limit; an
@@ -159,10 +190,10 @@ impl HttpService {
         let bytes = match limited.collect().await {
             Ok(collected) => collected.to_bytes(),
             Err(e) if e.is::<http_body_util::LengthLimitError>() => {
-                return Ok(Response::builder()
-                    .status(413)
-                    .body(Either::Left(Full::new(Bytes::from("Payload Too Large"))))
-                    .unwrap());
+                return Ok(Self::error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Payload Too Large",
+                ));
             }
             Err(_) => return Ok(Self::internal_error()),
         };
@@ -172,7 +203,9 @@ impl HttpService {
         let (msgid, rx) = state
             .waiter
             .alloc(Duration::from_millis(u64::from(timeout_ms)));
-        let meta = MsgMeta::request(method, msgid, PayloadFormat::Json).with_timeout_ms(timeout_ms);
+        let mut meta =
+            MsgMeta::request(method, msgid, PayloadFormat::Json).with_timeout_ms(timeout_ms);
+        meta.metadata = metadata;
         let msg = Message::new(meta, bytes.into());
 
         let socket = Socket::HTTP(HttpSocket::ForResponse(msgid));
@@ -191,6 +224,21 @@ impl HttpService {
             .unwrap())
     }
 
+    fn unary_metadata(&self, headers: &HeaderMap) -> Option<Metadata> {
+        let mut metadata = Metadata::new();
+        for name in &self.metadata_headers {
+            let mut values = headers.get_all(name).into_iter();
+            let Some(value) = values.next() else {
+                continue;
+            };
+            if values.next().is_some() {
+                return None;
+            }
+            metadata.insert(name.as_str(), value.as_bytes()).ok()?;
+        }
+        Some(metadata)
+    }
+
     fn strip_base_path<'a>(&self, path: &'a str) -> Option<&'a str> {
         if self.base_path.is_empty() {
             return Some(path);
@@ -206,20 +254,19 @@ impl HttpService {
         }
     }
 
-    fn internal_error() -> Response<Either<Full<Bytes>, ChannelBody>> {
+    fn error_response(status: StatusCode, message: &'static str) -> HttpResponse {
         Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .body(Either::Left(Full::new(Bytes::from_static(
-                b"Internal Server Error",
-            ))))
+            .status(status)
+            .body(Either::Left(Full::new(Bytes::from(message))))
             .unwrap()
     }
 
-    fn not_found() -> Response<Either<Full<Bytes>, ChannelBody>> {
-        Response::builder()
-            .status(404)
-            .body(Either::Left(Full::new(Bytes::from("Not Found"))))
-            .unwrap()
+    fn internal_error() -> HttpResponse {
+        Self::error_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+    }
+
+    fn not_found() -> HttpResponse {
+        Self::error_response(StatusCode::NOT_FOUND, "Not Found")
     }
 }
 
@@ -244,7 +291,7 @@ mod tests {
     use std::{collections::BTreeMap, time::Instant};
 
     use super::*;
-    use crate::{ListenMode, Router, Server, SocketPoolConfig};
+    use crate::{Router, Server};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
@@ -253,12 +300,14 @@ mod tests {
 
     const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-    async fn listen_unary(router: Router) -> (Server, SocketAddr) {
+    async fn listen_unary(
+        router: Router,
+        http_metadata_headers: Vec<String>,
+    ) -> (Server, SocketAddr) {
         let config = SocketPoolConfig {
             listen_mode: ListenMode::HTTP,
-            #[cfg(feature = "rdma")]
-            rdma: None,
-            ..Default::default()
+            http_metadata_headers,
+            ..SocketPoolConfig::stream_only()
         };
         let server = Server::create(router, &config).unwrap();
         let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -279,7 +328,7 @@ mod tests {
                 Ok(())
             }),
         );
-        let (server, addr) = listen_unary(router).await;
+        let (server, addr) = listen_unary(router, vec![]).await;
         let mut stream = TcpStream::connect(addr).await.unwrap();
         stream.write_all(
             b"POST /Broken/encode HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
@@ -317,7 +366,7 @@ mod tests {
                 Ok(())
             }),
         );
-        let (server, addr) = listen_unary(router).await;
+        let (server, addr) = listen_unary(router, vec![]).await;
         for (timeout_header, timeout_ms) in [
             ("", 30_000_u32),
             ("X-RuaPC-Timeout-Ms: 45000\r\n", 45_000),
@@ -367,14 +416,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unary_rejects_invalid_timeout_before_reading_the_body() {
+    async fn unary_rejects_invalid_rpc_headers_before_reading_the_body() {
         let mut router = Router::default();
         router.add_method::<(), ()>(
             "Budget/check",
-            Box::new(|_, _| panic!("invalid timeout reached the handler")),
+            Box::new(|_, _| panic!("invalid RPC headers reached the handler")),
         );
-        let (server, addr) = listen_unary(router).await;
+        let mut selected = vec!["Authorization".to_owned()];
+        selected.extend((0..Metadata::MAX_ENTRIES).map(|i| format!("key-{i}")));
+        let too_many = selected
+            .iter()
+            .map(|key| format!("{key}: x\r\n"))
+            .collect::<String>();
+        let (server, addr) = listen_unary(router, selected).await;
 
+        let value = "x".repeat(Metadata::MAX_VALUE_LEN);
+        let combined = format!("key-0: {value}\r\nAuthorization: {value}\r\n");
+        let oversized_auth = format!("Authorization: {value}x\r\n");
         for header in [
             "X-RuaPC-Timeout-Ms:\r\n",
             "X-RuaPC-Timeout-Ms: 0\r\n",
@@ -383,6 +441,11 @@ mod tests {
             "X-RuaPC-Timeout-Ms: 4294967296\r\n",
             "X-RuaPC-Timeout-Ms: 10, 20\r\n",
             "X-RuaPC-Timeout-Ms: 10\r\nx-ruapc-timeout-ms: 20\r\n",
+            "Authorization: Bearer first\r\nauthorization: Bearer second\r\n",
+            "Key-1: a\r\nkey-1: b\r\n",
+            &too_many,
+            &oversized_auth,
+            &combined,
         ] {
             let mut stream = TcpStream::connect(addr).await.unwrap();
             let headers = format!(
@@ -399,10 +462,77 @@ mod tests {
                 response.starts_with(b"HTTP/1.1 400 Bad Request"),
                 "{header:?}"
             );
+            assert!(!response.windows(6).any(|w| w == b"Bearer"));
             assert_eq!(server.state().waiter.pending_count(), 0);
         }
         server.stop();
         server.join().await;
+    }
+
+    #[test]
+    fn unary_metadata_preserves_header_bytes_and_ignores_unrelated_headers() {
+        let service = HttpService::new(&SocketPoolConfig::stream_only()).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", "session=example".parse().unwrap());
+        headers.insert("proxy-authorization", "other".parse().unwrap());
+        headers.insert("x-api-key", "ignored".parse().unwrap());
+        headers.insert("x-ruapc-meta-authorization", "ignored".parse().unwrap());
+        headers.insert(UNARY_TIMEOUT_HEADER, "200".parse().unwrap());
+        assert!(service.unary_metadata(&headers).unwrap().is_empty());
+        headers.insert("authorization", "Digest a=b, c=d".parse().unwrap());
+        let metadata = service.unary_metadata(&headers).unwrap();
+        assert_eq!(
+            metadata.get_str("authorization").unwrap(),
+            Some("Digest a=b, c=d")
+        );
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(unary_timeout_ms(&headers), Some(200));
+    }
+
+    #[test]
+    fn unary_header_selection_replaces_defaults_and_accepts_lowercase_tokens() {
+        let config = SocketPoolConfig {
+            http_metadata_headers: vec!["X-API-Key".into(), "Tag!#$%&'*+-.^_`|~".into()],
+            ..SocketPoolConfig::stream_only()
+        };
+        let service = HttpService::new(&config).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "ignored".parse().unwrap());
+        headers.insert("tag!#$%&'*+-.^_`|~", "trace".parse().unwrap());
+        headers.insert(
+            "x-api-key",
+            hyper::header::HeaderValue::from_bytes(b"a\xff").unwrap(),
+        );
+        let metadata = service.unary_metadata(&headers).unwrap();
+        assert_eq!(metadata.len(), 2);
+        assert_eq!(metadata.get("x-api-key"), Some(b"a\xff".as_slice()));
+        assert_eq!(
+            metadata.get_str("tag!#$%&'*+-.^_`|~").unwrap(),
+            Some("trace")
+        );
+    }
+
+    #[test]
+    fn invalid_unary_header_selection_fails_at_startup() {
+        for names in [
+            vec![""],
+            vec!["bad key"],
+            vec!["bad:key"],
+            vec![":method"],
+            vec!["RuaPC-id"],
+            vec!["X-RuaPC-Timeout-Ms"],
+            vec!["x-ruapc-control"],
+            vec!["Authorization", "authorization"],
+        ] {
+            let config = SocketPoolConfig {
+                http_metadata_headers: names.into_iter().map(String::from).collect(),
+                ..SocketPoolConfig::stream_only()
+            };
+            let Err(error) = HttpService::new(&config) else {
+                panic!("accepted invalid metadata headers");
+            };
+            assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        }
     }
 
     #[tokio::test]
@@ -417,7 +547,7 @@ mod tests {
                 Ok(())
             }),
         );
-        let (server, addr) = listen_unary(router).await;
+        let (server, addr) = listen_unary(router, vec![]).await;
         let mut stream = TcpStream::connect(addr).await.unwrap();
         stream
             .write_all(

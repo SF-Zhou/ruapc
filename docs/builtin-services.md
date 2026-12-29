@@ -48,11 +48,60 @@ request body. A JSON response encoding failure returns HTTP 500.
 On framed transports, each [`RUA!` frame](../DESIGN.md#frame-layouts)
 must be smaller than 64 MiB including headers and metadata.
 
-Generated handlers normally return HTTP 200 with the JSON `Result<T, E>`
-declared in OpenAPI. Request decoding failures and handler panics also
-produce HTTP 200, but the `Err` contains a `ruapc::Error` even for custom `E`.
+Generated handlers return HTTP 200 with the declared JSON `Result<T, E>`.
+Request decoding failures, handler panics and
+[middleware](middleware.md) rejections, including `Unauthenticated` and
+`PermissionDenied`, also produce HTTP 200. Their `Err` contains a
+`ruapc::Error` even for custom `E`. When the error schemas differ, OpenAPI
+uses `anyOf` for the declared result and the framework `Err` envelope.
+Both alternatives may match the same JSON. A raw `Router::add_method`
+registration describes only its supplied response type.
 Unary HTTP carries no framework-error flag. Typed clients use that flag
 to convert framework errors to `E`.
+
+### Unary HTTP request metadata
+
+On a unary JSON POST, server middleware reads [application fields](middleware.md#metadata-and-extensions)
+through `call.metadata()`. The handler sees the same fields through
+`ctx.metadata()`. Only headers listed in `SocketPoolConfig::http_metadata_headers`
+enter metadata. The list applies to all unary methods on the listener.
+
+| Configuration | Headers imported into metadata |
+|---|---|
+| Field omitted | Only `Authorization`. For example, `Authorization: Bearer example` becomes `authorization` with value `Bearer example`. |
+| `[]` | None. Each unary request has empty application metadata. |
+| `["X-API-Key", "Traceparent"]` | Only `x-api-key` and `traceparent`. The list replaces the default. |
+
+To accept all three headers, include each name explicitly.
+
+```rust
+use ruapc::{ListenMode, SocketPoolConfig};
+
+let config = SocketPoolConfig {
+    listen_mode: ListenMode::HTTP,
+    http_metadata_headers: vec![
+        "Authorization".into(),
+        "X-API-Key".into(),
+        "Traceparent".into(),
+    ],
+    ..SocketPoolConfig::stream_only()
+};
+```
+
+The server lowercases names at startup and rejects duplicates, invalid
+metadata keys and names starting with `x-ruapc-`. Each selected header
+keeps its full lowercase name. Unlisted headers are ignored.
+
+Values retain the bytes accepted by the HTTP parser, including any
+authentication scheme. RuaPC does not split commas, decode credentials or
+authenticate callers. Middleware must validate credentials before storing a
+verified identity in [local extensions](middleware.md#metadata-and-extensions).
+Native RPC clients can supply the same metadata keys.
+
+Repeated selected headers and exceeded metadata limits return HTTP 400
+before body collection and RPC dispatch. The timeout header below applies
+even when the list is empty. Framed HTTP/2 calls carry each request's
+metadata inside the RPC stream, independently of this setting.
 
 ### Unary HTTP response timeout
 
