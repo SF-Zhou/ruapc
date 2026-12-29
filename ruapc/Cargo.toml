@@ -69,9 +69,9 @@ metrics-exporter-summary = { workspace = true, optional = true }
 metrics-summary-sink-remote = { workspace = true, optional = true }
 openapiv3.workspace = true
 rmp-serde.workspace = true
-schemars.workspace = true
+schemars = { workspace = true, features = ["raw_value"] }
 serde = { workspace = true, features = ["rc"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 socket2.workspace = true
 thin-vec.workspace = true
 tokio.workspace = true

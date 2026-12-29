@@ -14,7 +14,7 @@
 //! Payloads default to MessagePack;
 //! setting [`Client::use_msgpack`] to `false` selects JSON. Without the service
 //! trait, use [`fetch_openapi`] to discover methods over RPC and [`call_json`]
-//! to call a framed stream method by name.
+//! to call them by name over framed streams, direct RDMA or `ruapcd`.
 //!
 //! The optional `rdma` feature requires libibverbs development files.
 //! With it enabled, [`SocketPoolConfig::default`] enables direct RDMA.
@@ -83,7 +83,7 @@ pub use ruapc_wire::MethodName;
 mod client;
 #[cfg(target_os = "linux")]
 pub mod managed;
-pub use client::{Client, ClientWithBuffers, JsonReply, call_json};
+pub use client::{Client, ClientWithBuffers, JsonMethod, JsonReply, call_json};
 
 mod core;
 #[doc(hidden)]

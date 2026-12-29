@@ -2,7 +2,7 @@
 
 mod body;
 mod json;
-pub use json::{JsonReply, call_json};
+pub use json::{JsonMethod, JsonReply, call_json};
 
 use body::{Direct, Prepared, RequestBody, SendPath};
 use schemars::JsonSchema;
@@ -850,7 +850,8 @@ mod tests {
             ..Client::default()
         };
         let body = r#"{ "id": 340282366920938463463374607431768211455, "v": 1.00e2 }"#;
-        let mut request = Box::pin(call_json(&client, &ctx, "Test/raw", body));
+        let raw: &serde_json::value::RawValue = serde_json::from_str(body).unwrap();
+        let mut request = Box::pin(call_json(&client, &ctx, "Test/raw", &raw));
         assert!(futures_util::poll!(request.as_mut()).is_pending());
         let sent = Sent::decode(queue.try_recv().unwrap()).message();
         assert_eq!(sent.meta.method.as_str(), "Test/raw");

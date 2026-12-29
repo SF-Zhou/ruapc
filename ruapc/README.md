@@ -171,25 +171,35 @@ The built-in [schema service](https://github.com/SF-Zhou/ruapc/blob/main/docs/bu
 exposes the complete document to RPC peers, including callers over reverse
 connections.
 
-Use `ruapc::call_json` with a known wire name and a single JSON value when
-you do not have the service trait. It works over TCP, WebSocket and HTTP/2.
-The client keeps its timeout and retry settings. This call always uses JSON
-and leaves the codec for typed calls unchanged.
+Use `ruapc::call_json` with a known wire name and a `serde_json::Value`
+or another type implementing `serde::Serialize` and `schemars::JsonSchema`.
+It works over TCP, WebSocket, HTTP/2, direct RDMA and RDMA through `ruapcd`.
+It keeps the client's timeout and retry settings and leaves the codec for
+typed calls unchanged.
 
 ```rust
 async fn example(client: &ruapc::Client, ctx: &ruapc::Context) -> ruapc::Result<()> {
-    let request = r#"{"message":"Rua!"}"#;
-    let reply = ruapc::call_json(client, ctx, "EchoService/echo", request).await?;
+    let request = serde_json::json!({"message": "Rua!"});
+    let reply = ruapc::call_json(client, ctx, "EchoService/echo", &request).await?;
     assert!(reply.is_ok);
     assert_eq!(reply.body, r#"{"Ok":"Rua!"}"#);
     Ok(())
 }
 ```
 
-`reply.body` contains the original JSON result, including any application
-error. A remote runtime error also sets `reply.framework_error`. A local,
-transport or reply decoding failure returns `Err`. Use the typed API for
-buffer attachments or RDMA.
+A `String` serializes as a JSON string. For an existing JSON document,
+parse it into a `serde_json::Value` first. Use `Box<serde_json::value::RawValue>`
+to preserve large integers and the original spelling of numbers.
+
+For repeated calls, validate the name once with
+`let method = ruapc::JsonMethod::new("EchoService/echo")?;`.
+Reuse `method.call(client, ctx, &request).await?` across requests.
+The method stores only the wire name and performs no schema lookup.
+
+`reply.body` contains the original JSON result. `reply.is_ok` is true for
+an `Ok` response and false for both application and remote framework errors.
+A local, transport or reply decoding failure returns `Err`. Use the typed
+API for RDMA callbacks or buffer attachments.
 
 ## Remote memory
 

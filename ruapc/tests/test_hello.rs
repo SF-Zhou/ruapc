@@ -61,7 +61,7 @@ async fn test_hello() {
 
 #[tokio::test]
 async fn dynamic_json_and_typed_messagepack_share_a_stream_client() {
-    use ruapc::{Client, Context, ErrorKind, Router, Server, call_json};
+    use ruapc::{Client, Context, ErrorKind, JsonMethod, Router, Server, call_json};
 
     let mut router = Router::default();
     Arc::new(FooImpl).ruapc_export(&mut router);
@@ -73,21 +73,42 @@ async fn dynamic_json_and_typed_messagepack_share_a_stream_client() {
     let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let client = Client::default();
     let ctx = Context::create(&config).unwrap();
+    let hello = JsonMethod::new("Foo/hello").unwrap();
+    assert_eq!(hello.as_str(), "Foo/hello");
+    assert_eq!(
+        JsonMethod::new("Foo").unwrap_err().kind,
+        ErrorKind::InvalidArgument
+    );
     for scheme in ["tcp", "ws", "http"] {
         let ctx = ctx.with_endpoint(format!("{scheme}://{addr}").parse().unwrap());
-        let reply = call_json(&client, &ctx, "Foo/hello", r#""world""#)
+        let reply = call_json(&client, &ctx, "Foo/hello", &serde_json::json!("world"))
             .await
             .unwrap();
         assert!(reply.is_ok);
         assert_eq!(reply.body, r#"{"Ok":"hello world!"}"#);
-        let missing = call_json(&client, &ctx, "Foo/missing", "null")
+        let repeated = hello
+            .call(&client, &ctx, &serde_json::json!("world"))
+            .await
+            .unwrap();
+        assert!(repeated.is_ok);
+        assert_eq!(repeated.body, reply.body);
+        // An owned Rust string is a JSON string even when it looks like an object.
+        let text = r#"{"id":42}"#.to_owned();
+        let reply = call_json(&client, &ctx, "Foo/hello", &text).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<ruapc::Result<String>>(&reply.body)
+                .unwrap()
+                .unwrap(),
+            format!("hello {text}!")
+        );
+        let missing = call_json(&client, &ctx, "Foo/missing", &serde_json::Value::Null)
             .await
             .unwrap();
         assert!(!missing.is_ok);
-        assert_eq!(
-            missing.framework_error.unwrap().kind,
-            ErrorKind::InvalidArgument
-        );
+        let error = serde_json::from_str::<ruapc::Result<()>>(&missing.body)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
         assert!(client.use_msgpack);
         assert_eq!(
             client.hello(&ctx, &"typed".into()).await.unwrap(),

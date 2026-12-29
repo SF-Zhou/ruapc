@@ -315,6 +315,10 @@ async fn reserved_calls_preserve_qp(network: &SocketPoolConfig, sdk: &SocketPool
     assert_eq!(before.len(), 1);
     let source = ctx.state.buffer_pool.allocate(64).unwrap();
     for method in [DELIVER_METHOD, VALIDATE_METHOD] {
+        let error = ruapc::call_json(&client, &ctx, method, &serde_json::Value::Null)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
         // Managed clients can use the cached template for the ordinary call.
         // Adding a memory attachment always sends the request through a worker.
         let error = client
@@ -391,6 +395,42 @@ async fn msgpack_large_request_response_and_echo() {
 #[tokio::test]
 async fn json_large_request_response_and_echo() {
     request_response_and_echo(false).await;
+}
+
+#[tokio::test]
+async fn dynamic_json_uses_inline_and_multi_block_rdma_with_a_typed_client() {
+    let (_, server, ctx) = setup(&config()).await;
+    let client = client(true);
+    for len in [16, ruapc_wire::BODY_CHUNK_SIZE + 1] {
+        let input = blob(len, 7);
+        let request = serde_json::to_value(&input).unwrap();
+        let reply = ruapc::call_json(&client, &ctx, "LargePayloadService/echo", &request)
+            .await
+            .unwrap();
+        assert!(reply.is_ok);
+        assert_eq!(
+            serde_json::from_str::<Result<Blob>>(&reply.body)
+                .unwrap()
+                .unwrap(),
+            input
+        );
+    }
+    let missing = ruapc::call_json(
+        &client,
+        &ctx,
+        "LargePayloadService/missing",
+        &serde_json::Value::Null,
+    )
+    .await
+    .unwrap();
+    assert!(!missing.is_ok);
+    let error = serde_json::from_str::<Result<()>>(&missing.body)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidArgument);
+    let small = blob(32, 9);
+    assert_eq!(client.echo(&ctx, &small).await.unwrap(), small);
+    stop(server, ctx).await;
 }
 
 async fn payload_with_attachments(use_msgpack: bool) {
