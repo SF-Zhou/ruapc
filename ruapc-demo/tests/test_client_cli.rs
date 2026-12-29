@@ -51,6 +51,10 @@ async fn binaries_report_demo_and_linked_core_features_separately() {
             .collect();
         assert_eq!(core, ruapc::BUILD_FEATURES);
         assert_eq!(
+            report.lines().any(|s| s == "ruapc-demo/jemalloc"),
+            cfg!(feature = "jemalloc")
+        );
+        assert_eq!(
             report.lines().any(|s| s == "ruapc-demo/rdma"),
             cfg!(feature = "rdma")
         );

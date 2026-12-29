@@ -10,6 +10,10 @@ use std::{error::Error, path::PathBuf};
 #[cfg(target_os = "linux")]
 use tracing_subscriber::EnvFilter;
 
+#[cfg(feature = "jemalloc")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[cfg(target_os = "linux")]
 #[derive(Parser)]
 #[command(about = "Share a RuaPC RDMA client pool across local processes")]

@@ -34,6 +34,8 @@ impl RuntimeOptions {
         const FEATURES: &[&str] = &[
             #[cfg(feature = "default")]
             "default",
+            #[cfg(feature = "jemalloc")]
+            "jemalloc",
             #[cfg(feature = "metrics")]
             "metrics",
             #[cfg(feature = "rdma")]

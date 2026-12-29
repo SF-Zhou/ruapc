@@ -25,6 +25,10 @@ use tokio::runtime::Builder;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[cfg(feature = "jemalloc")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn ruapcd_from_env() -> Option<PathBuf> {
     std::env::var_os("RUAPC_RUAPCD")
         .filter(|path| !path.is_empty())

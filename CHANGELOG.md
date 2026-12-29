@@ -26,6 +26,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- The `ruapc` and `ruapc-demo` packages now enable
+  [`jemalloc`](docs/benchmark.md#allocator) by default for `ruapc`, `ruapcd`,
+  `client` and `server`. Library builds also compile jemalloc but leave the
+  application's global allocator unchanged.
 - **Breaking** `call_json` now borrows a request implementing
   `serde::Serialize` and `schemars::JsonSchema`. Pass
   `&serde_json::json!({"id": 42})` for an object. Parse previously encoded

@@ -16,8 +16,9 @@ transports, see the [project README](https://github.com/SF-Zhou/ruapc#example).
 
 ## Quick start
 
-Use Rust 1.100 or later. The default build needs a C compiler for the
-metrics exporter's TLS dependency. TCP, WebSocket and HTTP need no RDMA
+Use Rust 1.100 or later. The default build needs a C compiler for jemalloc
+and the metrics exporter's TLS dependency. Building jemalloc also requires
+`sh` and `make`. TCP, WebSocket and HTTP need no RDMA
 libraries. Add these dependencies to your application's `Cargo.toml`.
 
 ```toml
@@ -162,6 +163,11 @@ Install a [`metrics` 0.25](https://docs.rs/metrics/0.25/metrics/) recorder
 before traffic or disable instrumentation with `default-features = false`.
 `ruapcd` and the demo binaries also support
 [collector export](https://github.com/SF-Zhou/ruapc/blob/main/docs/metrics.md#collector-export).
+
+The default [`jemalloc` feature](https://github.com/SF-Zhou/ruapc/blob/main/docs/benchmark.md#allocator)
+sets the global allocator only in the `ruapc` and `ruapcd` binaries.
+Library users also compile jemalloc. To skip that native build while keeping
+metrics, set `default-features = false` and `features = ["metrics"]`.
 
 ## Call a method by name
 

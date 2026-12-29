@@ -1,11 +1,13 @@
 # RuaPC CLI
 
 Use `ruapc` to explore an API and call methods without a service trait.
-Install it from the workspace root. For TCP, WebSocket, HTTP/2 and Linux
-clients using `ruapcd`, the CLI needs no RDMA libraries.
+Install it from the workspace root. These commands keep the default
+[`jemalloc` feature](benchmark.md#allocator) and disable metrics. Building
+jemalloc requires a C compiler, `sh` and `make`. For TCP, WebSocket, HTTP/2
+and Linux clients using `ruapcd`, the CLI needs no RDMA libraries.
 
 ```bash
-cargo install --path ruapc --bin ruapc --no-default-features
+cargo install --path ruapc --bin ruapc --no-default-features --features jemalloc
 ```
 
 For [direct RDMA](#direct-rdma), install the
@@ -13,7 +15,7 @@ For [direct RDMA](#direct-rdma), install the
 and enable the `rdma` feature.
 
 ```bash
-cargo install --path ruapc --bin ruapc --no-default-features --features rdma
+cargo install --path ruapc --bin ruapc --no-default-features --features jemalloc,rdma
 ```
 
 To run from the checkout, use `cargo run -p ruapc -- URL [ACTION]`. Add

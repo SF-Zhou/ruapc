@@ -17,7 +17,8 @@ all-features = true
 apt_packages = ["libibverbs-dev", "libclang-dev", "clang", "pkg-config"]
 
 [features]
-default = ["metrics"]
+default = ["jemalloc", "metrics"]
+jemalloc = ["dep:tikv-jemallocator"]
 metrics = [
     "dep:metrics",
     "dep:metrics-exporter-summary",
@@ -78,6 +79,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 socket2.workspace = true
 thin-vec.workspace = true
 thread_local.workspace = true
+tikv-jemallocator = { workspace = true, optional = true }
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

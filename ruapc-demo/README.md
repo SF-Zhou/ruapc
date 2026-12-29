@@ -2,7 +2,7 @@
 
 This unpublished crate demonstrates service registration, typed calls and
 echo/read/write workloads. Run the commands below from the workspace root.
-The [default build](../ruapc/README.md#quick-start) needs a C compiler.
+The [default build](../ruapc/README.md#quick-start) needs a C compiler, `sh` and `make`.
 TCP, WebSocket and HTTP need neither RDMA libraries nor a device.
 
 | Binary | Purpose |
@@ -10,7 +10,8 @@ TCP, WebSocket and HTTP need neither RDMA libraries nor a device.
 | `server` | Hosts `EchoService`, `GreetService` and `MemBenchService`. |
 | `client` | Makes individual calls or runs verified workloads at fixed concurrency or a scheduled arrival rate. |
 
-Both binaries enable `metrics` by default. Set the [collector environment
+Both binaries enable [`jemalloc`](../docs/benchmark.md#allocator) and
+`metrics` by default. Set the [collector environment
 variables](../docs/metrics.md#collector-export) in each process you want to
 monitor. With export enabled, even a one-shot client waits up to two seconds
 to send its final batch.
@@ -215,8 +216,8 @@ cargo run -p ruapc-demo --bin client -- --help
 
 Server and client share `--worker-threads` (0 uses Tokio's default) and
 `--pool-mem-mb` (MiB, 0 uses the library default of 256 MiB).
-`RUST_LOG` controls tracing, with `info` as the fallback. The examples use
-the system allocator. Size the pool for all workers' attachments plus transport
+`RUST_LOG` controls tracing, with `info` as the fallback.
+Size the pool for all workers' attachments plus transport
 and server transfer buffers, accounting for the pool's
 [size classes and backing blocks](../ruapc-bufpool/README.md#allocation).
 Workload preparation fails if its buffers cannot be allocated.
