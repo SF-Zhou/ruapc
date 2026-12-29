@@ -1,8 +1,13 @@
-//! Drive the standalone manager and CLI through their actual private sockets.
+//! Drive the standalone manager and CLI through the shared manager socket.
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
-use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
+use std::{
+    os::unix::fs::{FileTypeExt, PermissionsExt},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use ruapc::{
     managed::test_utils::{Daemon, config},
@@ -26,8 +31,9 @@ impl Download for Service {
 }
 
 async fn run_cli(path: &Path, args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_ruapcctl"))
-        .arg("--sock")
+    let output = Command::new(env!("CARGO_BIN_EXE_ruapc"))
+        .arg("admin")
+        .arg("--ruapcd")
         .arg(path)
         .args(args)
         .output()
@@ -63,7 +69,7 @@ async fn daemon_reports_build_features_without_a_socket() {
 
 #[cfg(feature = "metrics")]
 #[tokio::test]
-async fn daemon_exports_requests_with_and_without_admin_socket() {
+async fn daemon_exports_requests_and_reports_them_in_diagnostics() {
     use std::cell::Cell;
 
     use http_body_util::{BodyExt, Full};
@@ -118,33 +124,28 @@ async fn daemon_exports_requests_with_and_without_admin_socket() {
     Arc::new(Service).ruapc_export(&mut router);
     let server = Server::create(router, &config).unwrap();
     let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    for admin in [false, true] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1/batches", listener.local_addr().unwrap());
-        let daemon = Daemon::spawn(
-            env!("CARGO_BIN_EXE_ruapcd"),
-            &config,
-            admin,
-            Some((&url, "test-token")),
-        )
-        .await;
-        let ctx = Context::create(&daemon.client_config())
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/batches", listener.local_addr().unwrap());
+    let daemon = Daemon::spawn(
+        env!("CARGO_BIN_EXE_ruapcd"),
+        &config,
+        Some((&url, "test-token")),
+    )
+    .await;
+    let ctx = Context::create(&daemon.client_config())
+        .unwrap()
+        .with_endpoint(Endpoint::rdma(Transport::TCP, [address]).unwrap());
+    Client::default().block(&ctx, &()).await.unwrap();
+    timeout(Duration::from_secs(5), collect(listener, daemon.child.id()))
+        .await
+        .expect("collector did not receive the daemon request count");
+    let rows = inspect(&daemon.sock, "metrics").await;
+    assert!(
+        rows.as_array()
             .unwrap()
-            .with_endpoint(Endpoint::rdma(Transport::TCP, [address]).unwrap());
-        Client::default().block(&ctx, &()).await.unwrap();
-        timeout(Duration::from_secs(5), collect(listener, daemon.child.id()))
-            .await
-            .expect("collector did not receive the daemon request count");
-        if admin {
-            let rows = inspect(&daemon.sock.with_file_name("admin.sock"), "metrics").await;
-            assert!(
-                rows.as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|row| row["name"] == REQUESTS && row["value"].as_u64().unwrap() > 0)
-            );
-        }
-    }
+            .iter()
+            .any(|row| row["name"] == REQUESTS && row["value"].as_u64().unwrap() > 0)
+    );
     server.stop();
     server.join().await;
 }
@@ -158,13 +159,30 @@ async fn operator_sees_live_clients_physical_reads_and_disconnects() {
     Arc::new(Service).ruapc_export(&mut router);
     let server = Server::create(router, &config).unwrap();
     let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let daemon = Daemon::with_admin(env!("CARGO_BIN_EXE_ruapcd"), &config).await;
-    let admin = daemon.sock.with_file_name("admin.sock");
+    let daemon = Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &config).await;
+    let sockets: Vec<_> = std::fs::read_dir(daemon.sock.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().unwrap().is_socket())
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(sockets.as_slice(), std::slice::from_ref(&daemon.sock));
     assert_eq!(
-        std::fs::metadata(&admin).unwrap().permissions().mode() & 0o777,
+        std::fs::metadata(&daemon.sock)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
         0o600
     );
-    let idle = inspect(&admin, "stats").await;
+    let output = Command::new(env!("CARGO_BIN_EXE_ruapc"))
+        .args(["admin", "stats", "--json"])
+        .env("RUAPC_RUAPCD", &daemon.sock)
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let idle: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(idle["pid"], daemon.child.id());
     assert_eq!(idle["clients"], serde_json::json!([]));
     assert_eq!(idle["rdma"]["paths"], serde_json::json!([]));
@@ -178,7 +196,7 @@ async fn operator_sees_live_clients_physical_reads_and_disconnects() {
     let held = b.state.buffer_pool.allocate(65536).unwrap();
     let response = Client::default().block(&a, &()).await.unwrap();
     assert_eq!(response, "a".repeat(128 * 1024));
-    let clients = inspect(&admin, "clients").await;
+    let clients = inspect(&daemon.sock, "clients").await;
     let clients = clients.as_array().unwrap();
     assert_eq!(clients.len(), 2);
     assert_ne!(clients[0]["id"], clients[1]["id"]);
@@ -193,7 +211,10 @@ async fn operator_sees_live_clients_physical_reads_and_disconnects() {
         .unwrap();
     assert!(rx["rx_bytes"].as_u64().unwrap() >= 128 * 1024);
     assert_eq!(rx["staging_bytes"], 0);
-    assert_eq!(inspect(&admin, "stats").await["rx_bytes"], rx["rx_bytes"]);
+    assert_eq!(
+        inspect(&daemon.sock, "stats").await["rx_bytes"],
+        rx["rx_bytes"]
+    );
     assert!(clients.iter().any(|c| c["rx_bytes"] == 0));
     assert!(
         clients
@@ -201,18 +222,21 @@ async fn operator_sees_live_clients_physical_reads_and_disconnects() {
             .any(|c| c["application_bytes"].as_u64().unwrap() >= 65536)
     );
     assert!(
-        inspect(&admin, "connections").await[0]["healthy"]
+        inspect(&daemon.sock, "connections").await[0]["healthy"]
             .as_bool()
             .unwrap()
     );
-    let paths = run_cli(&admin, &["connections"]).await;
+    let paths = run_cli(&daemon.sock, &["connections"]).await;
     assert!(paths.lines().nth(1).unwrap().starts_with("S1\t"));
-    assert_eq!(inspect(&admin, "devices").await[0]["read_wr_limit"], 32);
-    assert_eq!(inspect(&admin, "health").await["responsive"], true);
+    assert_eq!(
+        inspect(&daemon.sock, "devices").await[0]["read_wr_limit"],
+        32
+    );
+    assert_eq!(inspect(&daemon.sock, "health").await["responsive"], true);
     #[cfg(feature = "metrics")]
     {
         assert!(clients.iter().any(|c| c["admitted"] == 1));
-        let metrics = inspect(&admin, "metrics").await;
+        let metrics = inspect(&daemon.sock, "metrics").await;
         assert!(metrics.as_array().unwrap().iter().any(|row| {
             row["name"] == "ruapc.rdma.read.bytes.total"
                 && row["value"].as_u64().unwrap() >= 128 * 1024
@@ -224,11 +248,14 @@ async fn operator_sees_live_clients_physical_reads_and_disconnects() {
         }));
     }
     #[cfg(not(feature = "metrics"))]
-    assert_eq!(inspect(&admin, "metrics").await, serde_json::json!([]));
+    assert_eq!(
+        inspect(&daemon.sock, "metrics").await,
+        serde_json::json!([])
+    );
     drop((held, a, b));
     timeout(Duration::from_secs(5), async {
         loop {
-            let status = inspect(&admin, "stats").await;
+            let status = inspect(&daemon.sock, "stats").await;
             if status["clients"] == serde_json::json!([])
                 && status["application_bytes"] == 0
                 && status["rx_bytes"] == 0
@@ -271,15 +298,14 @@ async fn scheduling_accounts_follow_processes_across_states_and_exit() {
     // transport buffer allocation is needed for application registration.
     let mut manager = config();
     manager.buffer_pool_memory = 4 << 20;
-    let daemon = Daemon::with_admin(env!("CARGO_BIN_EXE_ruapcd"), &manager).await;
-    let admin = daemon.sock.with_file_name("admin.sock");
+    let daemon = Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &manager).await;
     let local = Context::create(&daemon.client_config()).unwrap();
     let mut held = local.state.buffer_pool.allocate(4 << 20).unwrap();
     held[0] = 42;
     let wait_for = async |count| {
         timeout(Duration::from_secs(10), async {
             loop {
-                let rows = inspect(&admin, "clients").await;
+                let rows = inspect(&daemon.sock, "clients").await;
                 if rows.as_array().unwrap().len() == count {
                     return rows;
                 }
@@ -311,7 +337,7 @@ async fn scheduling_accounts_follow_processes_across_states_and_exit() {
     assert_eq!(children.len(), 2);
     assert_eq!(children[0]["account"], children[1]["account"]);
     assert_ne!(children[0]["account"], parent["account"]);
-    let table = run_cli(&admin, &["clients"]).await;
+    let table = run_cli(&daemon.sock, &["clients"]).await;
     let labels: Vec<_> = table
         .lines()
         .skip(1)
@@ -320,7 +346,7 @@ async fn scheduling_accounts_follow_processes_across_states_and_exit() {
     assert_eq!(labels, ["A1", "A2", "A2"]);
     let wait_bytes = async |bytes: usize| {
         timeout(Duration::from_secs(10), async {
-            while inspect(&admin, "stats").await["application_bytes"] != bytes {
+            while inspect(&daemon.sock, "stats").await["application_bytes"] != bytes {
                 sleep(Duration::from_millis(20)).await;
             }
         })
@@ -340,11 +366,12 @@ async fn scheduling_accounts_follow_processes_across_states_and_exit() {
 
 #[tokio::test]
 async fn a_stalled_handshake_and_full_client_budget_only_refuse_new_states() {
+    use tokio::io::AsyncWriteExt;
+
     let mut config = config();
     config.rdma_manager_max_clients = 3;
     config.rdma_manager_max_handshakes = 1;
-    let daemon = Daemon::with_admin(env!("CARGO_BIN_EXE_ruapcd"), &config).await;
-    let admin = daemon.sock.with_file_name("admin.sock");
+    let daemon = Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &config).await;
     let config = daemon.client_config();
     let reconnect = || async {
         timeout(Duration::from_secs(3), async {
@@ -359,35 +386,42 @@ async fn a_stalled_handshake_and_full_client_budget_only_refuse_new_states() {
         .await
         .expect("connection permits were not returned")
     };
-    // Registration follows handshake permit release. Wait for it so each
-    // refusal below can only be attributed to the limit being exercised.
-    let wait_clients = async |count| {
-        timeout(Duration::from_secs(3), async {
-            while inspect(&admin, "clients").await.as_array().unwrap().len() != count {
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-    };
-    let first = Context::create(&config).unwrap();
-    wait_clients(1).await;
-    let stalled = tokio::net::UnixStream::connect(&daemon.sock).await.unwrap();
     let refused = || {
         assert_eq!(
             Context::create(&config).err().unwrap().kind,
             ErrorKind::Overloaded
         )
     };
+    // Stall the first handshake before any SDK or diagnostic connection can
+    // hold the only permit. No clients have been registered yet.
+    let mut stalled = tokio::net::UnixStream::connect(&daemon.sock).await.unwrap();
     refused();
-    assert_eq!(
-        inspect(&admin, "clients").await.as_array().unwrap().len(),
-        1
-    );
+    // An expired query gets no reply. Keep the socket open and require the
+    // next SDK to get the permit before the five-second handshake timeout.
+    let expired = MsgMeta::request("RuapcdService/snapshot".into(), 1, PayloadFormat::Json)
+        .with_timeout_ms(0);
+    let frame = ruapc_wire::frame::encode(&expired, &()).unwrap();
+    stalled.write_all(&frame).await.unwrap();
+    let first = reconnect().await;
     drop(stalled);
     let second = reconnect().await;
     let third = reconnect().await;
-    wait_clients(3).await;
+    refused();
+    // Once the final handshake completes, diagnostics must work even though
+    // the SDK client budget is full and must not consume a request slot.
+    let full = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(snapshot) = managed::diagnostics::snapshot(&daemon.sock).await
+                && snapshot.clients.len() == 3
+            {
+                return snapshot;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("diagnostics did not report all three live SDK clients");
+    assert!(full.clients.iter().all(|client| client.slots == 0));
     refused();
     drop(second);
     let replacement = reconnect().await;
@@ -429,7 +463,7 @@ async fn established_calls_survive_listener_fd_exhaustion() {
     Arc::new(Service).ruapc_export(&mut router);
     let server = Server::create(router, &config).unwrap();
     let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let mut daemon = Daemon::with_admin(env!("CARGO_BIN_EXE_ruapcd"), &config).await;
+    let mut daemon = Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &config).await;
     // A regression would make the live SDK exit 70. Isolate it from the harness.
     let mut sdk = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -471,9 +505,12 @@ async fn established_calls_survive_listener_fd_exhaustion() {
             Context::create(&daemon.client_config()).err().unwrap().kind,
             ErrorKind::Overloaded
         );
-        let admin = daemon.sock.with_file_name("admin.sock");
         assert_eq!(
-            inspect(&admin, "clients").await.as_array().unwrap().len(),
+            inspect(&daemon.sock, "clients")
+                .await
+                .as_array()
+                .unwrap()
+                .len(),
             1
         );
 
@@ -511,13 +548,12 @@ async fn established_calls_survive_listener_fd_exhaustion() {
 async fn disabled_watchdog_is_visible_and_does_not_block_queries() {
     let mut config = config();
     config.rdma_manager_watchdog_ms = 0;
-    let daemon = Daemon::with_admin(env!("CARGO_BIN_EXE_ruapcd"), &config).await;
-    let admin = daemon.sock.with_file_name("admin.sock");
+    let daemon = Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &config).await;
     let ctx = Context::create(&daemon.client_config()).unwrap();
-    let report = inspect(&admin, "health").await;
+    let report = inspect(&daemon.sock, "health").await;
     assert_eq!(report["watchdog_ms"], 0);
     assert!(report["last_worker_probe_age_ms"].is_null());
-    let sampled = run_cli(&admin, &["stats", "--sample-ms", "10"]).await;
+    let sampled = run_cli(&daemon.sock, &["stats", "--sample-ms", "10"]).await;
     assert!(sampled.contains("clients=1"));
     drop(ctx);
 }

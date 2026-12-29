@@ -4,7 +4,7 @@ use clap::Parser;
 #[cfg(all(target_os = "linux", feature = "metrics"))]
 use metrics_exporter_summary::Control;
 #[cfg(target_os = "linux")]
-use ruapc::managed::admin::Config;
+use ruapc::managed::diagnostics::Config;
 #[cfg(target_os = "linux")]
 use std::{error::Error, path::PathBuf};
 #[cfg(target_os = "linux")]
@@ -17,12 +17,9 @@ struct Args {
     /// Print enabled Cargo features for RuaPC, then exit.
     #[arg(long, exclusive = true)]
     build_features: bool,
-    /// Path to a new Unix socket inside a private directory.
+    /// Path to a new Unix socket in a private directory for trusted clients.
     #[arg(long, required_unless_present = "build_features")]
     sock: Option<PathBuf>,
-    /// Optional separate, read-only Unix socket for ruapcctl.
-    #[arg(long)]
-    admin_sock: Option<PathBuf>,
     /// JSON SocketPoolConfig for the manager's RDMA devices and limits.
     #[arg(long)]
     config: Option<PathBuf>,
@@ -55,10 +52,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let runtime = runtime.enable_all().build()?;
     #[cfg(feature = "metrics")]
-    let (admin, exporter) = install_metrics(args.admin_sock)?;
+    let (diagnostics, exporter) = install_metrics()?;
     #[cfg(not(feature = "metrics"))]
-    let admin = args.admin_sock.map(Config::install).transpose()?;
-    let result = runtime.block_on(ruapc::managed::serve_with_admin(&sock, &config, admin));
+    let diagnostics = Config::install()?;
+    let result = runtime.block_on(ruapc::managed::serve_with_diagnostics(
+        &sock,
+        &config,
+        diagnostics,
+    ));
     if let Err(error) = result {
         // A worker that triggered the watchdog may never return from its
         // current poll. Avoid joining it or waiting for metrics on fatal exit.
@@ -74,22 +75,14 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(all(target_os = "linux", feature = "metrics"))]
-fn install_metrics(
-    path: Option<PathBuf>,
-) -> Result<(Option<Config>, Option<Control>), Box<dyn Error>> {
+fn install_metrics() -> Result<(Config, Option<Control>), Box<dyn Error>> {
     let Some((recorder, control)) = ruapc::metrics_export::from_env("ruapcd") else {
-        return Ok((path.map(Config::install).transpose()?, None));
+        return Ok((Config::install()?, None));
     };
-    let admin = if let Some(path) = path {
-        let (config, recorder) = Config::with_exporter(path, recorder);
-        metrics::set_global_recorder(recorder)?;
-        Some(config)
-    } else {
-        recorder.install()?;
-        None
-    };
+    let (config, recorder) = Config::with_exporter(recorder);
+    metrics::set_global_recorder(recorder)?;
     tracing::info!("ruapcd metrics export enabled");
-    Ok((admin, Some(control)))
+    Ok((config, Some(control)))
 }
 
 #[cfg(not(target_os = "linux"))]

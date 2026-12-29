@@ -260,7 +260,7 @@ def trial(args, number, case, managed):
             )
             ready(daemon, sock.is_socket, log)
             participants.append(daemon)
-            route = [f"--rdma-manager-sock={sock}"]
+            route = [f"--ruapcd={sock}"]
         else:
             route = rdma
         if managed and args.sdk_workers:

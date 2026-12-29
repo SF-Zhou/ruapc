@@ -43,15 +43,15 @@ struct Args {
     #[arg(long, default_value = "")]
     http_base_path: String,
 
-    /// Connect to ruapcd and use a shared buffer pool for all transports.
+    /// Connect to the ruapcd control socket and share the application buffer pool.
     /// Only RDMA calls go through the daemon.
     #[cfg(target_os = "linux")]
-    #[arg(long)]
-    rdma_manager_sock: Option<PathBuf>,
+    #[arg(long, value_name = "PATH")]
+    ruapcd: Option<PathBuf>,
 
     /// Allocate and register the full application pool before the workload.
     #[cfg(target_os = "linux")]
-    #[arg(long, requires = "rdma_manager_sock")]
+    #[arg(long, requires = "ruapcd")]
     pool_preallocate: bool,
 
     /// Run a throughput workload with periodic progress.
@@ -127,7 +127,7 @@ impl Args {
         let mut config = self.pool.config(enable_rdma);
         #[cfg(target_os = "linux")]
         {
-            config.rdma_manager_sock.clone_from(&self.rdma_manager_sock);
+            config.rdma_manager_sock.clone_from(&self.ruapcd);
             config.buffer_pool_preallocate = self.pool_preallocate;
         }
         config.http_base_path.clone_from(&self.http_base_path);

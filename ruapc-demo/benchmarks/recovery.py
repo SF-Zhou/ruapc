@@ -52,7 +52,7 @@ def run(args, mode):
         args.client_device,
     ]
     if mode == "managed":
-        client_cmd.extend(["--ruapcd", str(args.bin_dir / "ruapcd")])
+        client_cmd.extend(["--ruapcd-bin", str(args.bin_dir / "ruapcd")])
     if args.isolation:
         client_cmd.append("--isolation")
     for option in ("bytes", "workers", "cycles", "faults"):

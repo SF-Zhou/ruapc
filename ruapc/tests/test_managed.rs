@@ -2,6 +2,7 @@
 #![cfg(target_os = "linux")]
 
 use futures_util::future::join_all;
+use ruapc::managed::diagnostics::RuapcdService;
 use ruapc::managed::test_utils::{Daemon, config, hold_target_reads, shared_replies};
 use ruapc::*;
 use std::{
@@ -477,13 +478,18 @@ async fn callbacks_route_to_the_parent_across_clients_and_nested_calls() {
         parent: stale.msg_meta().msgid,
         value: 0,
     };
-    let (rejected, discovery, current) = tokio::join!(
+    // Daemon methods stay available on the same session without an SDK route.
+    let (rejected, discovery, report, current) = tokio::join!(
         rpc.identify(&stale, &stale_call),
         fetch_openapi(&rpc, &stale),
+        json.snapshot(&stale, &()),
         rpc.roundtrip(&two, &0),
     );
     assert_eq!(rejected.unwrap_err().kind, ErrorKind::InvalidArgument);
     assert_eq!(discovery.unwrap_err().kind, ErrorKind::InvalidArgument);
+    let report = report.unwrap();
+    assert_eq!(report.pid, daemon.child.id());
+    assert_eq!(report.clients.len(), 2);
     assert_eq!(current, Ok(201));
     drop(stale);
     // Enough outstanding submissions to activate all three lanes. Each

@@ -9,9 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ruapc_bufpool::managed::{
-    ArenaBudget, ArenaOptions, ArenaServer, recv_pidfd, refuse_stream, ring, rx, send_stream,
-};
+use ruapc_bufpool::managed::{ArenaServer, recv_pidfd, refuse_stream, ring, rx, send_stream};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::retry_on_intr,
@@ -19,7 +17,7 @@ use rustix::{
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{Peer, Placement, admin, reply};
+use super::{Daemon, Peer, connections::Opening, reply};
 use crate::{
     Context, ErrorKind, Result, State,
     managed::{
@@ -79,17 +77,9 @@ fn process_exited(fd: &OwnedFd) -> bool {
 fn handshake(
     mut socket: UnixStream,
     state: Arc<State>,
-    rx_budget: Arc<ArenaBudget>,
-    options: ArenaOptions,
-    lanes: usize,
-    heartbeat: Option<watchdog::Heartbeats>,
+    daemon: &Daemon,
 ) -> Result<(Handshake, UnixStream)> {
     configure(&socket, Some(HANDSHAKE))?;
-    let mut hello = [0; 8];
-    socket.read_exact(&mut hello)?;
-    if &hello != HELLO {
-        return Err(invalid("unknown ruapcd protocol"));
-    }
     let (client, growth) = UnixStream::pair()?;
     let shutdown = Growth(growth.try_clone()?);
     send_stream(&socket, &client)?;
@@ -97,23 +87,23 @@ fn handshake(
     let mut process = ProcessNonce::default();
     socket.read_exact(&mut process)?;
     let pidfd = recv_pidfd(&socket)?;
-    let monitor = watchdog::offer(&socket, heartbeat)?;
+    let monitor = watchdog::offer(&socket, daemon.heartbeat.clone())?;
     let mut limit = [0; 8];
     socket.read_exact(&mut limit)?;
     let limit =
         usize::try_from(u64::from_le_bytes(limit).min(ruapc_wire::MAX_BODY_BYTES + (64 << 20)))
             .unwrap_or(usize::MAX)
-            .min(rx_budget.limit());
+            .min(daemon.rx_budget.limit());
     let pool = rx::Pool::offer_with_options(
         &socket,
         state.rdma_devices.iter().map(|d| d.registrar()).collect(),
         limit,
-        rx_budget,
-        options,
+        daemon.rx_budget.clone(),
+        daemon.options,
     )?;
     let replies = reply::Replies::new(pool, limit);
-    let mut result = Vec::with_capacity(lanes);
-    for rings in ring::offer_lanes_with_options(&socket, lanes, options)? {
+    let mut result = Vec::with_capacity(daemon.lanes);
+    for rings in ring::offer_lanes_with_options(&socket, daemon.lanes, daemon.options)? {
         let start = state.waiter.reserve_ids()?;
         // Separate wakeups prevent a reader on one lane from consuming
         // the notification that another lane has armed. On a single lane
@@ -147,27 +137,63 @@ fn handshake(
     ))
 }
 
+// The SDK hello and an RPC frame header are both eight bytes. Identify
+// the protocol before starting an arena thread or sending file descriptors.
+async fn accept_sdk(
+    mut socket: tokio::net::UnixStream,
+    base: &Context,
+) -> Result<Option<tokio::net::UnixStream>> {
+    use crate::msg::frame;
+    use tokio::io::AsyncReadExt;
+
+    let mut header = [0; frame::HEADER_LEN];
+    socket.read_exact(&mut header).await?;
+    if &header == HELLO {
+        return Ok(Some(socket));
+    }
+    if !header.starts_with(&frame::MAGIC_NUM.to_be_bytes()) {
+        return Err(invalid("unknown ruapcd protocol"));
+    }
+    crate::managed::diagnostics::serve(base, socket, &header).await?;
+    Ok(None)
+}
+
 pub(super) async fn serve_client(
     socket: tokio::net::UnixStream,
     base: Context,
-    arenas: Arc<ArenaServer>,
+    daemon: Arc<Daemon>,
+    opening: Opening,
     slots: Arc<Shared>,
-    staging: Arc<ArenaBudget>,
-    placement: Placement,
-    clients: Option<admin::Clients>,
 ) -> Result<()> {
-    let pid = clients
-        .as_ref()
-        .and_then(|_| socket.peer_cred().ok()?.pid())
+    let Some(socket) = tokio::time::timeout(HANDSHAKE, accept_sdk(socket, &base))
+        .await
+        .map_err(|_| ErrorKind::Timeout)??
+    else {
+        return Ok(());
+    };
+    let Ok(client) = opening.clients.clone().try_acquire_owned() else {
+        let _ = refuse_stream(&socket.into_std()?);
+        return Ok(());
+    };
+    let client = Arc::new(client);
+    let pid = socket
+        .peer_cred()
+        .ok()
+        .and_then(|cred| cred.pid())
         .filter(|pid| *pid > 0);
-    let lanes = placement.workers.len();
     let socket = socket.into_std()?;
-    let owner = arenas.clone();
     let state = base.state.clone();
+    let lanes = daemon.lanes;
+    let arenas = ArenaServer::with_options(
+        state.rdma_devices.iter().map(|d| d.registrar()).collect(),
+        daemon.application.clone(),
+        daemon.options,
+    );
+    let owner = arenas.clone();
+    let manager = daemon.clone();
     // The handshake and arena service use the same dedicated thread.
     // Slow SDKs cannot occupy the blocking pool needed for RX registration.
-    let opening = placement.opening;
-    let client = opening.client.clone();
+    let arena_client = client.clone();
     let (ready, result) = oneshot::channel();
     // A growth-stream failure alone leaves existing arenas usable. Keep the
     // arena thread for teardown until this control task also drops its end.
@@ -175,24 +201,19 @@ pub(super) async fn serve_client(
     std::thread::Builder::new()
         .name("ruapcd-arenas".into())
         .spawn(move || {
+            let _client = arena_client;
             if !opening.has_headroom(lanes) {
                 let _ = refuse_stream(&socket);
                 let _ = ready.send(Err(ErrorKind::Overloaded.into()));
                 return;
             }
-            let setup = handshake(
-                socket,
-                state,
-                placement.rx_budget,
-                placement.options,
-                lanes,
-                placement.heartbeat,
-            );
+            let setup = handshake(socket, state, &manager);
             drop(opening.handshake);
             match setup {
                 Ok((hello, growth)) => {
                     if ready.send(Ok(hello)).is_ok()
-                        && let Err(error) = owner.serve_with_staging(growth, staging)
+                        && let Err(error) =
+                            owner.serve_with_staging(growth, manager.staging.clone())
                     {
                         tracing::debug!(%error, "arena allocator stopped");
                     }
@@ -216,9 +237,11 @@ pub(super) async fn serve_client(
         replies,
     } = result.await.map_err(invalid)??;
     let mut slots = slots.for_process(process);
-    let _connected =
-        clients.map(|clients| clients.register(pid, &mut slots, &arenas, &replies.pool));
-    let credits = Credits::with_incoming_budget(placement.incoming_bodies);
+    let _connected = daemon
+        .clients
+        .clone()
+        .register(pid, &mut slots, &arenas, &replies.pool);
+    let credits = Credits::with_incoming_budget(daemon.incoming_bodies.clone());
     let mut last_sweep = Instant::now();
     let stop = CancellationToken::new();
     let _guard = stop.clone().drop_guard();
@@ -230,7 +253,7 @@ pub(super) async fn serve_client(
             rings,
             start,
         },
-    ) in placement.workers.into_iter().zip(connections)
+    ) in daemon.workers.assign(lanes).into_iter().zip(connections)
     {
         configure(&signal, None)?;
         let (tx, stream) = credits.open(tokio::net::UnixStream::from_std(signal)?, rings);
@@ -245,9 +268,7 @@ pub(super) async fn serve_client(
             base.state.metrics.managed(),
         );
         #[cfg(feature = "metrics")]
-        if let Some(client) = &_connected {
-            client.attach(&peer);
-        }
+        _connected.attach(&peer);
         peer.register(base.clone(), stream, start, client.clone())?;
         peers.push(peer);
     }
@@ -285,20 +306,15 @@ mod tests {
     use std::process::{Command, Stdio};
 
     #[tokio::test]
-    async fn ipc17_is_rejected_before_sending_the_growth_descriptor() {
+    async fn old_ipc_is_rejected_before_sending_the_growth_descriptor() {
         let ctx = Context::create(&SocketPoolConfig::stream_only()).unwrap();
         let (mut client, daemon) = UnixStream::pair().unwrap();
         client.write_all(b"RUAIPC18").unwrap();
         client.shutdown(Shutdown::Write).unwrap();
 
-        let Err(error) = handshake(
-            daemon,
-            ctx.state.clone(),
-            ArenaBudget::new(64 << 20),
-            ArenaOptions::default(),
-            1,
-            None,
-        ) else {
+        daemon.set_nonblocking(true).unwrap();
+        let daemon = tokio::net::UnixStream::from_std(daemon).unwrap();
+        let Err(error) = accept_sdk(daemon, &ctx).await else {
             panic!("accepted an SDK without segmented IPC framing");
         };
         assert_eq!(error.kind, ErrorKind::InvalidArgument);

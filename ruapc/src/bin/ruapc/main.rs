@@ -1,6 +1,8 @@
-//! Discover and call RuaPC services.
+//! Discover and call RuaPC services, or inspect a local Linux daemon.
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+mod admin;
 mod bench;
 mod example;
 mod native;
@@ -47,7 +49,8 @@ fn ruapcd_from_env() -> Option<PathBuf> {
 
 Use tcp://, ws:// or http:// for RPC. Add +rdma for direct RDMA (--features rdma)
 or pass --ruapcd PATH with a +rdma URL to use a local daemon.
-For HTTP, end a multi-segment server base path with / to see all services."#
+For HTTP, end a multi-segment server base path with / to see all services.
+On Linux, use ruapc admin --help to inspect a local daemon."#
 )]
 struct Cli {
     /// Server URL or URL ending in /Service/method. With RUAPC_URL, omit the server.
@@ -337,6 +340,16 @@ impl Cli {
 }
 
 fn main() -> io::Result<ExitCode> {
+    // Local daemon inspection has its own arguments and never takes an RPC URL.
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "admin") {
+        let args = admin::Args::parse_from(std::env::args_os().skip(1));
+        return execute(Builder::new_current_thread(), async {
+            args.run().await?;
+            Ok(ExitCode::SUCCESS)
+        });
+    }
+
     let cli = Cli::parse_args();
     let runtime = if let Some(Action::Bench { options, .. }) = &cli.action {
         let mut runtime = Builder::new_multi_thread();

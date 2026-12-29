@@ -168,6 +168,8 @@ either flag.
 
 If the SDK loses its established manager connection, the process
 [exits with status 70](rdma-manager.md#containers-and-process-lifetime).
+This applies to commands using managed RDMA. The [`admin` command](#inspect-a-linux-daemon)
+uses a short-lived connection and reports connection failures as RPC errors.
 
 ## Start with a request example
 
@@ -295,3 +297,19 @@ calls only. An `Ok` envelope counts as success regardless of its value.
 If a call fails, including during warmup, the CLI prints the report,
 sends a sample error to stderr and exits with status 1. Losing an established
 manager connection can terminate the process before it prints the report.
+
+## Inspect a Linux daemon
+
+`ruapcd` provides [read-only diagnostics](rdma-manager.md#read-only-diagnostics)
+by default. Use the same control socket path as for managed calls.
+
+```bash
+ruapc admin health --ruapcd /run/ruapc/manager.sock
+export RUAPC_RUAPCD=/run/ruapc/manager.sock
+ruapc admin clients --sample-ms 1000
+ruapc admin stats --json
+```
+
+`admin` calls `RuapcdService/snapshot` locally and displays the
+requested view. An explicit `--ruapcd` overrides `RUAPC_RUAPCD`.
+`RUAPC_URL` has no effect on this command.

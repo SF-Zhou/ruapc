@@ -306,7 +306,7 @@ cargo run --release -p ruapc --features rdma --bin ruapcd -- \
   --sock "$HOME"/.ruapc-demo/control.sock --config "$HOME"/.ruapc-demo/daemon.json
 ```
 
-In another terminal, pass `--rdma-manager-sock` to the default Linux client.
+In another terminal, pass `--ruapcd` to the default Linux client.
 It needs no libibverbs. This sets `SocketPoolConfig::rdma_manager_sock` and
 uses the managed buffer pool even for plain TCP, WebSocket and HTTP calls,
 which still use their local sockets. For `http+rdma://` with a prefix, set
@@ -314,7 +314,7 @@ which still use their local sockets. For `http+rdma://` with a prefix, set
 
 ```bash
 cargo run --release -p ruapc-demo --bin client -- tcp+rdma://127.0.0.1:8000 \
-  --rdma-manager-sock "$HOME"/.ruapc-demo/control.sock --rpc write-lent --buffer-size 1048576
+  --ruapcd "$HOME"/.ruapc-demo/control.sock --rpc write-lent --buffer-size 1048576
 ```
 
 Add `--pool-mem-mb 10240 --pool-preallocate` to allocate and register a
@@ -541,7 +541,7 @@ the run.
 
 Use [soak_manager.py](benchmarks/soak_manager.py) with the
 [release build above](#comparing-direct-and-managed-rdma). It needs
-`ruapcctl` and a `ruapcd` built with the default `metrics` feature.
+the `ruapc` CLI and a `ruapcd` built with the default `metrics` feature.
 Choose a fresh output directory and reserve seven CPU groups on the same
 NUMA node (28 consecutive CPUs at the defaults). This example runs for a
 day. Allow time for process startup and cleanup between waves.

@@ -4,7 +4,10 @@
 use std::{
     future::poll_fn,
     panic::AssertUnwindSafe,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::ready,
     time::{Duration, Instant},
 };
@@ -47,7 +50,7 @@ pub(super) fn worker_count(
 
 pub(super) struct Workers {
     workers: Vec<Worker>,
-    next: usize,
+    next: AtomicUsize,
 }
 
 impl Workers {
@@ -63,7 +66,10 @@ impl Workers {
                 }
             })
             .collect();
-        Self { workers, next: 0 }
+        Self {
+            workers,
+            next: AtomicUsize::new(0),
+        }
     }
 
     // Probe all workers once per round across the entire daemon. An idle
@@ -111,11 +117,14 @@ impl Workers {
         Some(watchdog::Heartbeats { timeout_ms, ticks })
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.workers.len()
+    }
+
     // A quiet SDK uses lane zero. Rotate that lane even when the lane
     // count happens to be an exact multiple of the number of workers.
-    pub(super) fn assign(&mut self, lanes: usize) -> Vec<Worker> {
-        let first = self.next;
-        self.next = (first + 1) % self.workers.len();
+    pub(super) fn assign(&self, lanes: usize) -> Vec<Worker> {
+        let first = self.next.fetch_add(1, Ordering::Relaxed) % self.len();
         (first..first + lanes)
             .map(|i| self.workers[i % self.workers.len()].clone())
             .collect()
@@ -431,7 +440,7 @@ mod tests {
         assert!(worker_count(65, 1, 1, 1).is_err());
 
         let mut tasks = JoinSet::new();
-        let mut workers = Workers::start(3, &mut tasks);
+        let workers = Workers::start(3, &mut tasks);
         for sdk in 0..64 {
             let lanes = workers.assign(12);
             for (i, lane) in lanes.iter().enumerate() {
@@ -452,7 +461,7 @@ mod tests {
         let metrics = tokio::runtime::Handle::current().metrics();
         let initial = metrics.num_alive_tasks();
         let mut tasks = JoinSet::new();
-        let mut workers = Workers::start(2, &mut tasks);
+        let workers = Workers::start(2, &mut tasks);
         let read = |peer: &Arc<Peer>, id| {
             peer.receive(
                 &base,

@@ -17,10 +17,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bench_rdma import cpu_seconds, process, ready, results, usage  # noqa: E402
 
 
-def snapshot(args, admin):
+def snapshot(args, sock):
     return json.loads(
         subprocess.check_output(
-            [args.bin_dir / "ruapcctl", "--sock", admin, "stats", "--json"], timeout=5
+            [args.bin_dir / "ruapc", "admin", "stats", "--ruapcd", sock, "--json"],
+            timeout=5,
         )
     )
 
@@ -82,8 +83,7 @@ def main():
     }
     (out / "config.json").write_text(json.dumps(config, indent=2))
     with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
-        sock = Path(folder) / "sdk"
-        admin = Path(folder) / "admin"
+        sock = Path(folder) / "manager.sock"
 
         def start(index, binary, *flags):
             log = out / f"{binary}-{index}.log"
@@ -113,17 +113,15 @@ def main():
             "ruapcd",
             "--sock",
             sock,
-            "--admin-sock",
-            admin,
             "--config",
             out / "config.json",
         )
-        ready(daemon, lambda: admin.is_socket() and sock.is_socket(), log)
+        ready(daemon, sock.is_socket, log)
 
         def flags(rpc, secs):
             return [
                 f"tcp+rdma://{addr}",
-                f"--rdma-manager-sock={sock}",
+                f"--ruapcd={sock}",
                 f"--worker-threads={args.worker_threads}",
                 "--bench",
                 "--use-msgpack",
@@ -147,7 +145,7 @@ def main():
         def sample(expected_pids):
             end = time.monotonic() + 3
             while True:
-                status = snapshot(args, admin)
+                status = snapshot(args, sock)
                 accounts = {c["pid"]: c for c in status["clients"]}
                 if expected_pids == set(accounts):
                     break
@@ -249,7 +247,7 @@ def main():
         sample(set())
         end = time.monotonic() + 5
         while True:
-            idle = snapshot(args, admin)
+            idle = snapshot(args, sock)
             if (
                 not idle["application_bytes"]
                 and not idle["staging_bytes"]

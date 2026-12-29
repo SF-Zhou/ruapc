@@ -235,13 +235,16 @@ for source validation, cancellation and ownership guarantees.
 Linux applications can use a local
 [client communication manager](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-manager.md)
 by setting `SocketPoolConfig::rdma_manager_sock` to its Unix socket path.
-This works with the default client build. Use matching SDK and daemon versions.
+This works with the default client build. Use matching SDK and daemon versions
+and share the manager only with trusted clients and RDMA peers.
 Each client `State` owns an application pool. The manager registers it and
 owns the devices and sessions. Losing the established manager connection
 terminates the client process.
 
 Enable the `rdma` feature for direct RDMA clients, RDMA servers and
-`ruapcd`. The Linux diagnostics client `ruapcctl` builds without this feature.
+`ruapcd`. On Linux, `ruapc admin` can query
+[daemon diagnostics](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-manager.md#read-only-diagnostics)
+over the daemon's control socket without this feature.
 
 ```toml
 ruapc = { version = "0.2.0-alpha.11", features = ["rdma"] }

@@ -65,7 +65,7 @@ pub struct SocketPoolConfig {
     /// Defaults to 256. The daemon also checks descriptor headroom.
     #[cfg(target_os = "linux")]
     pub rdma_manager_max_clients: usize,
-    /// Maximum SDK handshakes in progress on the daemon. Defaults to 32.
+    /// Maximum concurrent SDK handshakes and local diagnostic queries. Defaults to 32.
     /// Both admission limits must be positive.
     #[cfg(target_os = "linux")]
     pub rdma_manager_max_handshakes: usize,

@@ -2,9 +2,8 @@
 //! [`SocketPoolConfig::rdma_manager_sock`](crate::SocketPoolConfig::rdma_manager_sock)
 //! to connect to a local `ruapcd` before allocating any buffers.
 
-#[doc(hidden)]
-pub mod admin;
 mod admission;
+pub mod diagnostics;
 #[cfg(feature = "rdma")]
 mod scheduler;
 #[cfg(feature = "rdma")]
@@ -29,7 +28,7 @@ mod daemon;
 pub use daemon::serve;
 #[cfg(feature = "rdma")]
 #[doc(hidden)]
-pub use daemon::serve_with_admin;
+pub use daemon::serve_with_diagnostics;
 #[cfg(feature = "rdma")]
 pub(crate) use daemon::{
     Attachments, Completion, Completions, Forward, Peer, Receipt, ReplyBatch, ReplyDestination,

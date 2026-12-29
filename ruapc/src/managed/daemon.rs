@@ -1,8 +1,8 @@
 //! A single RDMA client State shared by local processes, with independent
 //! per-connection arena namespaces, cancellation, and callback routing.
 
-pub(super) mod admin;
 mod connections;
+pub(super) mod diagnostics;
 mod forward;
 mod handshake;
 mod reply;
@@ -22,13 +22,12 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use ruapc_bufpool::managed::{ArenaBudget, ArenaOptions, ArenaServer, ArenaUsage, refuse_stream};
 use ruapc_rdma::ReadHandle;
-#[cfg(feature = "metrics")]
-use std::time::Instant;
 use std::{
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Weak},
+    time::Instant,
 };
 use tokio::{
     net::UnixListener,
@@ -39,6 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     admission::{Admission, Permit, Shared},
+    diagnostics::RuapcdService,
     ids::Issued,
     protocol::{
         Call, Control, Descriptor, MAX_STAGING, Op, Route, Submission, TEMPLATES, Template,
@@ -68,26 +68,35 @@ impl Drop for BoundSocket {
     }
 }
 
-struct Placement {
+// Shared by SDK setup and the service registered on the daemon's router.
+// Access the RPC State through the handler's Context to avoid an Arc cycle.
+struct Daemon {
+    instance: u64,
+    since: Instant,
+    diagnostics: diagnostics::Config,
+    clients: diagnostics::Clients,
     options: ArenaOptions,
-    incoming_bodies: Arc<Semaphore>,
-    opening: connections::Opening,
+    application: Arc<ArenaUsage>,
+    staging: Arc<ArenaBudget>,
     rx_budget: Arc<ArenaBudget>,
-    workers: Vec<Worker>,
+    incoming_bodies: Arc<Semaphore>,
+    lanes: usize,
+    workers: Workers,
     heartbeat: Option<watchdog::Heartbeats>,
 }
 
 /// Runs a local communication manager until interrupted. Use a private directory
 /// shared only with trusted clients. The socket is created with mode 0600.
+/// Both local clients and connected RDMA peers can read daemon diagnostics.
 /// Every application connects once per State and must exit before the daemon.
 pub async fn serve(path: &Path, config: &SocketPoolConfig) -> Result<()> {
-    serve_with_admin(path, config, None).await
+    serve_with_diagnostics(path, config, diagnostics::Config::default()).await
 }
 
-pub async fn serve_with_admin(
+pub async fn serve_with_diagnostics(
     path: &Path,
     config: &SocketPoolConfig,
-    admin: Option<admin::Config>,
+    diagnostics: diagnostics::Config,
 ) -> Result<()> {
     let Some(rdma) = &config.rdma else {
         return Err(invalid("ruapcd requires a local rdma configuration"));
@@ -106,38 +115,33 @@ pub async fn serve_with_admin(
     let lanes = lane_count(config.rdma_manager_lanes, qps, threads)?;
     let count = worker::worker_count(config.rdma_manager_workers, lanes, threads, qps)?;
     let mut incoming = connections::Connections::new(config)?;
+    let mut tasks = tokio::task::JoinSet::new();
+    let workers = Workers::start(count, &mut tasks);
+    let watchdog_ms = config.rdma_manager_watchdog_ms;
+    let daemon = Arc::new(Daemon {
+        instance: getrandom::u64().map_err(invalid)?,
+        since: Instant::now(),
+        diagnostics,
+        clients: diagnostics::Clients::default(),
+        options: ArenaOptions {
+            transparent_huge_pages: config.buffer_pool_thp,
+        },
+        application: Arc::new(ArenaUsage::default()),
+        staging: ArenaBudget::new(config.buffer_pool_memory.min(MAX_STAGING)),
+        rx_budget: ArenaBudget::new(config.buffer_pool_memory),
+        incoming_bodies: super::stream::Credits::body_budget(),
+        lanes,
+        heartbeat: workers.watchdog(watchdog_ms, &mut tasks),
+        workers,
+    });
     // A local handler takes precedence over forwarding to the caller's SDK.
-    let base = Context::create_with_router(crate::Router::transport_only(), config)?;
+    let mut router = crate::Router::transport_only();
+    daemon.clone().ruapc_export(&mut router);
+    let base = Context::create_with_router(router, config)?;
     if base.state.rdma_devices.is_empty() {
         return Err(invalid("ruapcd found no usable RDMA devices"));
     }
-    let options = ArenaOptions {
-        transparent_huge_pages: config.buffer_pool_thp,
-    };
-    let application = Arc::new(ArenaUsage::default());
-    let rx_budget = ArenaBudget::new(config.buffer_pool_memory);
-    let staging = ArenaBudget::new(config.buffer_pool_memory.min(MAX_STAGING));
     let (listener, _guard) = BoundSocket::bind(path)?;
-    let mut tasks = tokio::task::JoinSet::new();
-    let mut workers = Workers::start(count, &mut tasks);
-    let watchdog_ms = config.rdma_manager_watchdog_ms;
-    let heartbeat = workers.watchdog(watchdog_ms, &mut tasks);
-    let (clients, _admin_guard) = if let Some(admin) = admin {
-        let clients = admin::Clients::default();
-        let server = admin::Server {
-            clients: clients.clone(),
-            state: base.state.clone(),
-            application: application.clone(),
-            staging: staging.clone(),
-            rx_budget: rx_budget.clone(),
-            lanes,
-            workers: count,
-            heartbeat: heartbeat.clone(),
-        };
-        (Some(clients), Some(server.start(admin, &mut tasks)?))
-    } else {
-        (None, None)
-    };
     tracing::info!(
         ?path,
         lanes,
@@ -150,7 +154,6 @@ pub async fn serve_with_admin(
     let mut stop = signal(SignalKind::terminate())?;
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
-    let incoming_bodies = super::stream::Credits::body_budget();
     let slots = Shared::new(base.state.rdma_devices.len());
     loop {
         let socket = tokio::select! {
@@ -170,30 +173,10 @@ pub async fn serve_with_admin(
             continue;
         };
         let base = base.clone();
-        let arenas = ArenaServer::with_options(
-            base.state
-                .rdma_devices
-                .iter()
-                .map(|d| d.registrar())
-                .collect(),
-            application.clone(),
-            options,
-        );
         let slots = slots.clone();
-        let clients = clients.clone();
-        let staging = staging.clone();
-        let placement = Placement {
-            incoming_bodies: incoming_bodies.clone(),
-            options,
-            opening,
-            rx_budget: rx_budget.clone(),
-            workers: workers.assign(lanes),
-            heartbeat: heartbeat.clone(),
-        };
+        let daemon = daemon.clone();
         tasks.spawn(async move {
-            if let Err(error) =
-                serve_client(socket, base, arenas, slots, staging, placement, clients).await
-            {
+            if let Err(error) = serve_client(socket, base, daemon, opening, slots).await {
                 tracing::debug!(%error, "ruapcd client disconnected");
             }
             Ok(())
@@ -219,7 +202,7 @@ struct Callback {
 
 pub(crate) struct Peer {
     #[cfg(feature = "metrics")]
-    traffic: std::sync::OnceLock<admin::Handles>,
+    traffic: std::sync::OnceLock<diagnostics::Handles>,
     #[cfg(feature = "metrics")]
     metrics: Arc<crate::metrics::ManagedMetrics>,
     tx: Sender,

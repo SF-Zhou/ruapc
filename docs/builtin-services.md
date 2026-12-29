@@ -3,6 +3,8 @@
 `Router::default()` registers `SchemaService` and `MemoryService` in every
 build and `RdmaService` with the `rdma` feature. Built-in methods return
 `Result<T, ruapc::Error>`. A `()` request is JSON `null` or MessagePack `nil`.
+`ruapcd` also registers [`RuapcdService`](rdma-manager.md#read-only-diagnostics)
+on its transport router.
 
 ## Discovery and dispatch
 

@@ -32,6 +32,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   JSON before calling, since a `String` now sends a JSON string.
   `JsonReply` drops `framework_error`. Check `is_ok` for success and read
   `body` for the full result, including any remote error.
+- **Breaking** Replace `ruapcctl` with `ruapc admin` in Linux diagnostic
+  scripts. Run `ruapc admin health --ruapcd /run/ruapc/manager.sock`
+  on the daemon's control socket. Remove the separate admin socket
+  configuration. [Diagnostics](docs/rdma-manager.md#read-only-diagnostics)
+  are available by default to all processes with socket access and to
+  connected RDMA peers. Use `ruapcd` only in trusted environments.
 - **Breaking** Every default router now registers
   [`SchemaService/openapi`](docs/builtin-services.md#schema-discovery).
   Rename any application method using that wire name before upgrading.

@@ -19,8 +19,8 @@ use crate::{ErrorKind, Result};
 #[derive(Clone)]
 pub(super) struct Admission {
     account: Arc<Account>,
-    // An optional diagnostic counter belongs to one SDK State. It never
-    // grants permits and costs no atomic updates without the admin socket.
+    // The daemon observes each SDK State separately. Its diagnostic counter
+    // never grants permits and is absent on the SDK side.
     #[cfg(feature = "rdma")]
     observed: Option<Arc<AtomicUsize>>,
 }
