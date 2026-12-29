@@ -152,6 +152,7 @@ mod tests {
                         Op(Descriptor::Submit {
                             template,
                             request: Submission {
+                                metadata: Default::default(),
                                 memory: None,
                                 id,
                                 connect_by: id,

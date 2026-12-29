@@ -18,7 +18,9 @@ use crate::{
     Buffer, BufferPool, ErrorKind, Payload, PayloadFormat, Result,
     managed::{
         Grant,
-        protocol::{HEADROOM, MAX_TAIL, MIN_SPLIT, SHARE_AT, Submission, invalid},
+        protocol::{
+            HEADROOM, MIN_SPLIT, SHARE_AT, Submission, invalid, request_headroom, tail_limit,
+        },
         stream::RingBody,
     },
 };
@@ -57,12 +59,14 @@ impl RequestBody {
 pub(super) fn encode(
     value: &impl Serialize,
     format: PayloadFormat,
+    metadata: &crate::Metadata,
     pool: &Arc<Staging>,
     reclaimer: &Reclaimer,
     budget: &Arc<Semaphore>,
     deadline: Instant,
 ) -> Result<(usize, RequestBody)> {
     let mut writer = Writer::new(Some(pool), budget, deadline);
+    writer.headroom = request_headroom(metadata);
     writer.encode(value, format)?;
     let len = writer.len as usize;
     Ok((len, writer.finish_staged(reclaimer)?))
@@ -86,6 +90,7 @@ struct Writer<'a> {
     pool: Option<&'a Arc<Staging>>,
     // Reconsider a missed prefix once serialization reaches another size class.
     next_prefix: usize,
+    headroom: usize,
     inline: Vec<u8>,
     shared: Option<Buffer>,
     // Both representations have full blocks followed by at most one short tail.
@@ -146,6 +151,7 @@ impl<'a> Writer<'a> {
         Self {
             pool,
             next_prefix: SHARE_AT,
+            headroom: HEADROOM,
             inline: Vec::new(),
             shared: None,
             registered: Vec::new(),
@@ -181,7 +187,7 @@ impl<'a> Writer<'a> {
                     staging.warm(BODY_CHUNK_SIZE, len.div_ceil(BODY_CHUNK_SIZE));
                 }
             } else if allow_prefix && self.shared.is_none() {
-                staging.warm(prefix_size(len), 1);
+                staging.warm(prefix_size(len, self.headroom), 1);
             }
         }
         Ok(())
@@ -260,7 +266,7 @@ impl<'a> Writer<'a> {
                     block.set_len(0);
                     if self.registered.is_empty() {
                         if let Some(prefix) = self.shared.take() {
-                            block.extend_from_slice(&prefix[HEADROOM..])?;
+                            block.extend_from_slice(&prefix[self.headroom..])?;
                         }
                         block.extend_from_slice(&self.inline)?;
                         self.inline.clear();
@@ -279,7 +285,7 @@ impl<'a> Writer<'a> {
         if let Some(shared) = self.shared.take() {
             self.check_growth()?;
             let mut first = Vec::with_capacity(BODY_CHUNK_SIZE);
-            first.extend_from_slice(&shared[HEADROOM..]);
+            first.extend_from_slice(&shared[self.headroom..]);
             first.append(&mut self.inline);
             self.inline = first;
         }
@@ -339,8 +345,8 @@ impl<'a> Writer<'a> {
 
     fn append_shared(&mut self, pool: &Arc<Staging>, end: usize, bytes: &[u8]) -> io::Result<()> {
         // The allocation contains the prefix, then inline holds any short
-        // suffix. Once the suffix grows past MAX_TAIL, promote both together.
-        let size = prefix_size(end);
+        // suffix. Once the suffix grows past its limit, promote both together.
+        let size = prefix_size(end, self.headroom);
         if self
             .shared
             .as_ref()
@@ -351,9 +357,9 @@ impl<'a> Writer<'a> {
             let allocation = pool.ready(size);
             match allocation {
                 Some(mut next) => {
-                    next.set_len(HEADROOM);
+                    next.set_len(self.headroom);
                     if let Some(buffer) = old {
-                        next.extend_from_slice(&buffer[HEADROOM..])?;
+                        next.extend_from_slice(&buffer[self.headroom..])?;
                     }
                     next.extend_from_slice(&self.inline)?;
                     self.inline.clear();
@@ -363,11 +369,16 @@ impl<'a> Writer<'a> {
                     // A later size class (especially a full 4 MiB block)
                     // may already be warm even if this prefix class is empty.
                     let capacity = BufferPool::allocation_capacity(size)?;
-                    self.next_prefix =
-                        capacity - HEADROOM + 1 + if capacity >= MIN_SPLIT { MAX_TAIL } else { 0 };
+                    self.next_prefix = capacity - self.headroom
+                        + 1
+                        + if capacity >= MIN_SPLIT {
+                            tail_limit(self.headroom)
+                        } else {
+                            0
+                        };
                     if let Some(buffer) = old {
                         let mut prefix = Vec::with_capacity(end);
-                        prefix.extend_from_slice(&buffer[HEADROOM..]);
+                        prefix.extend_from_slice(&buffer[self.headroom..]);
                         prefix.append(&mut self.inline);
                         self.inline = prefix;
                     }
@@ -384,10 +395,10 @@ impl<'a> Writer<'a> {
     }
 }
 
-fn prefix_size(len: usize) -> usize {
-    let required = len + HEADROOM;
+fn prefix_size(len: usize, headroom: usize) -> usize {
+    let required = len + headroom;
     if required > MIN_SPLIT {
-        required - MAX_TAIL
+        required - tail_limit(headroom)
     } else {
         required
     }
@@ -404,7 +415,7 @@ impl ruapc_wire::PatchablePayload for Writer<'_> {
             let prefix = self
                 .shared
                 .as_mut()
-                .map_or(&mut [][..], |b| &mut b[HEADROOM..]);
+                .map_or(&mut [][..], |b| &mut b[self.headroom..]);
             return if offset < prefix.len() {
                 Some(&mut prefix[offset..])
             } else {
@@ -475,8 +486,18 @@ mod tests {
         let budget = Arc::new(Semaphore::new(2));
         let reclaimer = Reclaimer::new();
         let format = PayloadFormat::MessagePack;
-        let encode =
-            || super::encode(&value, format, &staging, &reclaimer, &budget, deadline()).unwrap();
+        let encode = || {
+            super::encode(
+                &value,
+                format,
+                &Default::default(),
+                &staging,
+                &reclaimer,
+                &budget,
+                deadline(),
+            )
+            .unwrap()
+        };
         // The first and concurrent submissions fall back while registration is held.
         assert!(matches!(encode().1, RequestBody::Whole(WholeBody::Ring(_))));
         pending.await.unwrap();
@@ -499,6 +520,7 @@ mod tests {
 
     fn submission() -> Submission {
         Submission {
+            metadata: Default::default(),
             id: 1,
             connect_by: 0,
             parent_deadline: None,
@@ -536,7 +558,16 @@ mod tests {
         let budget = tx.body_budget();
         let value = "request".repeat(33);
         let format = PayloadFormat::MessagePack;
-        let (_, body) = encode(&value, format, &pool, &reclaimer, budget, deadline()).unwrap();
+        let (_, body) = encode(
+            &value,
+            format,
+            &Default::default(),
+            &pool,
+            &reclaimer,
+            budget,
+            deadline(),
+        )
+        .unwrap();
         let mut request = submission();
         let (RingBody::Inline(bytes), None) = body.attach(&mut request) else {
             panic!("expected inline request")
@@ -584,12 +615,17 @@ mod tests {
                 let value = "q".repeat(size);
                 let expected = crate::managed::protocol::payload(&value, format).unwrap();
                 if size >= SHARE_AT {
-                    drop(backing.allocate(prefix_size(expected.len())).unwrap());
+                    drop(
+                        backing
+                            .allocate(prefix_size(expected.len(), HEADROOM))
+                            .unwrap(),
+                    );
                 }
                 let budget = Arc::new(Semaphore::new(0));
                 let (len, body) = encode(
                     &value,
                     format,
+                    &Default::default(),
                     &pool,
                     &Reclaimer::new(),
                     &budget,
@@ -603,8 +639,12 @@ mod tests {
                 };
                 assert_eq!(len, expected.len());
                 assert_eq!(
-                    crate::managed::protocol::request_len(request.shared.as_ref(), &[], tail.len())
-                        .unwrap(),
+                    crate::managed::protocol::request_len(
+                        request.shared.as_ref().map(|r| (r, &request.metadata)),
+                        &[],
+                        tail.len()
+                    )
+                    .unwrap(),
                     len
                 );
                 assert!(request.memory.is_none());
@@ -622,7 +662,7 @@ mod tests {
                 assert_eq!(tail.as_slice(), &expected[body.len()..]);
                 if size >= MIN_SPLIT {
                     assert_eq!(view[0].len(), size);
-                    assert!(tail.len() <= MAX_TAIL);
+                    assert!(tail.len() <= tail_limit(HEADROOM));
                 } else {
                     assert!(tail.is_empty());
                 }
@@ -631,20 +671,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_metadata_preserves_slab_boundaries_and_split_bytes_on_the_ring() {
+        use crate::managed::{
+            protocol::{Control, Descriptor, Op, request_len},
+            stream::test_sender,
+        };
+        let (tx, _stream, _socket, mut reader) = test_sender();
+        let (backing, pool, server) = pair(16 << 20);
+        let format = PayloadFormat::MessagePack;
+        for size in [SHARE_AT, MIN_SPLIT, 1 << 20, BODY_CHUNK_SIZE - 5] {
+            let mut request = submission();
+            request.metadata = crate::managed::full_metadata();
+            let prefix = request_headroom(&request.metadata);
+            let value = "x".repeat(size);
+            let expected = crate::managed::protocol::payload(&value, format).unwrap();
+            let want = prefix_size(expected.len(), HEADROOM);
+            let reserve = prefix_size(expected.len(), prefix);
+            assert_eq!(
+                BufferPool::allocation_capacity(reserve).unwrap(),
+                BufferPool::allocation_capacity(want).unwrap()
+            );
+            drop(backing.allocate(reserve).unwrap());
+            let (len, body) = encode(
+                &value,
+                format,
+                &request.metadata,
+                &pool,
+                &Reclaimer::new(),
+                tx.body_budget(),
+                deadline(),
+            )
+            .unwrap();
+            let (data, grant) = body.attach(&mut request);
+            let grant = grant.unwrap();
+            let control = Op(Descriptor::Submit {
+                template: 42,
+                request,
+            });
+            assert!(tx.try_encoded(control, data, deadline()).unwrap().is_none());
+            let mut input = bytes::BytesMut::new();
+            reader.read(&mut input, usize::MAX).unwrap();
+            let (Op(Descriptor::Submit { request, .. }), tail) =
+                ruapc_wire::ipc::decode_frame::<Control>(&mut input)
+                    .unwrap()
+                    .unwrap()
+            else {
+                panic!("expected a submission")
+            };
+            let region = request.shared.unwrap();
+            assert_eq!(
+                request_len(Some((&region, &request.metadata)), &[], tail.len()).unwrap(),
+                len
+            );
+            assert_eq!(len, expected.len());
+            assert_eq!(grant.regions(), &[region]);
+            let view = server.claim(&[region]).unwrap();
+            let body = &view[0][prefix..];
+            assert_eq!(body, &expected[..body.len()]);
+            assert_eq!(tail, &expected[body.len()..]);
+            if size >= MIN_SPLIT {
+                assert!(tail.len() > 4096);
+            } else {
+                assert!(tail.is_empty());
+            }
+            assert!(input.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn shared_vector_is_descriptor_only_and_partial_staging_exhaustion_keeps_every_byte() {
         let block = BODY_CHUNK_SIZE;
         let bytes: Vec<_> = (0..2 * block + 19).map(|i| (i % 251) as u8).collect();
-        for (capacity, expect_shared) in [(32 << 20, true), (4 << 20, false)] {
+        for (capacity, warm, prefix) in [
+            (32 << 20, 16 << 20, 0),
+            (4 << 20, block, 0),
+            (32 << 20, 16 << 20, MIN_SPLIT),
+            (8 << 20, block, MIN_SPLIT),
+            (4 << 20, 0, MIN_SPLIT),
+        ] {
+            let expect_shared = warm >= 3 * block;
             let (backing, pool, server) = pair(capacity);
-            drop(backing.allocate(capacity.min(16 << 20)).unwrap());
+            if warm != 0 {
+                drop(backing.allocate(warm).unwrap());
+            }
             let budget = Arc::new(Semaphore::new(3));
             let mut writer = Writer::new(Some(&pool), &budget, deadline());
-            writer.write_all(&bytes).unwrap();
+            let mut request = submission();
+            if prefix != 0 {
+                // Exhaust staging before or after transferring a split prefix
+                // and its inline tail into the first body block.
+                drop(backing.allocate(prefix).unwrap());
+                request.metadata = crate::managed::full_metadata();
+                writer.headroom = request_headroom(&request.metadata);
+                writer.write_all(&bytes[..prefix]).unwrap();
+                assert!(writer.shared.is_some());
+                assert_eq!(writer.inline.len(), writer.headroom);
+            }
+            let spare = writer.inline.capacity();
+            writer.write_all(&bytes[prefix..]).unwrap();
             if expect_shared {
-                assert_eq!(writer.inline.capacity(), 0);
+                assert!(writer.inline.is_empty());
+                assert_eq!(writer.inline.capacity(), spare);
             }
             let body = writer.finish_staged(&Reclaimer::new()).unwrap();
-            let mut request = submission();
             // A serialized body and application attachment metadata coexist.
             request.memory = Some(Box::new(ruapc_wire::ipc::Memory {
                 charge: 11,
@@ -691,7 +820,10 @@ mod tests {
         let budget = Arc::new(Semaphore::new(0));
         let mut writer = Writer::new(Some(&pool), &budget, deadline());
         let mut expected = Vec::new();
-        for (index, n) in [17, MIN_SPLIT, 11, MAX_TAIL, 42].into_iter().enumerate() {
+        for (index, n) in [17, MIN_SPLIT, 11, tail_limit(HEADROOM), 42]
+            .into_iter()
+            .enumerate()
+        {
             let data = vec![index as u8; n];
             expected.extend_from_slice(&data);
             if index == 1 {
@@ -836,6 +968,7 @@ mod tests {
             let err = encode(
                 &value,
                 format,
+                &Default::default(),
                 &pool,
                 &Reclaimer::new(),
                 &budget,
@@ -897,6 +1030,7 @@ mod tests {
         let (_, body) = encode(
             &"x".repeat(512 << 10),
             PayloadFormat::MessagePack,
+            &Default::default(),
             &pool,
             &Reclaimer::new(),
             &Arc::new(Semaphore::new(0)),

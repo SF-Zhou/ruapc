@@ -105,6 +105,7 @@ impl Peer {
             use_msgpack,
         } = call;
         let Submission {
+            metadata,
             id,
             connect_by,
             shared,
@@ -169,6 +170,7 @@ impl Peer {
         });
         let forward = Forward {
             demand,
+            metadata,
             blocks: body,
             traffic: plan.traffic,
             failed,
@@ -194,6 +196,7 @@ fn layout(regions: &[Region]) -> Result<Option<SpaceLayout>> {
 
 pub(crate) struct Forward {
     pub(crate) traffic: ManagedTraffic,
+    pub(crate) metadata: crate::Metadata,
     demand: Option<(u64, u64)>,
     blocks: Vec<Region>,
     pub(crate) failed: Option<AttemptFailure>,
@@ -698,6 +701,7 @@ mod tests {
         max_retries: u32,
     ) -> PendingRequest {
         let request = Submission {
+            metadata: Default::default(),
             id,
             connect_by: Deadline::new(connect_by).0,
             parent_deadline: None,

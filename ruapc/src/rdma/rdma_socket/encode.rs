@@ -20,7 +20,7 @@ use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 #[cfg(target_os = "linux")]
-use crate::managed::HEADROOM;
+use crate::managed::request_headroom;
 #[cfg(target_os = "linux")]
 use ruapc_wire::{EncodedPayload, frame::prepend_message};
 
@@ -98,18 +98,12 @@ impl InlineFrame {
             self.payload_offset -= skip;
             return Ok(());
         }
-        // Typical metadata fits on the stack; this runs for every
-        // window-blocked send whose remaining budget changed while queued.
-        let mut stack = [0u8; 512];
-        let mut cursor = std::io::Cursor::new(&mut stack[..]);
-        let heap;
-        let metadata: &[u8] = if rmp_serde::encode::write_named(&mut cursor, meta).is_ok() {
-            let len = cursor.position() as usize;
-            &stack[..len]
-        } else {
-            heap = rmp_serde::to_vec_named(meta)?;
-            &heap
-        };
+        // The old header is an upper bound. Encode only once, including
+        // when a large application map needs more than the inline scratch.
+        let mut scratch =
+            smallvec::SmallVec::<[u8; 256]>::with_capacity(self.payload_offset - HEADER_LEN - 4);
+        meta.encode_to(&mut scratch)?;
+        let metadata = scratch.as_slice();
         let payload_offset = HEADER_LEN + 4 + metadata.len();
         if payload_offset > self.payload_offset {
             return Err(Error::new(
@@ -210,22 +204,25 @@ impl RdmaSocket {
         deadline: Option<Instant>,
     ) -> SubmitResult<Encoded> {
         meta.set_rdma_binding(binding);
+        let headroom = request_headroom(&meta.metadata);
         let copy = |meta: &mut MsgMeta, storage: &[u8]| {
             self.serialize_msg(
                 binding,
                 meta,
-                [EncodedPayload(&storage[HEADROOM..]), EncodedPayload(tail)],
+                [EncodedPayload(&storage[headroom..]), EncodedPayload(tail)],
                 deadline,
             )
         };
-        let body_len = (buffer.len() - HEADROOM)
-            .checked_add(tail.len())
+        let body_len = buffer
+            .len()
+            .checked_sub(headroom)
+            .and_then(|n| n.checked_add(tail.len()))
             .ok_or(ErrorKind::SerializeFailed)?;
         if body_len > BODY_CHUNK_SIZE {
             return copy(meta, &buffer);
         }
         if body_len <= self.max_msg_size {
-            let Some(skip) = prepend_message(meta, &mut buffer, HEADROOM)? else {
+            let Some(skip) = prepend_message(meta, &mut buffer, headroom)? else {
                 // A long method name or attachment list can exceed the reservation.
                 return copy(meta, &buffer);
             };
@@ -237,7 +234,7 @@ impl RdmaSocket {
                 buffer.trim_imported_prefix(skip)?;
                 return Ok(Encoded::Inline(InlineFrame {
                     buffer,
-                    payload_offset: HEADROOM - skip,
+                    payload_offset: headroom - skip,
                 }));
             }
         }
@@ -259,7 +256,7 @@ impl RdmaSocket {
             Err(TryAcquireError::Closed) => return Err(SubmitError::closed()),
             Err(TryAcquireError::NoPermits) => return copy(meta, &buffer),
         };
-        buffer.trim_imported_prefix(HEADROOM)?;
+        buffer.trim_imported_prefix(headroom)?;
         let mut blocks = Vec::with_capacity(if tail.is_empty() { 1 } else { 2 });
         blocks.push(buffer);
         if !tail.is_empty() {
@@ -638,20 +635,31 @@ mod tests {
             .with_timeout_ms(u32::MAX);
         let budget = &socket.large().send_bytes;
         let available = budget.available_permits();
-        for size in [8192, 65533, 1 << 20] {
+        for (size, tagged) in [
+            (8192, false),
+            (65533, false),
+            (1 << 20, false),
+            (4096, true),
+            (65533, true),
+            (1 << 20, true),
+        ] {
+            if tagged {
+                meta.metadata = crate::managed::full_metadata();
+            }
+            let headroom = request_headroom(&meta.metadata);
             let value = "r".repeat(size);
             let mut bytes = Vec::new();
             ruapc_wire::EncodePayload::encode_payload(&value, meta.payload_format(), &mut bytes)
                 .unwrap();
-            let first = bytes.len().min((1 << 20) - HEADROOM);
-            let mut original = pool.allocate(HEADROOM + first).unwrap();
-            original.set_len(HEADROOM);
+            let first = bytes.len().min((1 << 20) - headroom);
+            let mut original = pool.allocate(headroom + first).unwrap();
+            original.set_len(headroom);
             original.extend_from_slice(&bytes[..first]).unwrap();
             let mut grant = WriteGrant::new(vec![original]).unwrap();
             let claim = || server.claim(grant.regions()).unwrap().pop().unwrap();
             let attempt = |mut meta: MsgMeta| {
                 let view = claim();
-                let addr = view.as_ptr().wrapping_add(HEADROOM);
+                let addr = view.as_ptr().wrapping_add(headroom);
                 let encoded = socket
                     .frame_shared(RdmaBinding::Session, &mut meta, view, &bytes[first..], None)
                     .unwrap();
@@ -676,7 +684,7 @@ mod tests {
             meta.timeout_ms = u32::MAX;
             let mut encoded = attempt(meta.clone());
             assert!(first_block(&encoded).is_imported());
-            if size == 8192 {
+            if size <= 8192 {
                 let frame = inline(&mut encoded);
                 let addr = frame.buffer.as_ptr().wrapping_add(frame.payload_offset);
                 meta.timeout_ms = 1;
@@ -695,7 +703,7 @@ mod tests {
                     .map(Buffer::capacity)
                     .sum::<usize>();
                 let cost =
-                    BufferPool::allocation_capacity(HEADROOM + first).unwrap() + tail_capacity;
+                    BufferPool::allocation_capacity(headroom + first).unwrap() + tail_capacity;
                 assert_eq!(available - budget.available_permits(), cost);
             }
             drop(encoded);
@@ -703,7 +711,7 @@ mod tests {
             meta.msgid = u64::MAX;
             assert!(first_block(&attempt(meta.clone())).is_imported());
             let mut long = meta.clone();
-            long.method = "m".repeat(HEADROOM + 1).into();
+            long.method = "m".repeat(257).into();
             // A definitely remote body needs none of the grant's headroom.
             assert_eq!(
                 first_block(&attempt(long)).is_imported(),
@@ -1244,6 +1252,9 @@ mod tests {
                 PayloadFormat::from_use_msgpack(use_msgpack),
             )
             .with_timeout_ms(u32::MAX);
+            if use_msgpack {
+                meta.metadata.insert("large", [0xff; 4096]).unwrap();
+            }
             meta.serialize_to(&value, &mut message).unwrap();
             let frame = inline(&mut message.encoded);
             let original_payload = frame.buffer[frame.payload_offset..].to_vec();

@@ -127,18 +127,27 @@ impl Client {
             _ => None,
         };
 
+        let metadata = crate::Metadata::new();
         #[cfg(target_os = "linux")]
         if let Some(manager) = &ctx.state.manager
             && (matches!(&ctx.endpoint, ContextEndpoint::Endpoint(ep) if ep.transport() == crate::Transport::RDMA)
                 || matches!(ctx.endpoint, ContextEndpoint::ManagedCallback(_)))
         {
             return manager
-                .call(self, ctx, req, read_attachment, write_target, method_name)
+                .call(
+                    self,
+                    ctx,
+                    req,
+                    read_attachment,
+                    write_target,
+                    (method_name, metadata),
+                )
                 .await;
         }
         let body = Direct {
             request: req,
             read: read_attachment,
+            metadata: &metadata,
         };
         let sent = self
             .send_with_retries(ctx, &body, write_target, method_name)
@@ -172,6 +181,7 @@ impl Client {
         let body = Direct {
             request,
             read: ReadAttachment::new(None, None),
+            metadata: &crate::Metadata::default(),
         };
         // A drain may redirect an unsent refresh. After acceptance, even
         // on a draining path, the peer's reply owns the outcome.
@@ -419,6 +429,8 @@ impl Client {
             msgid,
             PayloadFormat::from_use_msgpack(self.use_msgpack),
         );
+        // Each attempt gets a new wire identity and the same application metadata.
+        meta.metadata = body.metadata().clone();
         meta.parent_msgid = match &ctx.endpoint {
             #[cfg(feature = "rdma")]
             ContextEndpoint::RdmaSession(_) => NonZeroU64::new(ctx.msg_meta().msgid),
@@ -533,6 +545,7 @@ mod tests {
     use ruapc_memory::RangeCursor;
     use std::{
         future::Future,
+        sync::atomic::{AtomicUsize, Ordering},
         task::{Context as TaskContext, Waker},
         time::Duration,
     };
@@ -694,6 +707,84 @@ mod tests {
     fn send_attempts(ctx: &Context) -> u64 {
         let (next_id, _receiver) = ctx.state.waiter.alloc(Duration::from_secs(1));
         next_id - FIRST_MSGID
+    }
+
+    #[tokio::test]
+    async fn each_retry_gets_fresh_wire_metadata_from_the_same_snapshot() {
+        use crate::{
+            Metadata, Waiter,
+            remote_memory::ReadSourceSender,
+            sockets::{SubmitError, SubmitResult},
+        };
+        use std::time::Instant;
+
+        struct Refused {
+            metadata: Metadata,
+            attempts: AtomicUsize,
+        }
+
+        impl RequestBody for Refused {
+            type Response = Message;
+
+            fn metadata(&self) -> &Metadata {
+                &self.metadata
+            }
+
+            fn read_charge(&self) -> u64 {
+                0
+            }
+
+            async fn prepare(
+                &self,
+                _: &SendPath<'_>,
+                _: Option<&Arc<WriteTarget>>,
+                _: Instant,
+            ) -> Result<Prepared, AttemptFailure> {
+                Ok(Prepared {
+                    read_regions: Default::default(),
+                    #[cfg(all(feature = "rdma", target_os = "linux"))]
+                    dispatch: None,
+                })
+            }
+
+            fn serve(&self) -> Option<(ReadSourceSender, ReadSourceService<'_>)> {
+                None
+            }
+
+            fn register<'a>(
+                &self,
+                waiter: &'a Waiter,
+                deadline: Instant,
+                routes: MemoryRoutes,
+            ) -> (u64, Receiver<'a, Message>) {
+                waiter.alloc_until(deadline, routes)
+            }
+
+            async fn send(&self, _: SendPath<'_>, meta: &mut MsgMeta) -> SubmitResult<()> {
+                let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(meta.msgid, FIRST_MSGID + attempt as u64);
+                assert_eq!(meta.metadata.get("tag"), Some(b"original".as_slice()));
+                meta.metadata.insert("tag", "local change").unwrap();
+                Err(SubmitError::closed())
+            }
+        }
+
+        let (sender, _queue) = tokio::sync::mpsc::channel(1);
+        let ctx = connected_context(sender);
+        let mut metadata = Metadata::new();
+        metadata.insert("tag", "original").unwrap();
+        let body = Refused {
+            metadata,
+            attempts: AtomicUsize::new(0),
+        };
+        let client = Client::default();
+        let result = client
+            .send_with_retries(&ctx, &body, None, &"Test/retry".into())
+            .await;
+        assert!(result.is_err());
+        assert_eq!(body.attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(body.metadata.get("tag"), Some(b"original".as_slice()));
+        assert_eq!(ctx.state.waiter.pending_count(), 0);
     }
 
     #[tokio::test]

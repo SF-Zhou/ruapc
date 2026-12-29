@@ -22,6 +22,7 @@ const MAX_CONTROL: usize = 1 << 20;
 /// Maximum wire size of an ordinary manager frame, including control and payload.
 pub const MAX_FRAME: usize = PREFIX + MAX_CONTROL + BODY_CHUNK_SIZE;
 
+#[inline]
 fn check(control: usize, payload: usize) -> CodecResult<()> {
     if control == 0 || control > MAX_CONTROL || payload > BODY_CHUNK_SIZE {
         return Err(CodecError::new(

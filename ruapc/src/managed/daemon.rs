@@ -793,6 +793,7 @@ mod tests {
         let submit = |id| {
             let call = Call {
                 request: Submission {
+                    metadata: Default::default(),
                     id,
                     shared: None,
                     memory: None,

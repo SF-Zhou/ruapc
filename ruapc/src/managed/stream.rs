@@ -163,24 +163,14 @@ impl Link {
         deadline: Option<Instant>,
     ) -> Result<Option<Bytes>> {
         if let Op(item) = control {
-            let mut scratch = [0; ipc::INLINE_DESCRIPTOR];
-            if let Descriptor::Submit {
-                request:
-                    ruapc_wire::ipc::Submission {
-                        memory: Some(_), ..
-                    },
-                ..
-            }
-            | Descriptor::RxGroup { .. } = item
-            {
-                let len = item.header_len()?;
-                if len > scratch.len() {
-                    let mut bytes = vec![0; len];
-                    item.encode(data.len(), &mut bytes)?;
-                    return Ok(
-                        (!self.try_send(&bytes, data, deadline)?).then(|| Bytes::from(bytes))
-                    );
-                }
+            // Room for a small map alongside a grant or memory descriptor.
+            // This stack space is independent of FIFO credit and frame limits.
+            let mut scratch = [0; 256];
+            let len = item.header_len()?;
+            if len > scratch.len() {
+                let mut bytes = vec![0; len];
+                item.encode(data.len(), &mut bytes)?;
+                return Ok((!self.try_send(&bytes, data, deadline)?).then(|| Bytes::from(bytes)));
             }
             let head = item.encode(data.len(), &mut scratch)?;
             return Ok(
@@ -922,6 +912,7 @@ mod tests {
             let control = Op(Descriptor::Submit {
                 template: 1,
                 request: ruapc_wire::ipc::Submission {
+                    metadata: Default::default(),
                     id: id as u64 + 1,
                     shared: None,
                     memory: None,
@@ -1275,6 +1266,7 @@ mod tests {
         let request = Descriptor::Submit {
             template: 2,
             request: ruapc_wire::ipc::Submission {
+                metadata: Default::default(),
                 memory: None,
                 id: 41,
                 connect_by: 3,

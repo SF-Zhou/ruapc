@@ -18,8 +18,8 @@ MessagePack or JSON for the payload.
 - `metadata` carries an optional `AppMetadata` map. Empty maps are omitted.
   Each key is a MessagePack string and each value is MessagePack binary, even
   when the payload uses JSON. Decoding rejects duplicate keys. The sorted
-  map doubles as the encoded representation for ordinary messages.
-  `AppMetadata::encoded_len()` gives its exact size
+  map doubles as the encoded representation for ordinary messages and
+  fixed IPC submissions. `AppMetadata::encoded_len()` gives its exact size
   in bytes and returns zero for an omitted map. See the
   [type documentation](https://github.com/SF-Zhou/ruapc/blob/main/ruapc-wire/src/app_metadata.rs)
   for key syntax and limits.
@@ -140,7 +140,9 @@ payload bytes. An ordinary frame accepts up to 4 MiB of inline payload.
 Linux `ipc::BodyDecoder` accepts extended bodies above that limit and up to
 4 GiB, and `ipc::decode_frame` also recognizes binary
 [ring descriptors](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-manager.md#data-flow-and-resource-sizing).
-The payload retains its original encoding.
+The payload retains its original encoding. Named calls and template submissions
+both carry application metadata on the individual `Submission`. Reusing a
+template never reuses a previous call's metadata.
 
 Use `request.make_reply_header(kind)` to answer a callback. To forward a
 reply, `reply.reply_header()` preserves its original header byte. Requests

@@ -11,7 +11,7 @@ use super::ReadAttachment;
 #[cfg(feature = "rdma")]
 use crate::rdma::SendReservations;
 use crate::{
-    Message, MsgMeta, Receiver, Socket, State, Waiter,
+    Message, Metadata, MsgMeta, Receiver, Socket, State, Waiter,
     client::attempt::AttemptFailure,
     remote_memory::{ReadSourceSender, ReadSourceService, WriteTarget, serve_read_source},
     sockets::SubmitResult,
@@ -52,6 +52,8 @@ pub(super) struct Prepared {
 pub(super) trait RequestBody {
     type Response;
 
+    fn metadata(&self) -> &Metadata;
+
     /// Bytes the peer may READ from this attempt. Use the same value for
     /// path selection and subsequent per-port bandwidth admission.
     fn read_charge(&self) -> u64;
@@ -87,10 +89,15 @@ pub(super) trait RequestBody {
 pub(super) struct Direct<'a, Req> {
     pub(super) request: &'a Req,
     pub(super) read: ReadAttachment<'a>,
+    pub(super) metadata: &'a Metadata,
 }
 
 impl<Req: Serialize> RequestBody for Direct<'_, Req> {
     type Response = Message;
+
+    fn metadata(&self) -> &Metadata {
+        self.metadata
+    }
 
     fn read_charge(&self) -> u64 {
         self.read.charge_bytes
@@ -145,6 +152,10 @@ impl<Req: Serialize> RequestBody for Direct<'_, Req> {
 #[cfg(all(feature = "rdma", target_os = "linux"))]
 impl RequestBody for managed::Forward {
     type Response = managed::Completion;
+
+    fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
 
     fn read_charge(&self) -> u64 {
         self.charge

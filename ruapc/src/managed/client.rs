@@ -497,7 +497,7 @@ impl Manager {
         req: &impl Serialize,
         attachment: ReadAttachment<'_>,
         write_target: Option<&Arc<WriteTarget>>,
-        method: &MethodName,
+        (method, metadata): (&MethodName, crate::Metadata),
     ) -> Result<Message> {
         let start = ClockSample::now();
         let connect = start.instant + client.connect_timeout;
@@ -533,6 +533,7 @@ impl Manager {
         let (len, body) = request::encode(
             req,
             format,
+            &metadata,
             &link.staging,
             &link.reclaimer,
             link.tx.body_budget(),
@@ -552,6 +553,7 @@ impl Manager {
             })
         });
         let mut request = Submission {
+            metadata,
             id,
             shared: None,
             memory,
@@ -1046,6 +1048,7 @@ mod tests {
                 Op(Descriptor::Submit {
                     template: 0,
                     request: Submission {
+                        metadata: Default::default(),
                         id,
                         shared: None,
                         memory: None,

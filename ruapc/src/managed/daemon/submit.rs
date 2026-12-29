@@ -9,8 +9,8 @@ use crate::{
         Permit,
         ids::Issued,
         protocol::{
-            Call, Control, Deadline, Descriptor, HEADROOM, Op, Route, SHARE_AT, SLOT_BYTES,
-            Submission, Template, invalid, request_len,
+            Call, Control, Deadline, Descriptor, Op, Route, SHARE_AT, SLOT_BYTES, Submission,
+            Template, invalid, request_headroom, request_len,
         },
     },
     rdma::{ManagedTraffic, RdmaSocket},
@@ -76,12 +76,17 @@ pub(super) struct RequestPlan {
 }
 
 impl RequestPlan {
+    #[inline]
     pub(super) fn new(request: &Submission, inline: usize, callback: bool) -> Result<Self> {
         let blocks = request
             .memory
             .as_ref()
             .map_or(&[][..], |memory| &memory.body);
-        let len = request_len(request.shared.as_ref(), blocks, inline)?;
+        let shared = request
+            .shared
+            .as_ref()
+            .map(|region| (region, &request.metadata));
+        let len = request_len(shared, blocks, inline)?;
         // A full MessagePack call bypasses the fixed descriptor decoder.
         if let Some(memory) = &request.memory
             && (memory.read.len() > crate::MAX_REGIONS || memory.write.len() > crate::MAX_REGIONS)
@@ -91,7 +96,9 @@ impl RequestPlan {
         let parent = request.parent_deadline.map(|d| Deadline(d).instant());
         let mode = match request.shared {
             _ if callback || request.memory.is_some() => Mode::Worker,
-            None if len < SHARE_AT => Mode::Packed,
+            None if len < SHARE_AT && request.metadata.encoded_len() < SHARE_AT - len => {
+                Mode::Packed
+            }
             Some(_) if inline == 0 && len <= SLOT_BYTES => Mode::Gather,
             _ => Mode::Worker,
         };
@@ -271,6 +278,9 @@ impl Prepared {
         let mut ready = [const { None }; MAX_FRAMES];
         let mut count = 0;
         let mut last_ready = 0;
+        // Keep the template clear of per-call fields. If this batch includes
+        // tagged calls, clone its shared method name just once for all of them.
+        let mut tagged = None;
         for (control, data) in pending.as_slice().iter().take(max) {
             let Op(Descriptor::Submit {
                 template: key,
@@ -304,16 +314,26 @@ impl Prepared {
                     .min(SLOT_BYTES)
                     .saturating_sub(gather.bytes),
             };
-            if plan.len >= room {
+            // Reject a suffix that cannot possibly fit before reserving
+            // credit or claiming its grant. The encoder checks the full frame.
+            let metadata_len = request.metadata.encoded_len();
+            if plan.len >= room || metadata_len >= room - plan.len {
                 break;
             }
             let consume = ids.validate(id)?;
             let Ok(permit) = peer.reserve(plan.len, plan.progress) else {
                 break;
             };
-            self.meta.msgid = id;
+            let meta = if metadata_len == 0 {
+                &mut self.meta
+            } else {
+                let meta = tagged.get_or_insert_with(|| self.meta.clone());
+                meta.metadata.clone_from(&request.metadata);
+                meta
+            };
+            meta.msgid = id;
             let ticket = if let Some(region) = request.shared {
-                let Some(buffer) = self.direct_frame(peer, region, room) else {
+                let Some(buffer) = Self::direct_frame(meta, peer, region, room) else {
                     break;
                 };
                 let Some(ticket) = table.prepare_shared(id, conn, end, peer, region) else {
@@ -324,7 +344,7 @@ impl Prepared {
             } else {
                 let buffer = packed.as_mut().unwrap();
                 let start = buffer.len();
-                if append_message(buffer, &self.meta, data).is_err() || buffer.len() > limit {
+                if append_message(buffer, meta, data).is_err() || buffer.len() > limit {
                     buffer.set_len(start);
                     break;
                 }
@@ -397,9 +417,9 @@ impl Prepared {
 
     // The scratch prefix is the only writable part of an unaccepted
     // attempt. Every miss drops the complete claim before worker fallback.
-    fn direct_frame(&self, peer: &Peer, region: Region, room: usize) -> Option<Buffer> {
+    fn direct_frame(meta: &MsgMeta, peer: &Peer, region: Region, room: usize) -> Option<Buffer> {
         let mut buffer = peer.arenas.claim(&[region]).ok()?.pop()?;
-        let skip = prepend_message(&self.meta, &mut buffer, HEADROOM).ok()??;
+        let skip = prepend_message(meta, &mut buffer, request_headroom(&meta.metadata)).ok()??;
         buffer.trim_imported_prefix(skip).ok()?;
         (buffer.len() <= room).then_some(buffer)
     }
@@ -448,7 +468,7 @@ mod tests {
         BufferPool, Message, ReplyKind, Transport, Waiter,
         managed::{
             admission::{Admission, Shared},
-            protocol::MAX_CALLS,
+            protocol::{HEADROOM, MAX_CALLS},
             stream::{Sender, test_sender},
         },
     };
@@ -459,6 +479,7 @@ mod tests {
     #[test]
     fn plans_classify_wire_storage_separately_from_process_and_device_admission() {
         let mut request = Submission {
+            metadata: Default::default(),
             id: 42,
             connect_by: Deadline::new(Instant::now() + Duration::from_secs(10)).0,
             parent_deadline: None,
@@ -470,6 +491,11 @@ mod tests {
         assert_eq!(small.mode, Mode::Packed);
         assert!(!small.progress);
         assert!(small.demand(0, None, 0).is_none());
+        request.metadata.insert("trace", "abc").unwrap();
+        let remaining = SHARE_AT - request.metadata.encoded_len();
+        assert_eq!(plan(&request, remaining - 1).mode, Mode::Packed);
+        assert_eq!(plan(&request, remaining).mode, Mode::Worker);
+        request.metadata = Default::default();
         let large = plan(&request, SLOT_BYTES + 1);
         assert_eq!(large.mode, Mode::Worker);
         assert_eq!(large.demand(0, None, 0), Some((SLOT_BYTES as u64 + 1, 0)));
@@ -532,9 +558,10 @@ mod tests {
         BufferPool::managed(local, 4 << 20)
     }
 
-    fn request(pool: &Arc<BufferPool>, tag: u8) -> WriteGrant {
-        let mut buffer = pool.allocate(HEADROOM + SHARE_AT).unwrap();
-        buffer.set_len(HEADROOM + SHARE_AT);
+    fn request(pool: &Arc<BufferPool>, tag: u8, metadata: &crate::Metadata) -> WriteGrant {
+        let size = request_headroom(metadata) + SHARE_AT;
+        let mut buffer = pool.allocate(size).unwrap();
+        buffer.set_len(size);
         buffer.fill(tag);
         WriteGrant::new(vec![buffer]).unwrap()
     }
@@ -567,6 +594,7 @@ mod tests {
                 Op(Descriptor::Submit {
                     template: 0,
                     request: Submission {
+                        metadata: Default::default(),
                         id: start + n,
                         shared: None,
                         memory: None,
@@ -641,6 +669,7 @@ mod tests {
             let deadline = nested.then_some(by);
             let id = start + u64::from(nested) * 3;
             let request = |id, memory| Submission {
+                metadata: Default::default(),
                 id,
                 memory,
                 shared: None,
@@ -700,8 +729,12 @@ mod tests {
         router.add_method::<(), ()>(
             "Shared/check",
             Box::new(move |ctx, payload| {
-                tx.send((ctx.msg_meta().msgid, payload.into_bytes().to_vec()))
-                    .unwrap();
+                tx.send((
+                    ctx.msg_meta().msgid,
+                    ctx.metadata().clone(),
+                    payload.into_bytes().to_vec(),
+                ))
+                .unwrap();
                 Ok(())
             }),
         );
@@ -729,15 +762,18 @@ mod tests {
             .collect();
         let arenas = ArenaServer::new(registrars);
         let pool = staging(&arenas);
-        let mut grants = [request(&pool, 1), request(&pool, 2)];
+        let plain = crate::Metadata::new();
+        let mut tagged = crate::Metadata::new();
+        tagged.insert("trace", [0x55; 512]).unwrap();
+        let mut grants = [request(&pool, 1, &plain), request(&pool, 2, &tagged)];
         let [first, second] = grants.each_ref().map(|g| g.regions()[0]);
         let (tx, _stream, _socket, _reader) = test_sender();
         let peer = peer_with_arenas(tx.clone(), arenas.clone());
         let foreign = peer_with_arenas(tx, ArenaServer::new(vec![]));
-        assert!(spec.direct_frame(&foreign, first, SLOT_BYTES).is_none());
-        assert!(spec.direct_frame(&peer, first, SHARE_AT).is_none());
+        assert!(Prepared::direct_frame(&spec.meta, &foreign, first, SLOT_BYTES).is_none());
+        assert!(Prepared::direct_frame(&spec.meta, &peer, first, SHARE_AT).is_none());
         spec.meta.method = "x".repeat(HEADROOM).into();
-        assert!(spec.direct_frame(&peer, first, SLOT_BYTES).is_none());
+        assert!(Prepared::direct_frame(&spec.meta, &peer, first, SLOT_BYTES).is_none());
         spec.meta.method = spec.spec.method.clone();
 
         let waiter = &base.state.waiter;
@@ -748,6 +784,11 @@ mod tests {
                 Op(Descriptor::Submit {
                     template: 0,
                     request: Submission {
+                        metadata: if region == second {
+                            tagged.clone()
+                        } else {
+                            plain.clone()
+                        },
                         id: start + n,
                         shared: Some(region),
                         memory: None,
@@ -779,8 +820,9 @@ mod tests {
                 received.recv().await.unwrap(),
                 received.recv().await.unwrap(),
             ];
-            arrived.sort_by_key(|(id, _)| *id);
-            for (tag, (id, body)) in [1, 2].into_iter().zip(arrived) {
+            arrived.sort_by_key(|(id, _, _)| *id);
+            for (tag, (id, metadata, body)) in [1, 2].into_iter().zip(arrived) {
+                assert_eq!(&metadata, if tag == 2 { &tagged } else { &plain });
                 assert_eq!(id, start + u64::from(tag));
                 assert_eq!(body, vec![tag; SHARE_AT]);
                 waiter.cancel_managed(&peer, Some(id));
@@ -794,10 +836,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(peer.slots.available(), MAX_CALLS);
-        assert!(spec.direct_frame(&peer, first, SLOT_BYTES).is_none());
+        assert!(Prepared::direct_frame(&spec.meta, &peer, first, SLOT_BYTES).is_none());
 
         // The second claim fails while the first still owns this region.
-        let mut third = request(&pool, 3);
+        let mut third = request(&pool, 3, &plain);
         let region = third.regions()[0];
         let mut partial = vec![frame(4, region), frame(5, region)];
         let mut pending = partial.drain(..);
@@ -805,7 +847,8 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(spec.meta.msgid, start + 4);
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (id, body) = received.recv().await.unwrap();
+            let (id, metadata, body) = received.recv().await.unwrap();
+            assert!(metadata.is_empty());
             assert_eq!(id, start + 4);
             assert_eq!(body, vec![3; SHARE_AT]);
             waiter.cancel_managed(&peer, Some(id));
@@ -834,7 +877,7 @@ mod tests {
 
         for n in 0..4 {
             let id = start + n;
-            let mut grant = request(&pool, 1);
+            let mut grant = request(&pool, 1, &crate::Metadata::new());
             let region = grant.regions()[0];
 
             let hold = (n == 0).then(|| arenas.claim(&[region]).unwrap());
