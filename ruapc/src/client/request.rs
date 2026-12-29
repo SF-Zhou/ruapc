@@ -21,7 +21,7 @@ use crate::{
     task::MemoryRoutes,
 };
 #[cfg(feature = "metrics")]
-use crate::{CallStatus, metrics::MethodCall};
+use crate::{OutcomeExt, metrics::MethodCall};
 #[cfg(feature = "rdma")]
 use crate::{
     Socket,
@@ -90,8 +90,8 @@ impl Client {
         let response = self
             .request_response(ctx, req, read_attachment, write_target, &method_name)
             .await;
-        decode_response(
-            response,
+        finish_response(
+            response.and_then(decode_response),
             #[cfg(feature = "metrics")]
             metrics,
         )
@@ -194,7 +194,7 @@ impl Client {
             Ok(sent) => sent,
             Err(failure) => {
                 #[cfg(feature = "metrics")]
-                metrics.finish(CallStatus::from(&failure.error.kind));
+                metrics.finish(crate::CallStatus::from(&failure.error.kind));
                 return Err(match failure.disposition {
                     AttemptDisposition::Retryable => SubmitError::PathLost(failure.error),
                     AttemptDisposition::Reroute(_) => SubmitError::Yielded,
@@ -203,8 +203,8 @@ impl Client {
             }
         };
         // Neither a reply nor a waiter failure authorizes replay.
-        decode_response(
-            sent.recv().await,
+        finish_response(
+            sent.recv().await.and_then(decode_response),
             #[cfg(feature = "metrics")]
             metrics,
         )
@@ -462,56 +462,35 @@ impl Client {
     }
 }
 
-fn decode_response<Rsp, E>(
-    response: Result<Message, Error>,
-    #[cfg(feature = "metrics")] call: MethodCall,
-) -> Result<Rsp, E>
+fn decode_response<Rsp, E>(response: Message) -> crate::Result<Result<Rsp, E>>
 where
     Rsp: for<'de> Deserialize<'de>,
-    E: From<Error> + for<'de> Deserialize<'de>,
+    E: for<'de> Deserialize<'de>,
 {
+    if response.meta.is_framework_error() {
+        // Keep Result's MessagePack variant indices without invoking the
+        // application's deserializer on a contradictory success payload.
+        let result: crate::Result<serde::de::IgnoredAny> =
+            response.payload.deserialize(&response.meta)?;
+        Err(match result {
+            Err(error) => error,
+            Ok(_) => Error::new(
+                ErrorKind::DeserializeFailed,
+                "framework error reply contained an Ok value".into(),
+            ),
+        })
+    } else {
+        response.payload.deserialize(&response.meta)
+    }
+}
+
+fn finish_response<Rsp, E: From<Error>>(
+    result: crate::Result<Result<Rsp, E>>,
+    #[cfg(feature = "metrics")] call: MethodCall,
+) -> Result<Rsp, E> {
     #[cfg(feature = "metrics")]
-    let status;
-    let result = match response {
-        Ok(response) if response.meta.is_framework_error() => {
-            let result = response
-                .payload
-                .deserialize::<Result<Rsp, Error>>(&response.meta)
-                .flatten();
-            #[cfg(feature = "metrics")]
-            {
-                status = result
-                    .as_ref()
-                    .err()
-                    .map_or(CallStatus::Ok, |error| CallStatus::from(&error.kind));
-            }
-            result.map_err(E::from)
-        }
-        Ok(response) => {
-            let result = response
-                .payload
-                .deserialize::<Result<Rsp, E>>(&response.meta);
-            #[cfg(feature = "metrics")]
-            {
-                status = match &result {
-                    Ok(Ok(_)) => CallStatus::Ok,
-                    Ok(Err(_)) => CallStatus::ApplicationError,
-                    Err(error) => CallStatus::from(&error.kind),
-                };
-            }
-            result.map_err(E::from).flatten()
-        }
-        Err(error) => {
-            #[cfg(feature = "metrics")]
-            {
-                status = CallStatus::from(&error.kind);
-            }
-            Err(error.into())
-        }
-    };
-    #[cfg(feature = "metrics")]
-    call.finish(status);
-    result
+    call.finish(result.status().into());
+    result.map_err(E::from).flatten()
 }
 
 /// A successfully sent request attempt, waiting for its response.
@@ -549,6 +528,74 @@ mod tests {
         task::{Context as TaskContext, Waker},
         time::Duration,
     };
+
+    fn framework_reply(format: PayloadFormat, result: crate::Result<u32>) -> Message {
+        let meta = MsgMeta::response(1, format, crate::ReplyKind::FrameworkError);
+        let mut body = bytes::BytesMut::new();
+        meta.serialize_to(&result, &mut body).unwrap();
+        Message::parse(body).unwrap()
+    }
+
+    #[test]
+    fn typed_framework_replies_require_an_error_envelope() {
+        for format in [PayloadFormat::Json, PayloadFormat::MessagePack] {
+            let decode = |result| decode_response::<u32, ()>(framework_reply(format, result));
+            let denied = Error::new(ErrorKind::PermissionDenied, "denied".into());
+            assert_eq!(decode(Err(denied.clone())), Err(denied));
+            assert_eq!(
+                decode(Ok(42)).unwrap_err().kind,
+                ErrorKind::DeserializeFailed
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_messagepack_framework_replies_keep_result_discriminants() {
+        let error = Error::kind(ErrorKind::Overloaded);
+        let value = bytes::Bytes::from(rmp_serde::to_vec_named(&error).unwrap());
+        for (index, expected) in [
+            (0, ErrorKind::DeserializeFailed),
+            (1, ErrorKind::Overloaded),
+        ] {
+            let meta = MsgMeta::response(
+                1,
+                PayloadFormat::MessagePack,
+                crate::ReplyKind::FrameworkError,
+            );
+            let tag = bytes::Bytes::from(vec![0x81, index]);
+            let payload = crate::Payload::from_segments(vec![tag, value.clone()]);
+            let reply = decode_response::<Error, ()>(Message::new(meta, payload));
+            assert_eq!(reply.unwrap_err().kind, expected);
+        }
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn conflicting_framework_replies_count_as_codec_errors() {
+        use crate::metrics::{MetricTransport, Metrics};
+
+        let recorder = TestRecorder::new();
+        metrics::with_local_recorder(&recorder, || {
+            let method = Metrics::default().client_method("Test/conflict");
+            for format in [PayloadFormat::Json, PayloadFormat::MessagePack] {
+                let call = method
+                    .clone()
+                    .start_at(MetricTransport::Tcp, std::time::Instant::now());
+                let result = decode_response::<u32, Error>(framework_reply(format, Ok(42)));
+                assert_eq!(
+                    finish_response(result, call).unwrap_err().kind,
+                    ErrorKind::DeserializeFailed
+                );
+            }
+        });
+        assert!(recorder.snapshot().iter().any(|(key, _, _, value)| {
+            key.name() == "ruapc.client.calls.total"
+                && key
+                    .labels()
+                    .any(|l| l.key() == "status" && l.value() == "codec_error")
+                && matches!(value, DebugValue::Counter(2))
+        }));
+    }
 
     #[test]
     fn read_bandwidth_charge_uses_logical_lengths_unless_overridden() {

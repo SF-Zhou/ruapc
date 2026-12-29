@@ -103,7 +103,7 @@ async fn managed_json_preserves_raw_payloads_and_remote_error_kinds() {
         let request = format!("[{}{}]", " ".repeat(padding), u128::MAX);
         let raw: &serde_json::value::RawValue = serde_json::from_str(&request).unwrap();
         let reply = call_json(&rpc, &ctx, "Raw/inspect", &raw).await.unwrap();
-        assert!(reply.is_ok);
+        assert!(reply.is_ok());
         assert_eq!(
             serde_json::from_str::<Result<String>>(&reply.body).unwrap(),
             Ok(request)
@@ -113,7 +113,7 @@ async fn managed_json_preserves_raw_payloads_and_remote_error_kinds() {
     let application = call_json(&rpc, &ctx, "Raw/inspect", &serde_json::json!(0))
         .await
         .unwrap();
-    assert!(!application.is_ok);
+    assert_eq!(application.status, Status::ApplicationError);
     assert_eq!(
         serde_json::from_str::<Result<String>>(&application.body).unwrap(),
         Err(ErrorKind::InvalidArgument.into())
@@ -121,7 +121,10 @@ async fn managed_json_preserves_raw_payloads_and_remote_error_kinds() {
     let missing = call_json(&rpc, &ctx, "Raw/missing", &serde_json::Value::Null)
         .await
         .unwrap();
-    assert!(!missing.is_ok);
+    assert_eq!(
+        missing.status,
+        Status::FrameworkError(ErrorKind::InvalidArgument)
+    );
     let error = serde_json::from_str::<Result<()>>(&missing.body)
         .unwrap()
         .unwrap_err();

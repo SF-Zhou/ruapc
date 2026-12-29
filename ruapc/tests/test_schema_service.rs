@@ -59,7 +59,7 @@ async fn check_discovery(
     let reply = call_json(&client, &ctx, "SchemaService/openapi", &Value::Null)
         .await
         .unwrap();
-    assert!(reply.is_ok, "{reply:?}");
+    assert!(reply.is_ok(), "{reply:?}");
     let raw = serde_json::from_str::<ruapc::Result<String>>(&reply.body)
         .unwrap()
         .unwrap();

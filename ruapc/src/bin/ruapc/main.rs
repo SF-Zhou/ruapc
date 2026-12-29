@@ -328,7 +328,7 @@ impl Cli {
                 let body = request_body(data, request.file.as_deref())?;
                 let reply = prepare.await?.call(&method, &body).await?;
                 writeln!(io::stdout().lock(), "{}", reply.body.trim())?;
-                Ok(if reply.is_ok {
+                Ok(if reply.is_ok() {
                     ExitCode::SUCCESS
                 } else {
                     ExitCode::from(3)

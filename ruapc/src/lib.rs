@@ -82,6 +82,9 @@ pub use msg::{Message, MsgMeta, Payload, PayloadFormat, ReplyHeader, ReplyKind};
 pub use ruapc_wire::__method_name;
 pub use ruapc_wire::{AppMetadata as Metadata, MethodName};
 
+mod middleware;
+pub use middleware::{OutcomeExt, Status};
+
 mod client;
 #[cfg(target_os = "linux")]
 pub mod managed;

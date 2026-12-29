@@ -9,9 +9,9 @@ use serde::{Serialize, de::IgnoredAny};
 
 use super::ReadAttachment;
 #[cfg(feature = "metrics")]
-use crate::CallStatus;
+use crate::OutcomeExt;
 use crate::{
-    Client, Context, Error, ErrorKind, Message, MethodName, PayloadFormat, Result, Router,
+    Client, Context, Error, ErrorKind, Message, MethodName, PayloadFormat, Result, Router, Status,
     core::ContextEndpoint,
 };
 
@@ -20,8 +20,8 @@ use crate::{
 pub struct JsonReply {
     /// Original `{"Ok":...}` or `{"Err":...}` envelope, without re-encoding.
     pub body: String,
-    /// True for an `Ok` envelope, false for both application and framework errors.
-    pub is_ok: bool,
+    /// Classification from the reply metadata and the envelope variant.
+    pub status: Status,
 }
 
 /// A validated wire name for repeated [JSON calls](call_json).
@@ -114,18 +114,18 @@ async fn invoke(ctx: &Context, rpc: impl Future<Output = Result<Message>>) -> Re
         rpc.await.and_then(JsonReply::decode)
     };
     #[cfg(feature = "metrics")]
-    metrics.finish(match &result {
-        Err(error) => CallStatus::from(&error.kind),
-        Ok((_, Some(kind))) => CallStatus::from(kind),
-        Ok((reply, None)) if reply.is_ok => CallStatus::Ok,
-        Ok(_) => CallStatus::ApplicationError,
-    });
-    result.map(|(reply, _)| reply)
+    metrics.finish(result.status().into());
+    result
 }
 
 impl JsonReply {
-    // Keep the remote framework error kind only for client metrics.
-    fn decode(message: Message) -> Result<(Self, Option<ErrorKind>)> {
+    /// True for an `Ok` response.
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        matches!(self.status, Status::Success)
+    }
+
+    fn decode(message: Message) -> Result<Self> {
         if message.meta.payload_format() != PayloadFormat::Json {
             return Err(Error::new(
                 ErrorKind::DeserializeFailed,
@@ -140,19 +140,23 @@ impl JsonReply {
                 format!("invalid JSON RPC reply: {err}"),
             )
         };
-        let (is_ok, kind) = if message.meta.is_framework_error() {
+        let status = if message.meta.is_framework_error() {
             #[derive(serde::Deserialize)]
             enum FrameworkReply {
                 Err(Error),
             }
             let FrameworkReply::Err(error) = serde_json::from_str(&body).map_err(invalid)?;
-            (false, Some(error.kind))
+            Status::FrameworkError(error.kind)
         } else {
             let reply = serde_json::from_str::<std::result::Result<IgnoredAny, IgnoredAny>>(&body)
                 .map_err(invalid)?;
-            (reply.is_ok(), None)
+            if reply.is_ok() {
+                Status::Success
+            } else {
+                Status::ApplicationError
+            }
         };
-        Ok((Self { body, is_ok }, kind))
+        Ok(Self { body, status })
     }
 }
 
@@ -196,30 +200,31 @@ mod tests {
     #[test]
     fn envelopes_preserve_exact_json_and_classify_errors_by_metadata() {
         let timeout = r#"{"Err":{"kind":"Timeout","msg":"expired"}}"#;
-        for (source, body, is_ok, kind) in [
+        for (source, body, status) in [
             (
                 Application,
                 r#"{"Ok": 340282366920938463463374607431768211455}"#,
-                true,
-                None,
+                Status::Success,
             ),
             (
                 Application,
                 r#"{"Err":{"Rejected":{"code":42}}}"#,
-                false,
-                None,
+                Status::ApplicationError,
             ),
-            (Application, timeout, false, None),
-            (FrameworkError, timeout, false, Some(ErrorKind::Timeout)),
+            (Application, timeout, Status::ApplicationError),
+            (
+                FrameworkError,
+                timeout,
+                Status::FrameworkError(ErrorKind::Timeout),
+            ),
         ] {
             let message = Message::new(
                 MsgMeta::response(1, Json, source),
                 Bytes::from_static(body.as_bytes()).into(),
             );
-            let (reply, metric_kind) = JsonReply::decode(message).unwrap();
+            let reply = JsonReply::decode(message).unwrap();
             assert_eq!(reply.body, body);
-            assert_eq!(reply.is_ok, is_ok);
-            assert_eq!(metric_kind, kind);
+            assert_eq!(reply.status, status);
         }
     }
 

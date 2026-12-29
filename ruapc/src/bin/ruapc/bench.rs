@@ -212,7 +212,7 @@ impl Samples {
         latency: Option<Duration>,
     ) -> Result<()> {
         let error = match result {
-            Ok(reply) if reply.is_ok => {
+            Ok(reply) if reply.is_ok() => {
                 if let Some(elapsed) = latency {
                     self.latency.record(elapsed.as_nanos() as u64)?;
                 }
@@ -437,7 +437,7 @@ mod tests {
         let slots = [Mutex::<Samples>::default(), Mutex::default()];
         let success = || {
             Ok(ruapc::JsonReply {
-                is_ok: true,
+                status: ruapc::Status::Success,
                 body: String::new(),
             })
         };

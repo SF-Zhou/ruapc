@@ -82,6 +82,8 @@ pub enum CallStatus {
     HandlerPanic,
     MethodNotFound,
     InvalidArgument,
+    Unauthenticated,
+    PermissionDenied,
     CodecError,
     ConnectionError,
     TransportError,
@@ -102,11 +104,23 @@ impl CallStatus {
             Self::HandlerPanic => "handler_panic",
             Self::MethodNotFound => "method_not_found",
             Self::InvalidArgument => "invalid_argument",
+            Self::Unauthenticated => "unauthenticated",
+            Self::PermissionDenied => "permission_denied",
             Self::CodecError => "codec_error",
             Self::ConnectionError => "connection_error",
             Self::TransportError => "transport_error",
             Self::BufferError => "buffer_error",
             Self::InternalError => "internal_error",
+        }
+    }
+}
+
+impl From<crate::Status<&ErrorKind>> for CallStatus {
+    fn from(status: crate::Status<&ErrorKind>) -> Self {
+        match status {
+            crate::Status::Success => Self::Ok,
+            crate::Status::ApplicationError => Self::ApplicationError,
+            crate::Status::FrameworkError(kind) => Self::from(kind),
         }
     }
 }
@@ -119,6 +133,8 @@ impl From<&ErrorKind> for CallStatus {
             Overloaded | RdmaRateLimited => Self::Overloaded,
             HandlerPanic => Self::HandlerPanic,
             InvalidArgument | InvalidCopyOp => Self::InvalidArgument,
+            Unauthenticated => Self::Unauthenticated,
+            PermissionDenied => Self::PermissionDenied,
             BufferTooSmall | BuffersInUse | MissingBufferInfo => Self::BufferError,
             SerializeFailed | DeserializeFailed | SerdeJsonError | ParseMsgFailed => {
                 Self::CodecError

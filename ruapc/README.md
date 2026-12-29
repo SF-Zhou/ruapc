@@ -196,7 +196,7 @@ typed calls unchanged.
 async fn example(client: &ruapc::Client, ctx: &ruapc::Context) -> ruapc::Result<()> {
     let request = serde_json::json!({"message": "Rua!"});
     let reply = ruapc::call_json(client, ctx, "EchoService/echo", &request).await?;
-    assert!(reply.is_ok);
+    assert!(reply.is_ok());
     assert_eq!(reply.body, r#"{"Ok":"Rua!"}"#);
     Ok(())
 }
@@ -211,8 +211,9 @@ For repeated calls, validate the name once with
 Reuse `method.call(client, ctx, &request).await?` across requests.
 The method stores only the wire name and performs no schema lookup.
 
-`reply.body` contains the original JSON result. `reply.is_ok` is true for
-an `Ok` response and false for both application and remote framework errors.
+`reply.body` contains the original JSON result. `reply.is_ok()` checks for
+success. Match `reply.status` to distinguish `Status::ApplicationError`
+from `Status::FrameworkError(kind)`.
 A local, transport or reply decoding failure returns `Err`. Use the typed
 API for RDMA callbacks or buffer attachments.
 
