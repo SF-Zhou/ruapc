@@ -166,7 +166,7 @@ before traffic or disable instrumentation with `default-features = false`.
 ## Call a method by name
 
 The [`ruapc` CLI](https://github.com/SF-Zhou/ruapc/blob/main/docs/cli.md)
-can discover and call services over TCP, WebSocket, HTTP/2
+can discover, call and benchmark services over TCP, WebSocket, HTTP/2
 and RDMA. For the quick start service running on TCP port 8000, inspect
 the server with `ruapc tcp://127.0.0.1:8000` and call the echo method with
 `ruapc tcp://127.0.0.1:8000/EchoService/echo call -f message=Rua`.

@@ -227,7 +227,7 @@ impl Network {
     }
 }
 
-/// An SDK client for one RPC destination.
+/// Reuse one SDK state and its pool across all benchmark workers.
 pub(super) struct Peer {
     client: Client,
     ctx: Context,

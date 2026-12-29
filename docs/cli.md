@@ -29,7 +29,7 @@ cargo run -p ruapc-demo --bin server -- 127.0.0.1:8000
 
 In another terminal, pass the server URL to see methods grouped by service.
 Append `/Service/method` to inspect a method. Add `call` after the method
-URL to invoke it once.
+URL to invoke it once or `bench` to repeat it.
 
 ```bash
 ruapc tcp://localhost:8000
@@ -41,9 +41,11 @@ ruapc tcp://localhost:8000/EchoService/echo
 
 ruapc tcp://localhost:8000/EchoService/echo call --text hello
 # {"Ok":"hello"}
+
+ruapc tcp://localhost:8000/EchoService/echo bench -d '"hello"' -n 100
 ```
 
-Only `call` invokes the selected method. A `?` in the summary
+Only `call` and `bench` invoke the selected method. A `?` in the summary
 marks an optional property.
 
 ## Inspect schemas
@@ -76,7 +78,7 @@ ruapc EchoService/echo
 ruapc EchoService/echo call --text hello
 ```
 
-All transports use the RuaPC SDK for discovery and calls.
+All transports use the RuaPC SDK for discovery, calls and benchmarks.
 Discovery calls [`SchemaService/openapi`](builtin-services.md#schema-discovery).
 
 | Address | RPC transport |
@@ -106,7 +108,7 @@ The CLI resolves a single hostname with a port.
 It also accepts [groups of equivalent numeric addresses](endpoints.md#string-format)
 such as `tcp://192.0.2.10:8000,192.0.2.11:8000`.
 
-Discovery and `call` use `--timeout-ms` (default 30,000 ms) separately
+Discovery, `call` and `bench` use `--timeout-ms` (default 30,000 ms) separately
 for setup, connection acquisition and response. Setup includes reading
 `--rdma-config`, DNS resolution, RDMA device discovery and any local
 `ruapcd` handshake. For each RPC, the SDK applies `Client::connect_timeout`
@@ -124,6 +126,7 @@ base path if configured, for example `http+rdma://192.0.2.10:8000/api/v1/`.
 
 ```bash
 ruapc tcp+rdma://192.0.2.10:8000/EchoService/echo call -d '"0123456789abcdef"'
+ruapc tcp+rdma://192.0.2.10:8000/EchoService/echo bench -d '"0123456789abcdef"' -c 256
 ```
 
 Direct connections use the SDK defaults unless you supply
@@ -155,7 +158,7 @@ ruapc tcp+rdma://192.0.2.10:8000/EchoService/echo call \
 ```
 
 For `http+rdma://`, omit the base path from the URL and configure it on
-the daemon.
+the daemon. See the [16-byte echo benchmark](#benchmark-a-method).
 
 `--ruapcd` and `--rdma-config` are mutually exclusive. Either
 flag overrides `RUAPC_RUAPCD`. To use direct RDMA with the
@@ -169,13 +172,14 @@ If the SDK loses its established manager connection, the process
 ## Start with a request example
 
 Add `--example` to a method URL to generate a JSON request. Review or edit
-it before sending it to the server.
+it, call the method once and reuse the same file for a fixed number of calls.
 
 ```bash
 ruapc tcp://localhost:8000/EchoService/echo --example > request.json
 cat request.json
 # "hello"
 ruapc tcp://localhost:8000/EchoService/echo call --file request.json
+ruapc tcp://localhost:8000/EchoService/echo bench --file request.json -n 1000
 ```
 
 The CLI prefers an explicit example, then a default or the first enum
@@ -191,7 +195,7 @@ because the listener publishes examples in its OpenAPI document.
 
 ## Send a request
 
-`call` accepts one JSON value. Choose one input source.
+Both `call` and `bench` accept one JSON value. Choose one input source.
 
 | Source | Option |
 |---|---|
@@ -199,6 +203,7 @@ because the listener publishes examples in its OpenAPI document.
 | JSON file | `--file request.json` or `-d @request.json` |
 | Standard input | `--file -` or `-d -` |
 
+`bench` requires an explicit input. For a Rust `()` request, use `-d null`.
 `call` sends `null` by default and also accepts two shortcuts.
 
 - `-t` or `--text` encodes a literal string. Use `--text=-value` for text
@@ -235,3 +240,58 @@ every transport.
 
 The CLI limits each input to 64 MiB. On TCP, WebSocket and HTTP/2, each
 RuaPC frame including headers and metadata must be smaller than 64 MiB.
+
+## Benchmark a method
+
+`bench` reads the JSON request once and repeats it, including during
+warmup. Choose a method that is safe to repeat. Check the response with
+`call` first. The `--json` flag controls only the report format.
+
+```bash
+# Benchmark the example search service for ten seconds after warmup.
+ruapc tcp://localhost:8000/Users/search bench \
+  -d '{"name":"alice","limit":10}' -c 4 --warmup 1 --duration 10 --progress
+
+# Send a 16-byte string through ruapcd.
+ruapc tcp+rdma://192.0.2.10:8000/EchoService/echo bench \
+  --ruapcd /run/ruapc/manager.sock \
+  -d '"0123456789abcdef"' -c 256 --threads 8 --json
+```
+
+| Option | Meaning | Default |
+|---|---|---|
+| `-c`, `--concurrency` | 1–4096 tasks, each waiting for one reply before sending again | 1 |
+| `-n`, `--requests` | Total measured attempts across tasks, mutually exclusive with `--duration` | Timed run |
+| `--duration` | Seconds to issue measured calls | 5 |
+| `--warmup` | Extra seconds of traffic before measurement | 0 |
+| `--threads` | 1–256 Tokio threads in the CLI process | 4 |
+| `--timeout-ms` | Separate budgets for setup, connection acquisition and response | 30000 |
+| `--progress` | Print per-second statistics to stderr after warmup | Off |
+| `--json` | Print a single machine-readable final report | Off |
+
+With `--progress`, each line covers the latest interval. QPS counts
+successful calls per second. Mean, p50, p95, p99 and maximum latency
+are in microseconds for successful calls. An interval with no successes
+shows `n/a` for latency. The failure count covers that interval only.
+
+The final report includes all measured calls, including any partial last
+second. Combine `--progress --json > report.json` to watch progress in
+the terminal while saving just the final report.
+
+The report counts encoded request bytes before framing. The CLI drops
+whitespace around the JSON value and preserves its contents, including
+number spelling. The 16-byte string above occupies 18 JSON bytes including
+quotes, even if the input file ends with a newline.
+
+All tasks share one SDK context and connection pool. Before warmup, each task
+prepares a method name to reuse across calls. Each request uses the SDK's
+connection and response timeouts. The CLI allocates latency histograms per
+runtime thread that records completions.
+
+The CLI waits for warmup calls to finish before starting the timer. The
+measured time includes draining outstanding calls. `rps` counts successful
+calls per elapsed second. Latency statistics in microseconds cover successful
+calls only. An `Ok` envelope counts as success regardless of its value.
+If a call fails, including during warmup, the CLI prints the report,
+sends a sample error to stderr and exits with status 1. Losing an established
+manager connection can terminate the process before it prints the report.

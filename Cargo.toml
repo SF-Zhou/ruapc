@@ -71,6 +71,7 @@ socket2 = "0.6"
 strum = { version = "0.28", features = ["derive"] }
 syn = { version = "3.0", features = ["full"] }
 thin-vec = { version = "0.2", features = ["serde"] }
+thread_local = "1.1"
 tikv-jemallocator = "0.8"
 tokio = { version = "1.55", features = ["full"] }
 tokio-tungstenite = "0.30"

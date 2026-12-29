@@ -47,6 +47,7 @@ READ deadlines and connection failure policy.
 
 The [`ruapc` CLI](docs/cli.md) in `ruapc/src/bin/ruapc` uses `fetch_openapi`
 and `call_json` for TCP, WebSocket, HTTP/2, direct RDMA and managed RDMA.
+All `bench` tasks share one SDK context.
 
 ### Services and routing
 

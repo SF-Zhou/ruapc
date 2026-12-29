@@ -15,7 +15,11 @@ use std::{
 
 use ruapc::{Context, Error, ErrorKind, ListenMode, Router, Server, SocketPoolConfig};
 use serde_json::{Value, json};
-use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    time::timeout,
+};
 
 const STREAMS: [(ListenMode, &str, &str); 3] = [
     (ListenMode::HTTP, "http", "/api/v1"),
@@ -237,10 +241,12 @@ async fn a_url_alone_describes_the_server_or_method_without_calling_it() {
     for args in [
         &["call", &method, "-d", ECHO_JSON][..],
         &["call", "-d", ECHO_JSON],
+        &["bench", &method, "-d", ECHO_JSON, "-n", "1"],
         &[&method, "-d", ECHO_JSON],
         &[&method, "invoke", "-d", ECHO_JSON],
         &[&method, "--schema", "call", "-d", ECHO_JSON],
         &[&method, "call", "--schema", "-d", ECHO_JSON],
+        &[&method, "bench", "--example", "-d", ECHO_JSON, "-n", "1"],
     ] {
         run_with_url(args, b"", 2, &url).await;
     }
@@ -250,7 +256,7 @@ async fn a_url_alone_describes_the_server_or_method_without_calling_it() {
 }
 
 #[tokio::test]
-async fn request_examples_can_be_reused_for_calls_from_files() {
+async fn request_examples_can_be_reused_for_calls_and_benchmarks() {
     let (server, url) = serve_http().await;
     let example = run_with_url(&["Lookup/search", "--example"], b"", 0, &url).await;
     assert_eq!(
@@ -267,10 +273,33 @@ async fn request_examples_can_be_reused_for_calls_from_files() {
         serde_json::from_slice::<Value>(&result).unwrap()["Ok"]["id"],
         42
     );
+    let at_file = format!("@{name}");
+    for (flag, source) in [
+        ("-d", std::str::from_utf8(&example).unwrap()),
+        ("--file", name),
+        ("-d", at_file.as_str()),
+        ("--file", "-"),
+        ("--data", "-"),
+    ] {
+        // Each benchmark reads its input once, including non-seekable stdin.
+        let stdin = if source == "-" {
+            example.as_slice()
+        } else {
+            &[]
+        };
+        let args = ["Lookup/search", "bench", flag, source, "-n", "3", "--json"];
+        let raw = run_with_url(&args, stdin, 0, &url).await;
+        let report: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(report["method"], "Lookup/search");
+        assert_eq!(report["request_bytes"], example.trim_ascii().len());
+        assert_eq!(report["ok"], 3);
+    }
     file.set_len(1).unwrap();
     drop(file);
-    let invalid = run(&[&target, "call", "--file", name], b"", 1).await;
-    assert!(String::from_utf8_lossy(&invalid).contains("invalid JSON"));
+    for command in ["call", "bench"] {
+        let invalid = run(&[&target, command, "--file", name], b"", 1).await;
+        assert!(String::from_utf8_lossy(&invalid).contains("invalid JSON"));
+    }
     fs::remove_file(path).unwrap();
     server.stop();
     server.join().await;
@@ -391,7 +420,7 @@ async fn framed_calls_preserve_json_errors_and_budgets_on_each_transport() {
 
 #[tokio::test]
 #[cfg(all(target_os = "linux", feature = "rdma"))]
-async fn discovery_and_calls_use_direct_and_managed_rdma() {
+async fn discovery_calls_and_bench_use_direct_and_managed_rdma() {
     use ruapc::managed::test_utils::{Daemon, config};
 
     let mut config = config();
@@ -408,6 +437,7 @@ async fn discovery_and_calls_use_direct_and_managed_rdma() {
     let server = Server::create(router, &config).unwrap();
     let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let http = format!("http+rdma://{addr}");
+    let ws = format!("ws+rdma://{addr}");
     let tcp = format!("tcp+rdma://{addr}");
     let manager = "--ruapcd";
     let direct = "--rdma-config";
@@ -442,7 +472,17 @@ async fn discovery_and_calls_use_direct_and_managed_rdma() {
     assert_eq!(explicit.stdout, reply);
     assert!(explicit.stderr.is_empty());
 
-    assert_eq!(service.echoes.load(Ordering::Relaxed), 2);
+    let target = format!("{ws}/Lookup/echo");
+    for (flag, value) in [(manager, sock), (direct, path)] {
+        let args = [
+            &target, "bench", flag, value, "-d", ECHO_JSON, "-c", "2", "-n", "5", "--json",
+        ];
+        let raw = run(&args, b"", 0).await;
+        let report: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(report["ok"], 5);
+        assert_eq!(report["request_bytes"], 18);
+    }
+    assert_eq!(service.echoes.load(Ordering::Relaxed), 12);
     // Direct configuration takes the RDMA settings without a pool wrapper.
     fs::write(&file, r#"{"rdma":{}}"#).unwrap();
     let error = run(&[&tcp, direct, path], b"", 1).await;
@@ -453,25 +493,266 @@ async fn discovery_and_calls_use_direct_and_managed_rdma() {
 }
 
 #[tokio::test]
-async fn call_validates_inputs_before_sending() {
+async fn bench_divides_the_request_count_across_workers_on_each_transport() {
+    for (mode, scheme, path) in STREAMS {
+        let service = Arc::new(Service::default());
+        let (server, addr) = listen_with(mode, service.clone()).await;
+        let url = format!("{scheme}://{addr}{path}/Lookup/echo");
+        let args = [
+            &url,
+            "bench",
+            "-d",
+            ECHO_JSON,
+            "-c",
+            "3",
+            "-n",
+            "17",
+            "--threads=2",
+            "--warmup=0",
+            "--json",
+        ];
+        let raw = run(&args, b"", 0).await;
+        server.stop();
+        server.join().await;
+
+        assert_eq!(service.echoes.load(Ordering::Relaxed), 17);
+        let report: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(report["method"], "Lookup/echo");
+        assert_eq!(report["concurrency"], 3);
+        assert_eq!(report["worker_threads"], 2);
+        assert_eq!(report["request_bytes"], 18); // Includes JSON quotes.
+        assert_eq!(report["requests"], 17);
+        assert_eq!(report["ok"], 17);
+        assert_eq!(report["failed"], 0);
+        assert!(report["rps"].as_f64().unwrap() > 0.0);
+        assert!(report["elapsed_secs"].as_f64().unwrap() > 0.0);
+        let latency = &report["latency_us"];
+        assert!(
+            ["p50", "p95", "p99"]
+                .map(|p| latency[p].as_f64().unwrap())
+                .is_sorted()
+        );
+    }
+}
+
+#[tokio::test]
+async fn bench_counts_completions_when_many_tasks_share_a_thread() {
+    let service = Arc::new(Service::default());
+    let (server, addr) = listen_with(ListenMode::TCP, service.clone()).await;
+    let url = format!("tcp://{addr}/Lookup/echo");
+    for (concurrency, requests, progress) in [("256", 513, false), ("4096", 1, true)] {
+        let count = requests.to_string();
+        let mut args = vec![
+            url.as_str(),
+            "bench",
+            "-d",
+            ECHO_JSON,
+            "-c",
+            concurrency,
+            "-n",
+            &count,
+            "--threads=2",
+            "--json",
+        ];
+        if progress {
+            args.push("--progress");
+        }
+        let raw = run(&args, b"", 0).await;
+        let report: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(service.echoes.swap(0, Ordering::Relaxed), requests);
+        assert_eq!(report["requests"], requests);
+        assert_eq!(report["ok"], requests);
+        assert_eq!(report["failed"], 0);
+    }
+    server.stop();
+    server.join().await;
+}
+
+#[tokio::test]
+async fn bench_progress_keeps_stdout_for_the_complete_json_report() {
+    let service = Arc::new(Service {
+        echo_delay: Duration::from_millis(100),
+        ..Service::default()
+    });
+    let (server, addr) = listen_with(ListenMode::TCP, service.clone()).await;
+    let url = format!("tcp://{addr}/Lookup/echo");
+    let args = |count, warmup| {
+        [
+            url.as_str(),
+            "bench",
+            "-d",
+            ECHO_JSON,
+            "--progress",
+            "-c",
+            "2",
+            "--json",
+            "-n",
+            count,
+            warmup,
+        ]
+    };
+    // Concurrent calls span a full sampling interval and a partial one.
+    let output = execute(&args("28", "--warmup=0"), b"", 0, "", None).await;
+    let progress = std::str::from_utf8(&output.stderr).unwrap();
+    assert!(
+        progress.lines().any(|line| {
+            ["QPS", "failed", "mean", "p50", "p95", "p99", "max"]
+                .into_iter()
+                .all(|field| line.contains(field))
+                && !line.contains("n/a")
+        }),
+        "{progress}"
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(service.echoes.swap(0, Ordering::Relaxed), 28);
+    assert_eq!(report["requests"], 28);
+    assert_eq!(report["ok"], 28);
+    assert_eq!(report["failed"], 0);
+
+    // Neither warmup nor a short measured run should write progress to stderr.
+    let raw = run(&args("1", "--warmup=1"), b"", 0).await;
+    let report: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(report["requests"], 1);
+    assert!(service.echoes.load(Ordering::Relaxed) > 1);
+    server.stop();
+    server.join().await;
+}
+
+#[tokio::test]
+async fn bench_prints_progress_while_waiting_for_the_first_reply() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("tcp://{}/Lookup/get", listener.local_addr().unwrap());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ruapc"))
+        .args([
+            &url,
+            "bench",
+            "-d",
+            "1",
+            "--duration=1",
+            "--progress",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    timeout(Duration::from_secs(8), async {
+        let (stream, _) = listener.accept().await.unwrap();
+        // The second tick occurs while draining the one outstanding call.
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        for _ in 0..2 {
+            let line = lines.next_line().await.unwrap().unwrap();
+            assert!(
+                line.contains("QPS 0.0") && line.contains("0 failed") && line.contains("n/a"),
+                "{line}"
+            );
+        }
+        // The pending call fails only once we close the connection.
+        drop(stream);
+        let output = child.wait_with_output().await.unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["requests"], 1);
+        assert_eq!(report["failed"], 1);
+    })
+    .await
+    .expect("progress must not wait for a completed RPC");
+}
+
+#[tokio::test]
+async fn bench_keeps_the_report_on_stdout_when_all_calls_fail() {
+    let (server, url) = serve_http().await;
+    // Lookup/get returns an application error for a null request.
+    let target = format!("{url}Lookup/get");
+    let args = [
+        &target,
+        "bench",
+        "-d",
+        "null",
+        "--requests",
+        "3",
+        "--worker-threads=1",
+        "--warmup-secs=0",
+        "--json",
+    ];
+    let output = execute(&args, b"", 1, "", None).await;
+    server.stop();
+    server.join().await;
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing id"));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["requests"], 3);
+    assert_eq!(report["failed"], 3);
+    assert_eq!(report["ok"], 0);
+    assert_eq!(report.get("latency_us"), Some(&Value::Null));
+}
+
+#[tokio::test]
+async fn bench_reports_timeouts_for_stalled_rpc_connections() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Leave both peers unanswered. TCP waits for the RPC reply, HTTP/2 for stream setup.
+    for url in [format!("tcp://{addr}"), format!("http://{addr}/api/v1")] {
+        let args = [
+            "Lookup/get",
+            "bench",
+            "-d",
+            "1",
+            "-n",
+            "1",
+            "--timeout-ms=250",
+            "--json",
+        ];
+        let output = execute(&args, b"", 1, &url, None).await;
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["requests"], 1);
+        assert_eq!(report["failed"], 1);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains("RPC timed out (250 ms per stage)"), "{err}");
+        let (mut stream, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        if url.starts_with("http://") {
+            let mut preface = [0; 24];
+            stream.read_exact(&mut preface).await.unwrap();
+            assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        }
+    }
+}
+
+#[tokio::test]
+async fn call_and_bench_validate_inputs_before_sending() {
     let url = "tcp://127.0.0.1:1";
     let target = "tcp://127.0.0.1:1/Lookup/get";
     for args in [&[][..], &["--schema"]] {
         let error = run(args, b"", 2).await;
         assert!(String::from_utf8_lossy(&error).contains("ruapc <URL> [ACTION]"));
     }
-    for args in [&["--help"][..], &[target, "call", "--help"]] {
+    for args in [
+        &["--help"][..],
+        &[target, "bench", "--help"],
+        &[target, "call", "--help"],
+    ] {
         let help = run(args, b"", 0).await;
         let help = String::from_utf8(help).unwrap();
         assert!(help.contains("/EchoService/echo"), "{help}");
         assert!(!help.contains("--payload-size"));
     }
-    run(&[url, "call", "Lookup/get", "-d", "1"], b"", 2).await;
-    run(&[target, "call", "--payload-size=16"], b"", 2).await;
-    run(&[target, "call", "--file=-", "-d", "1"], b"", 2).await;
+    for action in ["call", "bench"] {
+        run(&[url, action, "Lookup/get", "-d", "1"], b"", 2).await;
+        run(&[target, action, "--payload-size=16"], b"", 2).await;
+        run(&[target, action, "--file=-", "-d", "1"], b"", 2).await;
+    }
     for args in [
-        &[target, "call", "--file=-", "-t", "hello"][..],
+        &[target, "bench", "--json"][..],
+        &[target, "bench", "-t", "hello"],
+        &[target, "bench", "-f", "id=1"],
+        &[target, "call", "--file=-", "-t", "hello"],
         &[target, "call", "--file=-", "-f", "id=1"],
+        &[target, "bench", "-d", "1", "-n", "1", "--duration=1"],
     ] {
         run(args, b"", 2).await;
     }
@@ -481,8 +762,12 @@ async fn call_validates_inputs_before_sending() {
         ("@", "expected a file path"),
         ("--json", "after --data"),
     ] {
-        let message = run(&[target, "call", "-d", data], b"", 1).await;
+        let message = run(&[target, "bench", "-d", data], b"", 1).await;
         assert!(String::from_utf8_lossy(&message).contains(hint));
+    }
+    for duration in ["--duration=1", "--secs=1"] {
+        let invalid = run(&[target, "bench", duration, "-d", "{"], b"", 1).await;
+        assert!(String::from_utf8_lossy(&invalid).contains("invalid JSON"));
     }
 }
 
@@ -519,8 +804,10 @@ async fn malformed_or_missing_method_paths_fail_before_connecting() {
     ] {
         run(args, b"", 2).await;
     }
-    let message = run(&[&url, "call", "-d", "null", "--timeout-ms=100"], b"", 1).await;
-    assert!(String::from_utf8_lossy(&message).contains("Service/method"));
+    for command in ["call", "bench"] {
+        let message = run(&[&url, command, "-d", "null", "--timeout-ms=100"], b"", 1).await;
+        assert!(String::from_utf8_lossy(&message).contains("Service/method"));
+    }
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -548,6 +835,16 @@ async fn rdma_options_must_match_the_transport_and_client_mode() {
             manager,
             "unused.sock",
         ],
+        &[
+            &method,
+            manager,
+            "unused.sock",
+            "bench",
+            direct,
+            "config.json",
+            "-d",
+            "null",
+        ],
     ] {
         let message = run(conflict, b"", 2).await;
         assert!(String::from_utf8_lossy(&message).contains(manager));
@@ -555,7 +852,7 @@ async fn rdma_options_must_match_the_transport_and_client_mode() {
     let empty = run(&[url, "--schema", "--ruapcd="], b"", 2).await;
     assert!(String::from_utf8_lossy(&empty).contains(manager));
     for flag in [manager, direct] {
-        let args = ["Lookup/get", "call", "-d", "1", flag, "unused"];
+        let args = ["Lookup/get", "bench", "-d", "1", flag, "unused"];
         let mismatch = run_with_url(&args, b"", 1, "tcp://127.0.0.1:1").await;
         assert!(String::from_utf8_lossy(&mismatch).contains("+rdma"));
     }
@@ -743,6 +1040,7 @@ async fn server_addresses_require_a_scheme_even_with_environment_defaults() {
     let bare = &addr.to_string();
     let target = format!("{bare}/Lookup/get");
     run_with_url(&[&target, "call", "-d", "1"], b"", 1, &url).await;
+    run_with_url(&[&target, "bench", "-d", "1", "-n", "1"], b"", 1, &url).await;
     let error = run(&[bare], b"", 1).await;
     assert!(String::from_utf8_lossy(&error).contains("tcp://"));
     run_with_url(&["Lookup/get"], b"", 1, bare).await;

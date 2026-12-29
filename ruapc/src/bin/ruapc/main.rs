@@ -1,6 +1,7 @@
 //! Discover and call RuaPC services.
 #![forbid(unsafe_code)]
 
+mod bench;
 mod example;
 mod native;
 mod schema;
@@ -31,7 +32,7 @@ fn ruapcd_from_env() -> Option<PathBuf> {
 #[derive(Parser)]
 #[command(
     version,
-    about = "Inspect a server or method by default. Add call to send a request.",
+    about = "Inspect a server or method by default. Add call or bench to send requests.",
     override_usage = "ruapc <URL> [ACTION] [OPTIONS]",
     subcommand_value_name = "ACTION",
     subcommand_help_heading = "Actions",
@@ -42,6 +43,7 @@ fn ruapcd_from_env() -> Option<PathBuf> {
   ruapc tcp://localhost:8000/EchoService/echo
   ruapc tcp://localhost:8000/EchoService/echo --example > request.json
   ruapc tcp://localhost:8000/EchoService/echo call --file request.json
+  ruapc tcp://localhost:8000/EchoService/echo bench -d '"hello"' -c 32
 
 Use tcp://, ws:// or http:// for RPC. Add +rdma for direct RDMA (--features rdma)
 or pass --ruapcd PATH with a +rdma URL to use a local daemon.
@@ -85,6 +87,24 @@ Omit the request to send null."#
         /// Build a JSON object. Repeat for each field.
         #[arg(short, long, value_name = "KEY=VALUE", help_heading = "Request")]
         field: Vec<String>,
+    },
+    /// Repeat one JSON request and report throughput and latency.
+    #[command(
+        override_usage = "ruapc <URL> bench [OPTIONS] (-d <JSON> | --file <PATH>)",
+        group(ArgGroup::new("body").args(["data", "file"]).required(true)),
+        after_help = r#"Examples
+  ruapc tcp://localhost:8000/Users/get bench -d '{"id":42}' -c 16 -n 1000
+  ruapc tcp://localhost:8000/EchoService/echo bench -d '"0123456789abcdef"' -c 256
+  ruapc tcp+rdma://192.0.2.10:8000/Users/get bench --file request.json --warmup 2 --duration 10
+
+Use -d null for a method with no input.
+Warmup also executes real calls."#
+    )]
+    Bench {
+        #[command(flatten)]
+        request: Request,
+        #[command(flatten)]
+        options: bench::Options,
     },
 }
 
@@ -221,7 +241,7 @@ impl Cli {
             if cli.url.is_none() {
                 invalid(
                     ErrorKind::MissingRequiredArgument,
-                    "put the method URL before call",
+                    "put the method URL before call or bench",
                 );
             }
             if cli.schema || cli.example {
@@ -307,13 +327,25 @@ impl Cli {
                     ExitCode::from(3)
                 })
             }
+            Action::Bench { request, options } => {
+                let body = request_body(request.data, request.file.as_deref())?;
+                let peer = prepare.await?;
+                options.run(peer, method.to_owned(), body).await
+            }
         }
     }
 }
 
 fn main() -> io::Result<ExitCode> {
     let cli = Cli::parse_args();
-    execute(Builder::new_current_thread(), cli.run())
+    let runtime = if let Some(Action::Bench { options, .. }) = &cli.action {
+        let mut runtime = Builder::new_multi_thread();
+        runtime.worker_threads(options.worker_threads as usize);
+        runtime
+    } else {
+        Builder::new_current_thread()
+    };
+    execute(runtime, cli.run())
 }
 
 fn execute(

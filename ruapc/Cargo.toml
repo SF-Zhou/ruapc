@@ -59,6 +59,7 @@ clap.workspace = true
 dashmap.workspace = true
 foldhash.workspace = true
 getrandom = { workspace = true, optional = true }
+hdrhistogram.workspace = true
 http-body-util.workspace = true
 humantime-serde.workspace = true
 hyper.workspace = true
@@ -76,6 +77,7 @@ serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 socket2.workspace = true
 thin-vec.workspace = true
+thread_local.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

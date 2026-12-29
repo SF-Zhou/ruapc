@@ -11,7 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - The [`ruapc` CLI](docs/cli.md) discovers services over TCP, WebSocket,
   HTTP/2 and RDMA. Use `ruapc URL` to inspect a server or method. Add
   `--schema` to print the full schema or `--example` to generate a request.
-  Append `call` to a method URL to send a request. RDMA defaults to direct
+  Append `call` or `bench` to a method URL to invoke it once or measure
+  throughput and latency. Add `--progress` to `bench` for per-second QPS,
+  latency percentiles and failures on stderr. RDMA defaults to direct
   connections with optional `--rdma-config PATH`. Use `--ruapcd PATH`
   for managed RDMA.
 - `ruapc::fetch_openapi` retrieves a peer's OpenAPI document over RPC,
