@@ -245,6 +245,30 @@ every transport.
 The CLI limits each input to 64 MiB. On TCP, WebSocket and HTTP/2, each
 RuaPC frame including headers and metadata must be smaller than 64 MiB.
 
+### Request metadata
+
+Use `--metadata KEY=VALUE` on `call` or `bench` to send a UTF-8 string
+alongside the request body. Repeat the option for distinct keys. The first
+`=` separates the key from the value, which may be empty or contain more
+`=` characters. The [metadata key and size limits](middleware.md#metadata-and-extensions)
+apply on every transport. Even with an `http://` URL, the CLI sends these
+fields inside the RPC frame.
+
+```bash
+ruapc tcp://localhost:8000/Users/get call -d '{"id":42}' \
+  --metadata tenant=demo --metadata trace-id=abc
+ruapc tcp://localhost:8000/Users/get bench -d '{"id":42}' -c 4 -n 100 \
+  --metadata tenant=demo --metadata-file credentials.json
+```
+
+For credentials, use `--metadata-file PATH` to keep values out of process
+arguments. The file must contain a JSON object of strings such as
+`{"authorization":"Bearer example"}`. Use `--metadata-file -` for standard
+input when the request body comes from another source. Duplicate keys
+within or across sources are errors. `bench` reads the fields once and
+reuses them for warmup and measured calls. Its `request_bytes` counts
+only the JSON body.
+
 ## Benchmark a method
 
 `bench` reads the JSON request once and repeats it, including during
