@@ -152,3 +152,7 @@ when decoded.
 
 Run `cargo test -p ruapc-wire` for standalone tests. The
 [codec benchmark](https://github.com/SF-Zhou/ruapc/blob/main/docs/benchmark.md#wire-codecs) measures the public APIs.
+
+Run `RUAPC_CODEC_BENCH_FILTER=metadata/ cargo bench -p ruapc-wire --bench codec`
+to measure application metadata construction, lookup, request header codecs
+and Linux IPC `Submit` descriptors.

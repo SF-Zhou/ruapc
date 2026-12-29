@@ -50,19 +50,69 @@ async fn binaries_report_demo_and_linked_core_features_separately() {
             .filter_map(|s| s.strip_prefix("ruapc/"))
             .collect();
         assert_eq!(core, ruapc::BUILD_FEATURES);
-        assert_eq!(
-            report.lines().any(|s| s == "ruapc-demo/jemalloc"),
-            cfg!(feature = "jemalloc")
-        );
-        assert_eq!(
-            report.lines().any(|s| s == "ruapc-demo/rdma"),
-            cfg!(feature = "rdma")
-        );
-        assert_eq!(
-            report.lines().any(|s| s == "ruapc-demo/metrics"),
-            cfg!(feature = "metrics")
-        );
+        for (name, enabled) in [
+            ("jemalloc", cfg!(feature = "jemalloc")),
+            ("metrics", cfg!(feature = "metrics")),
+            ("middleware-bench", cfg!(feature = "middleware-bench")),
+            ("rdma", cfg!(feature = "rdma")),
+        ] {
+            let feature = format!("ruapc-demo/{name}");
+            assert_eq!(
+                report.lines().any(|s| s == feature),
+                enabled,
+                "{binary} {name}"
+            );
+        }
     }
+}
+
+#[cfg(feature = "middleware-bench")]
+#[tokio::test]
+async fn echo_modes_require_msgpack_and_a_matching_metadata_verifier() {
+    rejects(&["--echo-middleware=one", "--use-msgpack"], "--bench").await;
+    rejects(&["--echo-middleware=two", "--bench"], "--use-msgpack").await;
+    rejects(
+        &[
+            "--echo-middleware=plain",
+            "--bench",
+            "--use-msgpack",
+            "--rpc=read",
+        ],
+        "--rpc echo",
+    )
+    .await;
+
+    fn flags<'a>(endpoint: &'a str, mode: &'a str) -> [&'a str; 10] {
+        [
+            endpoint,
+            "--echo-middleware",
+            mode,
+            "--bench",
+            "--use-msgpack",
+            "--coroutines=1",
+            "--secs=1",
+            "--warmup-secs=0",
+            "--offered-rps=4",
+            "--payload-size=16",
+        ]
+    }
+    let server = TestServer::start(env!("CARGO_BIN_EXE_server"), "").await;
+    let endpoint = format!("tcp://{}", server.addr);
+    rejects(&flags(&endpoint, "metadata"), "with --verify-echo-metadata").await;
+    server.stop().await;
+
+    let mut command = demo_command(env!("CARGO_BIN_EXE_server"));
+    command.arg("--verify-echo-metadata");
+    let server = TestServer::spawn(command, "").await;
+    let endpoint = format!("tcp://{}", server.addr);
+    rejects(&flags(&endpoint, "plain"), "without --verify-echo-metadata").await;
+    let output = client_with_log(&flags(&endpoint, "metadata"), "info").await;
+    server.stop().await;
+    let log = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(log.contains("Echo middleware: Metadata"), "{log}");
+    assert!(log.contains(" ok, 0 fails"), "{log}");
+    assert!(!log.contains("requests: 0 ok"), "{log}");
 }
 
 #[cfg(feature = "metrics")]

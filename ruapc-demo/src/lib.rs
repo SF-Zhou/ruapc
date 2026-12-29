@@ -4,6 +4,9 @@
 
 pub mod app;
 
+#[cfg(feature = "middleware-bench")]
+pub mod middleware_bench;
+
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support;

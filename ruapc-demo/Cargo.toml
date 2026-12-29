@@ -14,6 +14,8 @@ default = ["jemalloc", "metrics"]
 jemalloc = ["dep:tikv-jemallocator"]
 metrics = ["ruapc/metrics", "dep:metrics-exporter-summary", "dep:metrics-summary-protocol"]
 rdma = ["ruapc/rdma"]
+# Compile the optional Echo middleware workloads only when requested.
+middleware-bench = []
 # Internal fixtures enabled by the self dev-dependency for integration tests.
 test-support = []
 

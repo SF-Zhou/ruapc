@@ -38,6 +38,8 @@ impl RuntimeOptions {
             "jemalloc",
             #[cfg(feature = "metrics")]
             "metrics",
+            #[cfg(feature = "middleware-bench")]
+            "middleware-bench",
             #[cfg(feature = "rdma")]
             "rdma",
             #[cfg(feature = "test-support")]

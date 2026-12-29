@@ -32,6 +32,11 @@ struct Args {
     #[arg(long, default_value = "")]
     http_base_path: String,
 
+    /// Require the trace-id sent by the client's metadata benchmark on every Echo call.
+    #[cfg(feature = "middleware-bench")]
+    #[arg(long)]
+    verify_echo_metadata: bool,
+
     /// Disable RDMA initialization and serve only stream transports.
     #[cfg(feature = "rdma")]
     #[arg(long)]
@@ -45,13 +50,28 @@ struct Args {
 }
 
 /// Register all demo services on one shared, stateful implementation.
-fn router() -> Router {
+fn router(args: &Args) -> Router {
     let demo = Arc::new(DemoImpl::default());
     let mut router = Router::default();
-    EchoService::ruapc_export(demo.clone(), &mut router);
+    args.export_echo(demo.clone(), &mut router);
     GreetService::ruapc_export(demo.clone(), &mut router);
     MemBenchService::ruapc_export(demo, &mut router);
     router
+}
+
+impl Args {
+    fn export_echo(&self, demo: Arc<DemoImpl>, router: &mut Router) {
+        #[cfg(feature = "middleware-bench")]
+        if self.verify_echo_metadata {
+            tracing::info!("Echo metadata verification enabled");
+            EchoService::ruapc_export(
+                demo,
+                router.with_middleware(ruapc_demo::middleware_bench::verify_trace),
+            );
+            return;
+        }
+        EchoService::ruapc_export(demo, router);
+    }
 }
 
 #[derive(Default)]
@@ -111,9 +131,10 @@ async fn run(args: Args) -> Result<()> {
     #[cfg(not(feature = "rdma"))]
     let enable_rdma = false;
     let mut config = args.pool.config(enable_rdma);
+    let router = router(&args);
     config.listen_mode = args.listen_mode;
     config.http_base_path = args.http_base_path;
-    let server = Server::create(router(), &config)?;
+    let server = Server::create(router, &config)?;
     let addr = server.listen(args.addr).await?;
     tracing::info!("Serving EchoService, GreetService and MemBenchService on {addr}");
 
