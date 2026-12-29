@@ -51,7 +51,7 @@ pub fn deserialize_payload_segments<P: for<'de> Deserialize<'de>>(
 }
 
 #[inline]
-fn decode_msgpack<'de, P: Deserialize<'de>, R: rmp_serde::decode::ReadSlice<'de>>(
+pub(crate) fn decode_msgpack<'de, P: Deserialize<'de>, R: rmp_serde::decode::ReadSlice<'de>>(
     mut decoder: rmp_serde::Deserializer<R>,
 ) -> CodecResult<P> {
     decoder.set_max_depth(MAX_DECODE_DEPTH);
@@ -68,7 +68,7 @@ fn decode_msgpack<'de, P: Deserialize<'de>, R: rmp_serde::decode::ReadSlice<'de>
         }
         _ => Err(CodecError::new(
             CodecErrorKind::DeserializeFailed,
-            "trailing bytes after MessagePack payload".into(),
+            "trailing bytes after MessagePack value".into(),
         )),
     }
 }

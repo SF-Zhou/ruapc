@@ -1,7 +1,7 @@
 //! Decoding a message body without copying its payload.
 
 use super::MsgMeta;
-use crate::{MethodName, Payload, Result};
+use crate::{Payload, Result};
 
 /// RPC metadata and encoded payload.
 ///
@@ -56,7 +56,10 @@ impl Message {
     /// # }
     /// ```
     pub fn parse(payload: impl Into<Payload>) -> Result<Self> {
-        Self::parse_with(payload.into(), |name| name.into())
+        let mut payload = payload.into();
+        let (meta, offset) = payload.parse_meta()?;
+        payload.advance(offset);
+        Ok(Self { meta, payload })
     }
 
     /// Delivery controls must fit in one inline RPC frame.
@@ -67,14 +70,5 @@ impl Message {
             .contiguous()
             .ok_or(crate::ErrorKind::RdmaRecvFailed)?;
         Ok(ruapc_wire::frame::decode_delivery_rpc(self.meta, payload)?)
-    }
-
-    pub(crate) fn parse_with(
-        mut payload: Payload,
-        resolve: impl FnOnce(&str) -> MethodName,
-    ) -> Result<Self> {
-        let (meta, offset) = payload.parse_meta(resolve)?;
-        payload.advance(offset);
-        Ok(Message { meta, payload })
     }
 }

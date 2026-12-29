@@ -11,7 +11,8 @@ use ruapc_wire::RdmaBinding;
 #[cfg(feature = "metrics")]
 use crate::metrics::MetricTransport;
 use crate::{
-    CallStatus, Endpoint, Error, ErrorKind, Result, Router, Socket, SocketPoolConfig, State,
+    CallStatus, Endpoint, Error, ErrorKind, Metadata, Result, Router, Socket, SocketPoolConfig,
+    State,
     http::HttpSocket,
     msg::{MsgMeta, ReplyKind},
     sockets::ChannelConnection,
@@ -165,6 +166,13 @@ impl Context {
     #[must_use]
     pub fn msg_meta(&self) -> &MsgMeta {
         &self.msg_meta
+    }
+
+    /// Application fields received with this request. Client-created
+    /// contexts and contexts returned by [`Self::with_endpoint`] have none.
+    #[must_use]
+    pub fn metadata(&self) -> &Metadata {
+        &self.msg_meta.metadata
     }
 
     /// Deadline derived from the incoming time budget; client-created contexts

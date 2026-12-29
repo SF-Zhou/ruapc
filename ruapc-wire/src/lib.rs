@@ -42,6 +42,9 @@ pub use error::{CodecError, CodecErrorKind, CodecResult};
 mod message;
 pub use message::{parse_body, parse_body_segments_with, parse_body_with};
 
+mod app_metadata;
+pub use app_metadata::AppMetadata;
+
 mod meta;
 /// Shared method name, backed by a static literal or an owned string.
 pub use arcstr::ArcStr as MethodName;

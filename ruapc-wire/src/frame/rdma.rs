@@ -408,6 +408,10 @@ mod tests {
         let mut inner = request();
         inner.read_regions = vec![region(1024); MAX_REGIONS].into();
         inner.write_len = 1024;
+        // A full application map must fit in the inner descriptor and leave
+        // the QP-local envelope and its fixed patch offset intact.
+        inner.metadata.insert("a", [0xff; 4096]).unwrap();
+        inner.metadata.insert("b", [0; 4085]).unwrap();
         let mut frame = prepare_delivery(&inner, MAX_BODY_BYTES, &regions, 256 << 10).unwrap();
         assert_eq!(&frame[..4], b"RUA!");
         assert!(prepare_delivery(&inner, MAX_BODY_BYTES, &regions, frame.len() - 1).is_err());
@@ -427,6 +431,7 @@ mod tests {
         assert_eq!(outer.rdma_binding(), RdmaBinding::Path);
         assert_eq!(outer.payload_format(), PayloadFormat::MessagePack);
         assert_eq!(outer.write_len, 0);
+        assert!(outer.metadata.is_empty());
         assert_eq!(outer.read_regions.len(), MAX_REGIONS);
         let DeliveryRpc::Deliver(delivery) =
             decode_delivery_rpc(outer, &frame[HEADER_LEN + offset..]).unwrap()
@@ -504,6 +509,7 @@ mod tests {
             |m| m.write_len = 3,
             |m| m.read_regions.push(region(1)),
             |m| m.timeout_ms = 3,
+            |m| m.metadata.insert("t", "x").unwrap(),
             |m| m.parent_msgid = std::num::NonZeroU64::new(2),
         ];
         for mutate in mutations {

@@ -1,6 +1,6 @@
 //! Routing metadata and payload-format selection.
 
-use crate::{CodecResult, MAX_DECODE_DEPTH, MethodName};
+use crate::{AppMetadata, CodecResult, MethodName, payload::decode_msgpack};
 use ruapc_bufpool::RemoteBufferInfo;
 use serde::{Deserialize, Serialize};
 use std::{io::Write, num::NonZeroU64, ops::Deref};
@@ -192,7 +192,8 @@ pub enum RdmaBinding {
 ///
 /// Always encoded as named-field MessagePack. [`MsgMeta::payload_format`]
 /// selects the codec for the payload bytes. Missing fields use their defaults
-/// and unknown fields are ignored.
+/// and unknown fields are ignored. The metadata length must cover exactly one
+/// MessagePack value.
 /// [`crate::parse_body_with`] can reuse a registered [`MethodName`] when decoding.
 pub type MsgMeta = Metadata<MethodName>;
 
@@ -230,6 +231,9 @@ pub struct Metadata<M: Deref<Target = str>> {
     /// request. Messages without timeout semantics also use zero.
     #[serde(skip_serializing_if = "is_default")]
     pub timeout_ms: u32,
+    /// Application-supplied key/value pairs. Empty maps cost no wire bytes.
+    #[serde(default, skip_serializing_if = "AppMetadata::is_empty")]
+    pub metadata: AppMetadata,
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -237,15 +241,12 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 impl<M: Deref<Target = str>> Metadata<M> {
-    // Unknown fields are walked and ignored, so bound their nesting depth.
     #[inline]
     pub(super) fn decode<'de>(buf: &'de [u8]) -> CodecResult<Self>
     where
         Self: Deserialize<'de>,
     {
-        let mut deserializer = rmp_serde::Deserializer::from_read_ref(buf);
-        deserializer.set_max_depth(MAX_DECODE_DEPTH);
-        Ok(Self::deserialize(&mut deserializer)?)
+        decode_msgpack(rmp_serde::Deserializer::from_read_ref(buf))
     }
 }
 
@@ -272,6 +273,7 @@ impl<'a> Metadata<&'a str> {
             read_regions: self.read_regions,
             write_len: self.write_len,
             timeout_ms: self.timeout_ms,
+            metadata: self.metadata,
         }
     }
 }
@@ -294,8 +296,9 @@ impl MsgMeta {
         ReplyHeader::new(format, kind).into_meta(msgid)
     }
 
-    /// Encodes named-field MessagePack metadata.
-    pub(super) fn encode_to<W: Write>(&self, mut w: W) -> CodecResult<()> {
+    /// Writes the named-field MessagePack header without its length or payload.
+    /// Discard partial output if the writer fails.
+    pub fn encode_to<W: Write>(&self, mut w: W) -> CodecResult<()> {
         // Match every field so a new metadata field requires choosing its
         // encoding before this path can be used for it.
         if let Self {
@@ -306,10 +309,11 @@ impl MsgMeta {
             read_regions,
             write_len: 0,
             timeout_ms,
+            metadata,
         } = self
             && read_regions.is_empty()
         {
-            return plain::encode(method, *flags, *msgid, *timeout_ms, w);
+            return plain::encode(method, *flags, *msgid, *timeout_ms, metadata.encoded(), w);
         }
         rmp_serde::encode::write_named(&mut w, self)?;
         Ok(())

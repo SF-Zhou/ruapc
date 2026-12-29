@@ -72,12 +72,14 @@ pub fn encode_with_reservation<E: From<CodecError>>(
     initial: usize,
     reserve: impl FnMut(usize) -> Result<usize, E>,
 ) -> Result<BytesMut, E> {
-    // Cover both length prefixes and ordinary metadata. Attachments and
-    // payloads grow with the actual writes under the same wire allowance.
+    // Leave space for a short payload in the same allocation as the header.
+    // Larger writes still grow under the transport's wire allowance.
     let prefix = HEADER_LEN + size_of::<u32>() + crate::meta::MAX_PLAIN_OVERHEAD;
-    let capacity = (prefix + meta.method.len())
-        .min(initial)
-        .min(MAX_MSG_SIZE - 1);
+    let capacity =
+        (prefix + meta.method.len() + meta.metadata.field_size(crate::app_metadata::FIELD.len()))
+            .next_multiple_of(64)
+            .min(initial)
+            .min(MAX_MSG_SIZE - 1);
     let mut frame = StreamFrame::new(BytesMut::with_capacity(capacity), initial, reserve);
     let result = meta.serialize_to(payload, &mut frame);
     // Serde wraps writer errors in codec-specific errors. Preserve the
@@ -92,6 +94,7 @@ pub fn encode_with_reservation<E: From<CodecError>>(
 /// Appends a complete frame at `storage.len()`. Call `set_len(0)` before
 /// the first append to a newly allocated buffer. Failure preserves the
 /// original length and prefix.
+#[inline]
 pub fn append_message(
     storage: &mut crate::Buffer,
     meta: &MsgMeta,

@@ -15,6 +15,14 @@ MessagePack or JSON for the payload.
 - `method` is a UTF-8 string on the wire and a shared `MethodName` in Rust.
   The [service macro and router](https://github.com/SF-Zhou/ruapc/blob/main/docs/builtin-services.md#discovery-and-dispatch)
   enforce service naming rules. The codec preserves the name as supplied.
+- `metadata` carries an optional `AppMetadata` map. Empty maps are omitted.
+  Each key is a MessagePack string and each value is MessagePack binary, even
+  when the payload uses JSON. Decoding rejects duplicate keys. The sorted
+  map doubles as the encoded representation for ordinary messages.
+  `AppMetadata::encoded_len()` gives its exact size
+  in bytes and returns zero for an omitted map. See the
+  [type documentation](https://github.com/SF-Zhou/ruapc/blob/main/ruapc-wire/src/app_metadata.rs)
+  for key syntax and limits.
 - `read_regions` describes each readable buffer in order. `write_len` gives
   only the total writable bytes. Zero omits the field. The sender keeps
   destination boundaries, addresses and keys local.
@@ -53,7 +61,8 @@ stage the fields of that variant before the encoder sees them. Custom
 `Serialize` implementations can also allocate independently.
 
 `parse_body` returns owned metadata and a payload offset into the caller's
-storage. `parse_body_with` passes a nonempty method name borrowed from the
+storage. The declared metadata section must contain one complete MessagePack
+value with no trailing bytes. `parse_body_with` passes a nonempty method name borrowed from the
 frame to a resolver. Return an existing handle or copy the name with
 `name.into()`. Empty and omitted names skip the resolver.
 
