@@ -9,9 +9,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Added
 
 - [RPC middleware](docs/middleware.md) for generated services, typed clients
-  and dynamic JSON calls. Use `with_middleware` on a client or on the router
-  passed to `ruapc_export`. Import `OutcomeExt` to inspect `result.status()`
-  after the next layer returns.
+  and dynamic JSON calls. Use `Router::new` to share a chain across all
+  generated RPCs, including built-ins. Compose layers with `Middleware::then`
+  and use `with_middleware` for nested groups, individual service exports or
+  clients. Import `OutcomeExt` to inspect `result.status()` after the next
+  layer returns.
 - [Request metadata and typed extensions](docs/middleware.md#metadata-and-extensions).
   Use `client.with_metadata(fields)` or client middleware to attach bounded
   binary fields to one RPC. `Propagate` checks keys at construction and
@@ -42,8 +44,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   Dynamic JSON requests must implement `Sync`. Replace `JsonReply::is_ok`
   field access with `reply.is_ok()` or match `reply.status` to distinguish
   application and remote framework errors.
-- `ruapc_export` now accepts either `&mut Router` or `Routes`. When reusing
-  a parameter of type `&mut Router`, pass `&mut *router` to reborrow it.
+- `ruapc_export` accepts `&mut Router<M>`, `&mut Routes` or an owned `Routes`.
+  When reusing a mutable router reference, pass `&mut *router` to reborrow
+  it. `Router::default()` keeps the empty root chain.
 
 ## [0.2.0-alpha.12] - 2026-12-29
 

@@ -76,9 +76,12 @@ pub async fn fetch_openapi<'a, M: Middleware + 'a>(
 /// schema discovery and remote memory, plus RDMA bootstrap, session maintenance and
 /// health probes when that feature is enabled.
 ///
+/// Use [`Router::new`] for middleware shared by all generated methods or
+/// [`Router::with_middleware`] for a group of application services.
+///
 /// All registered methods appear in [`method_names`](Self::method_names),
 /// [`method_schemas`](Self::method_schemas) and the generated OpenAPI document.
-/// Any RPC peer can retrieve the complete document with [`fetch_openapi`].
+/// By default an RPC peer can retrieve the complete document with [`fetch_openapi`].
 /// Unary HTTP matches names without percent-decoding the path. Handlers
 /// enforce their own transport and context requirements.
 ///
@@ -88,95 +91,153 @@ pub async fn fetch_openapi<'a, M: Middleware + 'a>(
 ///     router.dispatch(context, payload);
 /// }
 /// ```
-pub struct Router {
-    schemas: SchemaRegistry,
-    /// The keys also supply the owned names carried by incoming contexts.
-    methods: HashMap<MethodName, Method, RandomState>,
+pub struct Router<M = ()> {
+    table: MethodTable,
+    middleware: M,
     /// OpenAPI specification populated by [`build_open_api`](Self::build_open_api),
     /// which server and context creation call automatically.
     pub openapi: OpenAPI,
 }
 
-/// Middleware for a single generated service registration.
+// Generated exports borrow the table without knowing the router's root layer.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct MethodTable {
+    schemas: SchemaRegistry,
+    /// The keys also supply the owned names carried by incoming contexts.
+    methods: HashMap<MethodName, Method, RandomState>,
+}
+
+/// A group of service exports sharing the same middleware.
 ///
-/// Pass this value to `ruapc_export`. All methods in that export share the
-/// same middleware. Other services on the router keep their own policies.
-#[must_use = "pass these routes to ruapc_export to register the service"]
+/// Pass `&mut group` to each `ruapc_export` to reuse the group, or pass
+/// it by value for a single export. After the group's last use you can
+/// register more services on its parent.
+#[must_use = "pass these routes to ruapc_export to register a service"]
 pub struct Routes<'a, M> {
-    router: &'a mut Router,
+    table: &'a mut MethodTable,
     middleware: M,
 }
 
-impl<'a> From<&'a mut Router> for Routes<'a, ()> {
-    fn from(router: &'a mut Router) -> Self {
+// Only the registration handles ((), Arc and pairs of handles) need Clone.
+// Each layer retains a single instance across all exports in its scope.
+impl<'a, M: Clone> From<&'a mut Router<M>> for Routes<'a, M> {
+    fn from(router: &'a mut Router<M>) -> Self {
         Self {
-            router,
-            middleware: (),
+            table: &mut router.table,
+            middleware: router.middleware.clone(),
+        }
+    }
+}
+
+impl<'a, M: Clone> From<&'a mut Routes<'_, M>> for Routes<'a, M> {
+    fn from(group: &'a mut Routes<'_, M>) -> Self {
+        Self {
+            table: group.table,
+            middleware: group.middleware.clone(),
         }
     }
 }
 
 impl<'a, M: Middleware> Routes<'a, M> {
-    /// Adds an inner layer. The first layer is the first to receive the
-    /// request and the last to see the result.
-    pub fn with_middleware<N: Middleware>(self, middleware: N) -> Routes<'a, (M, N)> {
+    fn push<N: Middleware>(self, layer: N) -> Routes<'a, (M, Arc<N>)> {
         Routes {
-            router: self.router,
-            middleware: (self.middleware, middleware),
+            table: self.table,
+            middleware: (self.middleware, Arc::new(layer)),
         }
     }
 
-    /// Bind once at registration so a request clones a single shared handle.
+    /// Borrows this group and adds an inner layer for a subgroup or one service.
+    /// Use [`Middleware::then`] to add several layers in a single borrow.
+    pub fn with_middleware<N: Middleware>(&mut self, layer: N) -> Routes<'_, (M, Arc<N>)>
+    where
+        M: Clone,
+    {
+        Routes::from(self).push(layer)
+    }
+
+    /// Bind once per export so a request clones a single shared handle.
     #[doc(hidden)]
-    pub fn bind<S: ?Sized>(self, service: Arc<S>) -> (&'a mut Router, Arc<(Arc<S>, M)>) {
-        (self.router, Arc::new((service, self.middleware)))
+    pub fn bind<S: ?Sized>(self, service: Arc<S>) -> (&'a mut MethodTable, Arc<(Arc<S>, M)>) {
+        (self.table, Arc::new((service, self.middleware)))
     }
 }
 
 impl Default for Router {
     fn default() -> Self {
-        let mut router = Self::transport_only();
+        Self::with_builtins(())
+    }
+}
+
+impl<M: Middleware + 'static> Router<Arc<M>> {
+    /// Shares a middleware chain across every generated service on this router.
+    ///
+    /// The chain includes schema discovery, reverse memory RPCs and RDMA
+    /// connection setup. The internal clients for memory and transport RPCs
+    /// do not send application credentials. Use [`Self::with_middleware`]
+    /// to limit authentication to selected services. HTTP GET endpoints
+    /// such as `/openapi.json` run independently of RPC middleware.
+    pub fn new(middleware: M) -> Self {
+        Self::with_builtins(Arc::new(middleware))
+    }
+}
+
+impl<M: Middleware + Clone + 'static> Router<M> {
+    fn with_builtins(middleware: M) -> Self {
+        let mut router = Self::transport_only(middleware);
         SchemaService::ruapc_export(Arc::new(()), &mut router);
         router
+    }
+
+    /// The RDMA daemon handles memory and transport operations locally.
+    /// Discovery belongs to the SDK router that owns the parent request.
+    pub(crate) fn transport_only(middleware: M) -> Self {
+        let mut router = Self {
+            table: MethodTable::default(),
+            middleware,
+            openapi: OpenAPI::default(),
+        };
+        MemoryService::ruapc_export(Arc::new(()), &mut router);
+        #[cfg(feature = "rdma")]
+        RdmaService::ruapc_export(Arc::new(()), &mut router);
+        router
+    }
+
+    /// Borrows this router to register services with an additional inner layer.
+    ///
+    /// Pass `router.with_middleware(limit)` directly to one `ruapc_export`,
+    /// or keep the [`Routes`] and pass `&mut group` to multiple exports.
+    /// The layer is shared and need not implement [`Clone`]. Existing
+    /// registrations keep their middleware.
+    pub fn with_middleware<N: Middleware>(&mut self, layer: N) -> Routes<'_, (M, Arc<N>)> {
+        Routes::from(self).push(layer)
+    }
+}
+
+impl<M> Router<M> {
+    /// Each registered handler already owns its chain. Keep the runtime
+    /// independent of the middleware type after registration ends.
+    pub(super) fn into_runtime(self) -> Router {
+        Router {
+            table: self.table,
+            middleware: (),
+            openapi: self.openapi,
+        }
     }
 }
 
 impl Router {
-    /// Applies middleware to the service exported through the returned routes.
-    ///
-    /// For example, `service.ruapc_export(router.with_middleware(auth))` wraps
-    /// every method of that service. Pass `&mut router` directly for a service
-    /// without middleware. Built-in and previously registered methods are
-    /// unaffected.
-    pub fn with_middleware<M: Middleware>(&mut self, middleware: M) -> Routes<'_, M> {
-        Routes {
-            router: self,
-            middleware,
-        }
-    }
-
-    /// The shared RDMA daemon handles memory and transport operations locally.
-    /// Discovery belongs to the SDK router that owns the parent request.
-    pub(crate) fn transport_only() -> Self {
-        let mut this = Self {
-            schemas: SchemaRegistry::default(),
-            methods: HashMap::default(),
-            openapi: OpenAPI::default(),
-        };
-        let dummy = Arc::new(());
-        MemoryService::ruapc_export(dummy.clone(), &mut this);
-        #[cfg(feature = "rdma")]
-        RdmaService::ruapc_export(dummy, &mut this);
-        this
-    }
-
     /// Interposes on an existing handler without changing its schemas.
     #[cfg(any(
         test,
         all(target_os = "linux", feature = "rdma", feature = "test-support")
     ))]
     pub(crate) fn wrap_method(&mut self, name: &str, wrap: impl FnOnce(Func) -> Func) {
-        let method = self.methods.get_mut(name).expect("test method must exist");
+        let method = self
+            .table
+            .methods
+            .get_mut(name)
+            .expect("test method must exist");
         let original = std::mem::replace(&mut method.func, Box::new(|_, _| Ok(())));
         method.func = wrap(original);
     }
@@ -210,6 +271,7 @@ impl Router {
     /// context and undecoded payload. OpenAPI describes exactly `Rsp`.
     /// Custom callbacks manage scheduling, admission, replies and lifecycle
     /// metrics. Returning `Err` from the callback sends no reply by itself.
+    /// Only a router without root middleware supports raw callbacks.
     ///
     /// # Panics
     ///
@@ -222,9 +284,12 @@ impl Router {
         Req: JsonSchema,
         Rsp: JsonSchema,
     {
-        self.register(name.into(), func, SchemaRegistry::register::<Req, Rsp>);
+        self.table
+            .register(name.into(), func, SchemaRegistry::register::<Req, Rsp>);
     }
+}
 
+impl MethodTable {
     /// Register a generated handler that can also return framework errors.
     #[doc(hidden)]
     pub fn add_service_method<Req: JsonSchema, Rsp: RpcResult>(
@@ -242,7 +307,7 @@ impl Router {
         schema: impl FnOnce(&mut SchemaRegistry) -> MethodSchema,
     ) {
         assert!(
-            Self::is_valid_method_name(&name),
+            Router::is_valid_method_name(&name),
             "RPC method `{name}` must have the form `Service/method`. \
              Use ASCII letters, digits or `-._~` for the service, excluding `.` and `..`"
         );
@@ -259,7 +324,9 @@ impl Router {
             },
         );
     }
+}
 
+impl<M> Router<M> {
     /// Rebuilds [`openapi`](Self::openapi) from all methods as OpenAPI 3.0
     /// POST endpoints with request, response and referenced component schemas.
     /// Server and context creation call this automatically.
@@ -277,7 +344,7 @@ impl Router {
     /// let openapi_json = serde_json::to_string_pretty(&router.openapi).unwrap();
     /// ```
     pub fn build_open_api(&mut self) -> Result<()> {
-        self.openapi = self.schemas.build(self.method_schemas())?;
+        self.openapi = self.table.schemas.build(self.method_schemas())?;
         Ok(())
     }
 
@@ -293,18 +360,29 @@ impl Router {
     /// }
     /// ```
     pub fn method_names(&self) -> impl Iterator<Item = &str> {
-        self.methods.keys().map(MethodName::as_str)
+        self.table.methods.keys().map(MethodName::as_str)
     }
 
     /// Returns whether `name` identifies a registered method.
     pub fn has_method(&self, name: &str) -> bool {
-        self.methods.contains_key(name)
+        self.table.methods.contains_key(name)
     }
 
+    /// Returns the schemas of all registered methods.
+    pub fn method_schemas(&self) -> impl Iterator<Item = (&str, &MethodSchema)> {
+        self.table
+            .methods
+            .iter()
+            .map(|(name, method)| (name.as_str(), &method.schema))
+    }
+}
+
+impl Router {
     /// Borrow the input only for this lookup. The returned name remains
     /// valid after the frame, the handler and even this router are dropped.
     pub(crate) fn resolve(&self, name: &str) -> Option<(MethodName, &Method)> {
-        self.methods
+        self.table
+            .methods
             .get_key_value(name)
             .map(|(key, method)| (key.clone(), method))
     }
@@ -319,13 +397,6 @@ impl Router {
         let (key, handler) = self.resolve(name)?;
         *name = key;
         Some(handler)
-    }
-
-    /// Returns the schemas of all registered methods.
-    pub fn method_schemas(&self) -> impl Iterator<Item = (&str, &MethodSchema)> {
-        self.methods
-            .iter()
-            .map(|(name, method)| (name.as_str(), &method.schema))
     }
 
     /// Calls the registered callback for `ctx.msg_meta().method` synchronously.
@@ -361,7 +432,7 @@ impl Router {
     }
 }
 
-impl std::fmt::Debug for Router {
+impl<M> std::fmt::Debug for Router<M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Router")
             .field("methods", &self.method_names().collect::<Vec<_>>())

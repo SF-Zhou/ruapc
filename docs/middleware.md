@@ -1,17 +1,41 @@
 # RPC middleware
 
-Use `Client::with_middleware` for outgoing calls and pass
-`router.with_middleware(...)` to `ruapc_export` for incoming calls.
-The first layer added runs first on entry and last on return.
+Use `Client::with_middleware` for outgoing calls. On either side, import
+`ruapc::Middleware` to compose layers with `then`. In `trace.then(metrics)`,
+`trace` runs first on entry and last on return.
+
+For incoming calls, choose the scope when registering services. Each
+layer shares its state across the services in its scope and need not
+implement `Clone`.
+
+- `Router::default()` starts with an empty chain. `Router::new(trace.then(metrics))`
+  wraps every generated service on the router, including
+  [built-in RPCs](builtin-services.md#discovery-and-dispatch). This covers
+  both framed calls and unary HTTP.
+- `let mut group = router.with_middleware(auth);` adds a layer inside
+  the router's chain. Pass `&mut group` to each `ruapc_export` that needs
+  it. Use `router.with_middleware(auth.then(limit))` to share several layers
+  in one group. Nest groups with `let mut admin = group.with_middleware(check_admin);`.
+  You can use the parent again after the child's last use.
+- `orders.ruapc_export(group.with_middleware(limit))` adds an innermost
+  layer for just that service. Its methods run through `trace`, `metrics`,
+  `auth` and `limit` in order.
+
+RDMA setup, probes and reverse memory RPCs use internal clients without
+application credentials. Put application authentication and limits on a
+group to keep those calls working. With `ruapcd`, methods handled by the
+[daemon](rdma-manager.md#reverse-calls) use its own router. Raw callbacks
+and HTTP GET routes such as `/openapi.json` and `/rapidoc` run outside
+RPC middleware.
 
 An async function taking `&mut Call<'_>` and returning `ruapc::Result<()>`
 can prepare or reject a call. Implement `Middleware` to wrap the operation,
 for example to hold a permit until the handler finishes.
 
-In this example the caller sets a language preference. The first client
-layer reads it. The server independently validates the preference and
-stores a typed greeting for the handler. A preference is untrusted input
-and provides no proof of identity.
+In this example the server logs every RPC method name and limits the
+group to 16 concurrent calls. The client checks a language preference.
+The greeting service validates it independently and stores a typed
+greeting for the handler.
 
 ```rust
 use ruapc::{
@@ -22,6 +46,11 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 struct Greeting(&'static str);
+
+async fn log_method(call: &mut Call<'_>) -> Result<()> {
+    eprintln!("{}", call.method());
+    Ok(())
+}
 
 async fn select_greeting(call: &mut Call<'_>) -> Result<()> {
     let text = match call.metadata().get_str("language")? {
@@ -58,12 +87,9 @@ impl Greeter for () {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let config = SocketPoolConfig::stream_only();
-    let mut router = Router::default();
-    Arc::new(()).ruapc_export(
-        router
-            .with_middleware(Limit(Semaphore::new(16)))
-            .with_middleware(select_greeting),
-    );
+    let mut router = Router::new(log_method);
+    let mut group = router.with_middleware(Limit(Semaphore::new(16)));
+    Arc::new(()).ruapc_export(group.with_middleware(select_greeting));
     let server = Server::create(router, &config)?;
     let addr = server.listen(([127, 0, 0, 1], 0).into()).await?;
     let ctx = Context::create(&config)?.with_endpoint(Endpoint::tcp([addr])?);
@@ -81,9 +107,8 @@ async fn main() -> Result<()> {
 }
 ```
 
-One server chain covers every method in that export. Other exports,
-built-in services and raw `Router::add_method` callbacks keep their own
-behavior. To share a limit across exports, pass clones of an `Arc<Limit>`.
+Pass `&mut group` to additional exports to share the limit.
+Pass `&mut router` after the group's last use to inherit only `log_method`.
 
 ## Metadata and extensions
 

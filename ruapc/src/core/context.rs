@@ -113,8 +113,8 @@ impl Context {
     ///
     /// Register services on `router` before calling this. Runtime requirements
     /// and initialization errors are the same as [`create`](Self::create).
-    pub fn create_with_router(router: Router, config: &SocketPoolConfig) -> Result<Self> {
-        let (state, drop_guard) = State::create(router, config)?;
+    pub fn create_with_router<M>(router: Router<M>, config: &SocketPoolConfig) -> Result<Self> {
+        let (state, drop_guard) = State::create(router.into_runtime(), config)?;
         Ok(Self {
             state,
             endpoint: ContextEndpoint::Invalid,

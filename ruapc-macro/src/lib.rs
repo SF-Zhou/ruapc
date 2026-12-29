@@ -3,9 +3,11 @@
 //! `#[service]` generates `ruapc_export` and implements the declared service trait
 //! for `ruapc::Client`, `ruapc::ClientRequest` and `ruapc::ClientWithBuffers`.
 //! All three support statically composed middleware and use the same method
-//! signatures and return types as the service implementation. Register a
-//! service with `handler.ruapc_export(router.with_middleware(layer))` to wrap
-//! its methods. Plain `handler.ruapc_export(&mut router)` uses no middleware.
+//! signatures and return types as the service implementation.
+//! Pass `&mut router` or `&mut group` to `ruapc_export` to inherit the
+//! router or group's middleware. Use
+//! `handler.ruapc_export(group.with_middleware(layer))` to add an inner
+//! layer for just that service.
 //!
 //! ```rust
 //! use ruapc::{Context, Result};

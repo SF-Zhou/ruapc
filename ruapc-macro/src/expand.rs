@@ -61,8 +61,8 @@ pub(crate) fn service(service: Service) -> syn::Result<TokenStream> {
 
             #(#declarations)*
 
-            /// Register this service's handlers with a router or the routes
-            /// returned by `Router::with_middleware`.
+            /// Pass `&mut router` to inherit the router's middleware or
+            /// `router.with_middleware(layer)` to add a service-specific layer.
             fn ruapc_export<'__ruapc, __RuaPcMiddleware: #krate::Middleware + 'static>(
                 self: ::std::sync::Arc<Self>,
                 router: impl ::core::convert::Into<#krate::Routes<'__ruapc, __RuaPcMiddleware>>,

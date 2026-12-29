@@ -119,15 +119,15 @@ async fn typed_and_dynamic_calls_await_layers_in_registration_order() {
         events: events.clone(),
     };
     let mut router = Router::default();
+    let mut group = router.with_middleware(trace(Side::Server, "group"));
     Arc::new(Service::default()).ruapc_export(
-        router
+        group
             .with_middleware(trace(Side::Server, "s1"))
             .with_middleware(trace(Side::Server, "s2")),
     );
     let (server, base, addr) = start(router).await;
     let client = Client::default()
-        .with_middleware(trace(Side::Client, "c1"))
-        .with_middleware(trace(Side::Client, "c2"));
+        .with_middleware(trace(Side::Client, "c1").then(trace(Side::Client, "c2")));
 
     let check = |format, status| {
         assert_eq!(
@@ -135,10 +135,12 @@ async fn typed_and_dynamic_calls_await_layers_in_registration_order() {
             [
                 ("c1", format, "enter"),
                 ("c2", format, "enter"),
+                ("group", format, "enter"),
                 ("s1", format, "enter"),
                 ("s2", format, "enter"),
                 ("s2", format, status),
                 ("s1", format, status),
+                ("group", format, status),
                 ("c2", format, status),
                 ("c1", format, status),
             ]

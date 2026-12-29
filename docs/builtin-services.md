@@ -1,8 +1,10 @@
 # Built-in RPC services
 
-`Router::default()` registers `SchemaService` and `MemoryService` in every
-build and `RdmaService` with the `rdma` feature. Built-in methods return
-`Result<T, ruapc::Error>`. A `()` request is JSON `null` or MessagePack `nil`.
+Both `Router::default()` and `Router::new(middleware)` register `SchemaService`
+and `MemoryService` in every build and `RdmaService` with the `rdma` feature.
+`Router::new` applies [middleware](middleware.md) to these services.
+Built-in methods return `Result<T, ruapc::Error>`. A `()` request is JSON
+`null` or MessagePack `nil`.
 `ruapcd` also registers [`RuapcdService`](rdma-manager.md#read-only-diagnostics)
 on its transport router.
 
@@ -24,7 +26,8 @@ method. Server and context creation build the [OpenAPI document](../ruapc-schema
 from this directory. Built-in and generated application handlers share
 `max_inflight_requests` and per-method metrics. Allow enough slots for
 nested calls and reverse memory RPCs.
-Custom `Router::add_method` callbacks manage their own execution and reporting.
+Use `Router::default()` to register raw callbacks with `Router::add_method`.
+They manage their own execution and reporting.
 
 [HTTP listeners](endpoints.md#listener-modes) serve `/openapi.json` and
 `/rapidoc`, and route unary JSON POSTs at `/Service/method`. The router
@@ -134,12 +137,17 @@ The wire method `SchemaService/openapi` accepts `()` and returns
 `GET /openapi.json`, including built-ins, application services and the
 configured HTTP base path. The base path does not change wire names.
 
-**Exposure.** Every RPC peer can fetch the complete document without
-authentication. This includes reverse calls to a client router over an
-established bidirectional connection. With `ruapcd`, [reverse discovery](rdma-manager.md#reverse-calls)
-requires a live parent request and returns that SDK's document. Review
-schema descriptions and examples for sensitive data. Disabling HTTP
-leaves RPC discovery available.
+**Exposure.** By default every RPC peer can fetch the complete document,
+including through a reverse call to a client router on an established
+connection. With `ruapcd`, [reverse discovery](rdma-manager.md#reverse-calls)
+requires a live parent request and returns that SDK's document.
+
+[Router middleware](middleware.md) on the receiving peer can restrict
+`SchemaService/openapi`. To supply credentials, call
+`fetch_openapi(client.with_metadata(fields), &ctx).await?`. Protect HTTP GET
+access to `/openapi.json` and `/rapidoc` separately. Disabling HTTP leaves
+RPC discovery available. Review schema descriptions and examples for
+sensitive data.
 
 ## Remote memory: `MemoryService`
 

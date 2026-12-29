@@ -82,6 +82,8 @@ ruapc EchoService/echo call --text hello
 
 All transports use the RuaPC SDK for discovery, calls and benchmarks.
 Discovery calls [`SchemaService/openapi`](builtin-services.md#schema-discovery).
+The CLI sends no application metadata for discovery. If that method
+requires credentials, use the SDK's `fetch_openapi` with request metadata.
 
 | Address | RPC transport |
 |---|---|

@@ -45,8 +45,8 @@ impl Server {
     ///
     /// With RDMA enabled, include the client's bootstrap transport (TCP, WS
     /// or HTTP) in the configured [`ListenMode`](crate::ListenMode).
-    pub fn create(router: Router, config: &SocketPoolConfig) -> Result<Self> {
-        let (state, drop_guard) = State::create(router, config)?;
+    pub fn create<M>(router: Router<M>, config: &SocketPoolConfig) -> Result<Self> {
+        let (state, drop_guard) = State::create(router.into_runtime(), config)?;
 
         Ok(Self {
             state,

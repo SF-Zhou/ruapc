@@ -93,11 +93,14 @@ for naming and signature rules.
 call `with_endpoint` to share connection pools. `Client` holds call settings.
 
 For [RPC middleware](https://github.com/SF-Zhou/ruapc/blob/main/docs/middleware.md),
-use `Client::default().with_middleware(check)` or register the service with
-`Arc::new(Echo).ruapc_export(router.with_middleware(check))`. Pass an async
-function taking `&mut ruapc::Call<'_>` and returning `ruapc::Result<()>` for
-an admission check. Implement `ruapc::Middleware` to run code before and
-after `next.run(call).await`.
+use `Client::default().with_middleware(check)` for outgoing calls or
+`Router::new(check)` for all generated methods, including built-in RPCs.
+To share a layer across selected services, create a group with
+`let mut group = router.with_middleware(limit);` and pass `&mut group`
+to each `ruapc_export`. Pass an async function taking
+`&mut ruapc::Call<'_>` and returning `ruapc::Result<()>` for an admission
+check. Implement `ruapc::Middleware` to run code before and after
+`next.run(call).await`.
 
 Use `client.with_metadata(fields).echo(&ctx, &req).await` to supply
 request fields. The first layer sees them through `call.metadata()`.
@@ -201,8 +204,8 @@ with the `rdma` feature. On Linux, pass `--ruapcd PATH` to use
 To discover available methods, call `ruapc::fetch_openapi(client, ctx).await?`.
 It returns the peer's OpenAPI document as a JSON string, even over TCP alone.
 The built-in [schema service](https://github.com/SF-Zhou/ruapc/blob/main/docs/builtin-services.md#schema-discovery)
-exposes the complete document to RPC peers, including callers over reverse
-connections.
+exposes the complete document to RPC peers by default, including callers
+over reverse connections.
 
 Use `ruapc::call_json` with a known wire name and a `serde_json::Value`
 or another type implementing `serde::Serialize` and `schemars::JsonSchema`.

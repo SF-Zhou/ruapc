@@ -63,11 +63,12 @@ The response type selects decoding and buffer recovery. Handlers and
 clients share the same signature, including aliases.
 
 [RPC middleware](docs/middleware.md) is part of the client type and the
-generated method registration. The router stores the same kind of service
-closure with or without layers. Each export shares its service and middleware
-through one handle. Each layer reborrows the same `Call`. Its continuation
-checks that the call still belongs to this invocation before running the
-next layer or the operation. The client freezes outgoing metadata before
+generated method registration. `Router<M>` installs the root chain before
+registering built-in services. Borrowed `Routes` add group or service layers.
+The runtime keeps a plain `Router`. Each request clones one handle for the
+service and its entire chain. Each layer reborrows the same `Call`. Its
+continuation checks that the call still belongs to this invocation before
+running the next layer or the operation. The client freezes outgoing metadata before
 the first attempt. The handler borrows the server context after middleware
 has populated its local [typed extensions](ruapc/src/middleware/extensions.rs).
 

@@ -1,8 +1,14 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use ruapc::{
     Call, Client, Context, ErrorKind, JsonMethod, ListenMode, Metadata, Middleware, Next, Outcome,
-    Propagate, Result, Router, Server, Side, SocketPoolConfig, call_json,
+    Propagate, Result, Router, Server, Side, SocketPoolConfig, call_json, fetch_openapi,
 };
 
 const TRACE: &[u8] = b"\0trace\xff";
@@ -107,11 +113,19 @@ async fn check_reverse(call: &mut Call<'_>) -> Result<()> {
     Ok(())
 }
 
+async fn receive_callback(call: &mut Call<'_>) -> Result<()> {
+    assert_eq!(call.side(), Side::Server);
+    assert_eq!(call.method(), "Audit/check");
+    assert!(call.extensions().is_empty());
+    call.extensions_mut().insert(Checked);
+    Ok(())
+}
+
 impl Audit for () {
     async fn check(&self, ctx: &Context, _: &()) -> Result<()> {
         assert_eq!(ctx.metadata().len(), 1);
         assert_eq!(ctx.metadata().get("trace"), Some(TRACE));
-        assert!(ctx.extensions().is_empty());
+        assert!(ctx.extensions().contains::<Checked>());
         Ok(())
     }
 }
@@ -155,7 +169,7 @@ async fn concurrent_calls_and_callbacks_have_independent_metadata_and_extensions
     };
     let (server, addr) = start(&config).await;
     let mut callbacks = Router::default();
-    Audit::ruapc_export(Arc::new(()), &mut callbacks);
+    Audit::ruapc_export(Arc::new(()), callbacks.with_middleware(receive_callback));
     let base = Context::create_with_router(callbacks, &config).unwrap();
     let alice = client("alice");
     let mut bob = client("bob");
@@ -280,6 +294,53 @@ async fn authentication_and_authorization_rejections_are_distinct() {
 }
 
 #[tokio::test]
+async fn group_shares_state_across_services_and_skips_discovery() {
+    struct ExpectCall(usize);
+
+    impl Audit for ExpectCall {
+        async fn check(&self, ctx: &Context, _: &()) -> Result<()> {
+            assert_eq!(ctx.extensions().get::<usize>(), Some(&self.0));
+            assert_eq!(ctx.extensions().get::<Principal>().unwrap().0, "blocked");
+            Ok(())
+        }
+    }
+
+    // The counter is owned by the layer and cannot be cloned per service.
+    let calls = AtomicUsize::new(0);
+    let count = move |call: &mut Call<'_>| {
+        call.extensions_mut()
+            .insert(calls.fetch_add(1, Ordering::Relaxed) + 1);
+        std::future::ready(Result::Ok(()))
+    };
+    let mut router = Router::default();
+    let mut group = router.with_middleware(authenticate.then(count));
+    Identity::ruapc_export(Arc::new(()), group.with_middleware(authorize));
+    Audit::ruapc_export(Arc::new(ExpectCall(2)), &mut group);
+    let config = SocketPoolConfig::stream_only();
+    let server = Server::create(router, &config).unwrap();
+    let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let ctx = Context::create(&config)
+        .unwrap()
+        .with_endpoint(format!("tcp://{addr}").parse().unwrap());
+
+    let anonymous = Client::default();
+    fetch_openapi(&anonymous, &ctx).await.unwrap();
+    assert_eq!(
+        anonymous.check(&ctx, &()).await.unwrap_err().kind,
+        ErrorKind::Unauthenticated
+    );
+    // Only Identity has the additional authorization policy.
+    let blocked = client("blocked");
+    assert_eq!(
+        blocked.who(&ctx, &false).await.unwrap_err().kind,
+        ErrorKind::PermissionDenied
+    );
+    blocked.check(&ctx, &()).await.unwrap();
+    server.stop();
+    server.join().await;
+}
+
+#[tokio::test]
 async fn unary_http_imports_only_configured_header_names() {
     struct ExpectedTenant(Option<&'static str>);
 
@@ -320,7 +381,7 @@ async fn unary_http_imports_only_configured_header_names() {
 }
 
 #[tokio::test]
-async fn unary_http_and_native_rpc_share_bearer_authentication() {
+async fn root_authentication_covers_unary_and_native_rpcs_including_discovery() {
     const BEARER: &str = "Bearer Test-Token";
 
     async fn verify_bearer(call: &mut Call<'_>) -> Result<()> {
@@ -344,17 +405,34 @@ async fn unary_http_and_native_rpc_share_bearer_authentication() {
         listen_mode: ListenMode::TCP | ListenMode::HTTP,
         ..SocketPoolConfig::stream_only()
     };
-    let mut router = Router::default();
-    Audit::ruapc_export(
-        Arc::new(ProtectedAudit),
-        router.with_middleware(verify_bearer),
-    );
+    let mut router = Router::new(verify_bearer);
+    Audit::ruapc_export(Arc::new(ProtectedAudit), &mut router);
     let server = Server::create(router, &config).unwrap();
     let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let ctx = Context::create(&config)
         .unwrap()
         .with_endpoint(format!("tcp://{addr}").parse().unwrap());
+
+    // The documentation GET serves the document directly. The unary POST
+    // uses the same protected SchemaService registration as native RPC.
+    let doc = http
+        .get(format!("http://{addr}/openapi.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(doc.status(), 200);
+    let doc: serde_json::Value = doc.json().await.unwrap();
+    assert!(doc["paths"]["/Audit/check"].is_object());
+    let response = http
+        .post(format!("http://{addr}/SchemaService/openapi"))
+        .json(&())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let discovery = response.json::<Result<String>>().await.unwrap();
+    assert_eq!(discovery.unwrap_err().kind, ErrorKind::Unauthenticated);
 
     let client = Client::default();
     for (credential, expected) in [
@@ -373,8 +451,10 @@ async fn unary_http_and_native_rpc_share_bearer_authentication() {
         let unary = response.json::<Result<()>>().await.unwrap();
         assert_eq!(unary.map_err(|e| e.kind), expected);
 
-        let native = client.with_metadata(fields).check(&ctx, &()).await;
-        assert_eq!(native.map_err(|e| e.kind), expected);
+        let request = client.with_metadata(fields);
+        assert_eq!(request.check(&ctx, &()).await.map_err(|e| e.kind), expected);
+        let discovery = fetch_openapi(&request, &ctx).await;
+        assert_eq!(discovery.map(|_| ()).map_err(|e| e.kind), expected);
     }
     server.stop();
     server.join().await;

@@ -3,8 +3,9 @@
 //! Define an async trait with [`service`], implement it, and register the
 //! implementation in a [`Router`]. A [`Server`] hosts that router; generated
 //! methods on [`Client`] use a [`Context`] and [`Endpoint`] to reach it.
-//! Add [`Middleware`] to outgoing calls with [`Client::with_middleware`]
-//! or to one service registration with [`Router::with_middleware`].
+//! Add [`Middleware`] to outgoing calls with [`Client::with_middleware`],
+//! to all generated RPCs with [`Router::new`], or to selected services
+//! with [`Router::with_middleware`].
 //!
 //! ## Configuration
 //!

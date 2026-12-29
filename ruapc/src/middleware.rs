@@ -228,6 +228,17 @@ impl<N: Next> Next for Bound<N> {
 /// let client = Client::default().with_middleware(Timing);
 /// ```
 pub trait Middleware: Send + Sync {
+    /// Composes two layers in registration order. In `a.then(b)`, `a` sees
+    /// the call first and the outcome last. Pass the resulting pair to a
+    /// client, [`Router::new`](crate::Router::new) or a service group.
+    #[must_use = "install the composed middleware on a client, router or service group"]
+    fn then<N: Middleware>(self, next: N) -> (Self, N)
+    where
+        Self: Sized,
+    {
+        (self, next)
+    }
+
     #[doc(hidden)]
     const IS_IDENTITY: bool = false;
 
@@ -283,6 +294,9 @@ impl<A: Middleware, B: Middleware> Middleware for (A, B) {
 }
 
 impl<M: Middleware> Middleware for Arc<M> {
+    const IS_IDENTITY: bool = M::IS_IDENTITY;
+
+    #[inline]
     fn handle<N: Next>(
         &self,
         call: &mut Call<'_>,
