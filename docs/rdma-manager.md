@@ -340,6 +340,7 @@ A data worker is a Tokio task. It can move between runtime threads.
 | `TOKIO_WORKER_THREADS` | Per runtime | Run data workers, network dispatch and control tasks |
 | `rdma.polling.dispatch_workers` | RDMA dispatch | Decode network frames and deliver completions |
 | `rdma.polling.poll_threads_per_device` | Per device | Poll hardware CQs |
+| [`rdma.connection.setup_threads_per_device`](rdma-connection.md#establishment-and-activation) | Per device | Run synchronous connection setup on dedicated OS threads |
 
 On Linux the standalone daemon applies the [NUMA placement
 policy](qp-registry.md#numa-placement-on-linux) before starting Tokio.

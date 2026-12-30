@@ -32,6 +32,8 @@ struct PollersInner {
 
 #[derive(Default)]
 pub(super) struct DeviceShards {
+    // Serializes lazy creation for this NIC. Never wait for it under the pool lock.
+    startup: Arc<Mutex<()>>,
     pub(super) shards: Vec<Arc<DevicePoller>>,
     next: usize,
 }
@@ -54,8 +56,39 @@ impl DevicePollers {
         shard_count: u32,
         connection: &RdmaConnectionConfig,
     ) -> Result<(Arc<DevicePoller>, ConnReservation)> {
-        let name = device.info().name.clone();
-        let demand = Demand::connection(connection);
+        let info = device.info();
+        let name = info.name.as_str();
+        self.reserve_with(
+            name,
+            config,
+            shard_count as usize,
+            Demand::connection(connection),
+            |index, dispatcher| {
+                DevicePoller::start(
+                    device.context(),
+                    &format!("{name}.{index}"),
+                    config,
+                    dispatcher,
+                    #[cfg(target_os = "linux")]
+                    self.locality.get(device.index()).copied().flatten(),
+                )
+            },
+        )
+    }
+
+    fn reserve_with(
+        &self,
+        name: &str,
+        config: PollerConfig,
+        shard_count: usize,
+        demand: Demand,
+        start: impl FnOnce(usize, Dispatcher) -> Result<DevicePoller>,
+    ) -> Result<(Arc<DevicePoller>, ConnReservation)> {
+        let admit = |entry: &mut DeviceShards| {
+            entry
+                .reserve(demand)
+                .map_err(|err| Error::new(err.kind, format!("RDMA device {name}: {}", err.msg)))
+        };
         let mut inner = self.inner.lock().unwrap();
         let dispatcher = inner
             .dispatcher
@@ -66,17 +99,24 @@ impl DevicePollers {
                 )
             })
             .clone();
-        let entry = inner.devices.entry(name.clone()).or_default();
-        if entry.shards.len() < shard_count as usize {
-            let index = entry.shards.len();
-            match DevicePoller::start(
-                device.context(),
-                &format!("{name}.{index}"),
-                config,
-                dispatcher,
-                #[cfg(target_os = "linux")]
-                self.locality.get(device.index()).copied().flatten(),
-            ) {
+        let entry = inner.devices.entry(name.to_owned()).or_default();
+        if entry.shards.len() >= shard_count {
+            return admit(entry);
+        }
+        let startup = entry.startup.clone();
+        drop(inner);
+
+        // A provider can block in channel creation, device query or CQ creation.
+        // Other devices and reports only need the published shards. Entries
+        // live for the pool's lifetime, and another starter may have filled
+        // the last slot while we waited.
+        let _starting = startup.lock().unwrap();
+        let index = self.inner.lock().unwrap().devices[name].shards.len();
+        let started = (index < shard_count).then(|| start(index, dispatcher));
+        let mut inner = self.inner.lock().unwrap();
+        let entry = inner.devices.get_mut(name).unwrap();
+        if let Some(result) = started {
+            match result {
                 Ok(poller) => {
                     tracing::info!(
                         device = name,
@@ -102,9 +142,7 @@ impl DevicePollers {
                 Err(error) => return Err(error),
             }
         }
-        entry
-            .reserve(demand)
-            .map_err(|err| Error::new(err.kind, format!("RDMA device {name}: {}", err.msg)))
+        admit(entry)
     }
 
     #[cfg(feature = "test-support")]
@@ -195,5 +233,48 @@ impl DeviceShards {
 impl std::fmt::Debug for DevicePollers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DevicePollers").finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ErrorKind;
+
+    #[tokio::test]
+    async fn blocked_cq_creation_allows_reports_and_another_device_to_start() {
+        let pollers = Arc::new(DevicePollers::default());
+        let config = PollerConfig {
+            cq_len: 63,
+            read_limit: 1,
+            spin_us: 0,
+            dispatch_workers: 1,
+            dispatch_spin_us: 0,
+        };
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let blocked = pollers.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            blocked
+                .reserve_with("a", config, 1, Demand::default(), |index, _| {
+                    assert_eq!(index, 0);
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5))
+                        .expect("device b must reach CQ creation while device a is blocked");
+                    Err(ErrorKind::RdmaSendFailed.into())
+                })
+                .is_err()
+        });
+        ready.await.unwrap();
+        assert!(pollers.report().is_empty());
+        // Stop both attempts at the provider boundary without requiring hardware.
+        let result = pollers.reserve_with("b", config, 1, Demand::default(), |index, _| {
+            assert_eq!(index, 0);
+            release.send(()).unwrap();
+            Err(ErrorKind::RdmaSendFailed.into())
+        });
+        assert!(result.is_err());
+        assert!(task.await.unwrap());
+        assert!(pollers.report().is_empty());
     }
 }

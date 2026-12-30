@@ -226,6 +226,7 @@ Paths are relative to the repository root.
 | `ruapc/src/rdma/rdma_socket_pool/slots.rs` | Per-NIC slot reservations and attempt identity. |
 | `ruapc/src/rdma/rdma_socket_pool/handshake.rs` | Batch identity, outbound preparation, activation and rollback until publication. |
 | `ruapc/src/rdma/rdma_socket_pool/setup.rs` | Shared negotiation, poller/QP creation, endpoint generation, connection and registration. |
+| `ruapc/src/rdma/rdma_socket_pool/setup_workers.rs` | Per-device setup threads, admission, deadlines and disposal of late registrations. |
 | `ruapc/src/rdma/rdma_socket_pool/accept.rs` | Coalesce opening batches, prepare and activate inbound QPs, cancel and expire leases. |
 | `ruapc/src/rdma/probe.rs` | Client health-check round trip, RPC and READ nonce verification, per-probe deadline. |
 | `ruapc/src/rdma/poller/progress.rs` | Sample posted work, detect stalls and restore path preference. |
@@ -248,6 +249,30 @@ A successful prepare means that the acceptor brought its QP to RTS,
 posted receives, registered the QP with a poller and granted a lease.
 The initiator validates the response, connects and registers its own QP,
 then verifies the path over RDMA. RTS alone provides no delivery evidence.
+
+Each socket pool starts `rdma.connection.setup_threads_per_device` OS
+threads on first use of a local NIC. The range is 1–64, with a default of 2.
+Incoming and outgoing paths on that NIC share the threads. They sleep
+between jobs.
+For managed clients, configure this on `ruapcd`. A larger value such as 4
+can accommodate more simultaneous slow calls on the same device.
+
+These threads create CQs and QPs, run the transitions through RTR and RTS,
+allocate receive buffers, post initial receives and register the socket.
+Waiting for a worker, negotiating with the peer and activating a path are
+asynchronous. A blocked provider call leaves the RPC runtime and other
+devices' setup threads available. Independent candidates can still run
+within the peer's [connection targets](#connection-targets). A serial
+attempt can still wait for its only slot. Server-wide handler limits, shared
+provider internals and buffer registration across devices can also delay setup.
+
+The setup deadline includes waiting for a worker. Cancellation removes
+a waiting attempt. A running call retains its resources and thread until
+it returns, even if the caller has timed out. A late registration closes
+without issuing a lease or publishing a path. Pool shutdown rejects new
+work and waits for running calls during join. A provider that never returns
+can therefore delay shutdown. Established traffic continues to use the
+normal [CQ and dispatch threads](qp-registry.md#receive-dispatch).
 
 On the first outbound prepare, a client with an empty buffer pool starts
 one background allocation to register the first 64 MiB block while the

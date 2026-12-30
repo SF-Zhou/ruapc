@@ -248,7 +248,8 @@ impl RdmaService for () {
     ) -> Result<rdma::PrepareConnectionResponse> {
         ctx.state
             .socket_pool
-            .rdma_prepare_connection(request, &ctx.state)
+            .rdma_prepare_connection(request, &ctx.state, ctx.deadline())
+            .await
     }
 
     async fn cancel_connection(&self, ctx: &Context, lease: &rdma::ConnectionLease) -> Result<()> {

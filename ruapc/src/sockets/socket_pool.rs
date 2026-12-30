@@ -313,13 +313,14 @@ impl SocketPool {
     }
 
     #[cfg(feature = "rdma")]
-    pub(crate) fn rdma_prepare_connection(
+    pub(crate) async fn rdma_prepare_connection(
         &self,
         request: &PrepareConnectionRequest,
         state: &Arc<State>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<PrepareConnectionResponse> {
         match &self.rdma {
-            Some(pool) => pool.rdma_prepare_connection(request, state),
+            Some(pool) => pool.rdma_prepare_connection(request, state, deadline).await,
             None => Err(Error::new(
                 ErrorKind::InvalidArgument,
                 "RDMA is not enabled".into(),

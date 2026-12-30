@@ -17,6 +17,7 @@ use super::super::{endpoint::SessionRequest, rdma_service::DrainPathRequest};
 use super::connect::{PathFailure, PathResult};
 use super::placement::PathCandidate;
 use super::setup::at_stage;
+use super::setup_workers::Registered;
 use super::{PeerState, RdmaSocketPool, next_attempt_id};
 use crate::{Client, Context, Error, ErrorKind, State, TaskSupervisorHandle};
 
@@ -334,23 +335,31 @@ impl RdmaSocketPool {
         attempt_id: u64,
         batch: &HandshakeBatch,
     ) -> PathResult<PreparedSocket> {
+        let index = candidate.local_device_index;
+        let selection = DeviceSelection {
+            device_name: candidate.path.local.device.clone(),
+            port_num: candidate.path.local.port_num,
+            gid_index: candidate.path.local.gid_index,
+        };
+        let config = candidate.config;
+        // Snapshot the batch before yielding to the local device. Siblings
+        // that start together must open together even if one QP takes longer.
+        let session = batch.request();
         let local = self
-            .prepare_local_connection(
-                candidate.local_device_index,
-                &DeviceSelection {
-                    device_name: candidate.path.local.device.clone(),
-                    port_num: candidate.path.local.port_num,
-                    gid_index: candidate.path.local.gid_index,
-                },
-                candidate.config,
+            .on_device(
+                index,
+                state,
+                Instant::now() + self.bootstrap_client.connect_timeout,
+                move |pool, _| pool.prepare_local_connection(index, &selection, config),
             )
+            .await
             .map_err(|err| match err.kind {
                 ErrorKind::Overloaded => PathFailure::DeviceFull(err),
                 _ => PathFailure::Local(err),
             })?;
         tracing::Span::current().record("local_qp", local.endpoint.qp_num);
         let request = PrepareConnectionRequest {
-            session: batch.request(),
+            session,
             attempt_id,
             endpoint: local.endpoint,
             source_device: candidate.path.local.device.clone(),
@@ -397,11 +406,20 @@ impl RdmaSocketPool {
             accepted_conn_id = response.lease.accepted_connection_id,
             "RDMA peer prepared"
         );
-        local.connect(self, &response.endpoint).map_err(|err| {
-            self.blacklist_path(peer, &candidate.path);
-            PathFailure::TryNext(err)
-        })?;
         let lease_budget = std::time::Duration::from_millis(self.config.peers.connect_lease_ms) / 2;
+        let deadline = prepared_at + lease_budget;
+        let endpoint = response.endpoint;
+        let local = self
+            .on_device(index, state, deadline, move |pool, _| {
+                // Only an actual provider failure implicates the NIC pair.
+                Ok(local.connect(pool, &endpoint).map(|()| local))
+            })
+            .await
+            .map_err(PathFailure::Local)?
+            .map_err(|err| {
+                self.blacklist_path(peer, &candidate.path);
+                PathFailure::TryNext(err)
+            })?;
         if let Some(mut ready) = registration {
             // The rollback guard already owns the lease. Cancelling this
             // wait cannot leak it or interrupt another attempt's warmup.
@@ -420,16 +438,25 @@ impl RdmaSocketPool {
         }
         let session = batch.bind(response.session_token, state)?;
         tracing::Span::current().record("session_id", session.conn_id);
-        let socket = local
-            .register(
-                self,
-                state,
-                candidate.path.clone(),
-                &response.endpoint,
-                session,
-                Some((peer, response.lease.accepted_connection_id)),
-            )
-            .map_err(PathFailure::Local)?;
+        let path = candidate.path.clone();
+        let peer = peer.clone();
+        let accepted_id = response.lease.accepted_connection_id;
+        let socket = self
+            .on_device(index, state, deadline, move |pool, state| {
+                local
+                    .register(
+                        pool,
+                        state,
+                        path,
+                        &endpoint,
+                        session,
+                        Some((&peer, accepted_id)),
+                    )
+                    .map(Registered::new)
+            })
+            .await
+            .map_err(PathFailure::Local)?
+            .take();
         rollback.socket = Some(socket.clone());
         tracing::Span::current().record("conn_id", socket.conn_id);
         // The acceptor closes the connection unless activation arrives within

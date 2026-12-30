@@ -39,6 +39,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- RDMA connection setup now uses [dedicated threads per local NIC](docs/rdma-connection.md#establishment-and-activation).
+  Each device starts two threads on first use. Configure the count with
+  `rdma.connection.setup_threads_per_device`. A blocked QP transition no
+  longer occupies a Tokio worker or stalls the peer controller.
 - Upgrade the Linux SDK and `ruapcd` together for local protocol `RUAIPC20`.
   Submission descriptors carry per-request metadata. Shared requests
   reserve header space based on the size of the encoded map.

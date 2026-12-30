@@ -6,12 +6,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tracing::Instrument as _;
+
 use super::super::{
-    ConnectionLease, PrepareConnectionRequest, PrepareConnectionResponse, RdmaConnectionLimits,
-    RdmaNicInfo, RdmaPathInfo, RdmaPeerAdvertisement, RdmaSession,
+    ConnectionLease, PrepareConnectionRequest, PrepareConnectionResponse, RdmaConnectionConfig,
+    RdmaConnectionLimits, RdmaNicInfo, RdmaPathInfo, RdmaPeerAdvertisement, RdmaQpEndpoint,
+    RdmaSession,
 };
 use super::super::{endpoint::SessionRequest, rdma_service::DrainPathRequest};
 use super::placement::gid_ip;
+use super::setup_workers::Registered;
 use super::{RdmaSocket, RdmaSocketPool};
 use crate::{Error, ErrorKind, Result, State};
 
@@ -252,6 +256,8 @@ impl RdmaSocketPool {
             device: device.into(),
             opens: Default::default(),
             joins: Default::default(),
+            block: Default::default(),
+            holds: Default::default(),
         });
         self.inbound_rtr_fault.set(fault.clone()).map_err(|_| {
             Error::new(
@@ -266,10 +272,11 @@ impl RdmaSocketPool {
         Duration::from_millis(self.config.peers.connect_lease_ms)
     }
 
-    pub(crate) fn rdma_prepare_connection(
+    pub(crate) async fn rdma_prepare_connection(
         &self,
         request: &PrepareConnectionRequest,
         state: &Arc<State>,
+        deadline: Option<Instant>,
     ) -> Result<PrepareConnectionResponse> {
         let span = tracing::debug_span!(
             "rdma.accept.prepare",
@@ -280,9 +287,13 @@ impl RdmaSocketPool {
             remote_device = %request.source_device,
             remote_qp = request.endpoint.qp_num,
         );
-        let _entered = span.enter();
         let started = Instant::now();
-        self.prepare_accepted_connection(request, state).map_err(|err| {
+        let result = self
+            .prepare_accepted_connection(request, state, deadline)
+            .instrument(span.clone())
+            .await;
+        result.map_err(|err| {
+            let _entered = span.enter();
             tracing::warn!(error = %err, elapsed_ms = started.elapsed().as_millis(), "RDMA accept preparation failed");
             Error::new(
                 err.kind,
@@ -300,10 +311,11 @@ impl RdmaSocketPool {
         })
     }
 
-    fn prepare_accepted_connection(
+    async fn prepare_accepted_connection(
         &self,
         request: &PrepareConnectionRequest,
         state: &Arc<State>,
+        deadline: Option<Instant>,
     ) -> Result<PrepareConnectionResponse> {
         if request.attempt_id == 0 {
             return Err(Error::new(
@@ -336,43 +348,16 @@ impl RdmaSocketPool {
         let config = self
             .resolve_connection_config(device, request.limits, request.traffic_class)
             .map_err(|err| super::setup::at_stage("negotiate limits", err))?;
-        let local = self.prepare_local_connection(device_index, &request.target, config)?;
-        #[cfg(feature = "test-support")]
-        if let Some(fault) = self.inbound_rtr_fault.get()
-            && fault.device == request.target.device_name
-        {
-            // Count only QPs which reached INIT. Drop the reserved QP through
-            // normal teardown before any address resolution or lease issuance.
-            local.init_for_rtr_fault(self, &request.endpoint)?;
-            let counter = match request.session {
-                SessionRequest::OpenBatch(_) => &fault.opens,
-                SessionRequest::Join(_) => &fault.joins,
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            return Err(Error::new(
-                ErrorKind::RdmaError(ruapc_rdma::ErrorKind::IBModifyQueuePairFail),
-                "RDMA connect queue pair: INIT -> RTR: injected failure".into(),
-            ));
-        }
-        local.connect(self, &request.endpoint)?;
-        let local_endpoint = local.endpoint;
-        let limits = RdmaConnectionLimits::from(local.config);
-        let path = RdmaPathInfo {
-            local: RdmaNicInfo {
-                device: request.target.device_name.clone(),
-                port_num: local_endpoint.port_num,
-                gid_index: local_endpoint.gid_index,
-                ip: gid_ip(&local_endpoint.gid),
-            },
-            remote: RdmaNicInfo {
-                device: request.source_device.clone(),
-                port_num: request.endpoint.port_num,
-                gid_index: request.endpoint.gid_index,
-                ip: gid_ip(&request.endpoint.gid),
-            },
-            same_connectivity_domain: request.same_connectivity_domain,
-        };
-        let socket = local.register(self, state, path, &request.endpoint, session, None)?;
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + self.bootstrap_client.timeout);
+        let owned = request.clone();
+        let (registered, local_endpoint, limits) = self
+            .on_device(device_index, state, deadline, move |pool, state| {
+                pool.setup_accepted_qp(&owned, state, device_index, config, session, deadline)
+            })
+            .await?;
+        // Only the live RPC handler may grant a lease. A late worker reply
+        // closes the staged socket instead of publishing an orphaned path.
+        let socket = registered.take();
         let lease = ConnectionLease {
             attempt_id: request.attempt_id,
             accepted_connection_id: socket.conn_id,
@@ -396,6 +381,77 @@ impl RdmaSocketPool {
             lease,
             limits,
         })
+    }
+
+    fn setup_accepted_qp(
+        &self,
+        request: &PrepareConnectionRequest,
+        state: &Arc<State>,
+        device_index: usize,
+        config: RdmaConnectionConfig,
+        session: Arc<RdmaSession>,
+        deadline: Instant,
+    ) -> Result<(Registered, RdmaQpEndpoint, RdmaConnectionLimits)> {
+        let local = self.prepare_local_connection(device_index, &request.target, config)?;
+        #[cfg(feature = "test-support")]
+        if let Some(fault) = self.inbound_rtr_fault.get()
+            && fault.device == request.target.device_name
+        {
+            // Count only QPs which reached INIT. Drop the reserved QP through
+            // normal teardown before any address resolution or lease issuance.
+            local.init_for_rtr_fault(self, &request.endpoint)?;
+            if let Some(&(count, duration)) = fault.block.get()
+                && matches!(request.session, SessionRequest::OpenBatch(_))
+            {
+                let start = Instant::now();
+                let index = {
+                    let mut holds = fault.holds.lock().unwrap();
+                    (holds.len() < count).then(|| {
+                        holds.push((start, None));
+                        holds.len() - 1
+                    })
+                };
+                if let Some(index) = index {
+                    // Retain this thread, QP and CQ credits, but no sampling lock.
+                    std::thread::sleep(duration);
+                    fault.holds.lock().unwrap()[index].1 = Some(start.elapsed());
+                }
+            }
+            let counter = match request.session {
+                SessionRequest::OpenBatch(_) => &fault.opens,
+                SessionRequest::Join(_) => &fault.joins,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            return Err(Error::new(
+                ErrorKind::RdmaError(ruapc_rdma::ErrorKind::IBModifyQueuePairFail),
+                "RDMA connect queue pair: INIT -> RTR: injected failure".into(),
+            ));
+        }
+        local.connect(self, &request.endpoint)?;
+        // A slow provider can return after the caller has given up. Avoid
+        // allocating a receive ring or posting work for an expired prepare.
+        if Instant::now() >= deadline {
+            return Err(ErrorKind::Timeout.into());
+        }
+        let local_endpoint = local.endpoint;
+        let limits = RdmaConnectionLimits::from(local.config);
+        let path = RdmaPathInfo {
+            local: RdmaNicInfo {
+                device: request.target.device_name.clone(),
+                port_num: local_endpoint.port_num,
+                gid_index: local_endpoint.gid_index,
+                ip: gid_ip(&local_endpoint.gid),
+            },
+            remote: RdmaNicInfo {
+                device: request.source_device.clone(),
+                port_num: request.endpoint.port_num,
+                gid_index: request.endpoint.gid_index,
+                ip: gid_ip(&request.endpoint.gid),
+            },
+            same_connectivity_domain: request.same_connectivity_domain,
+        };
+        let socket = local.register(self, state, path, &request.endpoint, session, None)?;
+        Ok((Registered::new(socket), local_endpoint, limits))
     }
 
     /// Setup can outlive a batch or its introducing member. Recheck before
@@ -679,6 +735,9 @@ mod tests {
         assert!(fail_inbound_rtr(state, "missing").is_err());
         let fault = fail_inbound_rtr(state, &device).unwrap();
         assert!(fail_inbound_rtr(state, &device).is_err());
+        let delay = Duration::from_millis(1);
+        fault.block_opens(1, delay).unwrap();
+        assert!(fault.block_opens(1, delay).is_err());
         let advertised = pool.rdma_peer_advertisement().unwrap();
         assert_eq!(advertised.devices[0].name, device);
         let pair = client
@@ -689,7 +748,7 @@ mod tests {
             .prepare_local_connection(pair.local_device_index, &pair.remote, pair.config)
             .unwrap();
         let before = pool.pollers.report()[0].reserved;
-        let prepare = |session| {
+        let prepare = async |session| {
             let request = PrepareConnectionRequest {
                 session,
                 attempt_id: super::super::next_attempt_id(),
@@ -700,23 +759,30 @@ mod tests {
                 limits: pair.config.into(),
                 traffic_class: pair.config.traffic_class,
             };
-            pool.rdma_prepare_connection(&request, state)
+            pool.rdma_prepare_connection(&request, state, None)
+                .await
                 .unwrap_err()
                 .kind
         };
         assert_eq!(
-            prepare(SessionRequest::OpenBatch([0; 2])),
+            prepare(SessionRequest::OpenBatch([0; 2])).await,
             ErrorKind::InvalidArgument
         );
         assert_eq!((fault.opens(), fault.joins()), (0, 0));
+        assert!(fault.blocked_opens().is_empty());
         let expected = ErrorKind::RdmaError(ruapc_rdma::ErrorKind::IBModifyQueuePairFail);
-        assert_eq!(prepare(SessionRequest::OpenBatch([1, 2])), expected);
+        assert_eq!(prepare(SessionRequest::OpenBatch([1, 2])).await, expected);
         assert_eq!((fault.opens(), fault.joins()), (1, 0));
+        let blocked = fault.blocked_opens();
+        assert!(matches!(blocked.as_slice(), [(elapsed, true)] if *elapsed >= delay));
+        assert_eq!(prepare(SessionRequest::OpenBatch([3, 4])).await, expected);
+        assert_eq!(fault.blocked_opens(), blocked);
         let join = SessionRequest::Join(connection.socket.session.token);
-        assert_eq!(prepare(join), expected);
-        assert_eq!((fault.opens(), fault.joins()), (1, 1));
+        assert_eq!(prepare(join).await, expected);
+        assert_eq!((fault.opens(), fault.joins()), (2, 1));
+        assert_eq!(fault.blocked_opens(), blocked);
         drop(fault);
-        assert_eq!(prepare(join), expected);
+        assert_eq!(prepare(join).await, expected);
         assert!(inbound_for(pool, &connection.socket).is_active());
         assert_eq!(pool.pending_accept_leases(), 0);
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -983,6 +1049,46 @@ mod tests {
             .register(pool, state, pair.path, &left, session.clone(), None)
             .unwrap();
         (a, b)
+    }
+
+    #[tokio::test]
+    async fn cancelled_setup_retires_late_registrations_and_restores_cq_capacity() {
+        let connection = RdmaConnection::establish().await;
+        let state = connection.server.state();
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let anchor = inbound_for(pool, &connection.socket);
+        let session = anchor.session.clone();
+        let reserved = || pool.pollers.report()[0].reserved;
+        let before = reserved();
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut setup = Box::pin(pool.on_device(0, state, deadline, move |pool, state| {
+            let (a, b) = register_candidates(pool, state, &session);
+            let staged = [Registered::new(a), Registered::new(b)];
+            entered.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(10));
+            Ok(staged)
+        }));
+        tokio::select! {
+            result = ready => result.unwrap(),
+            _ = &mut setup => panic!("setup finished before the registrations were held"),
+        }
+        // Cancel the receiver while the worker still owns both unissued QPs.
+        drop(setup);
+        assert_eq!(anchor.session.registered_paths().len(), 3);
+        assert!(reserved() > before);
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while reserved() != before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("late registrations retained their CQ reservations");
+        assert_eq!(anchor.session.registered_paths().len(), 1);
+        assert!(anchor.state.is_ok() && anchor.is_active());
+        connection.shutdown().await;
     }
 
     #[tokio::test]

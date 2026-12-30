@@ -10,6 +10,31 @@ pub struct RtrFault(std::sync::Arc<crate::rdma::InboundRtrFault>);
 
 #[cfg(feature = "rdma")]
 impl RtrFault {
+    /// Delay the first `count` inbound opens on the failing NIC. Arm before traffic.
+    pub fn block_opens(&self, count: usize, duration: std::time::Duration) -> crate::Result<()> {
+        if count == 0 || duration.is_zero() {
+            return Err(crate::ErrorKind::InvalidArgument.into());
+        }
+        self.0.block.set((count, duration)).map_err(|_| {
+            crate::Error::new(
+                crate::ErrorKind::InvalidArgument,
+                "RTR delay already set".into(),
+            )
+        })
+    }
+
+    /// Elapsed time and completion of each injected synchronous wait, in entry
+    /// order. Sampling does not require any executor or setup worker to run.
+    pub fn blocked_opens(&self) -> Vec<(std::time::Duration, bool)> {
+        self.0
+            .holds
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(start, done)| (done.unwrap_or_else(|| start.elapsed()), done.is_some()))
+            .collect()
+    }
+
     pub fn opens(&self) -> usize {
         self.0.opens.load(std::sync::atomic::Ordering::Relaxed)
     }

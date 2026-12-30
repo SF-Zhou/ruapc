@@ -1372,6 +1372,79 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cold_open_serves_on_a_sibling_while_local_rtr_is_blocked() {
+        use super::super::setup::ConnectGate;
+        use crate::Client;
+        use crate::rdma::{PrepareConnectionRequest, RdmaService as _};
+
+        let mut config = small_rdma_config();
+        config
+            .rdma
+            .as_mut()
+            .unwrap()
+            .peers
+            .connections_per_remote_nic = 2;
+        let (router, mut prepares) = gated_router();
+        let server = Server::create(router, &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        let ctx = Context::create(&config)
+            .unwrap()
+            .with_endpoint(endpoint.clone());
+        let pool = ctx.state.socket_pool.rdma_pool().unwrap();
+        let peer = pool.peer(&endpoint);
+        let client = Client {
+            max_retries: 0,
+            ..Client::default()
+        };
+        let mut rpc = Box::pin(client.discover(&ctx, &()));
+        assert!(futures_util::poll!(&mut rpc).is_pending());
+
+        // Both attempts are in the same cold batch. Allow the second reply
+        // only once the first local QP has actually reached INIT.
+        let first = next_prepare(&mut prepares).await;
+        let second = next_prepare(&mut prepares).await;
+        let stalled: PrepareConnectionRequest =
+            first.payload.deserialize(first.context.msg_meta()).unwrap();
+        let sibling: PrepareConnectionRequest = second
+            .payload
+            .deserialize(second.context.msg_meta())
+            .unwrap();
+        let (blocked, release) = ConnectGate::arm(pool, stalled.endpoint.qp_num);
+        first.release();
+        timeout(Duration::from_secs(5), blocked)
+            .await
+            .expect("the first local QP never reached RTR")
+            .unwrap();
+        second.release();
+        timeout(Duration::from_secs(5), rpc)
+            .await
+            .expect("the sibling waited for the blocked local RTR")
+            .unwrap();
+        assert_eq!(peer.healthy_count(), 1);
+        assert_eq!(
+            peer.active_snapshot()[0].socket.qp_num(),
+            sibling.endpoint.qp_num
+        );
+
+        let acceptor = server.state().socket_pool.rdma_pool().unwrap();
+        assert!(acceptor.accept_leases.contains_key(&stalled.attempt_id));
+        release
+            .send(())
+            .expect("the RTR gate timed out before the RPC");
+        timeout(Duration::from_secs(5), async {
+            while acceptor.accept_leases.contains_key(&stalled.attempt_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed local RTR did not cancel its remote lease");
+        ctx.state.socket_pool.stop();
+        server.stop();
+        tokio::join!(ctx.state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cold_open_serves_on_the_first_verified_qp_even_when_the_first_prepare_is_last() {
         use crate::Client;
         use crate::rdma::{RdmaService as _, StripePhase};
