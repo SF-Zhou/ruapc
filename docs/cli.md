@@ -81,9 +81,10 @@ ruapc EchoService/echo call --text hello
 ```
 
 All transports use the RuaPC SDK for discovery, calls and benchmarks.
-Discovery calls [`SchemaService/openapi`](builtin-services.md#schema-discovery).
-The CLI sends no application metadata for discovery. If that method
-requires credentials, use the SDK's `fetch_openapi` with request metadata.
+Service listings, method summaries, `--schema` and `--example` send any
+[request metadata](#request-metadata) you supply to
+[`SchemaService/openapi`](builtin-services.md#schema-discovery).
+By default the CLI sends no application metadata.
 
 | Address | RPC transport |
 |---|---|
@@ -249,14 +250,17 @@ RuaPC frame including headers and metadata must be smaller than 64 MiB.
 
 ### Request metadata
 
-Use `--metadata KEY=VALUE` on `call` or `bench` to send a UTF-8 string
-alongside the request body. Repeat the option for distinct keys. The first
+Use `--metadata KEY=VALUE` to send a UTF-8 string with discovery, `call`
+or `bench`. Repeat the option for distinct keys. The first
 `=` separates the key from the value, which may be empty or contain more
 `=` characters. The [metadata key and size limits](middleware.md#metadata-and-extensions)
 apply on every transport. Even with an `http://` URL, the CLI sends these
 fields inside the RPC frame.
 
 ```bash
+ruapc tcp://localhost:8000 --metadata-file credentials.json
+ruapc tcp://localhost:8000 --schema --metadata-file credentials.json > api.json
+ruapc tcp://localhost:8000/Users/get --example --metadata-file credentials.json
 ruapc tcp://localhost:8000/Users/get call -d '{"id":42}' \
   --metadata tenant=demo --metadata trace-id=abc
 ruapc tcp://localhost:8000/Users/get bench -d '{"id":42}' -c 4 -n 100 \
@@ -266,10 +270,12 @@ ruapc tcp://localhost:8000/Users/get bench -d '{"id":42}' -c 4 -n 100 \
 For credentials, use `--metadata-file PATH` to keep values out of process
 arguments. The file must contain a JSON object of strings such as
 `{"authorization":"Bearer example"}`. Use `--metadata-file -` for standard
-input when the request body comes from another source. Duplicate keys
-within or across sources are errors. `bench` reads the fields once and
-reuses them for warmup and measured calls. Its `request_bytes` counts
-only the JSON body.
+input when the request body comes from another source. You can pass
+metadata options before or after `call` or `bench`. The CLI accepts one
+metadata file and rejects duplicate keys within or across sources.
+
+`bench` reads the fields once and reuses them for warmup and measured
+calls. Its `request_bytes` counts only the JSON body.
 
 ## Benchmark a method
 

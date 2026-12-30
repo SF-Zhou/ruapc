@@ -47,6 +47,7 @@ fn ruapcd_from_env() -> Option<PathBuf> {
     after_help = r#"Examples
   ruapc tcp://localhost:8000
   ruapc tcp://localhost:8000 --schema > api.json
+  ruapc tcp://localhost:8000 --metadata-file credentials.json
   ruapc tcp://localhost:8000/EchoService/echo
   ruapc tcp://localhost:8000/EchoService/echo --example > request.json
   ruapc tcp://localhost:8000/EchoService/echo call --file request.json
@@ -67,6 +68,8 @@ struct Cli {
     /// Print an editable JSON request without calling the method.
     #[arg(long)]
     example: bool,
+    #[command(flatten)]
+    metadata: metadata::Args,
     #[command(flatten)]
     network: Network,
     #[command(subcommand)]
@@ -204,12 +207,8 @@ struct Request {
     /// Read one JSON value from a file or - for stdin.
     #[arg(long, value_name = "PATH")]
     file: Option<String>,
-    /// Add string metadata. Repeat for distinct lowercase keys. Use --metadata-file for secrets.
-    #[arg(long, value_name = "KEY=VALUE")]
-    metadata: Vec<String>,
-    /// Read a JSON object of string values from a file or - for stdin. Duplicate keys are rejected.
-    #[arg(long, value_name = "PATH")]
-    metadata_file: Option<String>,
+    #[command(flatten)]
+    metadata: metadata::Args,
 }
 
 struct PreparedRequest {
@@ -224,10 +223,10 @@ impl Request {
             Some(value) => value.strip_prefix('@'),
             None => self.file.as_deref(),
         };
-        if path == Some("-") && self.metadata_file.as_deref() == Some("-") {
+        if path == Some("-") && self.metadata.path.as_deref() == Some("-") {
             return Err("request and --metadata-file cannot both read stdin".into());
         }
-        let metadata = metadata::load(self.metadata, self.metadata_file.as_deref())?;
+        let metadata = self.metadata.load()?;
         let inline = path.is_none();
         let body = match path {
             Some("") => return Err("expected a file path, e.g. --file request.json".into()),
@@ -254,7 +253,7 @@ impl Request {
 
 impl Cli {
     fn parse_args() -> Self {
-        let cli = Self::parse();
+        let mut cli = Self::parse();
         // Clap validates each subcommand separately. Check combinations that
         // can straddle the action after global options have been propagated.
         let invalid = |kind, message: &str| Self::command().error(kind, message).exit();
@@ -264,7 +263,8 @@ impl Cli {
                 "--rdma-config and --ruapcd are mutually exclusive",
             );
         }
-        if cli.action.is_some() {
+        if let Some(Action::Call { request, .. } | Action::Bench { request, .. }) = &mut cli.action
+        {
             if cli.url.is_none() {
                 invalid(
                     ErrorKind::MissingRequiredArgument,
@@ -275,6 +275,17 @@ impl Cli {
                 invalid(
                     ErrorKind::ArgumentConflict,
                     "--schema and --example only apply when inspecting a URL without an action",
+                );
+            }
+            // Clap's global options would discard entries before the action
+            // when --metadata also occurs after it. Validate all keys together.
+            request.metadata.entries.append(&mut cli.metadata.entries);
+            if let Some(path) = cli.metadata.path.take()
+                && request.metadata.path.replace(path).is_some()
+            {
+                invalid(
+                    ErrorKind::ArgumentConflict,
+                    "--metadata-file can only be used once",
                 );
             }
         }
@@ -325,7 +336,8 @@ impl Cli {
                         .into(),
                 );
             }
-            let text = prepare.await?.openapi().await?;
+            let metadata = self.metadata.load()?;
+            let text = prepare.await?.openapi(metadata).await?;
             self.inspect(method, &text)?;
             return Ok(ExitCode::SUCCESS);
         };

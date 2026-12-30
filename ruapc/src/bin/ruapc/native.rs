@@ -260,8 +260,9 @@ impl Peer {
         }
     }
 
-    pub(super) async fn openapi(&self) -> Result<String> {
-        self.rpc_result(ruapc::fetch_openapi(&self.client, &self.ctx).await)
+    pub(super) async fn openapi(&self, metadata: ruapc::Metadata) -> Result<String> {
+        let client = self.client.with_metadata(metadata);
+        self.rpc_result(ruapc::fetch_openapi(client, &self.ctx).await)
     }
 
     pub(super) async fn call(

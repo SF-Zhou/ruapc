@@ -305,6 +305,67 @@ async fn request_examples_can_be_reused_for_calls_and_benchmarks() {
     server.join().await;
 }
 
+async fn authorize_discovery(call: &mut ruapc::Call<'_>) -> ruapc::Result<()> {
+    if call.method() == "SchemaService/openapi" {
+        if call.metadata().get_str("authorization")? != Some("Bearer secret") {
+            return Err(ErrorKind::Unauthenticated.into());
+        }
+    } else {
+        // RDMA setup and maintenance use their own internal clients.
+        assert!(call.metadata().is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_sends_metadata_to_the_protected_schema_service() {
+    let mut router = Router::new(authorize_discovery);
+    Arc::new(Service::default()).ruapc_export(&mut router);
+    let config = SocketPoolConfig {
+        listen_mode: ListenMode::UNIFIED,
+        ..SocketPoolConfig::stream_only()
+    };
+    let server = Server::create(router, &config).unwrap();
+    let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let tcp = format!("tcp://{addr}");
+    let ws = format!("ws://{addr}/Lookup/echo");
+    let http = format!("http://{addr}");
+
+    // A rejection must not trigger a fallback to the public GET document.
+    let invalid = "authorization=wrong-secret";
+    for args in [
+        &[http.as_str()][..],
+        &[&http, "--schema", "--metadata", invalid],
+    ] {
+        let error = run(args, b"", 1).await;
+        let error = String::from_utf8_lossy(&error);
+        assert!(error.contains("Unauthenticated"), "{error}");
+        assert!(!error.contains("wrong-secret"));
+    }
+
+    let token = "authorization=Bearer secret";
+    let credentials = br#"{"authorization":"Bearer secret"}"#;
+    let list = run(&[&tcp, "--metadata", token], b"", 0).await;
+    assert!(String::from_utf8_lossy(&list).contains("Lookup\n"));
+    let summary = run(&[&ws, "--metadata", token], b"", 0).await;
+    assert!(summary.starts_with(b"Lookup/echo\n  Request"));
+    let method = run(&[&ws, "--schema", "--metadata", token], b"", 0).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&method).unwrap()["method"],
+        "Lookup/echo"
+    );
+    let schema = run(&[&http, "--schema", "--metadata-file", "-"], credentials, 0).await;
+    assert_eq!(
+        schema.trim_ascii(),
+        serde_json::to_vec(&server.state().router.openapi).unwrap()
+    );
+    let args = ["Lookup/search", "--example", "--metadata-file", "-"];
+    let example = run_with_url(&args, credentials, 0, &tcp).await;
+    assert_eq!(serde_json::from_slice::<Value>(&example).unwrap()["id"], 42);
+    server.stop();
+    server.join().await;
+}
+
 #[tokio::test]
 async fn call_and_bench_send_metadata_to_protected_methods() {
     async fn authorize(call: &mut ruapc::Call<'_>) -> ruapc::Result<()> {
@@ -338,16 +399,19 @@ async fn call_and_bench_send_metadata_to_protected_methods() {
         .unwrap()
         .write_all(credentials)
         .unwrap();
-    let fields = [
+    // Metadata on both sides of the action belongs to the same request.
+    let call = [
+        url.as_str(),
+        "--metadata-file",
+        path.to_str().unwrap(),
         "--metadata",
         "tenant=a=b",
+        "call",
+        "--text",
+        "hello",
         "--metadata",
         "empty=",
-        "--metadata-file",
     ];
-    let mut call = vec![url.as_str(), "call", "--text", "hello"];
-    call.extend(fields);
-    call.push(path.to_str().unwrap());
     let reply = run(&call, b"", 0).await;
     fs::remove_file(path).unwrap();
     assert_eq!(
@@ -356,7 +420,7 @@ async fn call_and_bench_send_metadata_to_protected_methods() {
     );
 
     // Non-seekable input is consumed once and shared across workers.
-    let mut bench = vec![
+    let bench = [
         url.as_str(),
         "bench",
         "-d",
@@ -366,9 +430,13 @@ async fn call_and_bench_send_metadata_to_protected_methods() {
         "-n",
         "5",
         "--json",
+        "--metadata",
+        "tenant=a=b",
+        "--metadata",
+        "empty=",
+        "--metadata-file",
+        "-",
     ];
-    bench.extend(fields);
-    bench.push("-");
     let raw = run(&bench, credentials, 0).await;
     assert!(!String::from_utf8_lossy(&raw).contains("secret"));
     let report: Value = serde_json::from_slice(&raw).unwrap();
@@ -414,18 +482,38 @@ async fn invalid_metadata_is_rejected_before_connecting_without_echoing_values()
             "metadata-file",
         ),
     ] {
-        let mut call = vec![url, "call"];
-        call.extend_from_slice(args);
-        let message = run(&call, input.as_bytes(), 1).await;
-        let message = String::from_utf8_lossy(&message);
-        assert!(message.contains(hint), "{message}");
-        assert!(!message.contains("secret"));
+        for option in ["call", "--schema"] {
+            let mut command = vec![url, option];
+            command.extend_from_slice(args);
+            let message = run(&command, input.as_bytes(), 1).await;
+            let message = String::from_utf8_lossy(&message);
+            assert!(message.contains(hint), "{message}");
+            assert!(!message.contains("secret"));
+        }
     }
     for (flag, value) in [("-d", "-"), ("-d", "@-"), ("--file", "-")] {
         let args = [url, "bench", flag, value, "--metadata-file", "-"];
         let message = run(&args, b"", 1).await;
         assert!(String::from_utf8_lossy(&message).contains("stdin"));
     }
+    let duplicate = [url, "--metadata", "x=secret", "call", "--metadata", "x=2"];
+    let error = run(&duplicate, b"", 1).await;
+    let error = String::from_utf8_lossy(&error);
+    assert!(error.contains("duplicate"), "{error}");
+    assert!(!error.contains("secret"));
+
+    let files = [
+        url,
+        "--metadata-file",
+        "-",
+        "bench",
+        "-d",
+        "null",
+        "--metadata-file",
+        "-",
+    ];
+    let error = run(&files, b"", 2).await;
+    assert!(String::from_utf8_lossy(&error).contains("--metadata-file"));
 }
 
 #[tokio::test]
@@ -555,7 +643,7 @@ async fn discovery_calls_and_bench_use_direct_and_managed_rdma() {
     fs::write(&file, rdma).unwrap();
     let path = file.to_str().unwrap();
     let service = Arc::new(Service::default());
-    let mut router = Router::default();
+    let mut router = Router::new(authorize_discovery);
     service.clone().ruapc_export(&mut router);
     let server = Server::create(router, &config).unwrap();
     let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -567,13 +655,13 @@ async fn discovery_calls_and_bench_use_direct_and_managed_rdma() {
 
     // The daemon supplies its own HTTP prefix. An explicit config selects
     // direct bootstrap even with an unusable manager socket in the environment.
-    let managed_schema = execute(&[&http, "--schema"], b"", 0, "", Some(sock))
-        .await
-        .stdout;
+    let token = "authorization=Bearer secret";
+    let args = [&http, "--schema", "--metadata", token];
+    let managed_schema = execute(&args, b"", 0, "", Some(sock)).await.stdout;
     let document: Value = serde_json::from_slice(&managed_schema).unwrap();
     assert!(document["paths"]["/Lookup/echo"].is_object());
     let http_path = format!("{http}/bootstrap");
-    let args = [&http_path, "--schema", direct, path];
+    let args = [&http_path, "--schema", direct, path, "--metadata", token];
     let direct_schema = execute(&args, b"", 0, "", Some("unused.sock")).await;
     assert_eq!(direct_schema.stdout, managed_schema);
     let error = run(&[&http_path, manager, sock], b"", 1).await;
@@ -581,8 +669,8 @@ async fn discovery_calls_and_bench_use_direct_and_managed_rdma() {
     let native = format!("{http_path}/Lookup/echo");
     let managed = format!("{http}/Lookup/echo");
     assert_eq!(
-        run(&[&native, direct, path], b"", 0).await,
-        run(&[&managed, manager, sock], b"", 0).await
+        run(&[&native, direct, path, "--metadata", token], b"", 0).await,
+        run(&[&managed, manager, sock, "--metadata", token], b"", 0).await
     );
 
     // Without either option the CLI opens a direct RDMA client.
