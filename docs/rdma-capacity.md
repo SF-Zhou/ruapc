@@ -306,16 +306,19 @@ CQ space even when it can no longer release memory.
 
 ### NIC limits
 
-Configure the process that issues the READ. For a managed client this is
-`ruapcd` when the server calls `remote_write`, and the server when it calls
-`remote_read`. A large payload is read by its receiver. The following
-fragment shows the defaults in `SocketPoolConfig`.
+Configure each end of the transfer in the process that owns its QPs.
+For a server's `remote_write`, the server limits concurrent writes and
+outgoing bytes. The client (or `ruapcd` for managed clients) issues the
+READs and limits local READ work requests and incoming bytes. For
+`remote_read` the server issues the READs. A large payload is read by its
+receiver. The following fragment shows the defaults in `SocketPoolConfig`.
 
 ```json
 {
   "rdma": {
     "remote_memory": {
       "max_inflight_read_wrs": 32,
+      "max_inflight_remote_writes": 32,
       "bandwidth_limit_ratio": 0.95
     }
   }
@@ -333,11 +336,50 @@ congested connection does not reserve NIC capacity while waiting for its own
 queue. Connection closure wakes blocked admission tasks without closing the
 NIC semaphore used by other connections.
 
+Each nonempty `remote_write` or `remote_write_all` reserves one source slot
+on the selected NIC before reserving SEND bandwidth and advertising keys.
+All ports, QPs and peers on that NIC share `max_inflight_remote_writes`.
+If the selected NIC has no free slot, the sender first looks for a healthy
+path in the same session with a free slot and enough SEND bandwidth
+within the remaining budget. Otherwise it waits on the selected NIC.
+The wait uses the reverse RPC's response deadline, capped by the parent
+request. An expired wait returns `Timeout`. The slot is released when the
+reverse call completes, fails or is dropped. A successful reply follows READ
+completion. On failure or cancellation, [remote DMA may still be in
+flight](safe-boundaries.md#remote_write-and-transport-payloads).
+
+This limit counts calls. Only the reader knows the destination layout and
+the number of WRs it will post. Source slots are independent of local READ
+credits so concurrent writes in opposite directions can both make progress.
+Stream writes consume no source slots.
+
+During path recovery, a new port on the same NIC reuses the slot.
+Exporting keys on another NIC requires a slot there too. The original keys
+can still be used, so the source keeps both slots until the call ends.
+If the replacement NIC is full, the export queues on its semaphore.
+Concurrent refreshes for the same write share one slot on that NIC.
+Both the slot wait and the SEND bandwidth wait run outside the source
+mailbox, so other probes can still validate their reads. The source
+rechecks the deadline after each wait and before exporting fresh keys.
+The earlier of the request and refresh deadlines bounds the wait, including
+when two writes moving in opposite directions each hold the other's slot.
+Ending the write releases all its slots and wakes pending refreshes.
+
+For `remote_read`, the client reserves SEND bandwidth for the full length
+of the advertised `read_regions` once per source port. Ordinary read
+attachments consume no source slots. The server may skip the read, read a
+subset or read the same ranges several times. Holding a slot until the RPC
+returns could block new calls while the handler does unrelated work after
+the READ. Each server limits its own READs. The client has no aggregate
+limit on concurrent READs from multiple servers against its NIC.
+
 Each physical port has independent send and receive budgets, each set to
 the configured fraction of its active link speed. A 200 Gb/s link admits
 23,750,000,000 payload bytes/s per direction at the default ratio. All QPs
 and GIDs on the port share those budgets. The reader charges the sum of the
 planned segment lengths to the receive budget before acquiring credits.
+For `remote_write` the sender charges the sum of the copy lengths, including
+repeated source ranges, once per port across retries and key refreshes.
 Protocol overhead and traffic from other runtimes can raise wire counters
 above this payload rate.
 
@@ -345,7 +387,7 @@ The port refresher runs every 15 seconds. A successful refresh updates
 existing QPs in place and preserves previously reserved link time. Down
 ports and ports with unknown speed reject new reservations. A ratio of
 zero disables shaping and allows active links with unknown speed. The WR
-limit still applies.
+limit and source slot limit still apply.
 
 Reservations allow a burst of `bandwidth_limit_burst_ms` (default 0, clamped
 to at least 1 ms) or one complete transfer plan, whichever is larger.
@@ -436,9 +478,10 @@ owns the physical QPs. For a managed client, use the
 [daemon diagnostics](rdma-manager.md#read-only-diagnostics).
 
 `report.devices` reports each NIC's `read_wr_limit`,
-`read_wrs_in_use` (reserved and posted) and `read_bytes_per_sec_limit`
+`read_wrs_in_use` (reserved and posted), `remote_write_limit`,
+`remote_writes_in_use` (held source slots) and `read_bytes_per_sec_limit`
 (sum across usable ports with known speeds, absent when disabled).
-Startup logs include the limits under `RDMA READ admission configured`.
+Startup logs include the limits under `RDMA remote memory admission configured`.
 
 `report.completion_queues` exposes actual CQ capacity,
 reserved entries/connections, live `registered_qps`, `next_sequence_floor`

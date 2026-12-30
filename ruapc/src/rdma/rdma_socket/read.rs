@@ -327,13 +327,7 @@ impl RdmaSocket {
         let ready = admission
             .ports
             .reserve(&self.bandwidth_limiter, bytes, admission.expires())
-            .map_err(|error| {
-                #[cfg(feature = "metrics")]
-                if error.kind == ErrorKind::RdmaRateLimited {
-                    self.bandwidth_limiter.metrics.rate_limited.increment(1);
-                }
-                SubmitError::Terminal(admission.timeout(error))
-            })?;
+            .map_err(|error| SubmitError::Terminal(admission.timeout(error)))?;
         if ready > Instant::now() {
             #[cfg(feature = "metrics")]
             let _timer = Wait::start(&self.bandwidth_limiter.metrics.bandwidth);

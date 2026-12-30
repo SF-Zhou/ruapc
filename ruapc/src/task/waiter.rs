@@ -1,3 +1,5 @@
+#[cfg(feature = "rdma")]
+use crate::rdma::SourceGuard;
 use foldhash::fast::RandomState;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -32,6 +34,9 @@ pub(crate) struct MemoryRoutes {
     /// Mailbox of the borrowing future. Carries no buffer references and
     /// cannot itself confirm that the read source is still valid.
     pub(crate) read_source: Option<ReadSourceSender>,
+    /// Release source slots even when the borrowing future stops polling.
+    #[cfg(feature = "rdma")]
+    pub(crate) source_guard: Option<SourceGuard>,
     /// Write destinations shared with reverse-RPC writers. During a READ
     /// the QP owns the target's buffers.
     pub(crate) write_target: Option<Arc<WriteTarget>>,
@@ -814,6 +819,8 @@ mod tests {
             MemoryRoutes {
                 read_source: Some(route),
                 write_target: Some(target),
+                #[cfg(feature = "rdma")]
+                source_guard: None,
             },
         );
         let (conn_id, other) = (next_conn_id(), next_conn_id());

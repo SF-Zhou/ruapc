@@ -97,7 +97,7 @@ fn no_stalls(count: &u64) -> bool {
     *count == 0
 }
 
-/// Connections and READ admission on one local RDMA device.
+/// Connections and remote memory admission on one local RDMA device.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RdmaDeviceLoad {
     /// RDMA device name.
@@ -110,6 +110,12 @@ pub struct RdmaDeviceLoad {
     /// Reserved or posted READ work requests still holding device credit.
     #[serde(default)]
     pub read_wrs_in_use: u32,
+    /// Device-wide limit on calls sourcing a remote write.
+    #[serde(default)]
+    pub remote_write_limit: u32,
+    /// Source slots held by remote writes across all ports and peers.
+    #[serde(default)]
+    pub remote_writes_in_use: u32,
     /// Aggregate payload bytes/s across usable ports with known rates.
     /// Each port is limited independently. None disables bandwidth shaping.
     #[serde(default, skip_serializing_if = "Option::is_none")]

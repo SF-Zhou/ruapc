@@ -1,6 +1,5 @@
 use super::{SubmitError, SubmitResult};
 use std::sync::Arc;
-use std::time::Instant;
 
 use ruapc_bufpool::RemoteBufferInfo;
 #[cfg(feature = "rdma")]
@@ -68,28 +67,6 @@ impl Socket {
         }
     }
 
-    /// Reserves local SEND bandwidth for memory the peer is expected to read.
-    #[allow(unused_variables)]
-    pub(crate) async fn reserve_rdma_send_bandwidth(
-        &self,
-        bytes: u64,
-        request_deadline: Option<Instant>,
-        #[cfg(feature = "rdma")] binding: RdmaBinding,
-        #[cfg(feature = "rdma")] reservations: &mut SendReservations,
-    ) -> SubmitResult<()> {
-        match self {
-            #[cfg(feature = "rdma")]
-            Self::RDMA(socket) => {
-                socket
-                    .reserve_send_bandwidth(bytes, request_deadline, binding, reservations)
-                    .await
-            }
-            _ => Ok(()),
-        }
-    }
-}
-
-impl Socket {
     /// Exports read-source lengths for streams, or registered addresses and keys
     /// for the RDMA connection's local NIC. Stream copies use the request's
     /// source mailbox or owned write target, never addresses or registration keys.

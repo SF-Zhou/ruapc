@@ -168,8 +168,9 @@ impl RdmaSocketPool {
             tracing::info!(
                 device = %load.device,
                 read_wr_limit = load.read_wr_limit,
+                remote_write_limit = load.remote_write_limit,
                 read_bytes_per_sec_limit = ?load.read_bytes_per_sec_limit,
-                "RDMA READ admission configured"
+                "RDMA remote memory admission configured"
             );
         }
         let task_supervisor = TaskSupervisor::create();
@@ -805,6 +806,42 @@ mod session_tests {
                 .await?;
             let returned = target.seal(None).await.unwrap();
             assert_eq!(returned[0].as_slice(), source.as_slice());
+            Ok(())
+        }
+
+        /// Start at the handler boundary so the test can poll each write
+        /// independently. The reverse RPC and the client's READ are real.
+        async fn write_on(
+            &self,
+            (client, server): &(Arc<RdmaSocket>, Arc<RdmaSocket>),
+        ) -> Result<()> {
+            use crate::{remote_memory::WriteTarget, task::MemoryRoutes};
+            use ruapc_memory::BufferSet;
+
+            const LEN: usize = 4096;
+            let state = &self.context.state;
+            let mut destination = state.buffer_pool.allocate(LEN).unwrap();
+            destination.set_len(LEN);
+            destination.fill(0);
+            let target = WriteTarget::new(BufferSet::new(vec![destination]));
+            let (id, _response) = state.waiter.alloc_until(
+                Instant::now() + WAIT,
+                MemoryRoutes {
+                    write_target: Some(target.clone()),
+                    ..Default::default()
+                },
+            );
+            state.waiter.bind_connection(id, client.session.conn_id);
+            let mut meta = MsgMeta::request("Test/write".into(), id, PayloadFormat::MessagePack)
+                .with_timeout_ms(5000);
+            meta.write_len = target.write_len();
+            meta.set_prefer_rdma_ingress(true);
+            let ctx = Context::server_ctx(self.server.state(), Socket::RDMA(server.clone()), meta);
+            let mut source = ctx.state.buffer_pool.allocate(LEN).unwrap();
+            source.set_len(LEN);
+            source.fill(0x5a);
+            let _receipt = ctx.remote_write_all(&[source]).await?;
+            assert_eq!(target.seal_now().unwrap()[0].as_slice(), &[0x5a; LEN]);
             Ok(())
         }
 
@@ -2720,6 +2757,191 @@ mod session_tests {
             .unwrap()
             .unwrap();
         drop((left, right));
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sibling_qps_share_remote_write_capacity_until_the_reverse_reply() {
+        let mut config = small_rdma_config();
+        let memory = &mut config.rdma.as_mut().unwrap().remote_memory;
+        memory.max_inflight_remote_writes = 1;
+        let (arrived, mut pending) = mpsc::unbounded_channel();
+        let mut router = Router::default();
+        router.wrap_method(crate::remote_memory::READ_INTO_TARGET, move |original| {
+            let original = Arc::new(original);
+            Box::new(move |ctx, payload| {
+                arrived.send((original.clone(), ctx, payload)).unwrap();
+                Ok(())
+            })
+        });
+        let fixture = Fixture::with_config(config, router).await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+        let state = fixture.server.state();
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let mut first = Box::pin(fixture.write_on(&paths[0]));
+        let (resume, ctx, payload) = tokio::select! {
+            result = &mut first => panic!("first write ended before the client READ: {result:?}"),
+            request = pending.recv() => request.unwrap(),
+        };
+        assert_eq!(ctx.rdma_ingress().unwrap().conn_id, paths[0].0.conn_id);
+        let mut second = Box::pin(fixture.write_on(&paths[1]));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        // The second write must wait before publishing a reverse RPC.
+        assert_eq!(state.waiter.pending_count(), 1);
+        let device = &pool.path_report().await.devices[0];
+        assert_eq!(device.remote_write_limit, 1);
+        assert_eq!(device.remote_writes_in_use, 1);
+        assert_eq!(device.read_wrs_in_use, 0);
+
+        resume(ctx, payload).unwrap();
+        timeout(WAIT, first).await.unwrap().unwrap();
+        let (resume, ctx, payload) = tokio::select! {
+            result = &mut second => panic!("second write ended before the client READ: {result:?}"),
+            request = pending.recv() => request.unwrap(),
+        };
+        assert_eq!(ctx.rdma_ingress().unwrap().conn_id, paths[1].0.conn_id);
+        resume(ctx, payload).unwrap();
+        timeout(WAIT, second).await.unwrap().unwrap();
+        assert_eq!(pool.path_report().await.devices[0].remote_writes_in_use, 0);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remote_write_uses_an_idle_source_nic_before_waiting() {
+        let mut config = attachment_config();
+        let rdma = config.rdma.as_mut().unwrap();
+        if rdma.path.device_filter.len() < 2 {
+            return;
+        }
+        rdma.remote_memory.max_inflight_remote_writes = 1;
+        let fixture = Fixture::with_config(config, Router::default()).await;
+        let paths = fixture.connect_both_nics().await;
+        let busy = &paths[0].1.bandwidth_limiter.remote_writes;
+        assert!(!Arc::ptr_eq(
+            busy,
+            &paths[1].1.bandwidth_limiter.remote_writes
+        ));
+        let held = busy.try_acquire().unwrap();
+        // write_on explicitly prefers this ingress. Only the sibling NIC
+        // can serve the write while the original device is full.
+        fixture.write_on(&paths[0]).await.unwrap();
+
+        // A free slot alone is insufficient. If the sibling's SEND budget
+        // is unavailable, wait for the original NIC instead of failing.
+        paths[1].1.bandwidth_limiter.update_rate(None);
+        let mut waiting = Box::pin(fixture.write_on(&paths[0]));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(held);
+        timeout(WAIT, waiting).await.unwrap().unwrap();
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remote_write_slot_wait_observes_deadline_and_route_loss() {
+        let mut config = small_rdma_config();
+        config
+            .rdma
+            .as_mut()
+            .unwrap()
+            .remote_memory
+            .max_inflight_remote_writes = 1;
+        let fixture = Fixture::with_config(config, Router::default()).await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+        let server = &paths[0].1;
+        let binding = RdmaBinding::Session;
+        let held = server
+            .admit_remote_write(binding, Instant::now() + WAIT)
+            .await
+            .unwrap();
+        let error = server
+            .admit_remote_write(binding, Instant::now() + Duration::from_millis(5))
+            .await
+            .unwrap_err();
+        assert!(!error.can_move());
+        assert_eq!(error.into_error().kind, ErrorKind::Timeout);
+
+        let mut waiting = Box::pin(server.admit_remote_write(binding, Instant::now() + WAIT));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        server.mark_draining();
+        assert!(
+            timeout(WAIT, waiting)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .can_move()
+        );
+        drop(held);
+        assert_eq!(
+            paths[1]
+                .1
+                .bandwidth_limiter
+                .remote_writes
+                .available_permits(),
+            1
+        );
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remote_write_rechecks_expiry_after_slot_and_bandwidth_admission() {
+        let mut config = small_rdma_config();
+        let memory = &mut config.rdma.as_mut().unwrap().remote_memory;
+        memory.max_inflight_remote_writes = 1;
+        memory.bandwidth_limit_burst_ms = 1;
+        let fixture = Fixture::with_config(config, Router::default()).await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+        let server = &paths[0].1;
+        let port = &server.bandwidth_limiter;
+        let binding = RdmaBinding::Session;
+        let expired = server
+            .admit_remote_write(binding, Instant::now())
+            .await
+            .unwrap_err();
+        assert_eq!(expired.into_error().kind, ErrorKind::Timeout);
+        assert_eq!(port.remote_writes.available_permits(), 1);
+
+        // At 20 transfers/s, each grant after the first must wait 50 ms.
+        port.update_rate(Some(4096 * 20));
+        port.reserve_send(4096, None).await.unwrap();
+        for resume_late in [false, true] {
+            let deadline = Instant::now() + Duration::from_millis(150);
+            let mut ports = crate::rdma::SendReservations::default();
+            let mut write =
+                Box::pin(server.admit_source(4096, true, binding, deadline, &mut ports));
+            assert!(futures_util::poll!(&mut write).is_pending());
+            assert_eq!(port.remote_writes.available_permits(), 0);
+            if resume_late {
+                // Both the bandwidth timer and the deadline are ready.
+                tokio::time::sleep_until(deadline.into()).await;
+                let err = write.await.unwrap_err();
+                assert_eq!(err.into_error().kind, ErrorKind::Timeout);
+            } else {
+                let _grant = write.await.unwrap().unwrap();
+                assert_eq!(port.remote_writes.available_permits(), 0);
+            }
+            assert_eq!(port.remote_writes.available_permits(), 1);
+        }
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remote_write_charges_server_send_bandwidth_once() {
+        let mut config = small_rdma_config();
+        let memory = &mut config.rdma.as_mut().unwrap().remote_memory;
+        memory.bandwidth_limit_ratio = 1e-15;
+        memory.bandwidth_limit_max_wait_ms = 0;
+        let fixture = Fixture::with_config(config, Router::default()).await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+        // Disable client RECV shaping so only server SEND can reject the
+        // second transfer. At one byte per second the first fits exactly once.
+        for (client, _) in &paths {
+            client.bandwidth_limiter.update_rate(Some(0));
+        }
+        fixture.write_on(&paths[0]).await.unwrap();
+        let error = fixture.write_on(&paths[0]).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::RdmaRateLimited);
+        let pool = fixture.server.state().socket_pool.rdma_pool().unwrap();
+        assert_eq!(pool.path_report().await.devices[0].remote_writes_in_use, 0);
         fixture.shutdown().await;
     }
 

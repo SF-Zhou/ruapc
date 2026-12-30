@@ -24,7 +24,9 @@ use tokio::{
 #[cfg(all(target_os = "linux", feature = "rdma"))]
 use crate::managed::Attachments;
 #[cfg(feature = "rdma")]
-use crate::rdma::{RdmaBandwidthLimiter, SendReservations};
+use crate::rdma::{
+    RdmaBandwidthLimiter, SendReservations, SourceAdmission, SourceGuard, SourceWait,
+};
 use crate::{Error, ErrorKind, Result, msg::frame::MAX_DATA_LEN};
 
 const SOURCE_REQUEST_CAPACITY: usize = 32;
@@ -55,7 +57,7 @@ enum Source<'a> {
 #[derive(Debug)]
 enum RegionExport {
     Ready(Vec<RemoteBufferInfo>),
-    WaitUntil(Instant),
+    Wait(SourceWait),
     #[cfg(target_os = "linux")]
     Forward(Arc<Attachments>),
 }
@@ -163,7 +165,7 @@ pub(crate) struct ReadSourceService<'a> {
     source: Source<'a>,
     requests: mpsc::Receiver<SourceRequest>,
     #[cfg(feature = "rdma")]
-    bandwidth: Option<(SendReservations, u64)>,
+    admission: Option<SourceAdmission>,
 }
 
 /// Opens the route to `source` for one request attempt.
@@ -199,7 +201,7 @@ fn serve_source(source: Source<'_>, source_len: u64) -> (ReadSourceSender, ReadS
             source,
             requests,
             #[cfg(feature = "rdma")]
-            bandwidth: None,
+            admission: None,
         },
     )
 }
@@ -255,9 +257,9 @@ impl ReadSourceSender {
                 }
                 // Keep the source free to answer other probes or finish its
                 // business call. Only a fresh poll after admission exports keys.
-                RegionExport::WaitUntil(ready) => tokio::select! {
+                RegionExport::Wait(wait) => tokio::select! {
                     () = self.requests.closed() => return Err(source_unavailable()),
-                    () = port.wait_send_until(ready) => {}
+                    result = wait.wait(port, deadline, read_timeout_limited) => result?,
                 },
             }
         }
@@ -377,8 +379,13 @@ impl ReadSourceSender {
 
 impl ReadSourceService<'_> {
     #[cfg(feature = "rdma")]
-    pub(crate) fn set_admitted_ports(&mut self, ports: SendReservations, bytes: u64) {
-        self.bandwidth = Some((ports, bytes));
+    pub(crate) fn set_admission(
+        &mut self,
+        ports: &SendReservations,
+        bytes: u64,
+        guard: Option<&SourceGuard>,
+    ) {
+        self.admission = Some(SourceAdmission::new(ports, bytes, guard));
     }
 
     #[cfg(feature = "rdma")]
@@ -389,24 +396,15 @@ impl ReadSourceService<'_> {
         deadline: Instant,
         read_timeout_limited: bool,
     ) -> Result<RegionExport> {
-        let (ports, bytes) = self
-            .bandwidth
+        let admission = self
+            .admission
             .as_mut()
             .ok_or_else(|| Error::kind(ErrorKind::InvalidArgument))?;
-        let ready = ports
-            .reserve(&port, *bytes, Some(deadline))
-            .map_err(|error| {
-                if read_timeout_limited
-                    && error.kind == ErrorKind::Timeout
-                    && Instant::now() < deadline
-                {
-                    Error::new(ErrorKind::RdmaReadTimeout, error.msg)
-                } else {
-                    error
-                }
-            })?;
-        if ready > Instant::now() {
-            return Ok(RegionExport::WaitUntil(ready));
+        if let Some(wait) = admission.reserve(&port, deadline, read_timeout_limited)? {
+            return Ok(RegionExport::Wait(wait));
+        }
+        if Instant::now() >= deadline {
+            return Err(source_unavailable());
         }
         let source = match &self.source {
             Source::Borrowed(source) => source,
@@ -504,12 +502,177 @@ mod tests {
     }
 
     #[cfg(feature = "rdma")]
+    fn serve_write(
+        service: &mut ReadSourceService<'_>,
+        port: &Arc<RdmaBandwidthLimiter>,
+        ports: &SendReservations,
+        bytes: u64,
+    ) -> SourceGuard {
+        let slot = port.remote_writes.clone().try_acquire_owned().unwrap();
+        let guard = SourceGuard::remote_write(slot, ports, bytes);
+        service.set_admission(ports, bytes, Some(&guard));
+        guard
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn remote_write_waits_for_one_replacement_slot_without_blocking_validation() {
+        let initial = test_port(1);
+        let replacement = test_port(2);
+        let first = &initial.remote_writes;
+        let second = &replacement.remote_writes;
+        let source = ReadSource::new(&[]);
+        let (sender, mut service) = serve_read_source(&source);
+        // The port has room for exactly one charge within the deadline.
+        let guard = serve_write(&mut service, &initial, &SendReservations::default(), 3000);
+        let busy = second.try_acquire().unwrap();
+
+        // Both refreshes share a single permit even when they race for the
+        // last slot. Neither may block the owner from validating other reads.
+        let mut exports = Box::pin(async {
+            tokio::try_join!(
+                sender.regions(0, &replacement, deadline(), false),
+                sender.regions(0, &replacement, deadline(), false),
+            )
+        });
+        service
+            .drive(async {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), &mut exports)
+                        .await
+                        .is_err()
+                );
+                sender.validate(deadline()).await.unwrap();
+                drop(busy);
+                let (a, b) = exports.await.unwrap();
+                assert!(a.is_empty() && b.is_empty());
+            })
+            .await;
+        assert_eq!(first.available_permits(), 0);
+        assert_eq!(second.available_permits(), 0);
+        drop(guard);
+        assert_eq!(first.available_permits(), 1);
+        assert_eq!(second.available_permits(), 1);
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn remote_write_waits_until_the_refresh_deadline_without_charging_a_busy_port() {
+        let initial = test_port(1);
+        let replacement = test_port(2);
+        let source = ReadSource::new(&[]);
+        let (sender, mut service) = serve_read_source(&source);
+        let _guard = serve_write(&mut service, &initial, &SendReservations::default(), 3000);
+        let busy = replacement.remote_writes.try_acquire().unwrap();
+        let limit = Instant::now() + Duration::from_millis(25);
+        let err = service
+            .drive(sender.regions(0, &replacement, limit, false))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Timeout);
+        assert!(Instant::now() >= limit);
+        drop(busy);
+        assert_eq!(replacement.remote_writes.available_permits(), 1);
+        assert_eq!(
+            replacement.reserve_send_delay(3000, deadline()).unwrap(),
+            Duration::ZERO
+        );
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn remote_write_cleanup_interrupts_queued_slot_and_bandwidth_waits() {
+        let initial = test_port(1);
+        let full = test_port(2);
+        let slow = test_port(3);
+        let source = ReadSource::new(&[]);
+        let (sender, mut service) = serve_read_source(&source);
+        let guard = serve_write(&mut service, &initial, &SendReservations::default(), 8);
+        let busy = full.remote_writes.try_acquire().unwrap();
+        let limit = Instant::now() + Duration::from_secs(30);
+        slow.reserve_send_delay(3000, limit).unwrap();
+        let mut slot = Box::pin(sender.regions(0, &full, limit, false));
+        let mut bandwidth = Box::pin(sender.regions(0, &slow, limit, false));
+        assert!(futures_util::poll!(&mut slot).is_pending());
+        assert!(futures_util::poll!(&mut bandwidth).is_pending());
+        for _ in 0..2 {
+            service.requests.try_recv().unwrap().handle(&mut service);
+        }
+        assert!(futures_util::poll!(&mut slot).is_pending());
+        assert!(futures_util::poll!(&mut bandwidth).is_pending());
+        assert_eq!(slow.remote_writes.available_permits(), 0);
+        // Keep the mailbox open, as with a forgotten borrowing future.
+        drop(guard);
+        for wait in [slot, bandwidth] {
+            let err = tokio::time::timeout(Duration::from_secs(1), wait)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Timeout);
+        }
+        drop(busy);
+        for port in [initial, full, slow] {
+            assert_eq!(port.remote_writes.available_permits(), 1);
+        }
+    }
+
+    #[cfg(feature = "rdma")]
+    #[test]
+    fn remote_write_releases_all_exposed_nics_on_expiry_even_if_source_stops_polling() {
+        let initial = test_port(1);
+        let other_port = Arc::new(RdmaBandwidthLimiter::for_device(
+            "test".into(),
+            2,
+            0,
+            Duration::ZERO,
+            Duration::ZERO,
+            initial.remote_writes.clone(),
+        ));
+        let replacement = test_port(1);
+        let waiter = crate::Waiter::default();
+        let source = ReadSource::new(&[]);
+        let (sender, mut service) = serve_read_source(&source);
+        let guard = serve_write(&mut service, &initial, &SendReservations::default(), 8);
+        let expires = deadline();
+        let (id, _receiver) = waiter.alloc_until(
+            expires,
+            crate::task::MemoryRoutes {
+                read_source: Some(sender),
+                source_guard: Some(guard),
+                ..Default::default()
+            },
+        );
+        waiter.bind_connection(id, 7);
+        let admission = service.admission.as_mut().unwrap();
+        for port in [&other_port, &replacement, &initial, &replacement] {
+            assert!(
+                admission
+                    .reserve(port, deadline(), false)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(initial.remote_writes.available_permits(), 0);
+        assert_eq!(replacement.remote_writes.available_permits(), 0);
+        waiter.expire(expires);
+        assert_eq!(
+            admission
+                .reserve(&replacement, deadline(), false)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Timeout
+        );
+        assert_eq!(initial.remote_writes.available_permits(), 1);
+        assert_eq!(replacement.remote_writes.available_permits(), 1);
+    }
+
+    #[cfg(feature = "rdma")]
     #[tokio::test]
     async fn missing_registration_on_a_replacement_device_is_invalid_argument() {
         let buffers = buffers();
         let source = ReadSource::new(&buffers);
         let (sender, mut service) = serve_read_source(&source);
-        service.set_admitted_ports(SendReservations::default(), sender.source_len());
+        service.set_admission(&SendReservations::default(), sender.source_len(), None);
         let error = service
             .drive(sender.regions(1, &test_port(2), deadline(), false))
             .await
@@ -536,7 +699,7 @@ mod tests {
         // Only 1,024 of the 16,384 advertised bytes are in the write plan.
         let mut ports = SendReservations::default();
         ports.reserve(&initial, 1024, Some(deadline)).unwrap();
-        service.set_admitted_ports(ports, 1024);
+        let guard = serve_write(&mut service, &initial, &ports, 1024);
         // A transfer on the replacement port already filled its burst allowance.
         // Charging 1,024 bytes can wait within its 1,200-second admission limit.
         // Charging the entire attachment, or charging twice, exceeds that limit.
@@ -567,7 +730,10 @@ mod tests {
         // debt, independently of the source owner's bookkeeping.
         let delay = replacement.reserve_send_delay(1, deadline).unwrap();
         assert!(delay > Duration::from_secs(900) && delay < Duration::from_secs(1100));
+        drop(guard);
         drop(service);
+        assert_eq!(initial.remote_writes.available_permits(), 1);
+        assert_eq!(replacement.remote_writes.available_permits(), 1);
         assert_eq!(second.await.unwrap_err().kind, ErrorKind::Timeout);
     }
 

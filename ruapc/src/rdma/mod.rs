@@ -24,6 +24,9 @@ mod rate_limiter;
 mod read_metrics;
 pub(crate) use rate_limiter::{RdmaBandwidthLimiter, RecvReservations, SendReservations};
 
+mod source_admission;
+pub(crate) use source_admission::{SourceAdmission, SourceGuard, SourceWait};
+
 mod rdma_device;
 pub use rdma_device::RdmaDevice;
 

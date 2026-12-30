@@ -418,7 +418,7 @@ impl RdmaProbeConfig {
     }
 }
 
-/// RDMA READ timeout, concurrency and bandwidth settings.
+/// RDMA remote memory timeout, concurrency and bandwidth settings.
 #[derive(Deserialize, Serialize, Debug, PartialEq, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct RdmaRemoteMemoryConfig {
@@ -428,9 +428,14 @@ pub struct RdmaRemoteMemoryConfig {
     /// Shared in-flight READ work requests per local NIC across all ports
     /// and QPs. Defaults to 32. Every WR in a chain consumes one credit.
     pub max_inflight_read_wrs: u32,
+    /// Concurrent nonempty `remote_write` calls per source NIC, shared by
+    /// all its ports and QPs. Each call holds one slot until the reverse
+    /// RPC finishes or is dropped. Independent of local READ work requests.
+    /// Must be nonzero. Defaults to 32.
+    pub max_inflight_remote_writes: u32,
     /// Sustained remote I/O payload rate as a fraction of link speed,
     /// independently per port and direction. Defaults to 0.95. Zero
-    /// disables bandwidth shaping and keeps the READ concurrency limit.
+    /// disables bandwidth shaping and keeps both concurrency limits.
     pub bandwidth_limit_ratio: f64,
     /// Burst tolerance in milliseconds. The default of zero uses the 1 ms
     /// minimum. A burst always allows at least one complete reservation.
@@ -444,6 +449,7 @@ impl Default for RdmaRemoteMemoryConfig {
         Self {
             read_timeout_ms: 10_000,
             max_inflight_read_wrs: 32,
+            max_inflight_remote_writes: 32,
             bandwidth_limit_ratio: 0.95,
             bandwidth_limit_burst_ms: 0,
             bandwidth_limit_max_wait_ms: 1_000,
@@ -462,6 +468,13 @@ impl RdmaRemoteMemoryConfig {
         {
             return Err(invalid_config(
                 "rdma.remote_memory.max_inflight_read_wrs must be nonzero and fit a semaphore",
+            ));
+        }
+        if self.max_inflight_remote_writes == 0
+            || self.max_inflight_remote_writes as usize > tokio::sync::Semaphore::MAX_PERMITS
+        {
+            return Err(invalid_config(
+                "rdma.remote_memory.max_inflight_remote_writes must be nonzero and fit a semaphore",
             ));
         }
         if !self.bandwidth_limit_ratio.is_finite()
@@ -729,6 +742,11 @@ mod tests {
         config.polling = RdmaPollingConfig::default();
         config.remote_memory.max_inflight_read_wrs = 0;
         assert!(config.validate().is_err());
+        config.remote_memory.max_inflight_read_wrs = 1;
+        config.remote_memory.max_inflight_remote_writes = 0;
+        assert!(config.validate().is_err());
+        config.remote_memory.max_inflight_remote_writes = 1;
+        config.validate().unwrap();
     }
 
     #[test]
@@ -846,6 +864,7 @@ mod tests {
         ] {
             let config: RdmaSocketPoolConfig = serde_json::from_str(json).unwrap();
             assert_eq!(config.remote_memory.max_inflight_read_wrs, 32);
+            assert_eq!(config.remote_memory.max_inflight_remote_writes, 32);
             assert_eq!(config.remote_memory.bandwidth_limit_ratio, 0.95);
         }
     }

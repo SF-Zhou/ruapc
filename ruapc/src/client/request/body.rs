@@ -54,8 +54,8 @@ pub(super) trait RequestBody {
 
     fn metadata(&self) -> &Metadata;
 
-    /// Bytes the peer may READ from this attempt. Use the same value for
-    /// path selection and subsequent per-port bandwidth admission.
+    /// Bytes for path selection and up-front SEND admission.
+    #[cfg(feature = "rdma")]
     fn read_charge(&self) -> u64;
 
     fn previous_failure(&self) -> Option<AttemptFailure> {
@@ -99,6 +99,7 @@ impl<Req: Serialize> RequestBody for Direct<'_, Req> {
         self.metadata
     }
 
+    #[cfg(feature = "rdma")]
     fn read_charge(&self) -> u64 {
         self.read.charge_bytes
     }
