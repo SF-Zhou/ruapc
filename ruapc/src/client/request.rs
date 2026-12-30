@@ -562,13 +562,11 @@ struct SentRequest<'a, 's, T> {
 
 impl<T> SentRequest<'_, '_, T> {
     /// Waits for the response while still answering source requests.
-    async fn recv(self) -> Result<T, Error> {
-        let Self {
-            receiver,
-            mut source,
-            ..
-        } = self;
-        ReadSourceService::drive_optional(source.as_mut(), pin!(receiver.recv())).await
+    async fn recv(mut self) -> Result<T, Error> {
+        match &mut self.source {
+            Some(source) => source.drive(self.receiver.recv()).await,
+            None => self.receiver.recv().await,
+        }
     }
 }
 
