@@ -428,6 +428,9 @@ impl RdmaBandwidthLimiter {
     }
 
     pub(crate) async fn wait_send_until(&self, ready: Instant) {
+        // A key refresh can cross a mailbox after the reservation is due.
+        #[cfg(feature = "metrics")]
+        let _timer = super::read_metrics::Wait::if_pending(&self.metrics.send_bandwidth, ready);
         self.send.wait_until(ready).await;
     }
 

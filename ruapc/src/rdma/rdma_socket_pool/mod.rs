@@ -2922,6 +2922,8 @@ mod session_tests {
             .remote_memory
             .max_inflight_remote_writes = 1;
         let fixture = Fixture::with_config(config, Router::default()).await;
+        #[cfg(feature = "metrics")]
+        let recorder = crate::rdma::test_utils::record_port_metrics(fixture.server.state());
         let paths = fixture.connect(&fixture.endpoint).await;
         let server = &paths[0].1;
         let binding = RdmaBinding::Session;
@@ -2929,12 +2931,16 @@ mod session_tests {
             .admit_remote_write(binding, Instant::now() + WAIT)
             .await
             .unwrap();
+        #[cfg(feature = "metrics")]
+        crate::rdma::test_utils::assert_waits(&recorder, &[]);
         let error = server
             .admit_remote_write(binding, Instant::now() + Duration::from_millis(5))
             .await
             .unwrap_err();
         assert!(!error.can_move());
         assert_eq!(error.into_error().kind, ErrorKind::Timeout);
+        #[cfg(feature = "metrics")]
+        crate::rdma::test_utils::assert_waits(&recorder, &["remote_write_slot"]);
 
         let mut waiting = Box::pin(server.admit_remote_write(binding, Instant::now() + WAIT));
         assert!(futures_util::poll!(&mut waiting).is_pending());
@@ -2947,6 +2953,8 @@ mod session_tests {
                 .can_move()
         );
         drop(held);
+        #[cfg(feature = "metrics")]
+        crate::rdma::test_utils::assert_waits(&recorder, &["remote_write_slot"]);
         assert_eq!(
             paths[1]
                 .1

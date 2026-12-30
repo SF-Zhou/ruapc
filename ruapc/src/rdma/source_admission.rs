@@ -10,6 +10,8 @@ use std::{
 use smallvec::SmallVec;
 use tokio::sync::{Notify, OwnedSemaphorePermit};
 
+#[cfg(feature = "metrics")]
+use super::read_metrics::Wait;
 use super::{RdmaBandwidthLimiter, SendReservations, rdma_service::AcquireReadCreditRequest};
 use crate::{ErrorKind, Result};
 
@@ -122,6 +124,8 @@ impl WriteSlots {
                     () = port.wait_send_until(ready) => return Ok(()),
                 }
             }
+            #[cfg(feature = "metrics")]
+            let _timer = Wait::start(&port.metrics.remote_write_slot);
             tokio::select! {
                 () = changed => continue,
                 slot = port.source_slots.remote_writes.clone().acquire_owned() => {
@@ -313,10 +317,13 @@ impl PeerReadGrants {
         let permit = match slot.or_else(|| slots.clone().try_acquire_owned().ok()) {
             Some(slot) => slot,
             None if !can_wait => return Err(ErrorKind::Overloaded.into()),
-            None => self
-                .wait(deadline, slots.clone().acquire_owned())
-                .await?
-                .map_err(|_| ErrorKind::ConnectionClosed)?,
+            None => {
+                #[cfg(feature = "metrics")]
+                let _timer = Wait::start(&port.metrics.peer_read_slot);
+                self.wait(deadline, slots.clone().acquire_owned())
+                    .await?
+                    .map_err(|_| ErrorKind::ConnectionClosed)?
+            }
         };
         loop {
             // Serialize the irreversible bandwidth charge and publication
@@ -381,6 +388,94 @@ mod tests {
             previous_credit_id,
             read_timeout_limited: false,
         }
+    }
+
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    async fn peer_slot_wait_ends_before_send_pacing_and_cancellation() {
+        use crate::{rdma::test_utils::assert_waits, test_utils::TestRecorder};
+
+        let recorder = TestRecorder::new();
+        let port = metrics::with_local_recorder(&recorder, || {
+            Arc::new(RdmaBandwidthLimiter::new(
+                "test".into(),
+                1,
+                1024,
+                Duration::ZERO,
+                Duration::from_secs(3),
+            ))
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let owner = PeerReadOwner::default();
+        let grants = owner.handle();
+        let request = batch(None);
+        grants
+            .acquire(1, &request, &port, deadline, true)
+            .await
+            .unwrap();
+        let err = grants
+            .acquire(2, &request, &port, deadline, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Overloaded);
+        assert_waits(&recorder, &[]);
+
+        let mut pending = Box::pin(grants.acquire(3, &request, &port, deadline, true));
+        assert!(pending.as_mut().now_or_never().is_none());
+        assert_waits(&recorder, &[]);
+        owner.release(1).unwrap();
+        // The slot is free, but the first batch spent one second of SEND.
+        assert!(pending.as_mut().now_or_never().is_none());
+        assert_waits(&recorder, &["peer_read_slot"]);
+        drop(pending);
+        assert_waits(&recorder, &["send_bandwidth"]);
+        assert_eq!(slots(&port).available_permits(), 1);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    async fn write_refresh_counts_only_pending_waits_on_the_replacement() {
+        use crate::{rdma::test_utils::assert_waits, test_utils::TestRecorder};
+
+        let recorder = TestRecorder::new();
+        let replacement = metrics::with_local_recorder(&recorder, || port(0));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // The mailbox took longer than the SEND delay.
+        SourceWait::Bandwidth(Instant::now())
+            .wait(&replacement, deadline, false)
+            .await
+            .unwrap();
+        assert_waits(&recorder, &[]);
+
+        let slot = port(0)
+            .source_slots
+            .remote_writes
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        let ports = SendReservations::default();
+        let guard = SourceGuard::remote_write(slot, &ports, 1024);
+        let mut admission = SourceAdmission::new(&ports, 1024, Some(&guard));
+        let busy = replacement
+            .source_slots
+            .remote_writes
+            .try_acquire()
+            .unwrap();
+        let wait = admission
+            .reserve(&replacement, deadline, false)
+            .unwrap()
+            .unwrap();
+        let mut pending = pin!(wait.wait(&replacement, deadline, false));
+        assert!(pending.as_mut().now_or_never().is_none());
+        drop(busy);
+        pending.await.unwrap();
+        assert!(
+            admission
+                .reserve(&replacement, deadline, false)
+                .unwrap()
+                .is_none()
+        );
+        assert_waits(&recorder, &["remote_write_slot"]);
     }
 
     #[tokio::test]

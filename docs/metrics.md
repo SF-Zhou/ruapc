@@ -41,8 +41,8 @@ requests rejected before RPC dispatch contribute no samples. Custom
 `Router::add_method` callbacks manage their own execution and reporting.
 
 Built-in methods in the router have their own method labels. A large-body call
-records the original RPC method. The internal delivery and validation RPCs use
-transport admission and add no application method samples.
+records the original RPC method. Internal delivery, credit and validation
+calls do not increase the original method's call count.
 
 `method` is the registered wire name, such as `Echo/echo`. All unrecognized
 framed methods share the server label `_OTHER`. Dynamic `ruapc::call_json`
@@ -112,17 +112,44 @@ disappear on disconnect.
 | `ruapc.rdma.read.rate_limited.total` | Counter | SEND or RECV reservations rejected with `RdmaRateLimited` on this NIC |
 | `ruapc.rdma.read.wait.seconds` | Histogram | Time spent waiting by READ stage |
 
-READ series also apply to direct RDMA. The `device` label aggregates a
-local NIC's ports and peers. The `stage` label distinguishes payload pacing
-(`bandwidth`), send queue space (`sq`), device credits (`nic`) and time from
-the final post to observing the batch result (`completion`). Interrupted waits
-contribute elapsed time. The first three stages sample contention and may
-record several waits per operation.
+### RDMA READ waits
+
+The READ series also apply to direct RDMA. The `device` label aggregates
+a local NIC's ports and peers. For a managed client, look at the daemon
+that owns the NIC. Use the `stage` label on `ruapc.rdma.read.wait.seconds`
+to locate delays in [READ admission](rdma-capacity.md#nic-limits).
+
+| Stage | Recorded by | Sample |
+|---|---|---|
+| `peer_read_slot` | Client | Wait for a peer-read permit when the server requests a credit for `remote_read` |
+| `remote_write_slot` | Server | Wait for a `remote_write` permit, including on a replacement NIC during key refresh |
+| `send_bandwidth` | Source | Wait for SEND bandwidth on the selected port, including up-front reservations, credit grants, key refreshes and large transport payloads |
+| `credit_rpc` | Server | Each attempt to acquire or transfer a peer-read credit, including source-side waits and the reply |
+| `bandwidth` | Reader | Wait for RECV bandwidth on the selected port |
+| `sq` | Reader | Wait for space in the QP's send queue |
+| `nic` | Reader | Wait for a device-wide READ WR permit |
+| `completion` | Reader | Time from the final post to observing the batch result |
+
+Permit and bandwidth stages record contention only. One operation can
+wait several times. Interrupted waits contribute elapsed time, including
+when a deadline expires, a path closes or the future is dropped.
+
+When the client or its `ruapcd` leaves `max_inflight_peer_reads` at zero
+(the default), its calls produce no `peer_read_slot` or `credit_rpc`
+samples. Reusing a grant on the same source port also skips the RPC.
+
+When `credit_rpc` rises, check `peer_read_slot` and `send_bandwidth` on the
+client. The RPC duration already includes these waits, so adding them would
+double count the delay. For outcomes, filter the [call metrics](#completed-calls)
+by `method="RdmaService/acquire_read_credit"` and group by `status`.
+The application server acts as the RPC client for this reverse call.
 
 The READ byte counter includes transport payloads and can advance before
 [source validation](safe-boundaries.md#application-read-source-validation-and-recovery)
 or RPC completion. Use application results for verified throughput and NIC
 counters for wire traffic.
+
+### Manager requests
 
 `ruapc.managed.requests.total` records three paths for SDK requests,
 including callback READs. `inline` counts synchronous acceptance of packed
