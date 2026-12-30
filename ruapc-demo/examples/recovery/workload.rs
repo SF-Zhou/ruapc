@@ -3,13 +3,16 @@
 
 use std::sync::{Arc, Mutex};
 
-use ruapc::{Buffer, BufferReply, Client, Context, Error, ErrorKind, Result, Router};
+use ruapc::{Buffer, BufferReply, Client, Context, Error, ErrorKind, Metadata, Result, Router};
 use ruapc_demo::{crc32c_of, fill_pattern};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 const MAX_BYTES: usize = 4 << 20;
 const MAX_CALLS: u64 = 1 << 28;
+// Keep the healthy echo distinct from all 256 primary workers, even for
+// simultaneous calls with the same sequence number on the same client.
+pub(super) const HEALTHY_WORKER: usize = 256;
 
 fn invalid(message: &str) -> Error {
     Error::new(ErrorKind::InvalidArgument, message.into())
@@ -17,7 +20,7 @@ fn invalid(message: &str) -> Error {
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 struct Id {
-    worker: u8,
+    worker: u16,
     seq: u64,
 }
 
@@ -38,21 +41,47 @@ impl Id {
     fn seed(self) -> u64 {
         u64::from(self.worker) << 32 | self.seq
     }
+
+    // Alternate on the same worker and method so a reused submission
+    // template must forget the previous request's metadata.
+    fn trace_id(self) -> Option<[u8; 8]> {
+        (self.seq % 2 == 1).then(|| self.seed().to_le_bytes())
+    }
+
+    fn metadata(self) -> Result<Metadata> {
+        let mut fields = Metadata::new();
+        if let Some(trace) = self.trace_id() {
+            fields.insert("trace-id", trace)?;
+        }
+        Ok(fields)
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Ledger {
     entered: Vec<Vec<u64>>,
+    empty_metadata: u64,
+    traced_metadata: u64,
     duplicates: u64,
     invalid: u64,
 }
 
 impl Ledger {
+    pub(super) fn metadata_counts(&self) -> (u64, u64) {
+        (self.empty_metadata, self.traced_metadata)
+    }
+
     pub(super) fn entered(&self, worker: usize, seq: u64) -> bool {
         self.entered
             .get(worker)
             .and_then(|words| words.get((seq / 64) as usize))
             .is_some_and(|word| word & (1 << (seq % 64)) != 0)
+    }
+
+    pub(super) fn verify_healthy(&self, issued: u64) -> std::result::Result<(), String> {
+        let mut results = vec![(0, Vec::new()); HEALTHY_WORKER];
+        results.push((issued, Vec::new()));
+        self.verify(&results).map(|_| ())
     }
 
     /// Every successful attempt must have entered exactly once. Failed attempts
@@ -68,6 +97,7 @@ impl Ledger {
             return Err("handler ran for an unknown worker".into());
         }
         let mut ambiguous = 0;
+        let mut entries = 0;
         for (worker, (count, failures)) in results.iter().enumerate() {
             let words = self.entered.get(worker).map_or(&[][..], Vec::as_slice);
             if *count > MAX_CALLS
@@ -79,6 +109,7 @@ impl Ledger {
                 return Err(format!("worker {worker} has an out-of-range execution"));
             }
             let mut successes: u64 = words.iter().map(|word| u64::from(word.count_ones())).sum();
+            entries += successes;
             let mut previous = None;
             for &seq in failures {
                 if seq >= *count || previous.is_some_and(|p| seq <= p) {
@@ -98,6 +129,9 @@ impl Ledger {
                 ));
             }
         }
+        if self.empty_metadata.checked_add(self.traced_metadata) != Some(entries) {
+            return Err("metadata audit does not cover every handler entry".into());
+        }
         Ok(ambiguous)
     }
 }
@@ -114,11 +148,12 @@ impl Audit {
         self.0.lock().unwrap().clone()
     }
 
-    fn enter(&self, Id { worker, seq }: Id) -> Result<()> {
+    fn enter(&self, id: Id, fields: &Metadata) -> Result<()> {
+        let Id { worker, seq } = id;
         let mut ledger = self.0.lock().unwrap();
-        if seq >= MAX_CALLS {
+        if seq >= MAX_CALLS || usize::from(worker) > HEALTHY_WORKER {
             ledger.invalid += 1;
-            return Err(invalid("recovery sequence limit exceeded"));
+            return Err(invalid("recovery ID out of range"));
         }
         let worker = usize::from(worker);
         let word = (seq / 64) as usize;
@@ -135,6 +170,20 @@ impl Audit {
             return Err(invalid("duplicate handler execution"));
         }
         words[word] |= bit;
+        // Compare with the ID from the body before touching any attachments.
+        // A transport failure can hide this error from the caller.
+        match id.trace_id() {
+            None if fields.is_empty() => ledger.empty_metadata += 1,
+            Some(trace)
+                if fields.len() == 1 && fields.get("trace-id") == Some(trace.as_slice()) =>
+            {
+                ledger.traced_metadata += 1;
+            }
+            _ => {
+                ledger.invalid += 1;
+                return Err(invalid("recovery request metadata mismatch"));
+            }
+        }
         Ok(())
     }
 
@@ -161,14 +210,14 @@ fn allocate(ctx: &Context, bytes: usize) -> Result<Buffer> {
 }
 
 impl Recovery for Audit {
-    async fn echo(&self, _: &Context, req: &Echo) -> Result<Echo> {
-        self.enter(req.id)?;
+    async fn echo(&self, ctx: &Context, req: &Echo) -> Result<Echo> {
+        self.enter(req.id, ctx.metadata())?;
         self.check(req.text.len() <= MAX_BYTES && crc32c_of([req.text.as_bytes()]) == req.crc)?;
         Ok(req.clone())
     }
 
     async fn read(&self, ctx: &Context, req: &Checksum) -> Result<Id> {
-        self.enter(req.id)?;
+        self.enter(req.id, ctx.metadata())?;
         self.check(ctx.remote_read_space()?.total_len() <= MAX_BYTES as u64)?;
         let buffers = ctx.remote_read_all().await?;
         self.check(crc32c_of(&buffers) == req.crc)?;
@@ -176,7 +225,7 @@ impl Recovery for Audit {
     }
 
     async fn write(&self, ctx: &Context, id: &Id) -> Result<BufferReply<Checksum>> {
-        self.enter(*id)?;
+        self.enter(*id, ctx.metadata())?;
         let len = usize::try_from(ctx.remote_write_len()?)?;
         self.check((1..=MAX_BYTES).contains(&len))?;
         let mut source = allocate(ctx, len)?;
@@ -188,7 +237,7 @@ impl Recovery for Audit {
 }
 
 pub(super) struct Worker {
-    worker: u8,
+    worker: u16,
     bytes: usize,
     buffer: Option<Buffer>,
 }
@@ -199,7 +248,7 @@ impl Worker {
             return Err(invalid("recovery payload must be 1 byte to 4 MiB"));
         }
         Ok(Self {
-            worker: u8::try_from(worker)?,
+            worker: u16::try_from(worker)?,
             bytes: if worker.is_multiple_of(4) { 16 } else { bytes },
             buffer: (worker % 4 >= 2)
                 .then(|| allocate(ctx, bytes))
@@ -216,6 +265,7 @@ impl Worker {
             worker: self.worker,
             seq,
         };
+        let client = client.with_metadata(id.metadata()?);
         let valid = match &mut self.buffer {
             None => {
                 // Vary the contents within each body so reordered blocks differ.
@@ -279,7 +329,7 @@ mod tests {
             .with_endpoint(ruapc::Endpoint::tcp([addr]).unwrap());
         for index in 0..4 {
             let mut worker = Worker::new(&ctx, index, 4097).unwrap();
-            for seq in 0..2 {
+            for seq in 0..3 {
                 worker.call(&Client::default(), &ctx, seq).await.unwrap();
             }
         }
@@ -288,27 +338,81 @@ mod tests {
         server.join().await;
         let wire = serde_json::to_vec(&audit.snapshot()).unwrap();
         let ledger: Ledger = serde_json::from_slice(&wire).unwrap();
-        assert_eq!(ledger.verify(&vec![(2, vec![]); 4]), Ok(0));
+        assert_eq!(ledger.verify(&vec![(3, vec![]); 4]), Ok(0));
+        assert_eq!(ledger.metadata_counts(), (8, 4));
+    }
+
+    #[test]
+    fn healthy_peer_has_distinct_calls_and_metadata() {
+        let audit = Audit::default();
+        for seq in 0..2 {
+            let id = Id {
+                worker: HEALTHY_WORKER as u16,
+                seq,
+            };
+            audit.enter(id, &id.metadata().unwrap()).unwrap();
+        }
+        let mut ledger = audit.snapshot();
+        assert_eq!(ledger.verify_healthy(2), Ok(()));
+        assert!(ledger.verify(&[(2, vec![])]).is_err());
+        ledger.traced_metadata = 0;
+        assert!(ledger.verify_healthy(2).is_err());
+        let id = Id { worker: 0, seq: 1 };
+        let healthy = Id {
+            worker: HEALTHY_WORKER as u16,
+            ..id
+        };
+        assert!(audit.enter(id, &healthy.metadata().unwrap()).is_err());
+    }
+
+    #[test]
+    fn metadata_mismatch_fails_the_audit_even_if_the_reply_is_lost() {
+        let id = Id { worker: 0, seq: 1 };
+        let reject = |id: Id, fields: &Metadata| {
+            let audit = Audit::default();
+            assert!(audit.enter(id, fields).is_err());
+            let ledger = audit.snapshot();
+            assert!(ledger.entered(0, id.seq));
+            assert!(
+                ledger
+                    .verify(&[(id.seq + 1, (0..=id.seq).collect())])
+                    .is_err()
+            );
+        };
+        reject(id, &Metadata::new());
+        reject(id, &Id { worker: 1, ..id }.metadata().unwrap());
+        let mut fields = id.metadata().unwrap();
+        reject(Id { seq: 2, ..id }, &fields);
+        reject(Id { seq: 3, ..id }, &fields);
+        fields.insert("extra", b"x").unwrap();
+        reject(id, &fields);
     }
 
     #[test]
     fn lost_replies_and_out_of_order_entries_across_words() {
         let audit = Audit::default();
         for seq in (0..65).rev().filter(|&seq| seq != 3) {
-            audit.enter(Id { worker: 1, seq }).unwrap();
+            let id = Id { worker: 1, seq };
+            audit.enter(id, &id.metadata().unwrap()).unwrap();
         }
         let ledger = audit.snapshot();
         let results = [(1, vec![0]), (65, vec![3, 64])];
         assert_eq!(ledger.verify(&results), Ok(1));
         assert!(ledger.verify(&[(1, vec![]), (65, vec![3, 64])]).is_err());
-        assert!(audit.enter(Id { worker: 1, seq: 64 }).is_err());
+        assert_eq!(ledger.metadata_counts(), (33, 31));
+        assert!(
+            audit
+                .enter(Id { worker: 1, seq: 64 }, &Metadata::new())
+                .is_err()
+        );
         assert!(audit.snapshot().verify(&results).is_err());
     }
 
     #[test]
     fn unexpected_entry_or_corruption_fails_even_with_lost_replies() {
         let audit = Audit::default();
-        audit.enter(Id { worker: 0, seq: 3 }).unwrap();
+        let id = Id { worker: 0, seq: 3 };
+        audit.enter(id, &id.metadata().unwrap()).unwrap();
         let ledger = audit.snapshot();
         assert!(ledger.verify(&[]).is_err());
         assert!(ledger.verify(&[(3, vec![0, 1, 2])]).is_err());

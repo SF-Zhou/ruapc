@@ -29,6 +29,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   and `bench`. Repeat `--metadata KEY=VALUE` or supply `--metadata-file PATH`.
 - An optional [Echo middleware benchmark](docs/benchmark.md#echo-middleware)
   in `ruapc-demo` for client layers, metadata and extensions.
+- The [two-host RDMA recovery test](ruapc-demo/README.md#two-host-rdma-recovery)
+  checks per-call metadata, including calls to a healthy peer.
 
 ### Changed
 

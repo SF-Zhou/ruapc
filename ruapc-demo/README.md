@@ -401,6 +401,14 @@ once (`failed_after_entry` counts those that did). During a pause only
 during admission can require a retry. Duplicate entries, corrupt data and
 unrestored lent destinations fail the run.
 
+Every worker alternates empty metadata with a binary `trace-id` derived
+from the worker and sequence numbers. The healthy echo has a separate
+worker ID. Each handler checks the exact fields against the request body
+before accessing any attachment. A missing, stale or extra field fails
+the audit even if the reply is lost. The final `metadata.empty` and
+`metadata.traced` counts sum to `issued - failed + failed_after_entry`
+on the primary and to `issued` on the healthy peer.
+
 #### Peer isolation
 
 Add `--isolation` to the two-host command to start a second server on the

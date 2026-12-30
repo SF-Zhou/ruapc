@@ -28,7 +28,7 @@ use super::{
     Command, Fault, LIMIT, PATHS, Result, config,
     observation::{Peers, View},
     receive, request,
-    workload::{Ledger, Worker},
+    workload::{HEALTHY_WORKER, Ledger, Worker},
 };
 
 #[derive(clap::Args)]
@@ -530,7 +530,9 @@ pub(super) async fn run(opts: Options) -> Result<()> {
     attempts.primary[0].count = 1;
     if let Some(endpoint) = &owner.peers.healthy {
         let ctx = owner.ctx.with_endpoint(endpoint.clone());
-        Worker::new(&ctx, 0, 16)?.call(&client, &ctx, 0).await?;
+        Worker::new(&ctx, HEALTHY_WORKER, 16)?
+            .call(&client, &ctx, 0)
+            .await?;
         attempts.healthy = 1;
     }
     let mut baseline = owner.idle(None).await?;
@@ -571,12 +573,15 @@ pub(super) async fn run(opts: Options) -> Result<()> {
     }
     let results: Vec<_> = records.into_iter().map(|r| (r.count, r.failures)).collect();
     let entered = ledger.verify(&results)?;
+    let (empty, traced) = ledger.metadata_counts();
     let mut result = json!({"mode":mode, "issued":issued, "failed":failed,
-        "failed_after_entry":entered, "audit":"passed"});
+        "failed_after_entry":entered, "metadata":{"empty":empty,"traced":traced}, "audit":"passed"});
     if opts.isolation {
         let healthy: Ledger = request(HEALTHY, Command::Finish)?;
-        healthy.verify(&[(attempts.healthy, vec![])])?;
-        result["healthy"] = json!({"issued":attempts.healthy, "failed":0, "audit":"passed"});
+        healthy.verify_healthy(attempts.healthy)?;
+        let (empty, traced) = healthy.metadata_counts();
+        result["healthy"] = json!({"issued":attempts.healthy, "failed":0,
+            "metadata":{"empty":empty,"traced":traced}, "audit":"passed"});
     }
     println!("{result}");
     Ok(())
