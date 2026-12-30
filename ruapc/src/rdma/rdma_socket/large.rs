@@ -1714,6 +1714,7 @@ mod lifecycle_tests {
                 max_msg_size: INLINE_BYTES as u32,
                 max_body_bytes: LARGE_BYTES as u64,
                 traffic_class: 0,
+                service_level: 0,
             };
             let pollers = DevicePollers::default();
             let (poller, reservation) = pollers

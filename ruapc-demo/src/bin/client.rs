@@ -51,6 +51,7 @@ struct Args {
     /// Only RDMA calls go through the daemon.
     #[cfg(target_os = "linux")]
     #[arg(long, value_name = "PATH")]
+    #[cfg_attr(feature = "rdma", arg(conflicts_with = "service_level"))]
     ruapcd: Option<PathBuf>,
 
     /// Allocate and register the full application pool before the workload.
@@ -671,6 +672,29 @@ mod tests {
         let tuned = polling(&["client", "--poll-spin-us=100", "--dispatch-spin-us=0"]);
         assert_eq!(tuned.poll_spin_us, 100);
         assert_eq!(tuned.dispatch_spin_us, 0);
+    }
+
+    #[cfg(feature = "rdma")]
+    #[test]
+    fn infiniband_service_level_is_independent_of_roce_traffic_class() {
+        let connection = |args: &[&str]| {
+            let args = Args::try_parse_from(args).unwrap();
+            args.pool.config(true).rdma.unwrap().connection
+        };
+        assert_eq!(connection(&["client"]).service_level, 0);
+        let tuned = connection(&["client", "--service-level=15", "--traffic-class=104"]);
+        assert_eq!(tuned.service_level, 15);
+        assert_eq!(tuned.traffic_class, 104);
+        assert!(Args::try_parse_from(["client", "--service-level=16"]).is_err());
+    }
+
+    #[cfg(all(feature = "rdma", target_os = "linux"))]
+    #[test]
+    fn managed_clients_set_the_service_level_on_the_daemon() {
+        assert!(Args::try_parse_from(["client", "--ruapcd=demo.sock"]).is_ok());
+        assert!(
+            Args::try_parse_from(["client", "--ruapcd=demo.sock", "--service-level=3"]).is_err()
+        );
     }
 
     #[cfg(feature = "rdma")]

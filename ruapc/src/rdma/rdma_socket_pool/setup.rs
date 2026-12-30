@@ -39,7 +39,7 @@ impl LocalConnection {
             self.init_for_rtr_fault(pool, remote)?;
             return gate.block_at_rtr();
         }
-        pool.qp_connection_config(&self.endpoint, remote, self.config.traffic_class)
+        pool.qp_connection_config(&self.endpoint, remote, &self.config)
             .and_then(|config| {
                 self.queue_pair
                     .verbs()
@@ -55,8 +55,7 @@ impl LocalConnection {
         pool: &RdmaSocketPool,
         remote: &RdmaQpEndpoint,
     ) -> Result<()> {
-        let config =
-            pool.qp_connection_config(&self.endpoint, remote, self.config.traffic_class)?;
+        let config = pool.qp_connection_config(&self.endpoint, remote, &self.config)?;
         self.queue_pair
             .verbs()
             .init_for_rtr_fault(&config)
@@ -156,6 +155,7 @@ impl RdmaSocketPool {
         device: &RdmaDevice,
         peer: RdmaConnectionLimits,
         traffic_class: u8,
+        service_level: u8,
     ) -> Result<RdmaConnectionConfig> {
         let local = self.local_connection_config(device);
         let negotiated = RdmaConnectionLimits::from(local).negotiate(peer)?;
@@ -171,6 +171,7 @@ impl RdmaSocketPool {
             max_msg_size: negotiated.max_msg_size,
             max_body_bytes: negotiated.max_body_bytes,
             traffic_class,
+            service_level,
         })
     }
 
@@ -215,6 +216,7 @@ impl RdmaSocketPool {
             max_msg_size: self.config.connection.max_msg_size,
             max_body_bytes: self.config.connection.max_body_bytes,
             traffic_class: self.config.connection.traffic_class,
+            service_level: self.config.connection.service_level,
         }
     }
 
@@ -322,7 +324,7 @@ impl RdmaSocketPool {
         &self,
         local: &RdmaQpEndpoint,
         remote: &RdmaQpEndpoint,
-        traffic_class: u8,
+        config: &RdmaConnectionConfig,
     ) -> Result<QpConnectionConfig> {
         if local.link_layer != remote.link_layer {
             return Err(Error::new(
@@ -350,7 +352,8 @@ impl RdmaSocketPool {
             remote_psn: remote.psn,
             max_rd_atomic: rd_atomic,
             max_dest_rd_atomic: rd_atomic,
-            traffic_class,
+            traffic_class: config.traffic_class,
+            service_level: config.service_level,
             ack_timeout: self.config.connection.ack_timeout,
             retry_count: self.config.connection.retry_count,
         })

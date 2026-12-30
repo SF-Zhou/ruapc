@@ -82,6 +82,7 @@ impl RdmaSocketPool {
                         local_device,
                         remote_device.limits,
                         self.config.connection.traffic_class,
+                        self.config.connection.service_level,
                     )
                     .inspect_err(|err| {
                         tracing::debug!(
@@ -450,6 +451,7 @@ fn test_connection_config() -> RdmaConnectionConfig {
         max_msg_size: 64 * 1024,
         max_body_bytes: ruapc_wire::MAX_BODY_BYTES,
         traffic_class: 0,
+        service_level: 0,
     }
 }
 
@@ -731,11 +733,9 @@ mod path_selection_tests {
         assert_ne!(first, second);
     }
 
-    /// The connecting client dictates the traffic class (its own config,
-    /// not min'd with the remote advertisement); the accepting server
-    /// applies the client's requested value verbatim.
+    /// The initiator selects the RoCE traffic class and IB service level.
     #[tokio::test]
-    async fn test_traffic_class_client_decides_server_obeys() {
+    async fn initiator_selects_traffic_class_and_service_level() {
         let devices = make_rdma_devices();
         let buffer_pool = ruapc_bufpool::BufferPoolBuilder::new(
             devices.iter().map(|device| device.registrar()).collect(),
@@ -743,6 +743,7 @@ mod path_selection_tests {
         .build();
         let mut config = RdmaSocketPoolConfig::default();
         config.connection.traffic_class = 96;
+        config.connection.service_level = 3;
         let pool = RdmaSocketPool::new(devices, buffer_pool, config).unwrap();
         let rdma_devices = &pool.devices;
         let device = &rdma_devices[0];
@@ -750,16 +751,23 @@ mod path_selection_tests {
         // Client path: local config wins over the remote advertisement.
         let advertised = test_connection_config().into();
         let negotiated = pool
-            .resolve_connection_config(device, advertised, pool.config.connection.traffic_class)
+            .resolve_connection_config(
+                device,
+                advertised,
+                pool.config.connection.traffic_class,
+                pool.config.connection.service_level,
+            )
             .unwrap();
         assert_eq!(negotiated.traffic_class, 96);
+        assert_eq!(negotiated.service_level, 3);
 
         // Server path: the requested (client-chosen) value passes through.
         let requested = test_connection_config().into();
         let clamped = pool
-            .resolve_connection_config(device, requested, 42)
+            .resolve_connection_config(device, requested, 42, 15)
             .unwrap();
         assert_eq!(clamped.traffic_class, 42);
+        assert_eq!(clamped.service_level, 15);
     }
 
     #[tokio::test]

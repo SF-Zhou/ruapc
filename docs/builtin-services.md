@@ -187,7 +187,7 @@ a local RDMA pool.
 
 The connection pool uses these methods over the RDMA endpoint's declared
 bootstrap transport (`tcp`, `ws` or `http`).
-Peers must advertise bootstrap protocol version **9**.
+Peers must advertise bootstrap protocol version **10**.
 Bootstrap RPCs use the endpoint's full equivalent-address group. Every address
 must share the acceptor's `State`, opening batches and lease records. See
 [group identity](endpoints.md#identity-and-caller-obligations).

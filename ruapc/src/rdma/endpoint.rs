@@ -224,6 +224,8 @@ pub(crate) struct RdmaConnectionConfig {
     pub max_body_bytes: u64,
     /// GRH traffic class selected by the connection initiator.
     pub traffic_class: u8,
+    /// Native InfiniBand service level selected by the initiator.
+    pub service_level: u8,
 }
 
 impl From<RdmaConnectionConfig> for RdmaConnectionLimits {
@@ -269,6 +271,23 @@ pub struct PrepareConnectionRequest {
     pub limits: RdmaConnectionLimits,
     /// GRH traffic class chosen by the initiator.
     pub traffic_class: u8,
+    /// Native InfiniBand service level selected by the initiator.
+    pub service_level: u8,
+}
+
+impl PrepareConnectionRequest {
+    /// Validate peer input before allocating a session or starting QP setup.
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.attempt_id == 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "RDMA bootstrap attempt id must be non-zero".into(),
+            ));
+        }
+        self.endpoint.validate()?;
+        self.limits.validate()?;
+        RdmaConnectionTuningConfig::validate_service_level(self.service_level)
+    }
 }
 
 /// Identifies one accepted connection for lifecycle control RPCs.
@@ -415,6 +434,7 @@ mod tests {
                 max_body_bytes: ruapc_wire::MAX_BODY_BYTES,
             },
             traffic_class: 0,
+            service_level: 0,
         };
         let response = PrepareConnectionResponse {
             session_token: [42, 43],
@@ -435,6 +455,27 @@ mod tests {
             },
         };
         (request, response)
+    }
+
+    #[test]
+    fn prepare_carries_the_initiators_service_level() {
+        let (mut request, _) = prepared_connection();
+        request.traffic_class = 104;
+        for level in [0, 3, 15] {
+            request.service_level = level;
+            let wire = rmp_serde::to_vec_named(&request).unwrap();
+            let decoded: PrepareConnectionRequest = rmp_serde::from_slice(&wire).unwrap();
+            assert_eq!(decoded.traffic_class, 104);
+            assert_eq!(decoded.service_level, level);
+            decoded.validate().unwrap();
+        }
+        let mut fields = serde_json::to_value(&request).unwrap();
+        fields.as_object_mut().unwrap().remove("service_level");
+        assert!(serde_json::from_value::<PrepareConnectionRequest>(fields).is_err());
+        request.service_level = 16;
+        let err = request.validate().unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidArgument);
+        assert!(err.msg.contains("service_level"));
     }
 
     #[test]

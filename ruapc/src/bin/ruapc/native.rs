@@ -354,6 +354,26 @@ mod tests {
         assert!(network.pool_config(false, "").await.is_err());
     }
 
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn rdma_config_preserves_infiniband_service_level() {
+        use clap::Parser as _;
+
+        let path =
+            std::env::temp_dir().join(format!("ruapc-sl-{}.json", getrandom::u64().unwrap()));
+        std::fs::write(&path, r#"{"connection":{"service_level":3}}"#).unwrap();
+        let cli = crate::Cli::try_parse_from([
+            "ruapc",
+            "tcp+rdma://localhost:8000",
+            "--rdma-config",
+            path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let pool = cli.network.pool_config(true, "").await;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(pool.unwrap().rdma.unwrap().connection.service_level, 3);
+    }
+
     #[test]
     fn invalid_addresses_are_rejected() {
         for url in [
