@@ -327,6 +327,46 @@ impl RdmaSocketPool {
         }.instrument(span).await
     }
 
+    /// Only local work can trigger device failover. Give short bursts a
+    /// chance to clear before abandoning an attempt and rolling back its lease.
+    async fn outbound_setup<T: Send + 'static>(
+        &self,
+        candidate: &PathCandidate,
+        state: &Arc<State>,
+        deadline: Instant,
+        work: impl FnOnce(&Self, &Arc<State>) -> crate::Result<T> + Send + 'static,
+    ) -> PathResult<T> {
+        let setup = self.on_device(candidate.local_device_index, state, deadline, work);
+        self.with_setup_failover(&candidate.alternate_devices, setup)
+            .await
+    }
+
+    async fn with_setup_failover<T>(
+        &self,
+        alternatives: &[usize],
+        setup: impl Future<Output = crate::Result<T>>,
+    ) -> PathResult<T> {
+        const RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
+        tokio::pin!(setup);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut setup => return result.map_err(|err| match err.kind {
+                    ErrorKind::Overloaded => PathFailure::DeviceFull(err),
+                    _ => PathFailure::Local(err),
+                }),
+                () = tokio::time::sleep(RECHECK), if !alternatives.is_empty() => {
+                    if alternatives.iter().any(|&i| self.setup_workers[i].available()) {
+                        return Err(PathFailure::DeviceBusy(Error::new(
+                            ErrorKind::Timeout,
+                            "local RDMA setup stalled with another device available".into(),
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
     async fn establish_connection(
         &self,
         peer: &Arc<PeerState>,
@@ -346,17 +386,13 @@ impl RdmaSocketPool {
         // that start together must open together even if one QP takes longer.
         let session = batch.request();
         let local = self
-            .on_device(
-                index,
+            .outbound_setup(
+                candidate,
                 state,
                 Instant::now() + self.bootstrap_client.connect_timeout,
                 move |pool, _| pool.prepare_local_connection(index, &selection, config),
             )
-            .await
-            .map_err(|err| match err.kind {
-                ErrorKind::Overloaded => PathFailure::DeviceFull(err),
-                _ => PathFailure::Local(err),
-            })?;
+            .await?;
         tracing::Span::current().record("local_qp", local.endpoint.qp_num);
         let request = PrepareConnectionRequest {
             session,
@@ -410,12 +446,11 @@ impl RdmaSocketPool {
         let deadline = prepared_at + lease_budget;
         let endpoint = response.endpoint;
         let local = self
-            .on_device(index, state, deadline, move |pool, _| {
+            .outbound_setup(candidate, state, deadline, move |pool, _| {
                 // Only an actual provider failure implicates the NIC pair.
                 Ok(local.connect(pool, &endpoint).map(|()| local))
             })
-            .await
-            .map_err(PathFailure::Local)?
+            .await?
             .map_err(|err| {
                 self.blacklist_path(peer, &candidate.path);
                 PathFailure::TryNext(err)
@@ -442,7 +477,7 @@ impl RdmaSocketPool {
         let peer = peer.clone();
         let accepted_id = response.lease.accepted_connection_id;
         let socket = self
-            .on_device(index, state, deadline, move |pool, state| {
+            .outbound_setup(candidate, state, deadline, move |pool, state| {
                 local
                     .register(
                         pool,
@@ -454,8 +489,7 @@ impl RdmaSocketPool {
                     )
                     .map(Registered::new)
             })
-            .await
-            .map_err(PathFailure::Local)?
+            .await?
             .take();
         rollback.socket = Some(socket.clone());
         tracing::Span::current().record("conn_id", socket.conn_id);
@@ -490,6 +524,38 @@ impl RdmaSocketPool {
 mod tests {
     use super::*;
     use crate::rdma::test_utils::RdmaConnection;
+
+    #[tokio::test]
+    async fn a_slow_setup_yields_only_when_an_alternative_has_a_free_worker() {
+        use super::super::setup_workers::DeviceWorkers;
+        use crate::BufferPool;
+        use std::{future::pending, time::Duration};
+
+        let mut pool = RdmaSocketPool::new(
+            Arc::from([]),
+            BufferPool::new(Vec::new()),
+            Default::default(),
+        )
+        .unwrap();
+        pool.setup_workers.push(DeviceWorkers::new(0, 1));
+        let delayed = pool.with_setup_failover(&[0], pending::<crate::Result<()>>());
+        let only = pool.with_setup_failover(&[], pending::<crate::Result<()>>());
+        tokio::pin!(delayed, only);
+        let slot = pool.setup_workers[0].reserve_for_test();
+        tokio::select! {
+            _ = &mut delayed => panic!("all alternatives were busy"),
+            _ = &mut only => panic!("no other local device"),
+            () = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+        drop(slot);
+        tokio::select! {
+            result = &mut delayed => assert!(matches!(result, Err(PathFailure::DeviceBusy(_)))),
+            _ = &mut only => panic!("no other local device"),
+            () = tokio::time::sleep(Duration::from_secs(3)) => panic!("failed to switch devices"),
+        }
+        drop(pool.drop_guard());
+        pool.join().await;
+    }
 
     #[test]
     fn shutdown_does_not_wait_for_a_queued_registration() {

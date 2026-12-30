@@ -81,6 +81,34 @@ pub struct PathPreference<'a> {
     pub avoided_remote_nics: &'a HashSet<String>,
 }
 
+/// Local devices that can take over a stalled connection attempt. Respect
+/// any required remote and subnet. A penalized path or an avoided remote
+/// alone is insufficient reason to abandon a potentially usable attempt.
+/// The caller checks worker availability again at the time of failover.
+pub fn alternate_local_devices(
+    candidates: &[Candidate<'_>],
+    current: usize,
+    preference: PathPreference<'_>,
+    subnet_policy: RdmaSubnetPolicy,
+) -> Vec<usize> {
+    let mut devices = Vec::new();
+    for candidate in candidates {
+        let path = candidate.path;
+        if path.local_index != current
+            && !candidate.blacklisted
+            && path.allowed(subnet_policy)
+            && preference.remote_device.map_or_else(
+                || !preference.avoided_remote_nics.contains(path.remote),
+                |required| required == path.remote,
+            )
+            && !devices.contains(&path.local_index)
+        {
+            devices.push(path.local_index);
+        }
+    }
+    devices
+}
+
 /// Return the original slice index of the preferred path, or [`None`] if
 /// the required NIC or subnet leaves no eligible candidate.
 ///
@@ -211,6 +239,35 @@ fn path_candidate(remote: &str, same_connectivity_domain: bool) -> Path<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_alternatives_respect_subnets_and_route_penalties() {
+        let route = |index, remote, same, penalized| {
+            let mut c = candidate(0, remote, penalized);
+            c.path.local_index = index;
+            c.path.same_connectivity_domain = same;
+            c
+        };
+        let paths = [
+            route(0, "a", true, false),
+            route(1, "a", false, false),
+            route(2, "a", true, true),
+            route(3, "b", true, false),
+            route(3, "b", true, false),
+            route(4, "c", true, false),
+        ];
+        let avoided = HashSet::from(["c".to_owned()]);
+        let alternatives = |remote_device, subnet| {
+            let preference = PathPreference {
+                remote_device,
+                avoided_remote_nics: &avoided,
+            };
+            alternate_local_devices(&paths, 0, preference, subnet)
+        };
+        assert!(alternatives(Some("a"), RdmaSubnetPolicy::Require).is_empty());
+        assert_eq!(alternatives(Some("a"), RdmaSubnetPolicy::Prefer), [1]);
+        assert_eq!(alternatives(None, RdmaSubnetPolicy::Require), [3]);
+    }
 
     #[test]
     fn soft_filters_fall_back_but_hard_constraint_does_not() {

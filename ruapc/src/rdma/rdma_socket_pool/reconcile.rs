@@ -496,7 +496,9 @@ impl PlacementPass<'_> {
                 }
                 Err(PathFailure::SessionGone(_)) => return Ok(false),
                 Err(err @ PathFailure::Local(_)) => return Err(err),
-                Err(err @ PathFailure::DeviceFull(_)) => full = Some(err),
+                Err(err @ (PathFailure::DeviceFull(_) | PathFailure::DeviceBusy(_))) => {
+                    full = Some(err)
+                }
                 Err(failure) => {
                     self.timers.remote_failed(&remote);
                     tracing::debug!(peer = %self.peer.endpoint, remote, ?failure, "RDMA coverage replacement failed");

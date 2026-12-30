@@ -33,6 +33,15 @@ impl DeviceWorkers {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn reserve_for_test(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.slots.try_acquire().unwrap()
+    }
+
+    pub(super) fn available(&self) -> bool {
+        self.slots.available_permits() != 0
+    }
+
     /// Once all supervised jobs have returned no new submissions can start.
     pub(super) fn close(&self) {
         self.sender.lock().unwrap().take();

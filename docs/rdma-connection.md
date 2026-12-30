@@ -266,6 +266,14 @@ within the peer's [connection targets](#connection-targets). A serial
 attempt can still wait for its only slot. Server-wide handler limits, shared
 provider internals and buffer registration across devices can also delay setup.
 
+For outbound setup, the initiator checks for a free worker on an eligible
+alternative local NIC every 250 ms while creating, connecting or registering
+a QP. If one is available, it rolls back the pending attempt and retries
+placement without the stalled device for this pass. Parallel additions look
+for a route to the same remote NIC. With just one connection slot, another
+remote NIC can also qualify. A required subnet still applies. This check
+does not shorten peer RPC deadlines or retry an accepted application RPC.
+
 The setup deadline includes waiting for a worker. Cancellation removes
 a waiting attempt. A running call retains its resources and thread until
 it returns, even if the caller has timed out. A late registration closes
