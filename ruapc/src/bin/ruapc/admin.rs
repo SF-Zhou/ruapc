@@ -180,7 +180,9 @@ impl Report<'_> {
     }
 
     fn devices(&self) {
-        println!("DEVICE\tQP_COUNT\tREAD_WR\tLIMIT_B/s\tREAD_BYTES\tREAD_Gb/s\tRATE_LIMITED");
+        println!(
+            "DEVICE\tQP_COUNT\tREAD_WR\tREMOTE_WRITE\tLIMIT_B/s\tREAD_BYTES\tREAD_Gb/s\tRATE_LIMITED"
+        );
         for d in &self.view.rdma.devices {
             let metric = |report: &Snapshot, name: &str| {
                 report
@@ -191,11 +193,13 @@ impl Report<'_> {
             };
             let bytes = |report: &Snapshot| metric(report, "ruapc.rdma.read.bytes.total");
             println!(
-                "{}\t{}\t{}/{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}/{}\t{}/{}\t{}\t{}\t{}\t{}",
                 d.device,
                 d.connections,
                 d.read_wrs_in_use,
                 d.read_wr_limit,
+                d.remote_writes_in_use,
+                d.remote_write_limit,
                 show(d.read_bytes_per_sec_limit),
                 show(bytes(self.view)),
                 self.rate(self.previous.and_then(bytes), bytes(self.view), 8e-9),

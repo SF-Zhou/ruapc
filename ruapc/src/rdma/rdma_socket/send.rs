@@ -19,11 +19,56 @@ use super::{
 };
 use crate::{
     Buffer, Error, ErrorKind, MsgMeta, State,
-    rdma::{SendPermit, SendReservations},
+    rdma::{SendPermit, SendReservations, SourceGuard},
     sockets::{SendRequest, SubmitError, SubmitResult, wait_for_slot},
 };
 
 impl RdmaSocket {
+    /// Acquire a write slot before charging SEND bandwidth for the attachment.
+    pub(crate) async fn admit_source(
+        &self,
+        bytes: u64,
+        remote_write: bool,
+        binding: RdmaBinding,
+        deadline: Instant,
+        reservations: &mut SendReservations,
+    ) -> SubmitResult<Option<SourceGuard>> {
+        let write = if remote_write {
+            Some(self.admit_remote_write(binding, deadline).await?)
+        } else {
+            None
+        };
+        self.reserve_send_bandwidth(bytes, Some(deadline), binding, reservations)
+            .await?;
+        Ok(write.map(|slot| SourceGuard::remote_write(slot, reservations, bytes)))
+    }
+
+    /// Bound reverse calls on the source NIC before spending port bandwidth.
+    /// Never borrow local READ credits here. The peer may itself be waiting
+    /// for us to READ its source in the opposite direction.
+    pub(crate) async fn admit_remote_write(
+        &self,
+        binding: RdmaBinding,
+        deadline: Instant,
+    ) -> SubmitResult<tokio::sync::OwnedSemaphorePermit> {
+        self.check_route(binding)?;
+        let slots = &self.bandwidth_limiter.remote_writes;
+        let permit = match slots.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => tokio::select! {
+                biased;
+                failure = self.send_closed(binding) => return Err(failure),
+                () = tokio::time::sleep_until(deadline.into()) => return Err(ErrorKind::Timeout.into()),
+                permit = slots.clone().acquire_owned() => permit.map_err(|_| SubmitError::closed())?,
+            },
+        };
+        // The permit may be ready even though this task resumed too late.
+        if Instant::now() >= deadline {
+            return Err(ErrorKind::Timeout.into());
+        }
+        Ok(permit)
+    }
+
     /// Reserves SEND bandwidth before advertising local read buffers to the
     /// peer, which is expected to read the complete logical space.
     pub(crate) async fn reserve_send_bandwidth(

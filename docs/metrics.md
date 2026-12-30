@@ -109,7 +109,7 @@ disappear on disconnect.
 | `ruapc.managed.completion.frames` | Histogram | Short replies grouped for a single lane by a dispatch worker |
 | `ruapc.rdma.read.posted.total` | Counter | READ WRs accepted by the provider |
 | `ruapc.rdma.read.bytes.total` | Counter | Payload bytes in READ plans observed to complete successfully |
-| `ruapc.rdma.read.rate_limited.total` | Counter | Attempts refused by the payload rate limiter |
+| `ruapc.rdma.read.rate_limited.total` | Counter | SEND or RECV reservations rejected with `RdmaRateLimited` on this NIC |
 | `ruapc.rdma.read.wait.seconds` | Histogram | Time spent waiting by READ stage |
 
 READ series also apply to direct RDMA. The `device` label aggregates a

@@ -13,14 +13,15 @@ use super::{RdmaBandwidthLimiter, RdmaDeviceLoad, RdmaRemoteMemoryConfig};
 use crate::{Error, ErrorKind, Result, task::next_conn_id};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct ReadPolicy {
+struct AdmissionPolicy {
     read_wrs: u32,
+    remote_writes: u32,
     ratio: f64,
     burst: Duration,
     max_wait: Duration,
 }
 
-impl ReadPolicy {
+impl AdmissionPolicy {
     // Partition the device's bandwidth by active link. Never multiply a
     // physical port's rate by its number of GIDs, QPs or CQ shards.
     fn rate(self, port: &Port) -> Option<u64> {
@@ -36,8 +37,9 @@ impl ReadPolicy {
 }
 
 struct Admission {
-    policy: ReadPolicy,
+    policy: AdmissionPolicy,
     read_permits: Arc<Semaphore>,
+    remote_writes: Arc<Semaphore>,
     ports: BTreeMap<u8, Arc<RdmaBandwidthLimiter>>,
 }
 
@@ -91,8 +93,9 @@ impl RdmaDevice {
     }
 
     pub(super) fn configure_admission(&self, config: &RdmaRemoteMemoryConfig) -> Result<()> {
-        let policy = ReadPolicy {
+        let policy = AdmissionPolicy {
             read_wrs: config.max_inflight_read_wrs,
+            remote_writes: config.max_inflight_remote_writes,
             ratio: config.bandwidth_limit_ratio,
             burst: Duration::from_millis(config.bandwidth_limit_burst_ms),
             max_wait: Duration::from_millis(config.bandwidth_limit_max_wait_ms),
@@ -101,6 +104,7 @@ impl RdmaDevice {
         let existing = guard.get_or_insert_with(|| Admission {
             policy,
             read_permits: Arc::new(Semaphore::new(policy.read_wrs as usize)),
+            remote_writes: Arc::new(Semaphore::new(policy.remote_writes as usize)),
             ports: BTreeMap::new(),
         });
         if existing.policy != policy {
@@ -147,12 +151,13 @@ impl RdmaDevice {
             )
         })?;
         let limiter = admission.ports.entry(port_num).or_insert_with(|| {
-            let limiter = RdmaBandwidthLimiter::new(
+            let limiter = RdmaBandwidthLimiter::for_device(
                 info.name.clone(),
                 port_num,
                 rate,
                 policy.burst,
                 policy.max_wait,
+                admission.remote_writes.clone(),
             );
             limiter.set_link_bps(port.bandwidth_bps());
             Arc::new(limiter)
@@ -172,6 +177,9 @@ impl RdmaDevice {
             connections,
             read_wr_limit: policy.read_wrs,
             read_wrs_in_use: policy.read_wrs - admission.read_permits.available_permits() as u32,
+            remote_write_limit: policy.remote_writes,
+            remote_writes_in_use: policy.remote_writes
+                - admission.remote_writes.available_permits() as u32,
             read_bytes_per_sec_limit: (policy.ratio != 0.0)
                 .then(|| info.ports.iter().filter_map(|port| policy.rate(port)).sum()),
         }
@@ -296,6 +304,10 @@ mod tests {
         let (credits, a) = rdma.admission(1).unwrap();
         let (other, b) = rdma.admission(2).unwrap();
         assert!(Arc::ptr_eq(&credits, &other));
+        assert!(Arc::ptr_eq(&a.remote_writes, &b.remote_writes));
+        let _writing = a.remote_writes.try_acquire().unwrap();
+        assert_eq!(rdma.load(0).remote_write_limit, 32);
+        assert_eq!(rdma.load(0).remote_writes_in_use, 1);
         assert_eq!(a.rate(), Some(23_750_000_000));
         assert_eq!(b.rate(), Some(2_968_750_000));
         assert_eq!(rdma.load(0).read_bytes_per_sec_limit, Some(26_718_750_000));
@@ -320,6 +332,7 @@ mod tests {
         rdma.install_info(info);
         let (same, updated) = rdma.admission(1).unwrap();
         assert_eq!(same.available_permits(), 0);
+        assert_eq!(updated.remote_writes.available_permits(), 31);
         assert!(Arc::ptr_eq(&a, &updated));
         assert_eq!(a.rate(), Some(11_875_000_000));
         assert_eq!(rdma.load(0).read_bytes_per_sec_limit, a.rate());
@@ -376,6 +389,9 @@ mod tests {
 
         let mut different = config.clone();
         different.bandwidth_limit_ratio = 0.5;
+        assert!(rdma.configure_admission(&different).is_err());
+        different = config.clone();
+        different.max_inflight_remote_writes = 64;
         assert!(rdma.configure_admission(&different).is_err());
         different = config;
         different.max_inflight_read_wrs = 64;

@@ -81,8 +81,8 @@ buffer. `Buffer::empty` has no backing allocation.
 
 For RDMA, each sender port charges a read attachment's advertised length
 once, including across pre-acceptance retries. A reverse `remote_write`
-charges the sum of the copy lengths, including repeated source ranges.
-See [READ admission](rdma-capacity.md#read-admission-and-failure).
+reserves a source slot and charges the sum of the copy lengths, including
+repeated source ranges. See [NIC limits](rdma-capacity.md#nic-limits).
 
 ## Stream transports: data frames
 

@@ -41,14 +41,16 @@ use super::{Client, ClientRequest};
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ReadAttachment<'a> {
     pub(crate) source: Option<&'a ReadSource<'a>>,
+    #[cfg(any(feature = "rdma", target_os = "linux", test))]
     pub(crate) charge_bytes: u64,
 }
 
 impl<'a> ReadAttachment<'a> {
-    pub(crate) fn new(source: Option<&'a ReadSource<'a>>, charge_bytes: Option<u64>) -> Self {
+    pub(crate) fn new(source: Option<&'a ReadSource<'a>>, _charge_bytes: Option<u64>) -> Self {
         Self {
             source,
-            charge_bytes: charge_bytes
+            #[cfg(any(feature = "rdma", target_os = "linux", test))]
+            charge_bytes: _charge_bytes
                 .unwrap_or_else(|| source.map_or(0, |source| source.layout().total())),
         }
     }
@@ -351,7 +353,13 @@ impl Client {
         } else {
             RdmaSocket::application_binding(method_name)
         };
+        #[cfg(feature = "rdma")]
         let read_bytes = body.read_charge();
+        // Direct handlers and forwarded managed callbacks use the same
+        // reverse RPC, so both acquire a slot on the selected source NIC.
+        #[cfg(feature = "rdma")]
+        let remote_write =
+            read_bytes != 0 && method_name.as_str() == crate::remote_memory::READ_INTO_TARGET;
         let socket = acquire_for_attempt(
             ctx,
             reroute_deadline.map_or(connect_deadline, |d| d.min(connect_deadline)),
@@ -390,6 +398,20 @@ impl Client {
         if response_deadline <= now {
             return Err(AttemptFailure::deadline());
         }
+        #[cfg(feature = "rdma")]
+        let socket = if remote_write
+            && let (ContextEndpoint::RdmaSession(ingress), Socket::RDMA(path)) =
+                (&ctx.endpoint, &socket)
+            && let Some(other) = ingress.session.remote_write_alternative(
+                path,
+                read_bytes,
+                &bandwidth.attachment,
+                response_deadline,
+            ) {
+            Socket::RDMA(other)
+        } else {
+            socket
+        };
         let failed = |err| {
             AttemptFailure::submission(
                 err,
@@ -412,19 +434,22 @@ impl Client {
             #[cfg(all(feature = "rdma", target_os = "linux"))]
             dispatch,
         } = body.prepare(&path, write_target, response_deadline).await?;
-        if read_bytes != 0 {
-            socket
-                .reserve_rdma_send_bandwidth(
-                    read_bytes,
-                    Some(response_deadline),
-                    #[cfg(feature = "rdma")]
-                    binding,
-                    #[cfg(feature = "rdma")]
-                    &mut bandwidth.attachment,
-                )
-                .await
-                .map_err(failed)?;
-        }
+        #[cfg(feature = "rdma")]
+        let source_guard = if read_bytes != 0
+            && let Socket::RDMA(path) = &socket
+        {
+            path.admit_source(
+                read_bytes,
+                remote_write,
+                binding,
+                response_deadline,
+                &mut bandwidth.attachment,
+            )
+            .await
+            .map_err(failed)?
+        } else {
+            None
+        };
         if std::time::Instant::now() >= response_deadline {
             return Err(AttemptFailure::deadline());
         }
@@ -433,20 +458,23 @@ impl Client {
         // target before submission. Reverse handlers also need a matching
         // connection binding to look them up.
         let (read_source, mut source) = body.serve().unzip();
+        let routes = MemoryRoutes {
+            read_source,
+            write_target: write_target.cloned(),
+            #[cfg(feature = "rdma")]
+            source_guard,
+        };
         #[cfg(feature = "rdma")]
         if let (Some(service), Socket::RDMA(_)) = (&mut source, &socket) {
-            service.set_admitted_ports(bandwidth.attachment.clone(), read_bytes);
+            service.set_admission(
+                &bandwidth.attachment,
+                read_bytes,
+                routes.source_guard.as_ref(),
+            );
         }
         // Response waiting uses the periodic sweep. A full transport queue
         // separately bounds admission by this same absolute deadline.
-        let (msgid, receiver) = body.register(
-            &ctx.state.waiter,
-            response_deadline,
-            MemoryRoutes {
-                read_source,
-                write_target: write_target.cloned(),
-            },
-        );
+        let (msgid, receiver) = body.register(&ctx.state.waiter, response_deadline, routes);
         // SendRequest::bind writes the remaining budget from the registered deadline.
         let mut meta = MsgMeta::request(
             method_name.clone(),
@@ -805,6 +833,7 @@ mod tests {
                 &self.metadata
             }
 
+            #[cfg(feature = "rdma")]
             fn read_charge(&self) -> u64 {
                 0
             }

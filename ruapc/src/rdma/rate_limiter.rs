@@ -6,6 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tokio::sync::Semaphore;
+
 use crate::{Error, ErrorKind, Result};
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
@@ -29,6 +31,9 @@ pub(crate) struct GcraRateLimiter {
 /// Per-port bandwidth policy and independent SEND/RECV budgets.
 #[derive(Debug)]
 pub(crate) struct RdmaBandwidthLimiter {
+    /// All ports of a device share source slots for remote writes. Keeping
+    /// this handle with the port also covers key refresh on a new path.
+    pub(crate) remote_writes: Arc<Semaphore>,
     #[cfg(feature = "metrics")]
     pub(super) metrics: super::read_metrics::ReadMetrics,
     device: String,
@@ -43,7 +48,7 @@ pub(crate) struct RdmaBandwidthLimiter {
     link_bps: AtomicU64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct PortReservation {
     port: Arc<RdmaBandwidthLimiter>,
     bytes: u64,
@@ -53,7 +58,7 @@ struct PortReservation {
 /// Per-port bandwidth grants for one transfer in one direction. Admission
 /// spends bandwidth synchronously, so even an interrupted wait retains its
 /// ready time. Only moving to a second port requires heap storage.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PortReservations<const SEND: bool> {
     first: Option<PortReservation>,
     others: thin_vec::ThinVec<PortReservation>,
@@ -61,6 +66,47 @@ pub(crate) struct PortReservations<const SEND: bool> {
 
 pub(crate) type SendReservations = PortReservations<true>;
 pub(crate) type RecvReservations = PortReservations<false>;
+
+impl SendReservations {
+    /// Skip a fallback port that would reject this write. A retry only
+    /// spends bandwidth for bytes the port has not already admitted.
+    pub(super) fn can_reserve_source(
+        &self,
+        port: &Arc<RdmaBandwidthLimiter>,
+        bytes: u64,
+        deadline: Instant,
+    ) -> bool {
+        let grant = self
+            .first
+            .iter()
+            .chain(&self.others)
+            .find(|g| Arc::ptr_eq(&g.port, port));
+        let unpaid = match grant {
+            Some(g) if g.ready >= deadline => return false,
+            Some(g) => bytes.saturating_sub(g.bytes),
+            None => bytes,
+        };
+        port.can_send_within(unpaid, deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// Preserve the reader's choice of limiting deadline across key refresh.
+    pub(crate) fn reserve_source(
+        &mut self,
+        port: &Arc<RdmaBandwidthLimiter>,
+        bytes: u64,
+        deadline: Instant,
+        read_timeout_limited: bool,
+    ) -> Result<Instant> {
+        self.reserve(port, bytes, Some(deadline)).map_err(|error| {
+            if read_timeout_limited && error.kind == ErrorKind::Timeout && Instant::now() < deadline
+            {
+                Error::new(ErrorKind::RdmaReadTimeout, error.msg)
+            } else {
+                error
+            }
+        })
+    }
+}
 
 impl<const SEND: bool> PortReservations<SEND> {
     pub(crate) fn reserve(
@@ -101,7 +147,14 @@ impl<const SEND: bool> PortReservations<SEND> {
             } else {
                 (&port.recv, "RECV")
             };
-            let delay = port.reserve_delay(limiter, direction, bytes - grant.bytes, deadline)?;
+            let delay = port.reserve_delay(limiter, direction, bytes - grant.bytes, deadline);
+            #[cfg(feature = "metrics")]
+            if let Err(error) = &delay
+                && error.kind == ErrorKind::RdmaRateLimited
+            {
+                port.metrics.rate_limited.increment(1);
+            }
+            let delay = delay?;
             grant.ready = grant.ready.max(Instant::now() + delay);
             grant.bytes = bytes;
         }
@@ -211,6 +264,7 @@ impl GcraRateLimiter {
 }
 
 impl RdmaBandwidthLimiter {
+    #[cfg(test)]
     pub(crate) fn new(
         device: String,
         port_num: u8,
@@ -218,7 +272,26 @@ impl RdmaBandwidthLimiter {
         burst: Duration,
         max_wait: Duration,
     ) -> Self {
+        Self::for_device(
+            device,
+            port_num,
+            bytes_per_sec,
+            burst,
+            max_wait,
+            Arc::new(Semaphore::new(1)),
+        )
+    }
+
+    pub(crate) fn for_device(
+        device: String,
+        port_num: u8,
+        bytes_per_sec: u64,
+        burst: Duration,
+        max_wait: Duration,
+        remote_writes: Arc<Semaphore>,
+    ) -> Self {
         Self {
+            remote_writes,
             #[cfg(feature = "metrics")]
             metrics: super::read_metrics::ReadMetrics::new(&device),
             device,
@@ -305,8 +378,8 @@ impl RdmaBandwidthLimiter {
         (port_ns.max(qp_ns).saturating_add(extra_ns), qp_ns)
     }
 
-    /// Advisory only. A recovery check can defer before local SEND pacing
-    /// consumes its RPC deadline. The normal reservation still owns admission.
+    /// Advisory only. Recovery probes and write routing can skip ports
+    /// with excessive SEND debt. The actual reservation still owns admission.
     pub(super) fn can_send_within(&self, bytes: u64, budget: Duration) -> bool {
         if bytes == 0 {
             return true;
@@ -479,6 +552,51 @@ mod tests {
             .await
             .expect("a stalled waiter blocked another request");
         assert!(Instant::now() >= ready);
+    }
+
+    #[test]
+    fn write_routing_reuses_paid_bytes_without_charging_the_port() {
+        let port = Arc::new(RdmaBandwidthLimiter::new(
+            "nic".into(),
+            1,
+            1,
+            Duration::ZERO,
+            Duration::ZERO,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut paid = SendReservations::default();
+        assert!(paid.can_reserve_source(&port, 1024, deadline));
+        paid.reserve(&port, 1024, Some(deadline)).unwrap();
+        assert!(paid.can_reserve_source(&port, 1024, deadline));
+        assert!(!paid.can_reserve_source(&port, 1025, deadline));
+        assert!(!SendReservations::default().can_reserve_source(&port, 1024, deadline));
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn rate_limit_rejections_count_once_on_each_side() {
+        use crate::test_utils::{DebugValue, TestRecorder};
+
+        let recorder = TestRecorder::new();
+        let port = metrics::with_local_recorder(&recorder, || {
+            Arc::new(RdmaBandwidthLimiter::new(
+                "nic".into(),
+                1,
+                1,
+                Duration::ZERO,
+                Duration::ZERO,
+            ))
+        });
+        port.update_rate(None);
+        let send = SendReservations::default().reserve(&port, 1, None);
+        let recv = RecvReservations::default().reserve(&port, 1, None);
+        for result in [send, recv] {
+            assert_eq!(result.unwrap_err().kind, ErrorKind::RdmaRateLimited);
+        }
+        assert!(recorder.snapshot().iter().any(|(key, _, _, value)| {
+            key.name() == "ruapc.rdma.read.rate_limited.total"
+                && matches!(value, DebugValue::Counter(2))
+        }));
     }
 
     #[test]

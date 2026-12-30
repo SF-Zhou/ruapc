@@ -22,7 +22,7 @@ use crate::{
 /// Wire name of [`MemoryService::read_inline`].
 const READ_INLINE: &str = "MemoryService/read_inline";
 #[cfg(any(feature = "rdma", target_os = "linux"))]
-const READ_INTO_TARGET: &str = "MemoryService/read_into_target";
+pub(crate) const READ_INTO_TARGET: &str = "MemoryService/read_into_target";
 
 /// Request to read byte ranges of the client's read space (TCP/WS/HTTP
 /// fallback of `Context::remote_read`).
@@ -663,6 +663,8 @@ mod tests {
             MemoryRoutes {
                 read_source: Some(route),
                 write_target: Some(target.clone()),
+                #[cfg(feature = "rdma")]
+                source_guard: None,
             },
         );
         ctx.state.waiter.bind_connection(request_id, conn_id);

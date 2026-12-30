@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- Limit concurrent RDMA `remote_write` calls on each source NIC with
+  [`rdma.remote_memory.max_inflight_remote_writes`](docs/rdma-capacity.md#nic-limits)
+  (default 32). Device reports include the limit and current usage.
 - Select the [native InfiniBand service level](docs/rdma-connection.md#parameter-negotiation-and-validation)
   with `rdma.connection.service_level` on the initiator or `ruapcd`.
   Both QPs use the requested value (0–15, default 0).
@@ -43,6 +46,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Update exhaustive `RdmaRemoteMemoryConfig` literals with
+  `max_inflight_remote_writes`. `RdmaDeviceLoad` adds `remote_write_limit`
+  and `remote_writes_in_use`.
 - Upgrade RDMA servers and initiators together for bootstrap v10. Prepare
   requests now carry `service_level`. Include this field in exhaustive
   `RdmaConnectionTuningConfig` and `QpConnectionConfig` literals.

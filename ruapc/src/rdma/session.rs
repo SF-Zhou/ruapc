@@ -476,6 +476,25 @@ impl RdmaSession {
         })
     }
 
+    /// A reverse write can still change its source NIC before exporting
+    /// the keys. Only rescan a busy device, keeping the usual route ranking.
+    pub(crate) fn remote_write_alternative(
+        &self,
+        selected: &RdmaSocket,
+        bytes: u64,
+        reservations: &SendReservations,
+        deadline: Instant,
+    ) -> Option<Arc<RdmaSocket>> {
+        if selected.bandwidth_limiter.remote_writes.available_permits() != 0 {
+            return None;
+        }
+        self.select_where(bytes, &self.cursor, |path| {
+            !path.state.is_suspect()
+                && path.bandwidth_limiter.remote_writes.available_permits() != 0
+                && reservations.can_reserve_source(&path.bandwidth_limiter, bytes, deadline)
+        })
+    }
+
     /// A stall can interrupt admission only while a better route exists.
     /// This check leaves the round-robin cursor for the actual selection.
     pub(super) fn has_healthy_sibling(&self, path_id: u64) -> bool {

@@ -335,14 +335,16 @@ impl RdmaService for () {
         // budget for an early bandwidth refusal. The control RPC's remaining
         // time is rounded up to milliseconds and anchored again on arrival.
         let deadline = ctx.deadline.map_or(deadline, |parent| deadline.min(parent));
-        source
-            .regions(
+        tokio::select! {
+            biased;
+            failure = socket.send_closed(ruapc_wire::RdmaBinding::Path) => Err(failure.into_error()),
+            result = source.regions(
                 socket.device_index(),
                 &socket.bandwidth_limiter,
                 deadline,
                 request.read_timeout_limited,
-            )
-            .await
+            ) => result,
+        }
     }
 }
 
@@ -411,7 +413,7 @@ mod tests {
             (Instant::now(), true, ErrorKind::Timeout),
         ] {
             let (route, mut owner) = serve_read_source(&source);
-            owner.set_admitted_ports(Default::default(), 8);
+            owner.set_admission(&Default::default(), 8, None);
             let (request_id, _pending) = state.waiter.alloc_until(
                 source_deadline,
                 MemoryRoutes {
