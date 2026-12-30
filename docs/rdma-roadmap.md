@@ -64,7 +64,9 @@ requires progress on surviving paths through repeated admission failures
 and refill after credits return. The
 [peer isolation test](../ruapc-demo/README.md#peer-isolation) checks
 that another peer on the same client keeps serving calls and retains
-its paths through those faults. Physical link loss, receive-memory pressure
+its paths through those faults. The [source credit test](../ruapc-demo/README.md#source-credit-recovery)
+checks that both ends reuse their source slots after recovery and release
+them when traffic stops. Physical link loss, receive-memory pressure
 and resource exhaustion during planned migration still need separate experiments.
 
 | Scenario | What to verify |

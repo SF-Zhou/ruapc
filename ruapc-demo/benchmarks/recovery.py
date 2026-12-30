@@ -53,6 +53,8 @@ def run(args, mode, rtr=None, cycle=1):
 
     def server(host, address, device):
         command = [recovery, "server", "--address", address, "--device", device]
+        if args.source_credits:
+            command.append("--source-credits")
         if rtr:
             command.extend(["--rtr-fail-device", args.rtr_fail_device])
         if args.rtr_block_ms:
@@ -79,6 +81,8 @@ def run(args, mode, rtr=None, cycle=1):
         client_cmd.extend(["--ruapcd-bin", str(args.bin_dir / "ruapcd")])
     if args.isolation:
         client_cmd.append("--isolation")
+    if args.source_credits:
+        client_cmd.append("--source-credits")
     if rtr:
         client_cmd.extend(["--rtr", rtr])
     client_cmd.extend(block_args)
@@ -223,6 +227,11 @@ def main():
     parser.add_argument(
         "--isolation", action="store_true", help="run a second server without faults"
     )
+    parser.add_argument(
+        "--source-credits",
+        action="store_true",
+        help="exercise one client peer-read credit and one server write slot per NIC",
+    )
     parser.add_argument("--healthy-server", metavar="HOST", help="defaults to --server")
     parser.add_argument(
         "--healthy-address",
@@ -280,9 +289,9 @@ def main():
     if args.rtr_fail_device is not None:
         if not args.rtr_fail_device or args.rtr_fail_device == args.server_device:
             parser.error("--rtr-fail-device must name a second server NIC")
-        if args.faults is not None or args.isolation:
+        if args.faults is not None or args.isolation or args.source_credits:
             parser.error(
-                "--rtr-fail-device runs separately from --faults and --isolation"
+                "--rtr-fail-device runs separately from --faults, --isolation and --source-credits"
             )
     if not args.isolation and any(
         (args.healthy_server, args.healthy_address, args.healthy_device)

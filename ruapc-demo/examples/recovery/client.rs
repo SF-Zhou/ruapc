@@ -29,7 +29,7 @@ use tokio::{
 
 use super::{
     Command, Fault, LIMIT, PATHS, Result, config,
-    observation::{Peers, View},
+    observation::{CreditPeaks, Peers, View},
     receive, request,
     workload::{HEALTHY_WORKER, Ledger, Worker},
 };
@@ -49,6 +49,9 @@ pub(super) struct Options {
     /// Run a second, healthy echo peer on the same client.
     #[arg(long)]
     isolation: bool,
+    /// Exercise a single peer-read credit and a single remote-write slot.
+    #[arg(long, conflicts_with = "rtr")]
+    source_credits: bool,
     /// Launch a private daemon and sample its diagnostics.
     #[cfg(target_os = "linux")]
     #[arg(long, value_name = "PATH")]
@@ -354,7 +357,7 @@ async fn drain_workers(mut tasks: WorkerTasks, attempts: &mut Attempts) -> Resul
 
 async fn exercise(
     owner: &Owner,
-    bytes: usize,
+    opts: &Options,
     attempts: &mut Attempts,
     baseline: &Snapshot,
     fault: Fault,
@@ -367,8 +370,9 @@ async fn exercise(
         let ctx = owner.ctx.with_endpoint(endpoint.clone());
         healthy.spawn(isolation::traffic(ctx, attempts.healthy, phase.clone()));
     }
-    let (mut tasks, progress) = start_workers(owner, bytes, attempts, &phase)?;
+    let (mut tasks, progress) = start_workers(owner, opts.bytes, attempts, &phase)?;
 
+    let mut warmup_credits = CreditPeaks::default();
     let warmup = Instant::now();
     let before = loop {
         tokio::select! {
@@ -383,7 +387,7 @@ async fn exercise(
             () = sleep(Duration::from_millis(5)) => {}
         }
         if warmup.elapsed() > LIMIT {
-            return Err("mixed workload never became ready".into());
+            return Err(format!("mixed workload never became ready: {warmup_credits:?}").into());
         }
         if warmup.elapsed() < Duration::from_millis(250)
             || !progress.iter().all(|p| p.ready.load(Ordering::Acquire))
@@ -405,7 +409,10 @@ async fn exercise(
         {
             return Err(format!("paths changed during warmup: {current:?}").into());
         }
-        if current.local.primary.covered() && current.remote.primary.covered() {
+        if current.local.primary.covered()
+            && current.remote.primary.covered()
+            && (!opts.source_credits || warmup_credits.observe(&current.local, &current.remote)?)
+        {
             break current;
         }
     };
@@ -432,8 +439,12 @@ async fn exercise(
     let mut detected = None;
     let mut covered = None;
     let mut restored = false;
+    let mut recovered_credits = CreditPeaks::default();
     let mut pressure = (fault == Fault::Capacity).then(capacity::Check::default);
     loop {
+        // A sample taken before the last worker resumed cannot show reuse
+        // in the post-recovery window.
+        let resumed = progress.iter().all(|p| p.first_ok.get().is_some());
         let sample = owner.sample().await?;
         before.check_healthy(&sample)?;
         let view = &sample.primary;
@@ -456,12 +467,20 @@ async fn exercise(
         }
         // A few outstanding calls may never fill a SEND window. In that
         // case a pause can preserve every QP without arming a stall clock.
-        let resumed = progress.iter().all(|p| p.first_ok.get().is_some());
         if view.recovered(&before.local.primary, fault) && (fault != Fault::Pause || resumed) {
             covered.get_or_insert(elapsed);
             if resumed {
-                restored = true;
-                break;
+                restored = if opts.source_credits {
+                    let remote: View = request(PRIMARY, Command::Status)?;
+                    start.elapsed() <= LIMIT
+                        && remote.primary.recovered(&before.remote.primary, fault)
+                        && recovered_credits.observe(&sample, &remote)?
+                } else {
+                    true
+                };
+                if restored {
+                    break;
+                }
             }
         }
         if let Some(result) = healthy.try_join_next() {
@@ -511,6 +530,11 @@ async fn exercise(
     if let Some(check) = &pressure {
         event["capacity"] = json!(check);
     }
+    if opts.source_credits {
+        event["source_credits"] = json!({
+            "before":warmup_credits, "after_coverage":recovered_credits,
+        });
+    }
     println!("{event}");
     let idle = idle?;
     if let Some(check) = pressure {
@@ -530,6 +554,10 @@ async fn exercise(
 
 async fn create_owner(opts: &Options, peers: Peers, rtr: Option<rtr::Mode>) -> Result<Owner> {
     let mut network = config(opts.device.clone());
+    if opts.source_credits {
+        let rdma = network.rdma.as_mut().unwrap();
+        rdma.remote_memory.max_inflight_peer_reads = 1;
+    }
     if let Some(rtr) = rtr {
         rtr.configure(&mut network);
     }
@@ -614,17 +642,9 @@ pub(super) async fn run(opts: Options) -> Result<()> {
     );
     for cycle in 1..=opts.cycles.get() {
         for &fault in &opts.faults {
-            baseline = exercise(
-                &owner,
-                opts.bytes,
-                &mut attempts,
-                &baseline,
-                fault,
-                cycle,
-                mode,
-            )
-            .await
-            .map_err(|e| format!("{mode} cycle {cycle} {fault:?}: {e}"))?;
+            baseline = exercise(&owner, &opts, &mut attempts, &baseline, fault, cycle, mode)
+                .await
+                .map_err(|e| format!("{mode} cycle {cycle} {fault:?}: {e}"))?;
         }
     }
 

@@ -25,6 +25,9 @@ enum Role {
     Server {
         #[arg(long)]
         device: String,
+        /// Limit the server to one outgoing remote write per NIC.
+        #[arg(long, conflicts_with = "rtr_fail_device")]
+        source_credits: bool,
         /// Also advertise this UP device but reject its inbound QPs at RTR.
         #[arg(long)]
         rtr_fail_device: Option<String>,
@@ -121,6 +124,7 @@ fn pause() -> Result<()> {
 
 async fn server(
     device: String,
+    source_credits: bool,
     rtr_fail_device: Option<String>,
     rtr_block_ms: Option<u64>,
     rtr_block_count: u32,
@@ -130,6 +134,9 @@ async fn server(
     let mut config = config(device.clone());
     let rdma = config.rdma.as_mut().unwrap();
     rdma.polling.dispatch_workers = server_dispatch_workers;
+    if source_credits {
+        rdma.remote_memory.max_inflight_remote_writes = 1;
+    }
     let setup_threads = rdma.connection.setup_threads_per_device;
     if rtr_block_count == 2 && rtr_block_count != setup_threads {
         return Err("saturation test requires exactly two setup threads per device".into());
@@ -255,6 +262,7 @@ fn main() -> Result<()> {
     match role {
         Role::Server {
             device,
+            source_credits,
             rtr_fail_device,
             rtr_block_ms,
             rtr_block_count,
@@ -263,6 +271,7 @@ fn main() -> Result<()> {
             ..
         } => runtime.block_on(server(
             device,
+            source_credits,
             rtr_fail_device,
             rtr_block_ms,
             rtr_block_count,
