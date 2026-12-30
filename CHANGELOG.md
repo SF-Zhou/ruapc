@@ -29,9 +29,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   and `bench`. Repeat `--metadata KEY=VALUE` or supply `--metadata-file PATH`.
 - An optional [Echo middleware benchmark](docs/benchmark.md#echo-middleware)
   in `ruapc-demo` for client layers, metadata and extensions.
+- The [two-host RDMA recovery test](ruapc-demo/README.md#two-host-rdma-recovery)
+  checks per-call metadata and receive ring reclamation. The optional
+  `capacity` fault exercises refill under CQ pressure with direct RDMA
+  and `ruapcd`.
+- A [two-NIC RDMA cold-start test](ruapc-demo/README.md#cold-start-with-one-failing-server-nic)
+  verifies that clients can establish a session and keep serving calls when
+  one advertised server NIC fails every transition to RTR. An optional
+  blocking fault measures the effect on a second cold client.
 
 ### Changed
 
+- RDMA connection setup now uses [dedicated threads per local NIC](docs/rdma-connection.md#establishment-and-activation).
+  Each device starts two threads on first use. Configure the count with
+  `rdma.connection.setup_threads_per_device`. A blocked QP transition no
+  longer occupies a Tokio worker. Outbound setup can switch local devices
+  when a provider call stalls and another eligible device has a free worker.
+- [Single-slot RDMA opens](docs/rdma-connection.md#acquisition-repair-and-backoff)
+  can try a second remote NIC after 250 ms. The first verified connection
+  serves the request while the pool cleans up the other attempt.
 - Upgrade the Linux SDK and `ruapcd` together for local protocol `RUAIPC20`.
   Submission descriptors carry per-request metadata. Shared requests
   reserve header space based on the size of the encoded map.

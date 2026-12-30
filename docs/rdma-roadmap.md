@@ -53,12 +53,19 @@ Keep placement decisions in
 
 The [two-host recovery test](../ruapc-demo/README.md#two-host-rdma-recovery)
 exercises direct clients and `ruapcd` with mixed RPCs, zero client retries
-and a per-call execution audit. It covers single and full path loss,
-in-process server restarts and short process pauses. The optional
+and a per-call audit of execution, payloads and request metadata. It covers
+single and full path loss, in-process server restarts and short process
+pauses. The [two-NIC cold-start test](../ruapc-demo/README.md#cold-start-with-one-failing-server-nic)
+checks serial fallback and parallel opening when an advertised server NIC
+cannot enter RTR. The [blocking variant](../ruapc-demo/README.md#blocking-rtr-during-cold-start)
+measures whether an independent client can connect while one server
+worker is stuck at RTR. The optional [CQ pressure test](../ruapc-demo/README.md#cq-pressure)
+requires progress on surviving paths through repeated admission failures
+and refill after credits return. The
 [peer isolation test](../ruapc-demo/README.md#peer-isolation) checks
 that another peer on the same client keeps serving calls and retains
-its paths through those faults. Physical link loss and constrained
-capacity need separate experiments.
+its paths through those faults. Physical link loss, receive-memory pressure
+and resource exhaustion during planned migration still need separate experiments.
 
 | Scenario | What to verify |
 |---|---|

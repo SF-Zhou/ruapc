@@ -4,6 +4,58 @@
 use crate::rdma::RdmaSocketPoolConfig;
 use crate::{BUILD_FEATURES, ListenMode, SocketPoolConfig, Transport};
 
+/// Counts actual INIT -> RTR failures injected on one acceptor NIC.
+#[cfg(feature = "rdma")]
+pub struct RtrFault(std::sync::Arc<crate::rdma::InboundRtrFault>);
+
+#[cfg(feature = "rdma")]
+impl RtrFault {
+    /// Delay the first `count` inbound opens on the failing NIC. Arm before traffic.
+    pub fn block_opens(&self, count: usize, duration: std::time::Duration) -> crate::Result<()> {
+        if count == 0 || duration.is_zero() {
+            return Err(crate::ErrorKind::InvalidArgument.into());
+        }
+        self.0.block.set((count, duration)).map_err(|_| {
+            crate::Error::new(
+                crate::ErrorKind::InvalidArgument,
+                "RTR delay already set".into(),
+            )
+        })
+    }
+
+    /// Elapsed time and completion of each injected synchronous wait, in entry
+    /// order. Sampling does not require any executor or setup worker to run.
+    pub fn blocked_opens(&self) -> Vec<(std::time::Duration, bool)> {
+        self.0
+            .holds
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(start, done)| (done.unwrap_or_else(|| start.elapsed()), done.is_some()))
+            .collect()
+    }
+
+    pub fn opens(&self) -> usize {
+        self.0.opens.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn joins(&self) -> usize {
+        self.0.joins.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Advertise an active device first but reject its inbound QPs at RTR.
+/// Install before traffic on a dedicated server. The fault remains active
+/// for this pool's lifetime, including after its counter handle is dropped.
+#[cfg(feature = "rdma")]
+pub fn fail_inbound_rtr(state: &crate::State, device: &str) -> crate::Result<RtrFault> {
+    let pool = state
+        .socket_pool
+        .rdma_pool()
+        .ok_or(crate::ErrorKind::InvalidArgument)?;
+    pool.fail_inbound_rtr(device).map(RtrFault)
+}
+
 /// Silently fail one or all healthy active inbound paths in a server-local
 /// session. Returns the number selected from the snapshot. A stale session
 /// ID cannot affect paths that replaced it.
@@ -15,6 +67,42 @@ pub fn fail_inbound(state: &crate::State, session_id: u64, all: bool) -> usize {
         .map_or(0, |pool| pool.fail_inbound(session_id, all))
 }
 
+/// Pins the session's QPs and spare CQ credits until drop. Released
+/// reservations follow the normal retirement and CQ drain rules.
+#[cfg(feature = "rdma")]
+#[must_use]
+pub struct CqPressure {
+    _paths: Vec<std::sync::Arc<crate::rdma::RdmaSocket>>,
+    hold: crate::rdma::CqHold,
+}
+
+#[cfg(feature = "rdma")]
+impl CqPressure {
+    /// Number of admissions denied for lack of credits on this CQ since activation.
+    pub fn rejections(&self) -> usize {
+        self.hold.rejections()
+    }
+}
+
+/// Fill the sole CQ on a dedicated, single-device server and silently fail
+/// one healthy inbound path in the specified server-local session.
+/// All outstanding reservations must belong to this session's active paths.
+#[cfg(feature = "rdma")]
+pub fn fail_inbound_at_capacity(
+    state: &crate::State,
+    session_id: u64,
+) -> crate::Result<CqPressure> {
+    let pool = state
+        .socket_pool
+        .rdma_pool()
+        .ok_or(crate::ErrorKind::InvalidArgument)?;
+    let (paths, hold) = pool.fail_inbound_at_capacity(session_id)?;
+    Ok(CqPressure {
+        _paths: paths,
+        hold,
+    })
+}
+
 /// Sample local response waiters and outstanding RDMA accept leases.
 /// Managed network state belongs to the daemon, not the SDK.
 #[cfg(feature = "rdma")]
@@ -24,6 +112,15 @@ pub fn outstanding(state: &crate::State) -> (usize, usize) {
         .rdma_pool()
         .map_or(0, |pool| pool.pending_accept_leases());
     (state.waiter.pending_count(), leases)
+}
+
+/// Registered bytes reserved for receive rings by this process's RDMA pool.
+#[cfg(feature = "rdma")]
+pub fn receive_ring_bytes(state: &crate::State) -> Option<usize> {
+    state
+        .socket_pool
+        .rdma_pool()
+        .map(|pool| pool.receive_ring_bytes())
 }
 
 pub struct BenchOptions {

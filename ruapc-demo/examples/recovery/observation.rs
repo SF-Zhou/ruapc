@@ -14,7 +14,16 @@ pub(super) struct Peers {
     pub healthy: Option<Endpoint>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct RtrStatus {
+    pub healthy: String,
+    pub failed: String,
+    pub setup_threads_per_device: u32,
+    pub opens: usize,
+    pub joins: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct Membership {
     pub session: Option<u64>,
     qps: Vec<u32>,
@@ -31,14 +40,26 @@ pub(super) struct View {
     pub primary: Membership,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub healthy: Option<Membership>,
+    // In the blocked RTR test the server sees several independent sessions.
+    // Enumeration order does not identify which client opened each one.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    other_inbound: std::collections::BTreeMap<u64, Membership>,
     connections: usize,
     registered: usize,
+    cq_connections: u64,
     reserved: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtr: Option<RtrStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    single_server_device: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cq_rejections: Option<usize>,
     reads: u64,
     // Managed snapshots expose SDK admission slots instead of the daemon's
     // internal waiter table. An unavailable counter must not look like zero.
     waiters: Option<usize>,
     leases: Option<usize>,
+    ring_bytes: Option<usize>,
     slots: Option<usize>,
     pub retired: usize,
 }
@@ -49,6 +70,7 @@ impl View {
         let (waiters, leases) = bench_support::outstanding(state);
         view.waiters = Some(waiters);
         view.leases = Some(leases);
+        view.ring_bytes = bench_support::receive_ring_bytes(state);
         Ok(view)
     }
 
@@ -91,6 +113,18 @@ impl View {
                 .iter()
                 .map(|cq| cq.registered_qps)
                 .sum(),
+            cq_connections: report
+                .completion_queues
+                .iter()
+                .map(|cq| cq.connections)
+                .sum(),
+            single_server_device: match report.paths.as_slice() {
+                [path] => Some(match path.direction {
+                    RdmaConnDirection::Inbound => path.path.local.device.clone(),
+                    RdmaConnDirection::Outbound => path.path.remote.device.clone(),
+                }),
+                _ => None,
+            },
             reserved: report
                 .completion_queues
                 .iter()
@@ -100,7 +134,13 @@ impl View {
         };
         for path in report.paths {
             let membership = match (peers, path.direction, path.peer.as_ref()) {
-                (None, RdmaConnDirection::Inbound, None) => &mut view.primary,
+                (None, RdmaConnDirection::Inbound, None) => {
+                    if view.primary.session.is_some_and(|id| id != path.session_id) {
+                        view.other_inbound.entry(path.session_id).or_default()
+                    } else {
+                        &mut view.primary
+                    }
+                }
                 (Some(peers), RdmaConnDirection::Outbound, Some(peer)) => {
                     view.outbound(peers, peer)?
                 }
@@ -122,7 +162,10 @@ impl View {
             let peers = peers.ok_or("unexpected outbound fill on recovery server")?;
             view.outbound(peers, peer)?.filling = true;
         }
-        for membership in std::iter::once(&mut view.primary).chain(view.healthy.as_mut()) {
+        for membership in std::iter::once(&mut view.primary)
+            .chain(view.healthy.as_mut())
+            .chain(view.other_inbound.values_mut())
+        {
             membership.qps.sort_unstable();
             membership.qps.dedup();
         }
@@ -136,23 +179,53 @@ impl View {
             PATHS
         };
         self.primary.covered()
+            && self.other_inbound.is_empty()
             && self.healthy.as_ref().is_none_or(Membership::covered)
-            && self.connections == paths
+            && self.resources_settled(paths, baseline)
+    }
+
+    // The unfillable second NIC can keep the peer in Filling. Count only
+    // published paths here, and check transient setup resources at idle.
+    pub fn single_path_on(&self, healthy: &str) -> bool {
+        self.healthy.is_none()
+            && self.other_inbound.is_empty()
+            && self.single_server_device.as_deref() == Some(healthy)
+            && self.primary.single_path()
+    }
+
+    pub fn inbound_sessions(&self, count: usize) -> bool {
+        self.primary.single_path()
+            && self.other_inbound.len() + 1 == count
+            && self.other_inbound.iter().all(|(&id, other)| {
+                other.single_path() && other.session == Some(id) && self.primary.session != Some(id)
+            })
+    }
+
+    pub fn resources_settled(&self, paths: usize, baseline: Option<&Self>) -> bool {
+        self.connections == paths
             && self.registered == paths
+            && self.cq_connections == paths as u64
             && self.reserved > 0
             && baseline.is_none_or(|old| {
-                self.reserved == old.reserved && self.connections == old.connections
+                self.reserved == old.reserved
+                    && self.connections == old.connections
+                    && self.ring_bytes == old.ring_bytes
             })
             && self.reads == 0
             && matches!(
-                (self.waiters, self.leases, self.slots),
-                (Some(0), Some(0), None) | (None, None, Some(0))
+                (self.waiters, self.leases, self.ring_bytes, self.slots),
+                (Some(0), Some(0), Some(1..), None) | (None, None, None, Some(0))
             )
+            && self.cq_rejections.is_none()
             && self.retired == 0
     }
 }
 
 impl Membership {
+    fn single_path(&self) -> bool {
+        self.session.is_some() && self.paths == 1 && self.qps.len() == 1
+    }
+
     fn complete(&self) -> bool {
         self.session.is_some() && self.paths == PATHS && self.qps.len() == PATHS && !self.filling
     }
@@ -170,6 +243,14 @@ impl Membership {
         self.session != old.session || self.qps != old.qps
     }
 
+    // A failed QP can still be registered and a replacement can be pending.
+    // Only active, healthy members may carry the surviving traffic.
+    pub fn retains(&self, survivors: &Self) -> bool {
+        self.session == survivors.session
+            && survivors.qps.len() == PATHS - 1
+            && survivors.qps.iter().all(|qp| self.qps.contains(qp))
+    }
+
     pub fn detected(&self, old: &Self, fault: Fault) -> bool {
         if fault == Fault::Pause {
             self.stalls > old.stalls
@@ -184,7 +265,7 @@ impl Membership {
         }
         match fault {
             Fault::Pause => !self.changed(old),
-            Fault::One => {
+            Fault::One | Fault::Capacity => {
                 self.session == old.session
                     && self.qps.iter().filter(|n| old.qps.contains(n)).count() == PATHS - 1
             }
@@ -208,6 +289,7 @@ mod tests {
             },
             connections: PATHS,
             registered: PATHS,
+            cq_connections: PATHS as u64,
             reserved: 128,
             slots: Some(0),
             ..View::default()
@@ -238,6 +320,70 @@ mod tests {
     }
 
     #[test]
+    fn rtr_requires_one_healthy_server_path_and_reclaimed_setup_credits() {
+        let mut current = view(1);
+        current.primary.paths = 1;
+        current.primary.qps.truncate(1);
+        current.primary.filling = true;
+        current.single_server_device = Some("working".into());
+        current.connections = 1;
+        current.registered = 1;
+        current.cq_connections = 1;
+        assert!(current.single_path_on("working"));
+        assert!(!current.single_path_on("rejected"));
+        assert!(!current.settled(None));
+        assert!(current.resources_settled(1, None));
+        current.cq_connections += 1;
+        assert!(!current.resources_settled(1, None));
+        current.primary.qps.clear();
+        assert!(!current.single_path_on("working"));
+    }
+
+    #[test]
+    fn blocked_rtr_requires_distinct_active_inbound_sessions() {
+        let mut server = view(1);
+        server.primary.paths = 1;
+        server.primary.qps.truncate(1);
+        assert!(!server.inbound_sessions(2));
+        server.other_inbound.insert(2, server.primary.clone());
+        assert!(!server.inbound_sessions(2));
+        for id in [2, 3] {
+            let mut other = server.primary.clone();
+            other.session = Some(id);
+            other.qps = vec![id as u32];
+            server.other_inbound.insert(id, other);
+            assert!(server.inbound_sessions(id as usize));
+        }
+        assert!(!server.inbound_sessions(2));
+        let wire = serde_json::to_vec(&server).unwrap();
+        let mut server: View = serde_json::from_slice(&wire).unwrap();
+        assert!(server.inbound_sessions(3));
+        server.other_inbound.get_mut(&2).unwrap().qps.clear();
+        assert!(!server.inbound_sessions(3));
+    }
+
+    #[test]
+    fn capacity_requires_the_same_three_original_members_through_refill() {
+        let old = view(1).primary;
+        let mut survivors = old.clone();
+        assert!(!old.retains(&survivors));
+        survivors.qps.pop();
+        survivors.filling = true;
+        assert!(old.retains(&survivors));
+        assert!(!survivors.recovered(&old, Fault::Capacity));
+        let mut current = old.clone();
+        current.qps[3] = 5;
+        assert!(current.retains(&survivors));
+        assert!(current.recovered(&old, Fault::Capacity));
+        current.qps.swap(3, 2);
+        current.qps[3] = 4;
+        assert!(current.recovered(&old, Fault::Capacity));
+        assert!(!current.retains(&survivors));
+        survivors.session = Some(2);
+        assert!(!old.retains(&survivors));
+    }
+
+    #[test]
     fn service_can_recover_before_credits_and_memory() {
         let old = view(1);
         let mut current = view(2);
@@ -255,7 +401,22 @@ mod tests {
         assert!(!current.settled(Some(&old)));
         current.waiters = Some(0);
         current.leases = Some(1);
-        assert!(!current.settled(Some(&old)));
+        current.ring_bytes = Some(1024);
+        assert!(!current.settled(None));
+        current.leases = Some(0);
+        assert!(current.settled(None));
+        let direct = View {
+            waiters: Some(0),
+            leases: Some(0),
+            ring_bytes: Some(2048),
+            slots: None,
+            ..view(1)
+        };
+        assert!(!current.settled(Some(&direct)));
+        current.ring_bytes = direct.ring_bytes;
+        assert!(current.settled(Some(&direct)));
+        current.cq_rejections = Some(0);
+        assert!(!current.settled(Some(&direct)));
     }
 
     #[test]

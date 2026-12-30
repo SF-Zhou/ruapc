@@ -34,14 +34,33 @@ pub(super) struct LocalConnection {
 
 impl LocalConnection {
     pub(super) fn connect(&self, pool: &RdmaSocketPool, remote: &RdmaQpEndpoint) -> Result<()> {
-        pool.bring_qp_to_rts(
-            self.queue_pair.verbs(),
-            &self.endpoint,
-            remote,
-            pool.config.connection.pkey_index,
-            self.config.traffic_class,
-        )
-        .map_err(|err| at_stage("connect queue pair", err))
+        #[cfg(test)]
+        if let Some(gate) = ConnectGate::take(pool, self.endpoint.qp_num) {
+            self.init_for_rtr_fault(pool, remote)?;
+            return gate.block_at_rtr();
+        }
+        pool.qp_connection_config(&self.endpoint, remote, self.config.traffic_class)
+            .and_then(|config| {
+                self.queue_pair
+                    .verbs()
+                    .connect(&config)
+                    .map_err(Error::from)
+            })
+            .map_err(|err| at_stage("connect queue pair", err))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn init_for_rtr_fault(
+        &self,
+        pool: &RdmaSocketPool,
+        remote: &RdmaQpEndpoint,
+    ) -> Result<()> {
+        let config =
+            pool.qp_connection_config(&self.endpoint, remote, self.config.traffic_class)?;
+        self.queue_pair
+            .verbs()
+            .init_for_rtr_fault(&config)
+            .map_err(Error::from)
     }
 
     pub(super) fn register(
@@ -299,14 +318,12 @@ impl RdmaSocketPool {
             })
     }
 
-    pub(super) fn bring_qp_to_rts(
+    fn qp_connection_config(
         &self,
-        qp: &QueuePair,
         local: &RdmaQpEndpoint,
         remote: &RdmaQpEndpoint,
-        pkey_index: u16,
         traffic_class: u8,
-    ) -> Result<()> {
+    ) -> Result<QpConnectionConfig> {
         if local.link_layer != remote.link_layer {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
@@ -320,10 +337,10 @@ impl RdmaSocketPool {
         local.validate()?;
         remote.validate()?;
         let rd_atomic = local.rd_atomic_cap.min(remote.rd_atomic_cap);
-        qp.connect(&QpConnectionConfig {
+        Ok(QpConnectionConfig {
             local_port_num: local.port_num,
             local_gid_index: local.gid_index,
-            pkey_index,
+            pkey_index: self.config.connection.pkey_index,
             link_layer: local.link_layer,
             path_mtu,
             remote_qp_num: remote.qp_num,
@@ -337,7 +354,6 @@ impl RdmaSocketPool {
             ack_timeout: self.config.connection.ack_timeout,
             retry_count: self.config.connection.retry_count,
         })
-        .map_err(Error::from)
     }
 
     fn min_mtu(a: ibv_mtu, b: ibv_mtu) -> ibv_mtu {
@@ -535,5 +551,52 @@ impl RdmaSocketPool {
             }
         });
         Ok(socket)
+    }
+}
+
+/// Hold one real INIT QP on the synchronous connect thread. The sibling QP
+/// uses the same device and must remain free to enter connect.
+#[cfg(test)]
+pub(super) struct ConnectGate {
+    qp_num: u32,
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl ConnectGate {
+    pub(super) fn arm(
+        pool: &RdmaSocketPool,
+        qp_num: u32,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, blocked) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        *pool.connect_gate.lock().unwrap() = Some(Self {
+            qp_num,
+            entered,
+            release: wait,
+        });
+        (blocked, release)
+    }
+
+    // Release the pool lock before waiting on the gate.
+    fn take(pool: &RdmaSocketPool, qp_num: u32) -> Option<Self> {
+        pool.connect_gate
+            .lock()
+            .unwrap()
+            .take_if(|gate| gate.qp_num == qp_num)
+    }
+
+    fn block_at_rtr(self) -> Result<()> {
+        let _ = self.entered.send(());
+        // Dropping the test's sender also unblocks the thread. Keep a hard
+        // limit even if a regression blocks the runtime driving that test.
+        let _ = self
+            .release
+            .recv_timeout(std::time::Duration::from_secs(10));
+        Err(ErrorKind::RdmaError(ruapc_rdma::ErrorKind::IBModifyQueuePairFail).into())
     }
 }

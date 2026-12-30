@@ -6,9 +6,9 @@ use std::sync::atomic::Ordering;
 
 use ruapc_rdma::{Gid, GidType, LinkLayer, Port, ibv_gid};
 use ruapc_rdma_policy::{
-    Candidate, Path, PathClass, PathPreference,
+    Candidate, Path, PathClass, PathPreference, alternate_local_devices,
     assignment::{AdditionPlan, plan_additions},
-    choose_path,
+    choose_hedge, choose_path,
     coverage::eligible_remote_nics,
 };
 
@@ -143,6 +143,7 @@ impl RdmaSocketPool {
                                 LinkLayer::Unspecified => continue,
                             };
                             matches.push(PathCandidate {
+                                alternate_devices: Vec::new(),
                                 local_device_index,
                                 remote: DeviceSelection {
                                     device_name: remote_device.name.clone(),
@@ -277,18 +278,70 @@ impl RdmaSocketPool {
             },
         )
         .into_iter()
-        .map(|index| plan.candidates[index].clone())
+        .map(|index| {
+            let chosen = &plan.candidates[index];
+            // A single slot can switch remote NICs as well. Parallel slots
+            // retain their individual coverage targets.
+            let preference = PathPreference {
+                remote_device: (max > 1).then_some(chosen.path.remote.device.as_str()),
+                avoided_remote_nics: avoided,
+            };
+            self.for_attempt(chosen, &views, preference)
+        })
         .collect()
     }
 
-    pub(super) fn select_candidate<'a>(
+    /// A speculative attempt must use a different remote NIC. The plan
+    /// already excludes remotes in backoff and local devices ruled out by
+    /// this pass. Do not hedge onto a route we are trying to avoid.
+    pub(super) fn plan_hedge(
         &self,
         peer: &PeerState,
-        candidates: &'a [PathCandidate],
+        plan: &ConnectPlan,
+        projected: &[RdmaPathInfo],
+        avoided: &HashSet<String>,
+    ) -> Option<PathCandidate> {
+        let [first] = projected else { return None };
+        let views = self.placement_snapshot(peer, &plan.candidates, &plan.remote_info, projected);
+        let index = choose_hedge(
+            &views,
+            &first.remote.device,
+            avoided,
+            self.config.path.subnet_policy,
+            [self.pseudo_random(), self.pseudo_random()],
+        )?;
+        let chosen = &plan.candidates[index];
+        let preference = PathPreference {
+            remote_device: Some(&chosen.path.remote.device),
+            avoided_remote_nics: avoided,
+        };
+        Some(self.for_attempt(chosen, &views, preference))
+    }
+
+    fn for_attempt(
+        &self,
+        chosen: &PathCandidate,
+        views: &[Candidate<'_>],
+        preference: PathPreference<'_>,
+    ) -> PathCandidate {
+        let mut attempt = chosen.clone();
+        attempt.alternate_devices = alternate_local_devices(
+            views,
+            chosen.local_device_index,
+            preference,
+            self.config.path.subnet_policy,
+        );
+        attempt
+    }
+
+    pub(super) fn select_candidate(
+        &self,
+        peer: &PeerState,
+        candidates: &[PathCandidate],
         preference: PathPreference<'_>,
         remote_info: &RdmaPeerAdvertisement,
         session_paths: &[RdmaPathInfo],
-    ) -> Result<&'a PathCandidate> {
+    ) -> Result<PathCandidate> {
         let views = self.placement_snapshot(peer, candidates, remote_info, session_paths);
         let index = choose_path(
             &views,
@@ -305,7 +358,7 @@ impl RdmaSocketPool {
                 ),
             )
         })?;
-        Ok(&candidates[index])
+        Ok(self.for_attempt(&candidates[index], &views, preference))
     }
 
     fn gid_index_is_rocev2(port: &Port, gid_index: u8) -> bool {
@@ -365,6 +418,8 @@ impl RdmaSocketPool {
 pub(super) struct PathCandidate {
     /// Index of the local device in `devices`.
     pub(super) local_device_index: usize,
+    /// Populated at launch for attempts that can switch local devices.
+    pub(super) alternate_devices: Vec<usize>,
     /// Remote device/port/GID to request in `prepare_connection`.
     pub(super) remote: DeviceSelection,
     /// Negotiated local settings, shared by CQ selection and QP setup.
@@ -424,6 +479,7 @@ mod path_selection_tests {
 
     fn candidate(local_index: usize, remote_dev: &str) -> PathCandidate {
         PathCandidate {
+            alternate_devices: Vec::new(),
             local_device_index: local_index,
             remote: DeviceSelection {
                 device_name: remote_dev.into(),
@@ -724,6 +780,31 @@ mod path_selection_tests {
             )
             .unwrap();
         assert_eq!(chosen.local_device_index, 1);
+    }
+
+    #[tokio::test]
+    async fn a_single_slot_can_escape_a_stalled_local_device_across_remote_nics() {
+        let pool = make_pool();
+        let peer = peer();
+        let mut plan = ConnectPlan {
+            remote_info: Arc::new(remote_info(&[("a", 0), ("b", 0)])),
+            candidates: vec![candidate(0, "a"), candidate(1, "b")],
+        };
+        let pick = |plan: &ConnectPlan, cap| {
+            pool.plan_additions(&peer, plan, &[], &HashSet::new(), cap, 1)
+                .remove(0)
+        };
+        assert!(pick(&plan, 2).alternate_devices.is_empty());
+        let first = pick(&plan, 1);
+        let other = 1 - first.local_device_index;
+        assert_eq!(first.alternate_devices, [other]);
+        let stalled = PathFailure::DeviceBusy(ErrorKind::Timeout.into());
+        assert!(stalled.is_local());
+        assert!(plan.discard_failed(&first, &stalled));
+        let next = pick(&plan, 1);
+        assert_eq!(next.local_device_index, other);
+        assert!(next.alternate_devices.is_empty());
+        assert!(!pool.is_blacklisted(&peer, &first));
     }
 
     #[tokio::test]

@@ -273,6 +273,9 @@ Source release and dispatch validity follow the
 
 `rdma.polling.poll_threads_per_device` bounds CQ shards, each with one OS
 poll thread. Shards start lazily and share the pool's dispatcher workers.
+Only starts for the same device serialize. Provider CQ creation runs
+outside the pool lock, so other devices can reserve credits and reports
+can inspect the shards already published.
 Admission tries shards in increasing reserved fraction, rotates equal loads,
 and rechecks the budget before creating the QP. Failure to fit on one shard,
 or to create another shard, does not prevent admission on another fitting

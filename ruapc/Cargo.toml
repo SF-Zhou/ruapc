@@ -26,7 +26,7 @@ metrics = [
     "dep:metrics-summary-sink-remote",
 ]
 # Internal fixtures for integration tests.
-test-support = []
+test-support = ["ruapc-rdma?/test-support"]
 rdma = [
     "dep:ruapc-rdma",
     "dep:ruapc-rdma-policy",

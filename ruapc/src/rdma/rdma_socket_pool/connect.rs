@@ -35,6 +35,13 @@ impl RdmaSocketPool {
         let prepared = self
             .prepare_stripe(peer, state, candidate, batch, attempt_id)
             .await?;
+        // The controller polls both contenders in one FuturesUnordered.
+        // After a successful activation it publishes or rolls back that QP
+        // before polling its sibling again.
+        let _activation = match &batch.activation {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         prepared.socket().release_sends();
         let budget = self.bootstrap_client.timeout.min(Duration::from_secs(1));
         prepared
@@ -123,11 +130,10 @@ impl RdmaSocketPool {
                 }
             };
             attempted += 1;
-            // No further filtering is needed for the final pair. Transfer
-            // its owned device names directly into the handshake future.
+            // No further filtering is needed for the final pair.
             if plan.candidates.len() == 1 {
-                let only = plan.candidates.pop().unwrap();
-                match attempt(only).await {
+                plan.candidates.clear();
+                match attempt(candidate).await {
                     Ok(value) => return Ok(value),
                     Err(failure) => break failure,
                 }
@@ -136,7 +142,6 @@ impl RdmaSocketPool {
                 Ok(value) => return Ok(value),
                 Err(failure) => failure,
             };
-            let candidate = candidate.clone();
             if !plan.discard_failed(&candidate, &failure) {
                 return Err(failure);
             }
@@ -274,6 +279,8 @@ pub(super) enum PathFailure {
     TryNext(Error),
     /// Only a different local device or a smaller CQ reservation may work.
     DeviceFull(Error),
+    /// A local setup job stalled while another device could serve this NIC.
+    DeviceBusy(Error),
     /// Prepare was refused. Do not try more GIDs on the same remote NIC.
     PrepareOverloaded(Error),
     /// Local setup or registration failed. Do not penalize the peer.
@@ -286,13 +293,17 @@ pub(super) enum PathFailure {
 
 impl PathFailure {
     pub(super) fn is_local(&self) -> bool {
-        matches!(self, Self::Local(_) | Self::DeviceFull(_))
+        matches!(
+            self,
+            Self::Local(_) | Self::DeviceFull(_) | Self::DeviceBusy(_)
+        )
     }
 
     pub(super) fn map_error(self, f: impl FnOnce(Error) -> Error) -> Self {
         match self {
             Self::TryNext(err) => Self::TryNext(f(err)),
             Self::DeviceFull(err) => Self::DeviceFull(f(err)),
+            Self::DeviceBusy(err) => Self::DeviceBusy(f(err)),
             Self::PrepareOverloaded(err) => Self::PrepareOverloaded(f(err)),
             Self::Local(err) => Self::Local(f(err)),
             Self::SessionGone(err) => Self::SessionGone(f(err)),
@@ -304,6 +315,7 @@ impl PathFailure {
         match self {
             Self::TryNext(err)
             | Self::DeviceFull(err)
+            | Self::DeviceBusy(err)
             | Self::PrepareOverloaded(err)
             | Self::Local(err)
             | Self::SessionGone(err)
@@ -329,6 +341,9 @@ impl ConnectPlan {
     ) -> bool {
         match failure {
             PathFailure::TryNext(_) => self.candidates.retain(|other| other.path != candidate.path),
+            PathFailure::DeviceBusy(_) => self
+                .candidates
+                .retain(|other| other.local_device_index != candidate.local_device_index),
             PathFailure::DeviceFull(_) => self.candidates.retain(|other| {
                 other.local_device_index != candidate.local_device_index
                     || other

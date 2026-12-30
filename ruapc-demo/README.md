@@ -363,12 +363,17 @@ with a lent destination. The last three use `--bytes` (1 byte to 4 MiB,
 default 1 MiB). Small typed bodies may fit inline. Each worker must succeed
 before injection, after acknowledgement and again after coverage returns.
 
-One cycle runs `--faults one,all,restart,pause` in order. Select a subset
-with a comma-separated list. None of the faults changes the physical link.
+For a failure during the very first connection, use the separate
+[two-NIC RTR test](#cold-start-with-one-failing-server-nic).
+The default cycle runs `--faults one,all,restart,pause` in order. To include
+CQ pressure, pass `--faults one,capacity,all,restart,pause`. Use
+`--faults capacity --cycles 5 --isolation` to repeat only that fault with
+a healthy peer. None of the faults changes the physical link.
 
 | Fault | Server action | Expected recovery on both sides |
 |---|---|---|
 | `one` | Silently retire one active inbound QP. | Same session, three original QP numbers and one replacement. |
+| `capacity` | Reserve all spare CQ credits, retire one inbound path and retain its QP until release. | Every worker completes a new call on the original survivors while refill is blocked. Only the lost path is replaced. |
 | `all` | Retire all four inbound QPs in the selected session. | New session with four active QPs. |
 | `restart` | Stop and recreate the server in the same process at the same address, preserving the audit. | New session and release of the old server state. |
 | `pause` | Suspend only the example server process for 350 ms. | Same session and QP numbers, with no suspect paths left. |
@@ -386,6 +391,8 @@ locally on each host. Immediate reuse of a QP number can obscure a replacement.
 
 `reclaimed_ms` includes draining workers and observing both ends idle.
 Connections, registered QPs and reserved CQ credits must return to baseline.
+Direct clients and both servers also check the bytes reserved for receive
+rings (`ring_bytes`) against their own baseline.
 READ usage, outstanding waiters, pending accept leases and retired server
 states must clear. The daemon reports SDK admission slots in place of internal
 waiters and leases. Unavailable counters are `null`. These observations bound
@@ -400,6 +407,133 @@ once (`failed_after_entry` counts those that did). During a pause only
 `ConnectionClosed` before handler entry is permitted, since changing paths
 during admission can require a retry. Duplicate entries, corrupt data and
 unrestored lent destinations fail the run.
+
+Every worker alternates empty metadata with a binary `trace-id` derived
+from the worker and sequence numbers. The healthy echo has a separate
+worker ID. Each handler checks the exact fields against the request body
+before accessing any attachment. A missing, stale or extra field fails
+the audit even if the reply is lost. The final `metadata.empty` and
+`metadata.traced` counts sum to `issued - failed + failed_after_entry`
+on the primary and to `issued` on the healthy peer.
+
+#### Cold start with one failing server NIC
+
+Use one client NIC and two distinct server NICs. Both server NICs need
+an active, advertised port compatible with the client NIC. Use the healthy
+network for the TCP bootstrap address and select the other server NIC
+with `--rtr-fail-device`.
+
+```bash
+python3 ruapc-demo/benchmarks/recovery.py \
+  --server "$server_host" --client "$client_host" --address "$server_ip:0" \
+  --server-device "$server_nic" --rtr-fail-device "$second_server_nic" \
+  --client-device "$client_nic" --bin-dir "$bin_dir" \
+  --workers 8 --cycles 3 > "$out/rtr.jsonl"
+```
+
+The test server advertises the failing NIC first. Each incoming prepare on
+that device allocates a QP, reserves CQ credits and performs the real
+RESET → INIT transition. The test then injects `IBModifyQueuePairFail`
+in place of INIT → RTR (ready to receive). This exercises the acceptor
+error path without changing port state or sending data on the failing NIC.
+It does not measure a provider timeout or physical link loss.
+
+Each cycle starts fresh server and client processes, including a fresh
+daemon in managed mode, for each of two cases. The controller resets
+`--timeout` (default 300 seconds) for each case. It leaves the client's
+five-second connection timeout unchanged. Run this separately from
+`--faults` and `--isolation`.
+
+| `rtr` | Required behavior |
+|---|---|
+| `serial` | With one connection slot, the first RPC must try the rejected NIC and reach the healthy NIC during the same acquisition. |
+| `parallel` | With a slot for each NIC, traffic must progress on the healthy path while another attempt to join the session on the failing NIC is rejected. |
+
+Each record reports `first_rpc_ms` from the initial echo through its
+verified reply, including cold acquisition. Both cases require at least
+one rejection during open (`traffic.before.remote.rtr.opens`). Parallel
+also requires `joins` to increase during traffic. All four workloads run
+for at least one second with zero RPC retries and zero tolerated errors.
+Both ends must retain their original session and sole active QP on the
+healthy server NIC. A background fill can stay pending while the second
+NIC is unavailable. After traffic drains, `traffic.resources` must show
+just one connection's CQ reservations and no outstanding setup leases.
+
+#### Blocking RTR during cold start
+
+Add `--rtr-block-ms` (1–4000) to hold one or two failing opens after INIT.
+Each hold occupies a setup thread on the failing server NIC, retaining
+the QP and CQ credits until the injected error returns. Additional attempts
+on that NIC can wait for setup capacity. A real provider may also hold
+internal locks or block indefinitely.
+
+```bash
+python3 ruapc-demo/benchmarks/recovery.py \
+  --server "$server_host" --client "$client_host" --address "$server_ip:0" \
+  --server-device "$server_nic" --rtr-fail-device "$second_server_nic" \
+  --client-device "$client_nic" --bin-dir "$bin_dir" \
+  --rtr-block-ms 1500 --rtr-block-count 2 \
+  --server-workers 8 --server-dispatch-workers 8 \
+  --cycles 3 > "$out/rtr-block.jsonl"
+```
+
+This mode uses 16-byte echoes with zero RPC retries. Omit `--workers` and
+`--bytes`. Each client has its own pool and, in managed mode, its own
+daemon. The `primary` opens serially or in parallel as above. The other
+clients open in parallel after the server confirms entry over stdio.
+
+| `--rtr-block-count` | Required ordering |
+|---|---|
+| `1` (default) | The independent `observer` starts after the primary blocks. |
+| `2` | A `secondary` client starts after the first hold. The `observer` starts only after both setup threads on the failing device are simultaneously blocked. |
+
+`first_rpc_ms` includes acquisition. For every parallel cold RPC, the
+controller requires a verified reply followed by a server sample showing
+the holds still active (`completed_while_blocked`). The observer must see
+the requested count at both `blocked_at_start` and `blocked_after_reply`.
+
+The serial primary starts with one connection slot. After 250 ms of
+waiting for the failing server NIC it can try the other server NIC on
+the same client device. For `--rtr-block-ms` of 500 or more, the controller
+also requires the serial primary's verified reply before the first hold
+ends (`primary.require_before_release`). The extra 250 ms allows time for
+setup, the echo and a control round trip. Shorter holds still require a
+successful serial reply, which may arrive after release. The controller
+uses the requested duration for this rule and samples actual server state
+to check ordering. The first hold duration appears in `block_ms` and all
+durations in `blocks_ms`. If the controller misses the interval, use a
+longer delay.
+
+Each client sends a new echo after release. The audit requires all later
+calls to succeed, a separate active server session per client and one
+healthy path per client. The controller fails if any cold call fails or
+if a required reply lacks evidence of completion before release.
+
+Vary `--server-workers` for the Tokio runtime and `--server-dispatch-workers`
+for RDMA receive dispatch. Both default to 8 here, independently of
+`rdma.connection.setup_threads_per_device` (default 2). Repeat trials
+and include a delay above the one-second
+[activation budget](../docs/rdma-connection.md#establishment-and-activation).
+
+#### CQ pressure
+
+The opt-in `capacity` fault uses a dedicated primary server with one
+device and one CQ shard. A test-only reservation fills the remaining
+[software CQ budget](../docs/rdma-capacity.md). Holding the failed QP
+keeps its own credits charged. The poller continues to drain completions.
+The server counts actual admissions denied by that CQ, so keep unrelated
+traffic off the test server.
+
+The `capacity` object records the first observed denial (`first_rejection_ms`)
+and the three original active paths on each side (`local`, `remote`).
+Only calls started after observing a denial count toward `workers_ok`.
+The client waits for all workers and at least two denials before requesting
+release. It checks the cumulative `rejections` against a conservative upper
+bound of one initial attempt plus one per 100 ms since injection, based on
+the [minimum backoff](../docs/rdma-connection.md#acquisition-repair-and-backoff).
+`release_ms` records the acknowledgement of dropping the hold. Credits
+still follow [normal retirement](../docs/rdma-capacity.md#retirement-and-credit-reuse).
+The same three paths must survive refill and the idle check on both ends.
 
 #### Peer isolation
 

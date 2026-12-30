@@ -665,6 +665,16 @@ impl QueuePair {
         Ok(())
     }
 
+    /// Exercise the real RESET -> INIT transition before an injected RTR
+    /// failure. The caller must discard this QP without connecting it.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn init_for_rtr_fault(&self, config: &QpConnectionConfig) -> Result<()> {
+        config.validate()?;
+        let (mut attr, mask) = config.init_attributes();
+        self.modify(&mut attr, mask.0 as _)
+    }
+
     /// Posts a raw send work request chain.
     ///
     /// On failure returns the offending work request (`bad_wr`) alongside

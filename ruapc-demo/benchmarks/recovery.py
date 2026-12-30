@@ -10,6 +10,10 @@ import signal
 import subprocess
 import sys
 
+# A single-slot acquisition can try another remote after 250 ms. Leave
+# another 250 ms for that handshake, the echo and a control round trip.
+SERIAL_BLOCK_MIN_MS = 500
+
 
 @contextmanager
 def remote(host, timeout, command):
@@ -36,11 +40,31 @@ def reply(server, client):
     client.stdin.flush()
 
 
-def run(args, mode):
+def run(args, mode, rtr=None, cycle=1):
     recovery = str(args.bin_dir / "recovery")
+    block_args = []
+    if args.rtr_block_ms:
+        block_args = [
+            "--rtr-block-ms",
+            str(args.rtr_block_ms),
+            "--rtr-block-count",
+            str(args.rtr_block_count),
+        ]
 
     def server(host, address, device):
         command = [recovery, "server", "--address", address, "--device", device]
+        if rtr:
+            command.extend(["--rtr-fail-device", args.rtr_fail_device])
+        if args.rtr_block_ms:
+            command.extend(
+                [
+                    *block_args,
+                    "--server-workers",
+                    str(args.server_workers),
+                    "--server-dispatch-workers",
+                    str(args.server_dispatch_workers),
+                ]
+            )
         return remote(host, args.timeout, command)
 
     client_cmd = [
@@ -55,7 +79,12 @@ def run(args, mode):
         client_cmd.extend(["--ruapcd-bin", str(args.bin_dir / "ruapcd")])
     if args.isolation:
         client_cmd.append("--isolation")
+    if rtr:
+        client_cmd.extend(["--rtr", rtr])
+    client_cmd.extend(block_args)
     for option in ("bytes", "workers", "cycles", "faults"):
+        if rtr and option == "cycles":
+            continue
         value = getattr(args, option)
         if value is not None:
             client_cmd.append(f"--{option}={value}")
@@ -98,6 +127,27 @@ def run(args, mode):
                 last = json.loads(line)
                 if not isinstance(last, dict) or last.get("mode") != mode:
                     sys.exit(f"invalid {mode} recovery report")
+                if rtr:
+                    if last.get("rtr") != rtr:
+                        sys.exit(f"missing {rtr} RTR report")
+                    if args.rtr_block_ms:
+                        starts = {"observer": args.rtr_block_count}
+                        if args.rtr_block_count == 2:
+                            starts["secondary"] = 1
+                        if len(
+                            last.get("blocks_ms", [])
+                        ) != args.rtr_block_count or any(
+                            last.get(name, {}).get("blocked_at_start") != count
+                            for name, count in starts.items()
+                        ):
+                            sys.exit("missing blocked RTR or independent client result")
+                        last["primary"]["require_before_release"] = (
+                            rtr == "parallel"
+                            or args.rtr_block_ms >= SERIAL_BLOCK_MIN_MS
+                        )
+                        last["server_workers"] = args.server_workers
+                        last["server_dispatch_workers"] = args.server_dispatch_workers
+                    line = (json.dumps(dict(last, cycle=cycle)) + "\n").encode()
                 sys.stdout.buffer.write(line)
                 sys.stdout.buffer.flush()
         for child in servers.values():
@@ -120,6 +170,7 @@ def run(args, mode):
             ):
                 sys.exit(f"missing successful {mode} healthy peer audit")
     signal.alarm(0)
+    return last
 
 
 def stop(signum, _frame):
@@ -136,6 +187,40 @@ def main():
     parser.add_argument("--server-device", required=True, metavar="NIC")
     parser.add_argument("--client-device", required=True, metavar="NIC")
     parser.add_argument(
+        "--rtr-block-ms",
+        type=int,
+        metavar="MS",
+        help=(
+            "Block failing server RTRs for 1–4000 ms. At "
+            f"{SERIAL_BLOCK_MIN_MS} ms or longer the serial primary must also "
+            "reply before release."
+        ),
+    )
+    parser.add_argument(
+        "--rtr-block-count",
+        type=int,
+        choices=(1, 2),
+        help="Number of simultaneous blocked opens before the observer starts (default 1)",
+    )
+    parser.add_argument(
+        "--server-workers",
+        type=int,
+        help="Tokio server worker count for --rtr-block-ms (default 8)",
+    )
+    parser.add_argument(
+        "--server-dispatch-workers",
+        type=int,
+        help="RDMA receive dispatch tasks for --rtr-block-ms (default 8)",
+    )
+    parser.add_argument(
+        "--rtr-fail-device",
+        metavar="NIC",
+        help=(
+            "Run serial and parallel cold starts with a second UP server NIC "
+            "that fails every INIT to RTR transition. Each cycle uses fresh processes."
+        ),
+    )
+    parser.add_argument(
         "--isolation", action="store_true", help="run a second server without faults"
     )
     parser.add_argument("--healthy-server", metavar="HOST", help="defaults to --server")
@@ -149,14 +234,56 @@ def main():
     )
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--mode", choices=("direct", "managed", "both"), default="both")
-    parser.add_argument("--timeout", type=int, default=300, help="seconds per mode")
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=300,
+        help="seconds per run, reset for each RTR cycle and strategy",
+    )
     parser.add_argument("--bytes", type=int)
     parser.add_argument("--workers", type=int)
     parser.add_argument("--cycles", type=int)
-    parser.add_argument("--faults", help="comma-separated fault sequence")
+    parser.add_argument(
+        "--faults",
+        help=(
+            "Comma-separated sequence, defaults to one,all,restart,pause. "
+            "Include capacity to block path replacement with CQ pressure."
+        ),
+    )
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.cycles is not None and args.cycles <= 0:
+        parser.error("--cycles must be positive")
+    if args.rtr_block_ms is not None:
+        if args.rtr_block_count is None:
+            args.rtr_block_count = 1
+        if not args.rtr_fail_device or not 1 <= args.rtr_block_ms <= 4000:
+            parser.error("--rtr-block-ms requires --rtr-fail-device and 1–4000 ms")
+        if args.bytes is not None or args.workers is not None:
+            parser.error(
+                "--rtr-block-ms uses cold clients with fixed-size echo requests"
+            )
+        if args.server_workers is None:
+            args.server_workers = 8
+        if args.server_dispatch_workers is None:
+            args.server_dispatch_workers = 8
+        if (
+            not 1 <= args.server_workers <= 256
+            or not 1 <= args.server_dispatch_workers <= 256
+        ):
+            parser.error("server worker counts must be in 1–256")
+    elif args.rtr_block_count is not None:
+        parser.error("--rtr-block-count requires --rtr-block-ms")
+    elif args.server_workers is not None or args.server_dispatch_workers is not None:
+        parser.error("server worker counts require --rtr-block-ms")
+    if args.rtr_fail_device is not None:
+        if not args.rtr_fail_device or args.rtr_fail_device == args.server_device:
+            parser.error("--rtr-fail-device must name a second server NIC")
+        if args.faults is not None or args.isolation:
+            parser.error(
+                "--rtr-fail-device runs separately from --faults and --isolation"
+            )
     if not args.isolation and any(
         (args.healthy_server, args.healthy_address, args.healthy_device)
     ):
@@ -174,8 +301,32 @@ def main():
 
     for sig in (signal.SIGALRM, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stop)
+    cold_failures = 0
+    missed_blocks = 0
     for mode in ("direct", "managed") if args.mode == "both" else (args.mode,):
-        run(args, mode)
+        if args.rtr_fail_device:
+            for cycle in range(1, (args.cycles or 1) + 1):
+                for rtr in ("serial", "parallel"):
+                    report = run(args, mode, rtr, cycle)
+                    if args.rtr_block_ms:
+                        cold_failures += report["failed"]
+                        required = ["observer"]
+                        if report["primary"]["require_before_release"]:
+                            required.append("primary")
+                        if args.rtr_block_count == 2:
+                            required.append("secondary")
+                        missed_blocks += sum(
+                            report[name]["error"] is None
+                            and not report[name]["completed_while_blocked"]
+                            for name in required
+                        )
+        else:
+            run(args, mode)
+    if cold_failures or missed_blocks:
+        sys.exit(
+            f"Cold RPC failures: {cold_failures}. "
+            f"Replies missing evidence of completion before RTR release: {missed_blocks}."
+        )
 
 
 if __name__ == "__main__":

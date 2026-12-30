@@ -36,6 +36,9 @@ impl RdmaSocketPoolConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct RdmaConnectionTuningConfig {
     pub qp: RdmaQueuePairConfig,
+    /// Dedicated setup threads per local device, started on first use.
+    /// Incoming and outgoing connections share these threads. Range 1–64.
+    pub setup_threads_per_device: u32,
     /// Requested receive depth. The data SEND window is half the negotiated
     /// depth, rounded down to a minimum of one work request.
     pub recv_queue_len: u32,
@@ -77,6 +80,7 @@ impl Default for RdmaConnectionTuningConfig {
         };
         Self {
             qp: RdmaQueuePairConfig::default(),
+            setup_threads_per_device: 2,
             recv_queue_len: 8,
             pkey_index: 0,
             send_signal_interval: 8,
@@ -98,6 +102,11 @@ impl RdmaConnectionTuningConfig {
     pub const MAX_INLINE_FRAME_SIZE: u32 = (MAX_MSG_SIZE - 1) as u32;
 
     fn validate(&self) -> Result<()> {
+        if !(1..=64).contains(&self.setup_threads_per_device) {
+            return Err(invalid_config(
+                "rdma.connection.setup_threads_per_device must be in 1..=64",
+            ));
+        }
         if self.qp.max_send_wr < Self::MIN_RECV_QUEUE_LEN {
             return Err(invalid_config(format!(
                 "rdma.connection.qp.max_send_wr must be at least {}",
@@ -660,6 +669,13 @@ mod tests {
     #[test]
     fn rejects_invalid_effective_limits() {
         let mut config = RdmaSocketPoolConfig::default();
+        assert_eq!(config.connection.setup_threads_per_device, 2);
+        config.connection.setup_threads_per_device = 0;
+        assert!(config.validate().is_err());
+        config.connection.setup_threads_per_device = 65;
+        assert!(config.validate().is_err());
+        config.connection.setup_threads_per_device = 4;
+        config.validate().unwrap();
         config.connection.recv_queue_len = 0;
         assert!(config.validate().is_err());
         config.connection = RdmaConnectionTuningConfig::default();

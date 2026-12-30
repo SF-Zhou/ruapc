@@ -68,6 +68,8 @@ impl RdmaConnectionConfig {
 struct Ledger {
     used: Demand,
     retired: Demand,
+    #[cfg(feature = "test-support")]
+    rejections: usize,
 }
 
 #[derive(Debug)]
@@ -97,11 +99,39 @@ impl CqBudget {
         (self.entries(ledger.used) as u32, ledger.used.connections)
     }
 
+    #[cfg(feature = "test-support")]
+    pub(super) fn spare(&self, pinned: usize) -> crate::Result<Option<Demand>> {
+        // The pool lock excludes new setup, but the poller can still release
+        // retired credits. Only pinned QPs keep their reservations throughout.
+        let (used, connections) = self.snapshot();
+        if connections != pinned as u64 {
+            return Err(crate::Error::new(
+                crate::ErrorKind::InvalidArgument,
+                format!("CQ pressure pinned {pinned} paths but found {connections} reservations"),
+            ));
+        }
+        let entries = self.capacity - used;
+        Ok((entries != 0).then_some(Demand {
+            base: u64::from(entries),
+            reads: 0,
+            connections: 1,
+        }))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn rejections(&self) -> usize {
+        self.ledger.lock().unwrap().rejections
+    }
+
     pub(super) fn reserve(&self, demand: Demand) -> bool {
         let mut ledger = self.ledger.lock().unwrap();
         let mut next = ledger.used;
         next.add(demand);
         if self.entries(next) > u64::from(self.capacity) {
+            #[cfg(feature = "test-support")]
+            {
+                ledger.rejections += 1;
+            }
             return false;
         }
         ledger.used = next;
@@ -209,6 +239,41 @@ mod tests {
         assert_eq!(budget.snapshot().0, 42);
         budget.release_drained(retired);
         assert_eq!(budget.snapshot().0, 40);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn spare_credits_block_admission_until_retired_and_drained() {
+        let budget = CqBudget::new(100, 32);
+        let path = demand(2, 64);
+        assert!(budget.reserve(path));
+        // Even a retirement already taken by a bounded drain can release
+        // capacity during pressure. Refuse injection until the empty poll.
+        assert!(budget.reserve(path));
+        budget.retire(path);
+        let mut drain = CqDrain::default();
+        drain.begin(&budget);
+        assert!(budget.spare(1).is_err());
+        assert!(!drain.polled(&budget, 0, 64));
+        let spare = budget.spare(1).unwrap().unwrap();
+        assert_eq!((spare.base, spare.reads), (66, 0));
+        assert!(budget.reserve(spare));
+        assert_eq!(budget.snapshot(), (100, 2));
+        assert!(budget.spare(2).unwrap().is_none());
+        assert_eq!(budget.rejections(), 0);
+        assert!(!budget.reserve(path));
+        assert_eq!(budget.rejections(), 1);
+
+        budget.retire(spare);
+        let mut drain = CqDrain::default();
+        drain.begin(&budget);
+        assert!(!drain.polled(&budget, 1, 64));
+        assert!(!budget.reserve(path));
+        drain.begin(&budget);
+        assert!(!drain.polled(&budget, 0, 64));
+        assert_eq!(budget.snapshot(), (34, 1));
+        assert!(budget.reserve(path));
+        assert_eq!(budget.rejections(), 2);
     }
 
     #[test]

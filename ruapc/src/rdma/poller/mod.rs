@@ -164,6 +164,20 @@ pub(crate) struct ConnReservation {
     demand: Demand,
 }
 
+#[cfg(feature = "test-support")]
+pub(crate) struct CqHold {
+    _spare: Option<ConnReservation>,
+    shared: Arc<PollerShared>,
+    baseline: usize,
+}
+
+#[cfg(feature = "test-support")]
+impl CqHold {
+    pub(crate) fn rejections(&self) -> usize {
+        self.shared.budget.rejections() - self.baseline
+    }
+}
+
 /// This wrapper preserves destruction order even on setup errors and when
 /// moved between the handshake and the socket. Do not split its fields.
 #[derive(Debug)]

@@ -32,11 +32,21 @@ mod reconcile;
 mod report;
 mod retry;
 mod setup;
+mod setup_workers;
 mod slots;
 
 pub(super) type InboundSessions = dashmap::DashMap<[u64; 2], Weak<super::RdmaSession>, RandomState>;
 type PathKey = (String, u8, u8, String, u8, u8);
 type PeerMap = dashmap::DashMap<Endpoint, Arc<PeerState>, RandomState>;
+
+#[cfg(feature = "test-support")]
+pub(crate) struct InboundRtrFault {
+    device: String,
+    pub(crate) opens: AtomicUsize,
+    pub(crate) joins: AtomicUsize,
+    pub(crate) block: OnceLock<(usize, Duration)>,
+    pub(crate) holds: std::sync::Mutex<Vec<(Instant, Option<Duration>)>>,
+}
 
 /// Counts a device connection from setup until the guard drops.
 /// [`RegisterConn`](crate::rdma::RegisterConn) passes the guard to the poller.
@@ -80,6 +90,10 @@ pub struct RdmaSocketPool {
     /// Supervisor for managing asynchronous tasks — dropped first so that
     /// watcher tasks finish and connections are marked for teardown.
     pub task_supervisor: TaskSupervisor,
+    /// Setup queues follow the same pool-local index order as devices.
+    setup_workers: Vec<setup_workers::DeviceWorkers>,
+    #[cfg(test)]
+    connect_gate: std::sync::Mutex<Option<setup::ConnectGate>>,
     /// Per-device completion poll threads. Dropped before `peers` so
     /// the threads are joined and release their `Arc<RdmaSocket>` clones.
     pollers: DevicePollers,
@@ -92,6 +106,8 @@ pub struct RdmaSocketPool {
     conn_counts: Arc<Vec<AtomicUsize>>,
     /// First lease publishes a generation. The last detach removes it.
     inbound: Arc<InboundSessions>,
+    #[cfg(feature = "test-support")]
+    inbound_rtr_fault: OnceLock<Arc<InboundRtrFault>>,
     /// Coalesces parallel opens until the initial prepare window ends.
     open_batches: dashmap::DashMap<[u64; 2], OpenBatch, RandomState>,
     /// Accept leases expire connections awaiting explicit activation.
@@ -131,6 +147,9 @@ impl RdmaSocketPool {
     /// Waits for all tasks to complete.
     pub(crate) async fn join(&self) {
         self.task_supervisor.all_stopped().await;
+        for workers in &self.setup_workers {
+            workers.close();
+        }
     }
 
     /// How long a NIC pair stays penalized after setup or physical verification failed.
@@ -164,10 +183,23 @@ impl RdmaSocketPool {
                 max_retries: 2,
             },
             task_supervisor,
+            setup_workers: devices
+                .iter()
+                .map(|device| {
+                    setup_workers::DeviceWorkers::new(
+                        device.index(),
+                        config.connection.setup_threads_per_device,
+                    )
+                })
+                .collect(),
+            #[cfg(test)]
+            connect_gate: Default::default(),
             pollers: DevicePollers::new(&devices, &config.polling),
             peers: PeerMap::default(),
             conn_counts: Arc::new((0..devices.len()).map(|_| AtomicUsize::new(0)).collect()),
             inbound: Arc::default(),
+            #[cfg(feature = "test-support")]
+            inbound_rtr_fault: OnceLock::new(),
             open_batches: dashmap::DashMap::default(),
             accept_leases: dashmap::DashMap::default(),
             lease_sweeper_started: AtomicBool::new(false),

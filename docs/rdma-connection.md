@@ -21,8 +21,9 @@ these QPs across its local NICs. It starts up to eight handshakes concurrently.
 The first verified path can serve requests while the others finish. See
 [path policy and maintenance](#path-policy-and-maintenance) for examples.
 
-The initial prepares all carry `OpenBatch(id)` with the same nonzero
-128-bit random ID chosen by the initiator. Each QP has its own `attempt_id`.
+Initial prepares for paths that will share a session carry `OpenBatch(id)`
+with the same nonzero 128-bit random ID chosen by the initiator. Each QP
+has its own `attempt_id`.
 The acceptor coalesces the batch in its pool and issues a distinct nonzero
 128-bit random session token. The initiator binds the batch to one local
 session and requires every successful prepare to return the same token.
@@ -226,6 +227,7 @@ Paths are relative to the repository root.
 | `ruapc/src/rdma/rdma_socket_pool/slots.rs` | Per-NIC slot reservations and attempt identity. |
 | `ruapc/src/rdma/rdma_socket_pool/handshake.rs` | Batch identity, outbound preparation, activation and rollback until publication. |
 | `ruapc/src/rdma/rdma_socket_pool/setup.rs` | Shared negotiation, poller/QP creation, endpoint generation, connection and registration. |
+| `ruapc/src/rdma/rdma_socket_pool/setup_workers.rs` | Per-device setup threads, admission, deadlines and disposal of late registrations. |
 | `ruapc/src/rdma/rdma_socket_pool/accept.rs` | Coalesce opening batches, prepare and activate inbound QPs, cancel and expire leases. |
 | `ruapc/src/rdma/probe.rs` | Client health-check round trip, RPC and READ nonce verification, per-probe deadline. |
 | `ruapc/src/rdma/poller/progress.rs` | Sample posted work, detect stalls and restore path preference. |
@@ -248,6 +250,39 @@ A successful prepare means that the acceptor brought its QP to RTS,
 posted receives, registered the QP with a poller and granted a lease.
 The initiator validates the response, connects and registers its own QP,
 then verifies the path over RDMA. RTS alone provides no delivery evidence.
+
+Each socket pool starts `rdma.connection.setup_threads_per_device` OS
+threads on first use of a local NIC. The range is 1–64, with a default of 2.
+Incoming and outgoing paths on that NIC share the threads. They sleep
+between jobs.
+For managed clients, configure this on `ruapcd`. A larger value such as 4
+can accommodate more simultaneous slow calls on the same device.
+
+These threads create CQs and QPs, run the transitions through RTR and RTS,
+allocate receive buffers, post initial receives and register the socket.
+Waiting for a worker, negotiating with the peer and activating a path are
+asynchronous. A blocked provider call leaves the RPC runtime and other
+devices' setup threads available. Independent candidates can still run
+within the peer's [connection targets](#connection-targets). A single-slot
+open can also [try a second remote NIC](#acquisition-repair-and-backoff).
+Server-wide handler limits, shared provider internals and buffer registration
+across devices can still delay setup.
+
+For outbound setup, the initiator checks for a free worker on an eligible
+alternative local NIC every 250 ms while creating, connecting or registering
+a QP. If one is available, it rolls back the pending attempt and retries
+placement without the stalled device for this pass. Parallel additions look
+for a route to the same remote NIC. With just one connection slot, another
+remote NIC can also qualify. A required subnet still applies. This check
+does not shorten peer RPC deadlines or retry an accepted application RPC.
+
+The setup deadline includes waiting for a worker. Cancellation removes
+a waiting attempt. A running call retains its resources and thread until
+it returns, even if the caller has timed out. A late registration closes
+without issuing a lease or publishing a path. Pool shutdown rejects new
+work and waits for running calls during join. A provider that never returns
+can therefore delay shutdown. Established traffic continues to use the
+normal [CQ and dispatch threads](qp-registry.md#receive-dispatch).
 
 On the first outbound prepare, a client with an empty buffer pool starts
 one background allocation to register the first 64 MiB block while the
@@ -330,7 +365,8 @@ as needed to meet the total floor. A remote NIC that cannot be reached can
 leave coverage incomplete even when the total floor is met. CQ capacity
 and [receive-ring memory](rdma-capacity.md#completion-credit-budget) can
 also limit the number of QPs. A planned replacement temporarily needs one
-extra QP during setup and drain.
+extra QP during setup and drain. A single-slot open that tries two remote
+NICs concurrently also needs temporary capacity for one extra QP.
 
 For example, suppose the server advertises compatible NICs A and B.
 With the default floor and cap, these are possible steady states.
@@ -381,10 +417,9 @@ Ethernet GID pair.
    inbound and outbound QPs, then by the fewest changes to the plan.
    Among equally preferred port and GID pairs on the chosen NICs,
    favor the pair with fewer active and reserved paths in this session.
-4. Launch only as many connections as the free handshake slots allow.
-   Reserve each chosen path until its attempt fails or the controller
-   publishes the QP. Each publication can serve requests immediately.
-   Recompute the plan as slots become free.
+4. Fill the free handshake slots. Reserve each path until its attempt
+   fails, loses a single-slot race or publishes the QP. Each publication
+   can serve requests immediately. Recompute the plan as slots become free.
 
 For example, suppose A can use Y or Z, while B and C can each use X or Y.
 Each remote needs one connection. Choosing Y for A would leave Z idle.
@@ -434,6 +469,26 @@ the slot and checks the identity of the incumbent.
 
 The controller runs up to eight additions in parallel or stages one
 replacement. Handshakes continue even if all callers leave.
+
+When opening a new session with a target of one active connection, the
+controller starts one attempt. If it is still pending after 250 ms, the
+controller can start one extra attempt against a different remote NIC.
+This applies on cold start and when reopening after loss of the last path.
+The second attempt can use the same local NIC. It respects required subnets,
+remote backoff, caller avoidance and path penalties. An early failure
+continues through normal failover without waiting for the timer.
+
+Single-slot contenders use separate opening batches and attempt IDs.
+This lets one attempt survive even if the other fails activation and loses
+its last session member. They can prepare concurrently. Only one enters
+activation at a time.
+The first verified path admitted by the controller wins the slot. A failed
+backup leaves the original attempt running. When a winner is published,
+an outstanding prepare can finish under its own bootstrap deadline so the
+initiator can revoke a late lease. Lost replies still rely on lease expiry.
+Callers keep their own connection deadlines. A caller with less than 250 ms
+remaining may time out before the second attempt starts. This mechanism
+never sends a second copy of the application request.
 
 | Fill state | Transition |
 |---|---|

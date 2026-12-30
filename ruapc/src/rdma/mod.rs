@@ -40,6 +40,8 @@ mod rdma_state;
 pub(crate) use rdma_state::{RdmaState, SendPermit};
 
 mod poller;
+#[cfg(feature = "test-support")]
+pub(crate) use poller::CqHold;
 pub(crate) use poller::{DevicePollers, PollerConfig, RegisterConn};
 
 mod session;
@@ -51,6 +53,8 @@ mod rdma_socket;
 pub(crate) use rdma_socket::{RdmaSocket, RdmaSocketConfig};
 
 mod rdma_socket_pool;
+#[cfg(feature = "test-support")]
+pub(crate) use rdma_socket_pool::InboundRtrFault;
 pub(crate) use rdma_socket_pool::{ConnCountGuard, RdmaSocketPool};
 
 #[cfg(test)]

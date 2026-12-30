@@ -10,7 +10,7 @@ use hdrhistogram::Histogram;
 use ruapc::{Client, Context};
 use serde_json::{Value, json};
 
-use super::{Phase, Result, Worker};
+use super::{HEALTHY_WORKER, Phase, Result, Worker};
 
 // A successful reply after a long pause must not hide a service outage.
 const MAX_GAP: Duration = Duration::from_millis(100);
@@ -73,7 +73,7 @@ pub(super) async fn traffic(ctx: Context, mut seq: u64, phase: Arc<Phase>) -> Re
         max_retries: 0,
         ..Default::default()
     };
-    let mut worker = Worker::new(&ctx, 0, 16)?;
+    let mut worker = Worker::new(&ctx, HEALTHY_WORKER, 16)?;
     let mut baseline = Window::new()?;
     let mut recovery = Window::new()?;
     let mut previous = Instant::now();
