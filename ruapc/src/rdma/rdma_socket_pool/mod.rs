@@ -719,6 +719,25 @@ mod session_tests {
         }
 
         async fn connect(&self, endpoint: &Endpoint) -> Vec<(Arc<RdmaSocket>, Arc<RdmaSocket>)> {
+            self.connect_when(endpoint, |_| true).await
+        }
+
+        // The requested QP count can be reached before placement has
+        // rebalanced the session across both remote NICs.
+        async fn connect_both_nics(&self) -> Vec<(Arc<RdmaSocket>, Arc<RdmaSocket>)> {
+            self.connect_when(&self.endpoint, |paths| {
+                paths
+                    .iter()
+                    .any(|p| p.path.remote.device != paths[0].path.remote.device)
+            })
+            .await
+        }
+
+        async fn connect_when(
+            &self,
+            endpoint: &Endpoint,
+            placed: impl Fn(&[Arc<RdmaSocket>]) -> bool,
+        ) -> Vec<(Arc<RdmaSocket>, Arc<RdmaSocket>)> {
             let state = &self.context.state;
             let Socket::RDMA(first) = state.socket_pool.acquire(endpoint, state).await.unwrap()
             else {
@@ -738,7 +757,7 @@ mod session_tests {
                         .flat_map(|session| session.registered_paths())
                         .filter(ready)
                         .collect();
-                    if client.len() == count && inbound.len() == count {
+                    if client.len() == count && inbound.len() == count && placed(&client) {
                         for sockets in [&client, &inbound] {
                             assert_eq!(sockets[0].session.token, first.session.token);
                             for (i, socket) in sockets.iter().enumerate() {
@@ -2366,7 +2385,7 @@ mod session_tests {
         }
         rdma.peers.connections_per_peer = 3;
         let mut fixture = Fixture::with_config(config, Router::default()).await;
-        let mut paths = fixture.connect(&fixture.endpoint).await;
+        let mut paths = fixture.connect_both_nics().await;
         // Either NIC can get the third QP. Put the pair on the same NIC first.
         paths.sort_by(|(a, _), (b, _)| a.path.remote.device.cmp(&b.path.remote.device));
         if paths[0].0.path.remote.device != paths[1].0.path.remote.device {
