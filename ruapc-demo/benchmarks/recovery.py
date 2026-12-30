@@ -10,6 +10,10 @@ import signal
 import subprocess
 import sys
 
+# A single-slot acquisition can try another remote after 250 ms. Leave
+# another 250 ms for that handshake, the echo and a control round trip.
+SERIAL_BLOCK_MIN_MS = 500
+
 
 @contextmanager
 def remote(host, timeout, command):
@@ -137,6 +141,10 @@ def run(args, mode, rtr=None, cycle=1):
                             for name, count in starts.items()
                         ):
                             sys.exit("missing blocked RTR or independent client result")
+                        last["primary"]["require_before_release"] = (
+                            rtr == "parallel"
+                            or args.rtr_block_ms >= SERIAL_BLOCK_MIN_MS
+                        )
                         last["server_workers"] = args.server_workers
                         last["server_dispatch_workers"] = args.server_dispatch_workers
                     line = (json.dumps(dict(last, cycle=cycle)) + "\n").encode()
@@ -182,7 +190,11 @@ def main():
         "--rtr-block-ms",
         type=int,
         metavar="MS",
-        help="Block failing server RTRs for 1–4000 ms and probe an independent cold client.",
+        help=(
+            "Block failing server RTRs for 1–4000 ms. At "
+            f"{SERIAL_BLOCK_MIN_MS} ms or longer the serial primary must also "
+            "reply before release."
+        ),
     )
     parser.add_argument(
         "--rtr-block-count",
@@ -298,22 +310,22 @@ def main():
                     report = run(args, mode, rtr, cycle)
                     if args.rtr_block_ms:
                         cold_failures += report["failed"]
-                        parallel = ["observer"]
-                        if rtr == "parallel":
-                            parallel.append("primary")
+                        required = ["observer"]
+                        if report["primary"]["require_before_release"]:
+                            required.append("primary")
                         if args.rtr_block_count == 2:
-                            parallel.append("secondary")
+                            required.append("secondary")
                         missed_blocks += sum(
                             report[name]["error"] is None
                             and not report[name]["completed_while_blocked"]
-                            for name in parallel
+                            for name in required
                         )
         else:
             run(args, mode)
     if cold_failures or missed_blocks:
         sys.exit(
-            f"{cold_failures} failed cold RPC(s), {missed_blocks} parallel success(es) "
-            "without evidence of completion before RTR release"
+            f"Cold RPC failures: {cold_failures}. "
+            f"Replies missing evidence of completion before RTR release: {missed_blocks}."
         )
 
 

@@ -418,9 +418,10 @@ on the primary and to `issued` on the healthy peer.
 
 #### Cold start with one failing server NIC
 
-Use `--rtr-fail-device` with a second, distinct server device. Both server
-NICs need an active, advertised port compatible with the client NIC. Use
-the healthy network for the TCP bootstrap address.
+Use one client NIC and two distinct server NICs. Both server NICs need
+an active, advertised port compatible with the client NIC. Use the healthy
+network for the TCP bootstrap address and select the other server NIC
+with `--rtr-fail-device`.
 
 ```bash
 python3 ruapc-demo/benchmarks/recovery.py \
@@ -438,8 +439,10 @@ error path without changing port state or sending data on the failing NIC.
 It does not measure a provider timeout or physical link loss.
 
 Each cycle starts fresh server and client processes, including a fresh
-daemon in managed mode, for each of two cases. The timeout applies to
-each cold start. Run this separately from `--faults` and `--isolation`.
+daemon in managed mode, for each of two cases. The controller resets
+`--timeout` (default 300 seconds) for each case. It leaves the client's
+five-second connection timeout unchanged. Run this separately from
+`--faults` and `--isolation`.
 
 | `rtr` | Required behavior |
 |---|---|
@@ -486,17 +489,25 @@ clients open in parallel after the server confirms entry over stdio.
 
 `first_rpc_ms` includes acquisition. For every parallel cold RPC, the
 controller requires a verified reply followed by a server sample showing
-the holds still active (`completed_while_blocked`). In particular, the
-observer must see the requested count at both `blocked_at_start` and
-`blocked_after_reply`. A serial primary can wait until release. The first
-hold duration appears in `block_ms` and all durations in `blocks_ms`.
-If the controller misses the interval, use a longer delay.
+the holds still active (`completed_while_blocked`). The observer must see
+the requested count at both `blocked_at_start` and `blocked_after_reply`.
+
+The serial primary starts with one connection slot. After 250 ms of
+waiting for the failing server NIC it can try the other server NIC on
+the same client device. For `--rtr-block-ms` of 500 or more, the controller
+also requires the serial primary's verified reply before the first hold
+ends (`primary.require_before_release`). The extra 250 ms allows time for
+setup, the echo and a control round trip. Shorter holds still require a
+successful serial reply, which may arrive after release. The controller
+uses the requested duration for this rule and samples actual server state
+to check ordering. The first hold duration appears in `block_ms` and all
+durations in `blocks_ms`. If the controller misses the interval, use a
+longer delay.
 
 Each client sends a new echo after release. The audit requires all later
 calls to succeed, a separate active server session per client and one
-healthy path per client. The controller reports cold RPC errors separately
-and fails if any cold call failed or a parallel reply lacked evidence of
-completion before release.
+healthy path per client. The controller fails if any cold call fails or
+if a required reply lacks evidence of completion before release.
 
 Vary `--server-workers` for the Tokio runtime and `--server-dispatch-workers`
 for RDMA receive dispatch. Both default to 8 here, independently of

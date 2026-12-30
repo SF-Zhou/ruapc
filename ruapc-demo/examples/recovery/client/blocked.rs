@@ -59,6 +59,7 @@ async fn first_rpc<'a>(
     client: &Client,
     id: u16,
     wait_for: usize,
+    mode: Mode,
 ) -> Result<Probe<'a>> {
     let mut worker = Worker::echo(id);
     let entered = if wait_for == 0 {
@@ -70,10 +71,11 @@ async fn first_rpc<'a>(
     let start = Instant::now();
     let result = worker.call(client, &owner.ctx, 0).await;
     let latency = start.elapsed();
-    // A fast healthy path may even reply before the first blocked open enters.
-    // A later active sample still proves the reply preceded release.
+    // In parallel mode the healthy path can reply before the first hold starts.
+    // For a single slot we need evidence of a stalled first attempt at reply
+    // time. A hold starting later would not demonstrate delayed failover.
     let mut status = block_status()?;
-    if status.is_empty() && result.is_ok() {
+    if mode == Mode::Parallel && status.is_empty() && result.is_ok() {
         status = wait_for_block(1, false).await?;
     }
     let mut record = Record {
@@ -135,11 +137,13 @@ pub(super) async fn run(
     // The secondary consumes the second setup thread on the faulty NIC.
     // The observer must open a fresh healthy path with all holds in effect.
     let (first, independent, extra) = tokio::try_join!(
-        first_rpc("primary", primary, &client, 0, 0),
-        first_rpc("observer", &observer, &client, 1, count),
+        first_rpc("primary", primary, &client, 0, 0, rtr),
+        first_rpc("observer", &observer, &client, 1, count, Mode::Parallel),
         async {
             match &secondary {
-                Some(owner) => first_rpc("secondary", owner, &client, 2, 1).await.map(Some),
+                Some(owner) => first_rpc("secondary", owner, &client, 2, 1, Mode::Parallel)
+                    .await
+                    .map(Some),
                 None => Ok(None),
             }
         },
@@ -215,6 +219,8 @@ mod tests {
         let finished = (Duration::from_millis(50), true);
         assert!(!held(&[], 1));
         assert!(!held(&[active], 2));
+        // The primary cannot use the secondary's later hold as evidence.
+        assert!(!held(&[finished, active], 1));
         assert!(!held(&[finished, active], 2));
         assert!(!held(&[active, finished], 2));
         assert!(held(&[active, active], 2));
