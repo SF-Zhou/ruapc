@@ -433,6 +433,7 @@ impl RdmaSocketPool {
             target: candidate.remote.clone(),
             limits: RdmaConnectionLimits::from(local.config),
             traffic_class: local.config.traffic_class,
+            service_level: local.config.service_level,
         };
         let registration = self.start_registration();
         let prepared_at = Instant::now();

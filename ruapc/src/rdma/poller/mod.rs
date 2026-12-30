@@ -915,6 +915,7 @@ mod tests {
             max_msg_size: 1024,
             max_body_bytes: 0,
             traffic_class: 0,
+            service_level: 0,
             qp: RdmaQueuePairConfig {
                 max_send_wr,
                 ..Default::default()
@@ -977,6 +978,7 @@ mod tests {
             max_msg_size: 1024,
             max_body_bytes: 0,
             traffic_class: 0,
+            service_level: 0,
             qp: RdmaQueuePairConfig::default(),
         };
         let (first, a) = pollers.reserve(device, config, 2, &connection).unwrap();
@@ -1049,6 +1051,7 @@ mod tests {
                 max_msg_size: 1024,
                 max_body_bytes: 0,
                 traffic_class: 0,
+                service_level: 0,
                 qp: RdmaQueuePairConfig::default(),
             }))
             .unwrap();
@@ -1134,6 +1137,7 @@ mod tests {
             max_msg_size: 1024,
             max_body_bytes: 0,
             traffic_class: 0,
+            service_level: 0,
             qp: RdmaQueuePairConfig {
                 max_send_wr: 4,
                 max_recv_wr: 4,
@@ -1241,6 +1245,7 @@ mod tests {
             max_rd_atomic: 1,
             max_dest_rd_atomic: 1,
             traffic_class: 0,
+            service_level: 0,
             ack_timeout: ruapc_rdma::QpConnectionConfig::DEFAULT_ACK_TIMEOUT,
             retry_count: ruapc_rdma::QpConnectionConfig::DEFAULT_RETRY_COUNT,
         };
@@ -3223,6 +3228,7 @@ mod tests {
                     max_msg_size: 1024,
                     max_body_bytes: 0,
                     traffic_class: 0,
+                    service_level: 0,
                 }))
                 .unwrap()
                 .bind(qp),

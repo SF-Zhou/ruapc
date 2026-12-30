@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- Select the [native InfiniBand service level](docs/rdma-connection.md#parameter-negotiation-and-validation)
+  with `rdma.connection.service_level` on the initiator or `ruapcd`.
+  Both QPs use the requested value (0–15, default 0).
 - [RPC middleware](docs/middleware.md) for generated services, typed clients
   and dynamic JSON calls. Use `Router::new` to share a chain across all
   generated RPCs, including built-ins. Compose layers with `Middleware::then`
@@ -40,6 +43,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Upgrade RDMA servers and initiators together for bootstrap v10. Prepare
+  requests now carry `service_level`. Include this field in exhaustive
+  `RdmaConnectionTuningConfig` and `QpConnectionConfig` literals.
 - RDMA connection setup now uses [dedicated threads per local NIC](docs/rdma-connection.md#establishment-and-activation).
   Each device starts two threads on first use. Configure the count with
   `rdma.connection.setup_threads_per_device`. A blocked QP transition no

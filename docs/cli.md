@@ -146,6 +146,10 @@ printf '%s\n' '{"path":{"device_filter":["mlx5_0"]},"polling":{"poll_spin_us":50
 ruapc tcp+rdma://192.0.2.10:8000 --rdma-config rdma.json
 ```
 
+For native InfiniBand, use `{"connection":{"service_level":3}}` in
+`rdma.json` to request [SL 3 on both ends](rdma-connection.md#parameter-negotiation-and-validation).
+With `--ruapcd`, set `rdma.connection.service_level` in the daemon configuration.
+
 Use `--pool-mem-mb N` to set the client buffer pool limit in MiB. Zero
 keeps the SDK default. Size both peers for the [receive rings and concurrent
 traffic](rdma-capacity.md). This flag leaves the daemon's pool unchanged.

@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// Version of the RDMA bootstrap protocol.
-pub(crate) const RDMA_BOOTSTRAP_PROTOCOL_VERSION: u32 = 9;
+pub(crate) const RDMA_BOOTSTRAP_PROTOCOL_VERSION: u32 = 10;
 
 fn port_is_connectable(port: &Port) -> bool {
     port.is_usable() && (!port.port_attr.link_layer.is_ethernet() || !port.gids.is_empty())
@@ -542,6 +542,7 @@ mod tests {
                 max_body_bytes: 0,
             },
             traffic_class: 0,
+            service_level: 0,
         };
         let result = ().prepare_connection(&ctx, &request).await;
         assert!(result.is_err());

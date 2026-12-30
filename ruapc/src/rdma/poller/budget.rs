@@ -217,6 +217,7 @@ mod tests {
             max_msg_size: 262_144,
             max_body_bytes: 0,
             traffic_class: 0,
+            service_level: 0,
         };
         let demand = Demand::connection(&config);
         assert_eq!(demand.base, 16);

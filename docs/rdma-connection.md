@@ -244,7 +244,7 @@ Paths are relative to the repository root.
 
 ## Establishment and activation
 
-Discovery must return bootstrap protocol version **9**. The controller
+Discovery must return bootstrap protocol version **10**. The controller
 negotiates queue and message limits separately for each candidate.
 A successful prepare means that the acceptor brought its QP to RTS,
 posted receives, registered the QP with a poller and granted a lease.
@@ -821,11 +821,21 @@ these negotiated values, the initiator rolls back setup.
 | `link_layer`, `lid`, `gid` | Link layers must match. IB requires a unicast LID and allows a zero GID. RoCE requires a nonzero unicast GID. |
 | `active_mtu` | Use the smaller of the peers' verbs MTUs (256–4096 bytes). |
 | `rd_atomic_cap` | Both peers advertise 1–16. The smaller value sets both `max_rd_atomic` and `max_dest_rd_atomic`. |
-| `traffic_class` | Chosen by the initiator and reused by the acceptor. |
+| `traffic_class` | RoCE GRH traffic class. The initiator selects the value for both ends. |
+| `service_level` | Native InfiniBand SL, 0–15. The initiator selects the value for both ends. |
 | `attempt_id`, `accepted_connection_id` | Both IDs must be nonzero and the reply must match the attempt. Together they identify an accepted connection. |
 
-Upgrade both peers together for the version 9 delivery RPCs. Replace the version 6
-configuration key `max_large_msg_size` with `max_body_bytes`. The new limit
+Set `rdma.connection.service_level` on the initiator to select a native
+InfiniBand service level. The default is 0. For managed clients set it on
+`ruapcd`. During the transition to RTR, both peers program the requested SL
+in the QP address vector. RoCE paths use `traffic_class` and ignore SL.
+Native InfiniBand paths ignore `traffic_class`.
+
+Bootstrap v10 requires `service_level` in every prepare request. Upgrade
+the RDMA server and initiators, including `ruapcd`, together.
+
+Replace the version 6 configuration key `max_large_msg_size` with
+`max_body_bytes`. The new limit
 counts only encoded payload bytes. The inline limit still counts the full
 frame, including metadata and any transfer descriptors. An advertisement
 omits `max_body_bytes` when zero. A missing field or an explicit zero on

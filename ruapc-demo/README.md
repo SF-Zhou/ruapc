@@ -289,8 +289,13 @@ cargo run -p ruapc-demo --release --features rdma --bin client -- \
 ```
 
 Feature-enabled builds also expose `--poll-threads`, `--poll-spin-us`,
-`--dispatch-workers`, `--dispatch-spin-us`, `--recv-queue-len` and `--traffic-class`.
+`--dispatch-workers`, `--dispatch-spin-us` and `--recv-queue-len`.
 Inspect `--help` with `--features rdma` for their defaults.
+
+For native InfiniBand, add `--service-level 3` to the direct client command
+to select SL 3 (range 0–15, default 0). The acceptor uses the initiator's
+selection. For managed clients, set `rdma.connection.service_level` in
+the `ruapcd` configuration. RoCE uses `--traffic-class` for the GRH traffic class.
 See [RDMA connection setup](../docs/rdma-connection.md) for path selection and
 configuration details.
 

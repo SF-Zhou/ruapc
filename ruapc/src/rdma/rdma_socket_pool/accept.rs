@@ -317,14 +317,7 @@ impl RdmaSocketPool {
         state: &Arc<State>,
         deadline: Option<Instant>,
     ) -> Result<PrepareConnectionResponse> {
-        if request.attempt_id == 0 {
-            return Err(Error::new(
-                ErrorKind::InvalidArgument,
-                "RDMA bootstrap attempt id must be non-zero".into(),
-            ));
-        }
-        request.endpoint.validate()?;
-        request.limits.validate()?;
+        request.validate()?;
         let now = Instant::now();
         if let dashmap::mapref::entry::Entry::Occupied(entry) =
             self.accept_leases.entry(request.attempt_id)
@@ -346,7 +339,12 @@ impl RdmaSocketPool {
         let session = self.accept_session(request.session, state)?;
         let (device_index, device) = self.find_device_by_name(&request.target)?;
         let config = self
-            .resolve_connection_config(device, request.limits, request.traffic_class)
+            .resolve_connection_config(
+                device,
+                request.limits,
+                request.traffic_class,
+                request.service_level,
+            )
             .map_err(|err| super::setup::at_stage("negotiate limits", err))?;
         let deadline = deadline.unwrap_or_else(|| Instant::now() + self.bootstrap_client.timeout);
         let owned = request.clone();
@@ -758,6 +756,7 @@ mod tests {
                 target: pair.remote.clone(),
                 limits: pair.config.into(),
                 traffic_class: pair.config.traffic_class,
+                service_level: pair.config.service_level,
             };
             pool.rdma_prepare_connection(&request, state, None)
                 .await

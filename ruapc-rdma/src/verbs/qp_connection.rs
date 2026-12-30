@@ -27,6 +27,8 @@ pub struct QpConnectionConfig {
     pub max_dest_rd_atomic: u8,
     /// RoCE GRH traffic class. Unused for native InfiniBand paths.
     pub traffic_class: u8,
+    /// Native InfiniBand service level (0..=15). Unused for RoCE paths.
+    pub service_level: u8,
     /// Local ACK timeout exponent (0..=31). Zero requests an infinite
     /// timeout. Otherwise the nominal ACK timeout is `4.096 µs × 2^ack_timeout`.
     /// This setting and `retry_count` do not bound the time until the provider
@@ -76,6 +78,12 @@ impl QpConnectionConfig {
                     "{name} must be nonzero for RDMA READ support"
                 )));
             }
+        }
+        if self.service_level > 15 {
+            return Err(invalid(format!(
+                "service_level must fit in 4 bits, got {}",
+                self.service_level
+            )));
         }
         if self.ack_timeout > 31 {
             return Err(invalid(format!(
@@ -136,6 +144,7 @@ impl QpConnectionConfig {
         match self.link_layer {
             LinkLayer::InfiniBand => {
                 ah_attr.dlid = self.remote_lid;
+                ah_attr.sl = self.service_level;
             }
             LinkLayer::Ethernet => {
                 ah_attr.grh = ibv_global_route {
@@ -211,6 +220,7 @@ mod tests {
             max_rd_atomic: 8,
             max_dest_rd_atomic: 4,
             traffic_class: 104,
+            service_level: 7,
             ack_timeout: QpConnectionConfig::DEFAULT_ACK_TIMEOUT,
             retry_count: QpConnectionConfig::DEFAULT_RETRY_COUNT,
         }
@@ -247,6 +257,15 @@ mod tests {
                 "remote_qp_num",
                 QpConnectionConfig {
                     remote_qp_num: 0x100_0000,
+                    ..config()
+                },
+            ),
+            (
+                "service_level",
+                QpConnectionConfig {
+                    link_layer: LinkLayer::InfiniBand,
+                    remote_lid: 1,
+                    service_level: 16,
                     ..config()
                 },
             ),
@@ -336,6 +355,7 @@ mod tests {
         let (recv, _) = config.receive_attributes();
         let (send, _) = config.send_attributes();
         assert_eq!(recv.ah_attr.is_global, 1);
+        assert_eq!(recv.ah_attr.sl, 0);
         assert_eq!(recv.ah_attr.grh.dgid, config.remote_gid);
         assert_eq!(recv.ah_attr.grh.sgid_index, config.local_gid_index);
         assert_eq!(recv.ah_attr.grh.traffic_class, config.traffic_class);
@@ -346,16 +366,21 @@ mod tests {
     }
 
     #[test]
-    fn infiniband_uses_unicast_lid_without_grh() {
-        let config = QpConnectionConfig {
-            link_layer: LinkLayer::InfiniBand,
-            remote_lid: 0xBFFF,
-            remote_gid: ibv_gid::default(),
-            ..config()
-        };
-        config.validate().unwrap();
-        let (recv, _) = config.receive_attributes();
-        assert_eq!(recv.ah_attr.is_global, 0);
-        assert_eq!(recv.ah_attr.dlid, 0xBFFF);
+    fn infiniband_uses_unicast_lid_and_service_level_without_grh() {
+        for service_level in [0, 3, 15] {
+            let config = QpConnectionConfig {
+                link_layer: LinkLayer::InfiniBand,
+                remote_lid: 0xBFFF,
+                remote_gid: ibv_gid::default(),
+                service_level,
+                ..config()
+            };
+            config.validate().unwrap();
+            let (recv, _) = config.receive_attributes();
+            assert_eq!(recv.ah_attr.is_global, 0);
+            assert_eq!(recv.ah_attr.grh.traffic_class, 0);
+            assert_eq!(recv.ah_attr.dlid, 0xBFFF);
+            assert_eq!(recv.ah_attr.sl, service_level);
+        }
     }
 }
