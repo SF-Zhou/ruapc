@@ -35,7 +35,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   and `ruapcd`.
 - A [two-NIC RDMA cold-start test](ruapc-demo/README.md#cold-start-with-one-failing-server-nic)
   verifies that clients can establish a session and keep serving calls when
-  one advertised server NIC fails every transition to RTR.
+  one advertised server NIC fails every transition to RTR. An optional
+  blocking fault measures the effect on a second cold client.
 
 ### Changed
 

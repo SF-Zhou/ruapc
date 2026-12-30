@@ -28,6 +28,14 @@ enum Role {
         /// Also advertise this UP device but reject its inbound QPs at RTR.
         #[arg(long)]
         rtr_fail_device: Option<String>,
+        #[arg(long, requires = "rtr_fail_device", value_parser = clap::value_parser!(u64).range(1..=4000))]
+        rtr_block_ms: Option<u64>,
+        #[arg(long, requires = "rtr_block_ms", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=2))]
+        rtr_block_count: u32,
+        #[arg(long, requires = "rtr_block_ms", default_value_t = 8, value_parser = clap::value_parser!(u16).range(1..=256))]
+        server_workers: u16,
+        #[arg(long, requires = "rtr_block_ms", default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=256))]
+        server_dispatch_workers: u32,
         #[arg(long)]
         address: SocketAddr,
     },
@@ -47,6 +55,7 @@ enum Fault {
 #[derive(Serialize, Deserialize)]
 enum Command {
     Status,
+    RtrBlock,
     Inject { fault: Fault, session: u64 },
     Release,
     Finish,
@@ -113,20 +122,23 @@ fn pause() -> Result<()> {
 async fn server(
     device: String,
     rtr_fail_device: Option<String>,
+    rtr_block_ms: Option<u64>,
+    rtr_block_count: u32,
+    server_dispatch_workers: u32,
     address: SocketAddr,
 ) -> Result<()> {
     let mut config = config(device.clone());
+    let rdma = config.rdma.as_mut().unwrap();
+    rdma.polling.dispatch_workers = server_dispatch_workers;
+    let setup_threads = rdma.connection.setup_threads_per_device;
+    if rtr_block_count == 2 && rtr_block_count != setup_threads {
+        return Err("saturation test requires exactly two setup threads per device".into());
+    }
     if let Some(failed) = &rtr_fail_device {
         if failed == &device {
             return Err("RTR injection requires two distinct server devices".into());
         }
-        config
-            .rdma
-            .as_mut()
-            .unwrap()
-            .path
-            .device_filter
-            .push(failed.clone());
+        rdma.path.device_filter.push(failed.clone());
     }
     let audit = Arc::new(Audit::default());
     let (mut server, address) = start(&config, address, &audit).await?;
@@ -134,6 +146,9 @@ async fn server(
     let rtr = rtr_fail_device
         .map(|failed| -> Result<_> {
             let fault = bench_support::fail_inbound_rtr(server.state(), &failed)?;
+            if let Some(ms) = rtr_block_ms {
+                fault.block_opens(rtr_block_count as usize, Duration::from_millis(ms))?;
+            }
             Ok((failed, fault))
         })
         .transpose()?;
@@ -142,6 +157,11 @@ async fn server(
     let mut pressure: Option<bench_support::CqPressure> = None;
     loop {
         match receive()? {
+            Command::RtrBlock => {
+                // Keep this independent of the blocked setup threads.
+                let (_, fault) = rtr.as_ref().ok_or("RTR failure is not armed")?;
+                println!("{}", serde_json::to_string(&fault.blocked_opens())?);
+            }
             Command::Status => {
                 retired.retain(|state| state.strong_count() != 0);
                 let mut view = View::local(server.state(), None).await?;
@@ -150,6 +170,7 @@ async fn server(
                 view.rtr = rtr.as_ref().map(|(failed, fault)| RtrStatus {
                     healthy: device.clone(),
                     failed: failed.clone(),
+                    setup_threads_per_device: setup_threads,
                     opens: fault.opens(),
                     joins: fault.joins(),
                 });
@@ -216,19 +237,38 @@ async fn server(
     }
 }
 
-#[tokio::main(worker_threads = 8)]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(io::stderr)
         .with_ansi(false)
         .init();
-    match Role::parse() {
+    let role = Role::parse();
+    let workers = match &role {
+        Role::Server { server_workers, .. } => usize::from(*server_workers),
+        Role::Client(_) => 8,
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()?;
+    match role {
         Role::Server {
             device,
             rtr_fail_device,
+            rtr_block_ms,
+            rtr_block_count,
+            server_dispatch_workers,
             address,
-        } => server(device, rtr_fail_device, address).await,
-        Role::Client(options) => client::run(options).await,
+            ..
+        } => runtime.block_on(server(
+            device,
+            rtr_fail_device,
+            rtr_block_ms,
+            rtr_block_count,
+            server_dispatch_workers,
+            address,
+        )),
+        Role::Client(options) => runtime.block_on(client::run(options)),
     }
 }

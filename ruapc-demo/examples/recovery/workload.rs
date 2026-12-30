@@ -243,6 +243,16 @@ pub(super) struct Worker {
 }
 
 impl Worker {
+    // Every cold client runs an echo, including worker 2 which normally
+    // exercises remote reads in the mixed workload.
+    pub(super) fn echo(worker: u16) -> Self {
+        Self {
+            worker,
+            bytes: 16,
+            buffer: None,
+        }
+    }
+
     pub(super) fn new(ctx: &Context, worker: usize, bytes: usize) -> Result<Self> {
         if !(1..=MAX_BYTES).contains(&bytes) {
             return Err(invalid("recovery payload must be 1 byte to 4 MiB"));

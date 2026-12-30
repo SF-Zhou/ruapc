@@ -456,6 +456,54 @@ healthy server NIC. A background fill can stay pending while the second
 NIC is unavailable. After traffic drains, `traffic.resources` must show
 just one connection's CQ reservations and no outstanding setup leases.
 
+#### Blocking RTR during cold start
+
+Add `--rtr-block-ms` (1–4000) to hold one or two failing opens after INIT.
+Each hold occupies a setup thread on the failing server NIC, retaining
+the QP and CQ credits until the injected error returns. Additional attempts
+on that NIC can wait for setup capacity. A real provider may also hold
+internal locks or block indefinitely.
+
+```bash
+python3 ruapc-demo/benchmarks/recovery.py \
+  --server "$server_host" --client "$client_host" --address "$server_ip:0" \
+  --server-device "$server_nic" --rtr-fail-device "$second_server_nic" \
+  --client-device "$client_nic" --bin-dir "$bin_dir" \
+  --rtr-block-ms 1500 --rtr-block-count 2 \
+  --server-workers 8 --server-dispatch-workers 8 \
+  --cycles 3 > "$out/rtr-block.jsonl"
+```
+
+This mode uses 16-byte echoes with zero RPC retries. Omit `--workers` and
+`--bytes`. Each client has its own pool and, in managed mode, its own
+daemon. The `primary` opens serially or in parallel as above. The other
+clients open in parallel after the server confirms entry over stdio.
+
+| `--rtr-block-count` | Required ordering |
+|---|---|
+| `1` (default) | The independent `observer` starts after the primary blocks. |
+| `2` | A `secondary` client starts after the first hold. The `observer` starts only after both setup threads on the failing device are simultaneously blocked. |
+
+`first_rpc_ms` includes acquisition. For every parallel cold RPC, the
+controller requires a verified reply followed by a server sample showing
+the holds still active (`completed_while_blocked`). In particular, the
+observer must see the requested count at both `blocked_at_start` and
+`blocked_after_reply`. A serial primary can wait until release. The first
+hold duration appears in `block_ms` and all durations in `blocks_ms`.
+If the controller misses the interval, use a longer delay.
+
+Each client sends a new echo after release. The audit requires all later
+calls to succeed, a separate active server session per client and one
+healthy path per client. The controller reports cold RPC errors separately
+and fails if any cold call failed or a parallel reply lacked evidence of
+completion before release.
+
+Vary `--server-workers` for the Tokio runtime and `--server-dispatch-workers`
+for RDMA receive dispatch. Both default to 8 here, independently of
+`rdma.connection.setup_threads_per_device` (default 2). Repeat trials
+and include a delay above the one-second
+[activation budget](../docs/rdma-connection.md#establishment-and-activation).
+
 #### CQ pressure
 
 The opt-in `capacity` fault uses a dedicated primary server with one

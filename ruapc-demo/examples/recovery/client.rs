@@ -1,6 +1,7 @@
 //! Keep the same client and server audit across all injections. Quiesce
 //! between faults so residual work is observable independently of recovery.
 
+mod blocked;
 mod capacity;
 mod isolation;
 mod rtr;
@@ -40,6 +41,11 @@ pub(super) struct Options {
     /// Cold start with a second server NIC that cannot enter RTR.
     #[arg(long, conflicts_with_all = ["isolation", "faults", "cycles"])]
     rtr: Option<rtr::Mode>,
+    /// Measure independent cold clients while server RTR transitions block.
+    #[arg(long, requires = "rtr", conflicts_with_all = ["workers", "bytes"], value_parser = clap::value_parser!(u64).range(1..=4000))]
+    rtr_block_ms: Option<u64>,
+    #[arg(long, requires = "rtr_block_ms", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=2))]
+    rtr_block_count: u32,
     /// Run a second, healthy echo peer on the same client.
     #[arg(long)]
     isolation: bool,
@@ -522,18 +528,9 @@ async fn exercise(
     Ok(idle)
 }
 
-pub(super) async fn run(opts: Options) -> Result<()> {
-    let endpoint =
-        || -> Result<Endpoint> { Ok(Endpoint::rdma(Transport::TCP, [receive::<SocketAddr>()?])?) };
-    let peers = Peers {
-        primary: endpoint()?,
-        healthy: opts.isolation.then(endpoint).transpose()?,
-    };
-    if peers.healthy.as_ref() == Some(&peers.primary) {
-        return Err("isolation requires two distinct endpoints".into());
-    }
-    let mut network = config(opts.device);
-    if let Some(rtr) = opts.rtr {
+async fn create_owner(opts: &Options, peers: Peers, rtr: Option<rtr::Mode>) -> Result<Owner> {
+    let mut network = config(opts.device.clone());
+    if let Some(rtr) = rtr {
         rtr.configure(&mut network);
     }
     #[cfg(target_os = "linux")]
@@ -546,21 +543,37 @@ pub(super) async fn run(opts: Options) -> Result<()> {
         rdma_manager_sock: daemon.as_ref().map(|d| d.sock.clone()),
         ..network
     };
-    #[cfg(not(target_os = "linux"))]
-    let mode = "direct";
-    #[cfg(target_os = "linux")]
-    let mode = if daemon.is_some() {
-        "managed"
-    } else {
-        "direct"
-    };
     let ctx = Context::create(&network)?.with_endpoint(peers.primary.clone());
-    let owner = Owner {
+    Ok(Owner {
         ctx,
         peers,
         #[cfg(target_os = "linux")]
         daemon,
+    })
+}
+
+pub(super) async fn run(opts: Options) -> Result<()> {
+    let endpoint =
+        || -> Result<Endpoint> { Ok(Endpoint::rdma(Transport::TCP, [receive::<SocketAddr>()?])?) };
+    let peers = Peers {
+        primary: endpoint()?,
+        healthy: opts.isolation.then(endpoint).transpose()?,
     };
+    if peers.healthy.as_ref() == Some(&peers.primary) {
+        return Err("isolation requires two distinct endpoints".into());
+    }
+    let owner = create_owner(&opts, peers, opts.rtr).await?;
+    #[cfg(not(target_os = "linux"))]
+    let mode = "direct";
+    #[cfg(target_os = "linux")]
+    let mode = if owner.daemon.is_some() {
+        "managed"
+    } else {
+        "direct"
+    };
+    if let (Some(rtr), Some(ms)) = (opts.rtr, opts.rtr_block_ms) {
+        return blocked::run(&owner, &opts, mode, rtr, ms).await;
+    }
     let mut attempts = Attempts {
         primary: (0..opts.workers).map(|_| Record::default()).collect(),
         healthy: 0,

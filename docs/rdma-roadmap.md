@@ -57,7 +57,9 @@ and a per-call audit of execution, payloads and request metadata. It covers
 single and full path loss, in-process server restarts and short process
 pauses. The [two-NIC cold-start test](../ruapc-demo/README.md#cold-start-with-one-failing-server-nic)
 checks serial fallback and parallel opening when an advertised server NIC
-cannot enter RTR. The optional [CQ pressure test](../ruapc-demo/README.md#cq-pressure)
+cannot enter RTR. The [blocking variant](../ruapc-demo/README.md#blocking-rtr-during-cold-start)
+measures whether an independent client can connect while one server
+worker is stuck at RTR. The optional [CQ pressure test](../ruapc-demo/README.md#cq-pressure)
 requires progress on surviving paths through repeated admission failures
 and refill after credits return. The
 [peer isolation test](../ruapc-demo/README.md#peer-isolation) checks

@@ -18,6 +18,7 @@ pub(super) struct Peers {
 pub(super) struct RtrStatus {
     pub healthy: String,
     pub failed: String,
+    pub setup_threads_per_device: u32,
     pub opens: usize,
     pub joins: usize,
 }
@@ -39,6 +40,10 @@ pub(super) struct View {
     pub primary: Membership,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub healthy: Option<Membership>,
+    // In the blocked RTR test the server sees several independent sessions.
+    // Enumeration order does not identify which client opened each one.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    other_inbound: std::collections::BTreeMap<u64, Membership>,
     connections: usize,
     registered: usize,
     cq_connections: u64,
@@ -129,7 +134,13 @@ impl View {
         };
         for path in report.paths {
             let membership = match (peers, path.direction, path.peer.as_ref()) {
-                (None, RdmaConnDirection::Inbound, None) => &mut view.primary,
+                (None, RdmaConnDirection::Inbound, None) => {
+                    if view.primary.session.is_some_and(|id| id != path.session_id) {
+                        view.other_inbound.entry(path.session_id).or_default()
+                    } else {
+                        &mut view.primary
+                    }
+                }
                 (Some(peers), RdmaConnDirection::Outbound, Some(peer)) => {
                     view.outbound(peers, peer)?
                 }
@@ -151,7 +162,10 @@ impl View {
             let peers = peers.ok_or("unexpected outbound fill on recovery server")?;
             view.outbound(peers, peer)?.filling = true;
         }
-        for membership in std::iter::once(&mut view.primary).chain(view.healthy.as_mut()) {
+        for membership in std::iter::once(&mut view.primary)
+            .chain(view.healthy.as_mut())
+            .chain(view.other_inbound.values_mut())
+        {
             membership.qps.sort_unstable();
             membership.qps.dedup();
         }
@@ -165,6 +179,7 @@ impl View {
             PATHS
         };
         self.primary.covered()
+            && self.other_inbound.is_empty()
             && self.healthy.as_ref().is_none_or(Membership::covered)
             && self.resources_settled(paths, baseline)
     }
@@ -173,10 +188,17 @@ impl View {
     // published paths here, and check transient setup resources at idle.
     pub fn single_path_on(&self, healthy: &str) -> bool {
         self.healthy.is_none()
+            && self.other_inbound.is_empty()
             && self.single_server_device.as_deref() == Some(healthy)
-            && self.primary.session.is_some()
-            && self.primary.paths == 1
-            && self.primary.qps.len() == 1
+            && self.primary.single_path()
+    }
+
+    pub fn inbound_sessions(&self, count: usize) -> bool {
+        self.primary.single_path()
+            && self.other_inbound.len() + 1 == count
+            && self.other_inbound.iter().all(|(&id, other)| {
+                other.single_path() && other.session == Some(id) && self.primary.session != Some(id)
+            })
     }
 
     pub fn resources_settled(&self, paths: usize, baseline: Option<&Self>) -> bool {
@@ -200,6 +222,10 @@ impl View {
 }
 
 impl Membership {
+    fn single_path(&self) -> bool {
+        self.session.is_some() && self.paths == 1 && self.qps.len() == 1
+    }
+
     fn complete(&self) -> bool {
         self.session.is_some() && self.paths == PATHS && self.qps.len() == PATHS && !self.filling
     }
@@ -311,6 +337,29 @@ mod tests {
         assert!(!current.resources_settled(1, None));
         current.primary.qps.clear();
         assert!(!current.single_path_on("working"));
+    }
+
+    #[test]
+    fn blocked_rtr_requires_distinct_active_inbound_sessions() {
+        let mut server = view(1);
+        server.primary.paths = 1;
+        server.primary.qps.truncate(1);
+        assert!(!server.inbound_sessions(2));
+        server.other_inbound.insert(2, server.primary.clone());
+        assert!(!server.inbound_sessions(2));
+        for id in [2, 3] {
+            let mut other = server.primary.clone();
+            other.session = Some(id);
+            other.qps = vec![id as u32];
+            server.other_inbound.insert(id, other);
+            assert!(server.inbound_sessions(id as usize));
+        }
+        assert!(!server.inbound_sessions(2));
+        let wire = serde_json::to_vec(&server).unwrap();
+        let mut server: View = serde_json::from_slice(&wire).unwrap();
+        assert!(server.inbound_sessions(3));
+        server.other_inbound.get_mut(&2).unwrap().qps.clear();
+        assert!(!server.inbound_sessions(3));
     }
 
     #[test]
