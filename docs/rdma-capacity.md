@@ -335,6 +335,9 @@ device have separate budgets. Of these three limits, only
 | `max_inflight_remote_writes` | Server supplying `remote_write` data | One nonempty write call | The reverse RPC ends. |
 | `max_inflight_peer_reads` | Client supplying `remote_read` data | One nonempty read batch | Validation arrives or the original call ends. |
 
+Use the [RDMA READ wait metrics](metrics.md#rdma-read-waits) to distinguish
+source permit contention, SEND pacing and the credit RPC round trip.
+
 #### Local READ work requests
 
 The server issues READs for `remote_read` and the client issues them for

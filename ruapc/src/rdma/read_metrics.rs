@@ -8,6 +8,10 @@ pub(super) struct ReadMetrics {
     pub posted: Counter,
     pub bytes: Counter,
     pub rate_limited: Counter,
+    pub peer_read_slot: Histogram,
+    pub remote_write_slot: Histogram,
+    pub send_bandwidth: Histogram,
+    pub credit_rpc: Histogram,
     pub bandwidth: Histogram,
     pub sq: Histogram,
     pub nic: Histogram,
@@ -21,6 +25,10 @@ impl ReadMetrics {
             posted: counter!("ruapc.rdma.read.posted.total", "device" => device.to_owned()),
             bytes: counter!("ruapc.rdma.read.bytes.total", "device" => device.to_owned()),
             rate_limited: counter!("ruapc.rdma.read.rate_limited.total", "device" => device.to_owned()),
+            peer_read_slot: stage("peer_read_slot"),
+            remote_write_slot: stage("remote_write_slot"),
+            send_bandwidth: stage("send_bandwidth"),
+            credit_rpc: stage("credit_rpc"),
             bandwidth: stage("bandwidth"),
             sq: stage("sq"),
             nic: stage("nic"),
@@ -36,6 +44,11 @@ pub(super) struct Wait<'a>(&'a Histogram, Instant);
 impl<'a> Wait<'a> {
     pub(super) fn start(histogram: &'a Histogram) -> Self {
         Self(histogram, Instant::now())
+    }
+
+    pub(super) fn if_pending(histogram: &'a Histogram, ready: Instant) -> Option<Self> {
+        let now = Instant::now();
+        (now < ready).then(|| Self(histogram, now))
     }
 }
 

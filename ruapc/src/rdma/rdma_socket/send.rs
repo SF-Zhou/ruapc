@@ -60,12 +60,18 @@ impl RdmaSocket {
         let slots = &self.bandwidth_limiter.source_slots.remote_writes;
         let permit = match slots.clone().try_acquire_owned() {
             Ok(permit) => permit,
-            Err(_) => tokio::select! {
-                biased;
-                failure = self.send_closed(binding) => return Err(failure),
-                () = tokio::time::sleep_until(deadline.into()) => return Err(ErrorKind::Timeout.into()),
-                permit = slots.clone().acquire_owned() => permit.map_err(|_| SubmitError::closed())?,
-            },
+            Err(_) => {
+                #[cfg(feature = "metrics")]
+                let _timer = crate::rdma::read_metrics::Wait::start(
+                    &self.bandwidth_limiter.metrics.remote_write_slot,
+                );
+                tokio::select! {
+                    biased;
+                    failure = self.send_closed(binding) => return Err(failure),
+                    () = tokio::time::sleep_until(deadline.into()) => return Err(ErrorKind::Timeout.into()),
+                    permit = slots.clone().acquire_owned() => permit.map_err(|_| SubmitError::closed())?,
+                }
+            }
         };
         // The permit may be ready even though this task resumed too late.
         if Instant::now() >= deadline {

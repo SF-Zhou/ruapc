@@ -8,6 +8,47 @@ use crate::{
     remote_memory::WriteTarget,
 };
 
+/// Prime the port handles before QP setup runs on another thread. This
+/// keeps the recorder local to this fixture even with parallel tests.
+#[cfg(feature = "metrics")]
+pub(super) fn record_port_metrics(state: &crate::State) -> crate::test_utils::TestRecorder {
+    let recorder = crate::test_utils::TestRecorder::new();
+    metrics::with_local_recorder(&recorder, || {
+        for device in state.socket_pool.rdma_pool().unwrap().devices.iter() {
+            for port in device.info().ports.iter().filter(|p| p.is_usable()) {
+                // QP setup checks admission on the selected port. Other
+                // active ports may lack a usable link speed.
+                let _ = device.admission(port.port_num);
+            }
+        }
+    });
+    recorder
+}
+
+#[cfg(feature = "metrics")]
+pub(super) fn assert_waits(recorder: &crate::test_utils::TestRecorder, expected: &[&str]) {
+    let mut stages = Vec::new();
+    for (key, _, _, value) in recorder.snapshot() {
+        if key.name() != "ruapc.rdma.read.wait.seconds" {
+            continue;
+        }
+        let crate::test_utils::DebugValue::Histogram(samples) = value else {
+            panic!("expected wait histogram");
+        };
+        assert!(
+            key.labels()
+                .any(|l| l.key() == "device" && !l.value().is_empty())
+        );
+        let stage = key.labels().find(|l| l.key() == "stage").unwrap();
+        for seconds in samples {
+            assert!(seconds.is_finite() && seconds > 0.);
+            stages.push(stage.value().to_owned());
+        }
+    }
+    stages.sort();
+    assert_eq!(stages, expected);
+}
+
 /// Opens the first available RDMA device, honoring the `RUAPC_PREFER_RXE`
 /// env var (used in CI to select the `rxe_0` virtual device).
 pub(crate) fn open_rdma_device() -> ruapc_rdma::ActiveDevice {
@@ -78,6 +119,8 @@ pub(crate) struct RdmaConnection {
     pub server: Server,
     pub context: Context,
     pub socket: Arc<RdmaSocket>,
+    #[cfg(feature = "metrics")]
+    pub(super) recorder: crate::test_utils::TestRecorder,
 }
 
 impl RdmaConnection {
@@ -90,6 +133,8 @@ impl RdmaConnection {
         let server = Server::create(router, &config).unwrap();
         let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let context = Context::create(&config).unwrap();
+        #[cfg(feature = "metrics")]
+        let recorder = record_port_metrics(&context.state);
         let endpoint = Endpoint::rdma(Transport::TCP, [address]).unwrap();
         let Socket::RDMA(socket) = context
             .state
@@ -104,6 +149,8 @@ impl RdmaConnection {
             server,
             context,
             socket,
+            #[cfg(feature = "metrics")]
+            recorder,
         }
     }
 

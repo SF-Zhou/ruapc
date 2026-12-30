@@ -180,6 +180,8 @@ impl ReadCredit<'_> {
             previous_credit_id: self.id(),
             read_timeout_limited: deadline.is_some_and(|d| d.reason == ReadFailure::Timeout),
         };
+        #[cfg(feature = "metrics")]
+        let _timer = Wait::start(&path.bandwidth_limiter.metrics.credit_rpc);
         let id = Box::pin(path.read_control(
             self.ctx,
             deadline,
@@ -962,6 +964,8 @@ mod timeout_tests {
             previous = Some(id);
             credit.acquire(path, 123, None).await.unwrap();
             assert!(requests.try_recv().is_err());
+            #[cfg(feature = "metrics")]
+            crate::rdma::test_utils::assert_waits(&connection.recorder, &["credit_rpc"]);
         }
         drop(ctx);
         connection.shutdown().await;
@@ -1001,6 +1005,8 @@ mod timeout_tests {
         assert_eq!(credit.id(), None);
         drop(requests.try_recv().expect("the control was accepted"));
         assert!(requests.try_recv().is_err());
+        #[cfg(feature = "metrics")]
+        crate::rdma::test_utils::assert_waits(&connection.recorder, &["credit_rpc"]);
         connection.shutdown().await;
     }
 
