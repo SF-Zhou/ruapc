@@ -9,7 +9,10 @@ and return types for its server implementation and generated clients.
 
 **Alpha releases can break compatibility.** Check the
 [migration notes](https://github.com/SF-Zhou/ruapc/blob/main/CHANGELOG.md)
-before upgrading.
+before upgrading. The quick start uses
+[0.2.0-alpha.12](https://github.com/SF-Zhou/ruapc/blob/v0.2.0-alpha.12/ruapc/README.md).
+RPC middleware, `ClientRequest` and request metadata are available on
+`main` and have yet to ship in a release.
 
 For the design and a complete service using remote reads and writes across
 transports, see the [project README](https://github.com/SF-Zhou/ruapc#example).
@@ -208,16 +211,17 @@ exposes the complete document to RPC peers by default, including callers
 over reverse connections.
 
 Use `ruapc::call_json` with a known wire name and a `serde_json::Value`
-or another type implementing `serde::Serialize` and `schemars::JsonSchema`.
+or another type implementing `serde::Serialize`, `schemars::JsonSchema` and `Sync`.
 It works over TCP, WebSocket, HTTP/2, direct RDMA and RDMA through `ruapcd`.
 It keeps the client's timeout and retry settings and leaves the codec for
 typed calls unchanged.
+
+For this example, add `serde_json = "1"` to the quick start dependencies.
 
 ```rust
 async fn example(client: &ruapc::Client, ctx: &ruapc::Context) -> ruapc::Result<()> {
     let request = serde_json::json!({"message": "Rua!"});
     let reply = ruapc::call_json(client, ctx, "EchoService/echo", &request).await?;
-    assert!(reply.is_ok());
     assert_eq!(reply.body, r#"{"Ok":"Rua!"}"#);
     Ok(())
 }
@@ -232,9 +236,9 @@ For repeated calls, validate the name once with
 Reuse `method.call(client, ctx, &request).await?` across requests.
 The method stores only the wire name and performs no schema lookup.
 
-`reply.body` contains the original JSON result. `reply.is_ok()` checks for
-success. Match `reply.status` to distinguish `Status::ApplicationError`
-from `Status::FrameworkError(kind)`.
+`reply.body` contains the original JSON result. Check the `reply.is_ok`
+field on alpha.12. On `main`, call `reply.is_ok()` or match `reply.status`
+to distinguish `Status::ApplicationError` from `Status::FrameworkError(kind)`.
 A local, transport or reply decoding failure returns `Err`. Use the typed
 API for RDMA callbacks or buffer attachments.
 

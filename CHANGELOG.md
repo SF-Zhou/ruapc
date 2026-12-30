@@ -25,8 +25,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   The default selects `Authorization`. An empty list disables imports.
 - `ErrorKind::Unauthenticated` and `ErrorKind::PermissionDenied` for
   authentication and authorization failures.
-- [CLI request metadata](docs/cli.md#request-metadata) for `call` and `bench`
-  through repeatable `--metadata KEY=VALUE` and `--metadata-file PATH`.
+- [CLI request metadata](docs/cli.md#request-metadata) for discovery, `call`
+  and `bench`. Repeat `--metadata KEY=VALUE` or supply `--metadata-file PATH`.
 - An optional [Echo middleware benchmark](docs/benchmark.md#echo-middleware)
   in `ruapc-demo` for client layers, metadata and extensions.
 
