@@ -17,6 +17,8 @@ bin = ["dep:clap"]
 ibv-query-gid-ex = []
 # Internal ownership components for standalone, device-free benchmarks.
 bench-internals = []
+# Internal fixtures for the RPC recovery tests.
+test-support = []
 
 [[bench]]
 name = "buffer_stash"

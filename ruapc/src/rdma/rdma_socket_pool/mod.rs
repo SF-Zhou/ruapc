@@ -38,6 +38,13 @@ pub(super) type InboundSessions = dashmap::DashMap<[u64; 2], Weak<super::RdmaSes
 type PathKey = (String, u8, u8, String, u8, u8);
 type PeerMap = dashmap::DashMap<Endpoint, Arc<PeerState>, RandomState>;
 
+#[cfg(feature = "test-support")]
+pub(crate) struct InboundRtrFault {
+    device: String,
+    pub(crate) opens: AtomicUsize,
+    pub(crate) joins: AtomicUsize,
+}
+
 /// Counts a device connection from setup until the guard drops.
 /// [`RegisterConn`](crate::rdma::RegisterConn) passes the guard to the poller.
 pub(crate) struct ConnCountGuard {
@@ -92,6 +99,8 @@ pub struct RdmaSocketPool {
     conn_counts: Arc<Vec<AtomicUsize>>,
     /// First lease publishes a generation. The last detach removes it.
     inbound: Arc<InboundSessions>,
+    #[cfg(feature = "test-support")]
+    inbound_rtr_fault: OnceLock<Arc<InboundRtrFault>>,
     /// Coalesces parallel opens until the initial prepare window ends.
     open_batches: dashmap::DashMap<[u64; 2], OpenBatch, RandomState>,
     /// Accept leases expire connections awaiting explicit activation.
@@ -168,6 +177,8 @@ impl RdmaSocketPool {
             peers: PeerMap::default(),
             conn_counts: Arc::new((0..devices.len()).map(|_| AtomicUsize::new(0)).collect()),
             inbound: Arc::default(),
+            #[cfg(feature = "test-support")]
+            inbound_rtr_fault: OnceLock::new(),
             open_batches: dashmap::DashMap::default(),
             accept_leases: dashmap::DashMap::default(),
             lease_sweeper_started: AtomicBool::new(false),

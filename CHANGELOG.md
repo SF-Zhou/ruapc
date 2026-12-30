@@ -33,6 +33,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   checks per-call metadata and receive ring reclamation. The optional
   `capacity` fault exercises refill under CQ pressure with direct RDMA
   and `ruapcd`.
+- A [two-NIC RDMA cold-start test](ruapc-demo/README.md#cold-start-with-one-failing-server-nic)
+  verifies that clients can establish a session and keep serving calls when
+  one advertised server NIC fails every transition to RTR.
 
 ### Changed
 

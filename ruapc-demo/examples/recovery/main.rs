@@ -12,7 +12,7 @@ use clap::{Parser, ValueEnum};
 use ruapc::{Router, Server, SocketPoolConfig, bench_support};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use observation::View;
+use observation::{RtrStatus, View};
 use workload::Audit;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -25,6 +25,9 @@ enum Role {
     Server {
         #[arg(long)]
         device: String,
+        /// Also advertise this UP device but reject its inbound QPs at RTR.
+        #[arg(long)]
+        rtr_fail_device: Option<String>,
         #[arg(long)]
         address: SocketAddr,
     },
@@ -107,9 +110,33 @@ fn pause() -> Result<()> {
     Ok(())
 }
 
-async fn server(config: SocketPoolConfig, address: SocketAddr) -> Result<()> {
+async fn server(
+    device: String,
+    rtr_fail_device: Option<String>,
+    address: SocketAddr,
+) -> Result<()> {
+    let mut config = config(device.clone());
+    if let Some(failed) = &rtr_fail_device {
+        if failed == &device {
+            return Err("RTR injection requires two distinct server devices".into());
+        }
+        config
+            .rdma
+            .as_mut()
+            .unwrap()
+            .path
+            .device_filter
+            .push(failed.clone());
+    }
     let audit = Arc::new(Audit::default());
     let (mut server, address) = start(&config, address, &audit).await?;
+    // Install before publishing the bootstrap address, including on cycle 1.
+    let rtr = rtr_fail_device
+        .map(|failed| -> Result<_> {
+            let fault = bench_support::fail_inbound_rtr(server.state(), &failed)?;
+            Ok((failed, fault))
+        })
+        .transpose()?;
     println!("{}", serde_json::to_string(&address)?);
     let mut retired: Vec<std::sync::Weak<ruapc::State>> = Vec::new();
     let mut pressure: Option<bench_support::CqPressure> = None;
@@ -120,6 +147,12 @@ async fn server(config: SocketPoolConfig, address: SocketAddr) -> Result<()> {
                 let mut view = View::local(server.state(), None).await?;
                 view.retired = retired.len();
                 view.cq_rejections = pressure.as_ref().map(|hold| hold.rejections());
+                view.rtr = rtr.as_ref().map(|(failed, fault)| RtrStatus {
+                    healthy: device.clone(),
+                    failed: failed.clone(),
+                    opens: fault.opens(),
+                    joins: fault.joins(),
+                });
                 println!("{}", serde_json::to_string(&view)?);
             }
             Command::Release => {
@@ -129,6 +162,9 @@ async fn server(config: SocketPoolConfig, address: SocketAddr) -> Result<()> {
                 println!("{rejected}");
             }
             Command::Inject { fault, session } => {
+                if rtr.is_some() {
+                    return Err("cold-start RTR tests do not accept additional faults".into());
+                }
                 if pressure.is_some() {
                     return Err("previous CQ pressure has not been released".into());
                 }
@@ -188,7 +224,11 @@ async fn main() -> Result<()> {
         .with_ansi(false)
         .init();
     match Role::parse() {
-        Role::Server { device, address } => server(config(device), address).await,
+        Role::Server {
+            device,
+            rtr_fail_device,
+            address,
+        } => server(device, rtr_fail_device, address).await,
         Role::Client(options) => client::run(options).await,
     }
 }

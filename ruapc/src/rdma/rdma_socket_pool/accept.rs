@@ -224,11 +224,42 @@ impl RdmaSocketPool {
     }
 
     pub(crate) fn rdma_peer_advertisement(&self) -> Result<RdmaPeerAdvertisement> {
-        Ok(RdmaPeerAdvertisement::from_devices(
-            &self.devices,
-            &self.config,
-            &self.conn_counts,
-        ))
+        let advertisement =
+            RdmaPeerAdvertisement::from_devices(&self.devices, &self.config, &self.conn_counts);
+        #[cfg(feature = "test-support")]
+        if let Some(fault) = self.inbound_rtr_fault.get() {
+            // Resolve coverage ties in favor of the failing NIC without
+            // changing the registry order or advertising an unusable port.
+            let mut advertisement = advertisement;
+            advertisement
+                .devices
+                .sort_by_key(|d| d.name != fault.device);
+            return Ok(advertisement);
+        }
+        Ok(advertisement)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn fail_inbound_rtr(&self, device: &str) -> Result<Arc<super::InboundRtrFault>> {
+        let advertisement = self.rdma_peer_advertisement()?;
+        if !advertisement.devices.iter().any(|d| d.name == device) {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!("RDMA device {device} has no advertised port"),
+            ));
+        }
+        let fault = Arc::new(super::InboundRtrFault {
+            device: device.into(),
+            opens: Default::default(),
+            joins: Default::default(),
+        });
+        self.inbound_rtr_fault.set(fault.clone()).map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidArgument,
+                "inbound RTR fault already installed".into(),
+            )
+        })?;
+        Ok(fault)
     }
 
     fn accept_lease_duration(&self) -> Duration {
@@ -306,6 +337,23 @@ impl RdmaSocketPool {
             .resolve_connection_config(device, request.limits, request.traffic_class)
             .map_err(|err| super::setup::at_stage("negotiate limits", err))?;
         let local = self.prepare_local_connection(device_index, &request.target, config)?;
+        #[cfg(feature = "test-support")]
+        if let Some(fault) = self.inbound_rtr_fault.get()
+            && fault.device == request.target.device_name
+        {
+            // Count only QPs which reached INIT. Drop the reserved QP through
+            // normal teardown before any address resolution or lease issuance.
+            local.init_for_rtr_fault(self, &request.endpoint)?;
+            let counter = match request.session {
+                SessionRequest::OpenBatch(_) => &fault.opens,
+                SessionRequest::Join(_) => &fault.joins,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            return Err(Error::new(
+                ErrorKind::RdmaError(ruapc_rdma::ErrorKind::IBModifyQueuePairFail),
+                "RDMA connect queue pair: INIT -> RTR: injected failure".into(),
+            ));
+        }
         local.connect(self, &request.endpoint)?;
         let local_endpoint = local.endpoint;
         let limits = RdmaConnectionLimits::from(local.config);
@@ -616,6 +664,70 @@ mod tests {
             .unwrap()
             .member(outbound.accepted_id)
             .unwrap()
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn rtr_fault_counts_only_prepares_that_reach_init_and_preserves_the_anchor() {
+        use crate::bench_support::fail_inbound_rtr;
+
+        let connection = RdmaConnection::establish().await;
+        let state = connection.server.state();
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let client = connection.context.state.socket_pool.rdma_pool().unwrap();
+        let device = pool.devices[0].info().name.clone();
+        assert!(fail_inbound_rtr(state, "missing").is_err());
+        let fault = fail_inbound_rtr(state, &device).unwrap();
+        assert!(fail_inbound_rtr(state, &device).is_err());
+        let advertised = pool.rdma_peer_advertisement().unwrap();
+        assert_eq!(advertised.devices[0].name, device);
+        let pair = client
+            .enumerate_path_candidates(&advertised)
+            .unwrap()
+            .remove(0);
+        let source = client
+            .prepare_local_connection(pair.local_device_index, &pair.remote, pair.config)
+            .unwrap();
+        let before = pool.pollers.report()[0].reserved;
+        let prepare = |session| {
+            let request = PrepareConnectionRequest {
+                session,
+                attempt_id: super::super::next_attempt_id(),
+                endpoint: source.endpoint,
+                source_device: pair.path.local.device.clone(),
+                same_connectivity_domain: pair.path.same_connectivity_domain,
+                target: pair.remote.clone(),
+                limits: pair.config.into(),
+                traffic_class: pair.config.traffic_class,
+            };
+            pool.rdma_prepare_connection(&request, state)
+                .unwrap_err()
+                .kind
+        };
+        assert_eq!(
+            prepare(SessionRequest::OpenBatch([0; 2])),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!((fault.opens(), fault.joins()), (0, 0));
+        let expected = ErrorKind::RdmaError(ruapc_rdma::ErrorKind::IBModifyQueuePairFail);
+        assert_eq!(prepare(SessionRequest::OpenBatch([1, 2])), expected);
+        assert_eq!((fault.opens(), fault.joins()), (1, 0));
+        let join = SessionRequest::Join(connection.socket.session.token);
+        assert_eq!(prepare(join), expected);
+        assert_eq!((fault.opens(), fault.joins()), (1, 1));
+        drop(fault);
+        assert_eq!(prepare(join), expected);
+        assert!(inbound_for(pool, &connection.socket).is_active());
+        assert_eq!(pool.pending_accept_leases(), 0);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.pollers.report()[0].reserved != before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(source);
+        connection.shutdown().await;
     }
 
     #[cfg(feature = "test-support")]

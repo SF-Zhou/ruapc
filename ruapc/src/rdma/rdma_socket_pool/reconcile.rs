@@ -1307,6 +1307,70 @@ mod tests {
         tokio::join!(state.socket_pool.join(), server.join());
     }
 
+    #[tokio::test]
+    async fn cold_open_falls_back_after_remote_rtr_failure_without_rpc_retries() {
+        use crate::Client;
+        use crate::core::ContextEndpoint;
+        use crate::rdma::{PrepareConnectionRequest, RdmaService as _};
+
+        const BAD: &str = "rtr-failure";
+        let mut config = small_rdma_config();
+        let peers = &mut config.rdma.as_mut().unwrap().peers;
+        peers.connections_per_remote_nic = 1;
+        peers.preconnect_max_per_peer = 1;
+        let (mut router, mut prepares) = gated_router();
+        // Single-NIC CI: advertise a second compatible device first over TCP.
+        // The application RPC over RDMA still returns the real device list.
+        router.wrap_method("RdmaService/discover", |original| {
+            Box::new(move |mut ctx, payload| {
+                if matches!(ctx.endpoint, ContextEndpoint::RdmaSession(_)) {
+                    return original(ctx, payload);
+                }
+                let mut info = ctx.state.socket_pool.rdma_peer_advertisement()?;
+                let mut bad = info.devices[0].clone();
+                bad.name = BAD.into();
+                info.devices.insert(0, bad);
+                tokio::spawn(async move { ctx.send_rsp(Ok::<_, Error>(info)).await });
+                Ok(())
+            })
+        });
+        let server = Server::create(router, &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        let ctx = Context::create(&config).unwrap().with_endpoint(endpoint);
+        let client = Client {
+            max_retries: 0,
+            ..Client::default()
+        };
+        // The single slot prevents a parallel success from masking a failure
+        // to try another remote within this acquisition.
+        let (reply, good) = tokio::join!(client.discover(&ctx, &()), async {
+            let mut rejected = false;
+            loop {
+                let mut held = next_prepare(&mut prepares).await;
+                let request: PrepareConnectionRequest =
+                    held.payload.deserialize(held.context.msg_meta()).unwrap();
+                if request.target.device_name != BAD {
+                    assert!(rejected);
+                    held.release();
+                    break request.target.device_name;
+                }
+                let error = ErrorKind::RdmaError(ruapc_rdma::ErrorKind::IBModifyQueuePairFail);
+                held.context.send_err_rsp(error.into()).await;
+                rejected = true;
+            }
+        });
+        for info in [reply.unwrap(), client.discover(&ctx, &()).await.unwrap()] {
+            assert_eq!(info.devices.len(), 1);
+            assert_eq!(info.devices[0].name, good);
+        }
+        wait_for_stripes(&ctx, &server, 1).await;
+        assert!(prepares.try_recv().is_err());
+        ctx.state.socket_pool.stop();
+        server.stop();
+        tokio::join!(ctx.state.socket_pool.join(), server.join());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cold_open_serves_on_the_first_verified_qp_even_when_the_first_prepare_is_last() {
         use crate::Client;

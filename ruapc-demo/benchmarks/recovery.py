@@ -36,11 +36,13 @@ def reply(server, client):
     client.stdin.flush()
 
 
-def run(args, mode):
+def run(args, mode, rtr=None, cycle=1):
     recovery = str(args.bin_dir / "recovery")
 
     def server(host, address, device):
         command = [recovery, "server", "--address", address, "--device", device]
+        if rtr:
+            command.extend(["--rtr-fail-device", args.rtr_fail_device])
         return remote(host, args.timeout, command)
 
     client_cmd = [
@@ -55,7 +57,11 @@ def run(args, mode):
         client_cmd.extend(["--ruapcd-bin", str(args.bin_dir / "ruapcd")])
     if args.isolation:
         client_cmd.append("--isolation")
+    if rtr:
+        client_cmd.extend(["--rtr", rtr])
     for option in ("bytes", "workers", "cycles", "faults"):
+        if rtr and option == "cycles":
+            continue
         value = getattr(args, option)
         if value is not None:
             client_cmd.append(f"--{option}={value}")
@@ -98,6 +104,10 @@ def run(args, mode):
                 last = json.loads(line)
                 if not isinstance(last, dict) or last.get("mode") != mode:
                     sys.exit(f"invalid {mode} recovery report")
+                if rtr:
+                    if last.get("rtr") != rtr:
+                        sys.exit(f"missing {rtr} RTR report")
+                    line = (json.dumps(dict(last, cycle=cycle)) + "\n").encode()
                 sys.stdout.buffer.write(line)
                 sys.stdout.buffer.flush()
         for child in servers.values():
@@ -136,6 +146,14 @@ def main():
     parser.add_argument("--server-device", required=True, metavar="NIC")
     parser.add_argument("--client-device", required=True, metavar="NIC")
     parser.add_argument(
+        "--rtr-fail-device",
+        metavar="NIC",
+        help=(
+            "Run serial and parallel cold starts with a second UP server NIC "
+            "that fails every INIT to RTR transition. Each cycle uses fresh processes."
+        ),
+    )
+    parser.add_argument(
         "--isolation", action="store_true", help="run a second server without faults"
     )
     parser.add_argument("--healthy-server", metavar="HOST", help="defaults to --server")
@@ -163,6 +181,13 @@ def main():
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.cycles is not None and args.cycles <= 0:
+        parser.error("--cycles must be positive")
+    if args.rtr_fail_device is not None:
+        if not args.rtr_fail_device or args.rtr_fail_device == args.server_device:
+            parser.error("--rtr-fail-device must name a second server NIC")
+        if args.faults is not None or args.isolation:
+            parser.error("--rtr-fail-device runs separately from --faults and --isolation")
     if not args.isolation and any(
         (args.healthy_server, args.healthy_address, args.healthy_device)
     ):
@@ -181,7 +206,12 @@ def main():
     for sig in (signal.SIGALRM, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stop)
     for mode in ("direct", "managed") if args.mode == "both" else (args.mode,):
-        run(args, mode)
+        if args.rtr_fail_device:
+            for cycle in range(1, (args.cycles or 1) + 1):
+                for rtr in ("serial", "parallel"):
+                    run(args, mode, rtr, cycle)
+        else:
+            run(args, mode)
 
 
 if __name__ == "__main__":

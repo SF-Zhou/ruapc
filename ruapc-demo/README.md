@@ -363,6 +363,8 @@ with a lent destination. The last three use `--bytes` (1 byte to 4 MiB,
 default 1 MiB). Small typed bodies may fit inline. Each worker must succeed
 before injection, after acknowledgement and again after coverage returns.
 
+For a failure during the very first connection, use the separate
+[two-NIC RTR test](#cold-start-with-one-failing-server-nic).
 The default cycle runs `--faults one,all,restart,pause` in order. To include
 CQ pressure, pass `--faults one,capacity,all,restart,pause`. Use
 `--faults capacity --cycles 5 --isolation` to repeat only that fault with
@@ -413,6 +415,46 @@ before accessing any attachment. A missing, stale or extra field fails
 the audit even if the reply is lost. The final `metadata.empty` and
 `metadata.traced` counts sum to `issued - failed + failed_after_entry`
 on the primary and to `issued` on the healthy peer.
+
+#### Cold start with one failing server NIC
+
+Use `--rtr-fail-device` with a second, distinct server device. Both server
+NICs need an active, advertised port compatible with the client NIC. Use
+the healthy network for the TCP bootstrap address.
+
+```bash
+python3 ruapc-demo/benchmarks/recovery.py \
+  --server "$server_host" --client "$client_host" --address "$server_ip:0" \
+  --server-device "$server_nic" --rtr-fail-device "$second_server_nic" \
+  --client-device "$client_nic" --bin-dir "$bin_dir" \
+  --workers 8 --cycles 3 > "$out/rtr.jsonl"
+```
+
+The test server advertises the failing NIC first. Each incoming prepare on
+that device allocates a QP, reserves CQ credits and performs the real
+RESET → INIT transition. The test then injects `IBModifyQueuePairFail`
+in place of INIT → RTR (ready to receive). This exercises the acceptor
+error path without changing port state or sending data on the failing NIC.
+It does not measure a provider timeout or physical link loss.
+
+Each cycle starts fresh server and client processes, including a fresh
+daemon in managed mode, for each of two cases. The timeout applies to
+each cold start. Run this separately from `--faults` and `--isolation`.
+
+| `rtr` | Required behavior |
+|---|---|
+| `serial` | With one connection slot, the first RPC must try the rejected NIC and reach the healthy NIC during the same acquisition. |
+| `parallel` | With a slot for each NIC, traffic must progress on the healthy path while another attempt to join the session on the failing NIC is rejected. |
+
+Each record reports `first_rpc_ms` from the initial echo through its
+verified reply, including cold acquisition. Both cases require at least
+one rejection during open (`traffic.before.remote.rtr.opens`). Parallel
+also requires `joins` to increase during traffic. All four workloads run
+for at least one second with zero RPC retries and zero tolerated errors.
+Both ends must retain their original session and sole active QP on the
+healthy server NIC. A background fill can stay pending while the second
+NIC is unavailable. After traffic drains, `traffic.resources` must show
+just one connection's CQ reservations and no outstanding setup leases.
 
 #### CQ pressure
 

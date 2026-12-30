@@ -3,6 +3,7 @@
 
 mod capacity;
 mod isolation;
+mod rtr;
 
 use std::{
     collections::BTreeMap,
@@ -36,6 +37,9 @@ use super::{
 pub(super) struct Options {
     #[arg(long)]
     device: String,
+    /// Cold start with a second server NIC that cannot enter RTR.
+    #[arg(long, conflicts_with_all = ["isolation", "faults", "cycles"])]
+    rtr: Option<rtr::Mode>,
     /// Run a second, healthy echo peer on the same client.
     #[arg(long)]
     isolation: bool,
@@ -300,23 +304,16 @@ fn summarize(stats: Vec<Stats>) -> Result<serde_json::Value> {
     Ok(report.into())
 }
 
-async fn exercise(
+type WorkerTasks = JoinSet<(usize, Result<(Record, Stats)>)>;
+
+fn start_workers(
     owner: &Owner,
     bytes: usize,
     attempts: &mut Attempts,
-    baseline: &Snapshot,
-    fault: Fault,
-    cycle: u32,
-    mode: &str,
-) -> Result<Snapshot> {
-    let phase = Arc::new(Phase::default());
+    phase: &Arc<Phase>,
+) -> Result<(WorkerTasks, Vec<Arc<Progress>>)> {
     let mut progress = Vec::new();
     let mut tasks = JoinSet::new();
-    let mut healthy = JoinSet::new();
-    if let Some(endpoint) = &owner.peers.healthy {
-        let ctx = owner.ctx.with_endpoint(endpoint.clone());
-        healthy.spawn(isolation::traffic(ctx, attempts.healthy, phase.clone()));
-    }
     for (id, record) in attempts.primary.iter_mut().enumerate() {
         let worker = Worker::new(&owner.ctx, id, bytes)?;
         let state = Arc::new(Progress::default());
@@ -327,9 +324,44 @@ async fn exercise(
             phase.clone(),
             state.clone(),
         );
-        tasks.spawn(async move { (id, run.await.map_err(|e| format!("worker {id}: {e}"))) });
+        tasks.spawn(async move {
+            (
+                id,
+                run.await.map_err(|e| format!("worker {id}: {e}").into()),
+            )
+        });
         progress.push(state);
     }
+    Ok((tasks, progress))
+}
+
+async fn drain_workers(mut tasks: WorkerTasks, attempts: &mut Attempts) -> Result<Vec<Stats>> {
+    let mut stats = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        let (id, outcome) = result?;
+        let (record, summary) = outcome?;
+        attempts.primary[id] = record;
+        stats.push(summary);
+    }
+    Ok(stats)
+}
+
+async fn exercise(
+    owner: &Owner,
+    bytes: usize,
+    attempts: &mut Attempts,
+    baseline: &Snapshot,
+    fault: Fault,
+    cycle: u32,
+    mode: &str,
+) -> Result<Snapshot> {
+    let phase = Arc::new(Phase::default());
+    let mut healthy = JoinSet::new();
+    if let Some(endpoint) = &owner.peers.healthy {
+        let ctx = owner.ctx.with_endpoint(endpoint.clone());
+        healthy.spawn(isolation::traffic(ctx, attempts.healthy, phase.clone()));
+    }
+    let (mut tasks, progress) = start_workers(owner, bytes, attempts, &phase)?;
 
     let warmup = Instant::now();
     let before = loop {
@@ -448,17 +480,7 @@ async fn exercise(
     let all = successes.clone().count() == progress.len();
     let first = successes.min();
     phase.stop.get_or_init(Instant::now);
-    let mut stats = Vec::new();
-    timeout(LIMIT, async {
-        while let Some(result) = tasks.join_next().await {
-            let (id, outcome) = result?;
-            let (record, summary) = outcome?;
-            attempts.primary[id] = record;
-            stats.push(summary);
-        }
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-    })
-    .await??;
+    let stats = timeout(LIMIT, drain_workers(tasks, attempts)).await??;
     let isolation = if let Some(outcome) = timeout(LIMIT, healthy.join_next()).await? {
         let (issued, report) = outcome??;
         attempts.healthy = issued;
@@ -510,7 +532,10 @@ pub(super) async fn run(opts: Options) -> Result<()> {
     if peers.healthy.as_ref() == Some(&peers.primary) {
         return Err("isolation requires two distinct endpoints".into());
     }
-    let network = config(opts.device);
+    let mut network = config(opts.device);
+    if let Some(rtr) = opts.rtr {
+        rtr.configure(&mut network);
+    }
     #[cfg(target_os = "linux")]
     let daemon = match &opts.ruapcd_bin {
         Some(path) => Some(Daemon::start(path, &network).await),
@@ -544,10 +569,23 @@ pub(super) async fn run(opts: Options) -> Result<()> {
         max_retries: 0,
         ..Default::default()
     };
-    Worker::new(&owner.ctx, 0, opts.bytes)?
-        .call(&client, &owner.ctx, 0)
-        .await?;
+    let mut echo = Worker::new(&owner.ctx, 0, opts.bytes)?;
+    let start = Instant::now();
+    echo.call(&client, &owner.ctx, 0).await?;
     attempts.primary[0].count = 1;
+    if let Some(rtr) = opts.rtr {
+        let first_rpc_ms = start.elapsed().as_micros() as f64 / 1000.;
+        let report = rtr.exercise(&owner, opts.bytes, &mut attempts).await?;
+        let mut result = finish(mode, attempts, false)?;
+        result["rtr"] = json!(rtr);
+        result["first_rpc_ms"] = json!(first_rpc_ms);
+        result["max_retries"] = json!(client.max_retries);
+        result["workers"] = json!(opts.workers);
+        result["bytes"] = json!(opts.bytes);
+        result["traffic"] = report;
+        println!("{result}");
+        return Ok(());
+    }
     if let Some(endpoint) = &owner.peers.healthy {
         let ctx = owner.ctx.with_endpoint(endpoint.clone());
         Worker::new(&ctx, HEALTHY_WORKER, 16)?
@@ -577,6 +615,11 @@ pub(super) async fn run(opts: Options) -> Result<()> {
         }
     }
 
+    println!("{}", finish(mode, attempts, opts.isolation)?);
+    Ok(())
+}
+
+fn finish(mode: &str, attempts: Attempts, isolation: bool) -> Result<serde_json::Value> {
     let ledger: Ledger = request(PRIMARY, Command::Finish)?;
     let records = attempts.primary;
     let issued = records.iter().map(|r| r.count).sum::<u64>();
@@ -596,15 +639,14 @@ pub(super) async fn run(opts: Options) -> Result<()> {
     let (empty, traced) = ledger.metadata_counts();
     let mut result = json!({"mode":mode, "issued":issued, "failed":failed,
         "failed_after_entry":entered, "metadata":{"empty":empty,"traced":traced}, "audit":"passed"});
-    if opts.isolation {
+    if isolation {
         let healthy: Ledger = request(HEALTHY, Command::Finish)?;
         healthy.verify_healthy(attempts.healthy)?;
         let (empty, traced) = healthy.metadata_counts();
         result["healthy"] = json!({"issued":attempts.healthy, "failed":0,
             "metadata":{"empty":empty,"traced":traced}, "audit":"passed"});
     }
-    println!("{result}");
-    Ok(())
+    Ok(result)
 }
 
 #[cfg(test)]

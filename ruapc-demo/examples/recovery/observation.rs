@@ -14,6 +14,14 @@ pub(super) struct Peers {
     pub healthy: Option<Endpoint>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct RtrStatus {
+    pub healthy: String,
+    pub failed: String,
+    pub opens: usize,
+    pub joins: usize,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct Membership {
     pub session: Option<u64>,
@@ -33,7 +41,12 @@ pub(super) struct View {
     pub healthy: Option<Membership>,
     connections: usize,
     registered: usize,
+    cq_connections: u64,
     reserved: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtr: Option<RtrStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    single_server_device: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cq_rejections: Option<usize>,
     reads: u64,
@@ -95,6 +108,18 @@ impl View {
                 .iter()
                 .map(|cq| cq.registered_qps)
                 .sum(),
+            cq_connections: report
+                .completion_queues
+                .iter()
+                .map(|cq| cq.connections)
+                .sum(),
+            single_server_device: match report.paths.as_slice() {
+                [path] => Some(match path.direction {
+                    RdmaConnDirection::Inbound => path.path.local.device.clone(),
+                    RdmaConnDirection::Outbound => path.path.remote.device.clone(),
+                }),
+                _ => None,
+            },
             reserved: report
                 .completion_queues
                 .iter()
@@ -141,8 +166,23 @@ impl View {
         };
         self.primary.covered()
             && self.healthy.as_ref().is_none_or(Membership::covered)
-            && self.connections == paths
+            && self.resources_settled(paths, baseline)
+    }
+
+    // The unfillable second NIC can keep the peer in Filling. Count only
+    // published paths here, and check transient setup resources at idle.
+    pub fn single_path_on(&self, healthy: &str) -> bool {
+        self.healthy.is_none()
+            && self.single_server_device.as_deref() == Some(healthy)
+            && self.primary.session.is_some()
+            && self.primary.paths == 1
+            && self.primary.qps.len() == 1
+    }
+
+    pub fn resources_settled(&self, paths: usize, baseline: Option<&Self>) -> bool {
+        self.connections == paths
             && self.registered == paths
+            && self.cq_connections == paths as u64
             && self.reserved > 0
             && baseline.is_none_or(|old| {
                 self.reserved == old.reserved
@@ -223,6 +263,7 @@ mod tests {
             },
             connections: PATHS,
             registered: PATHS,
+            cq_connections: PATHS as u64,
             reserved: 128,
             slots: Some(0),
             ..View::default()
@@ -250,6 +291,26 @@ mod tests {
         current.session = Some(2);
         assert!(current.recovered(&old, Fault::All));
         assert!(!current.recovered(&old, Fault::One));
+    }
+
+    #[test]
+    fn rtr_requires_one_healthy_server_path_and_reclaimed_setup_credits() {
+        let mut current = view(1);
+        current.primary.paths = 1;
+        current.primary.qps.truncate(1);
+        current.primary.filling = true;
+        current.single_server_device = Some("working".into());
+        current.connections = 1;
+        current.registered = 1;
+        current.cq_connections = 1;
+        assert!(current.single_path_on("working"));
+        assert!(!current.single_path_on("rejected"));
+        assert!(!current.settled(None));
+        assert!(current.resources_settled(1, None));
+        current.cq_connections += 1;
+        assert!(!current.resources_settled(1, None));
+        current.primary.qps.clear();
+        assert!(!current.single_path_on("working"));
     }
 
     #[test]

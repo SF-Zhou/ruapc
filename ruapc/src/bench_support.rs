@@ -4,6 +4,33 @@
 use crate::rdma::RdmaSocketPoolConfig;
 use crate::{BUILD_FEATURES, ListenMode, SocketPoolConfig, Transport};
 
+/// Counts actual INIT -> RTR failures injected on one acceptor NIC.
+#[cfg(feature = "rdma")]
+pub struct RtrFault(std::sync::Arc<crate::rdma::InboundRtrFault>);
+
+#[cfg(feature = "rdma")]
+impl RtrFault {
+    pub fn opens(&self) -> usize {
+        self.0.opens.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn joins(&self) -> usize {
+        self.0.joins.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Advertise an active device first but reject its inbound QPs at RTR.
+/// Install before traffic on a dedicated server. The fault remains active
+/// for this pool's lifetime, including after its counter handle is dropped.
+#[cfg(feature = "rdma")]
+pub fn fail_inbound_rtr(state: &crate::State, device: &str) -> crate::Result<RtrFault> {
+    let pool = state
+        .socket_pool
+        .rdma_pool()
+        .ok_or(crate::ErrorKind::InvalidArgument)?;
+    pool.fail_inbound_rtr(device).map(RtrFault)
+}
+
 /// Silently fail one or all healthy active inbound paths in a server-local
 /// session. Returns the number selected from the snapshot. A stale session
 /// ID cannot affect paths that replaced it.
