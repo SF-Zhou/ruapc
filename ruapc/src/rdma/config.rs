@@ -433,9 +433,16 @@ pub struct RdmaRemoteMemoryConfig {
     /// RPC finishes or is dropped. Independent of local READ work requests.
     /// Must be nonzero. Defaults to 32.
     pub max_inflight_remote_writes: u32,
+    /// Concurrent `remote_read` calls by peers reading this NIC's request
+    /// attachments. Zero (default) charges the advertised length up front
+    /// without a credit RPC. A positive limit requires one credit per
+    /// nonempty read and charges only the requested bytes. Validation or
+    /// request completion releases the credit. For managed clients set this
+    /// on `ruapcd`.
+    pub max_inflight_peer_reads: u32,
     /// Sustained remote I/O payload rate as a fraction of link speed,
     /// independently per port and direction. Defaults to 0.95. Zero
-    /// disables bandwidth shaping and keeps both concurrency limits.
+    /// disables bandwidth shaping and keeps concurrency limits.
     pub bandwidth_limit_ratio: f64,
     /// Burst tolerance in milliseconds. The default of zero uses the 1 ms
     /// minimum. A burst always allows at least one complete reservation.
@@ -450,6 +457,7 @@ impl Default for RdmaRemoteMemoryConfig {
             read_timeout_ms: 10_000,
             max_inflight_read_wrs: 32,
             max_inflight_remote_writes: 32,
+            max_inflight_peer_reads: 0,
             bandwidth_limit_ratio: 0.95,
             bandwidth_limit_burst_ms: 0,
             bandwidth_limit_max_wait_ms: 1_000,
@@ -475,6 +483,11 @@ impl RdmaRemoteMemoryConfig {
         {
             return Err(invalid_config(
                 "rdma.remote_memory.max_inflight_remote_writes must be nonzero and fit a semaphore",
+            ));
+        }
+        if self.max_inflight_peer_reads as usize > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(invalid_config(
+                "rdma.remote_memory.max_inflight_peer_reads must fit a semaphore",
             ));
         }
         if !self.bandwidth_limit_ratio.is_finite()
@@ -865,6 +878,7 @@ mod tests {
             let config: RdmaSocketPoolConfig = serde_json::from_str(json).unwrap();
             assert_eq!(config.remote_memory.max_inflight_read_wrs, 32);
             assert_eq!(config.remote_memory.max_inflight_remote_writes, 32);
+            assert_eq!(config.remote_memory.max_inflight_peer_reads, 0);
             assert_eq!(config.remote_memory.bandwidth_limit_ratio, 0.95);
         }
     }

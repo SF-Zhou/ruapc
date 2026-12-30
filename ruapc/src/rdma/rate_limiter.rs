@@ -28,12 +28,27 @@ pub(crate) struct GcraRateLimiter {
     active_waiter: tokio::sync::Mutex<()>,
 }
 
+/// All ports and QPs of a NIC share these independent source limits.
+/// An absent peer-read limit uses up-front bandwidth admission without an RPC.
+#[derive(Clone, Debug)]
+pub(crate) struct SourceSlots {
+    pub(crate) remote_writes: Arc<Semaphore>,
+    pub(crate) peer_reads: Option<Arc<Semaphore>>,
+}
+
+impl SourceSlots {
+    pub(super) fn new(remote_writes: u32, peer_reads: u32) -> Self {
+        Self {
+            remote_writes: Arc::new(Semaphore::new(remote_writes as usize)),
+            peer_reads: (peer_reads != 0).then(|| Arc::new(Semaphore::new(peer_reads as usize))),
+        }
+    }
+}
+
 /// Per-port bandwidth policy and independent SEND/RECV budgets.
 #[derive(Debug)]
 pub(crate) struct RdmaBandwidthLimiter {
-    /// All ports of a device share source slots for remote writes. Keeping
-    /// this handle with the port also covers key refresh on a new path.
-    pub(crate) remote_writes: Arc<Semaphore>,
+    pub(crate) source_slots: SourceSlots,
     #[cfg(feature = "metrics")]
     pub(super) metrics: super::read_metrics::ReadMetrics,
     device: String,
@@ -89,7 +104,8 @@ impl SendReservations {
         port.can_send_within(unpaid, deadline.saturating_duration_since(Instant::now()))
     }
 
-    /// Preserve the reader's choice of limiting deadline across key refresh.
+    /// Both key refresh and per-batch admission use the reader's choice of
+    /// limiting deadline for an early refusal, before wire timeout rounding.
     pub(crate) fn reserve_source(
         &mut self,
         port: &Arc<RdmaBandwidthLimiter>,
@@ -278,7 +294,7 @@ impl RdmaBandwidthLimiter {
             bytes_per_sec,
             burst,
             max_wait,
-            Arc::new(Semaphore::new(1)),
+            SourceSlots::new(1, 1),
         )
     }
 
@@ -288,10 +304,10 @@ impl RdmaBandwidthLimiter {
         bytes_per_sec: u64,
         burst: Duration,
         max_wait: Duration,
-        remote_writes: Arc<Semaphore>,
+        source_slots: SourceSlots,
     ) -> Self {
         Self {
-            remote_writes,
+            source_slots,
             #[cfg(feature = "metrics")]
             metrics: super::read_metrics::ReadMetrics::new(&device),
             device,

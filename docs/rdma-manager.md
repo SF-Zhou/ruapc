@@ -232,7 +232,10 @@ In a Tokio runtime, use the same socket path with
   acceptances and requests forwarded to workers. `REJECTED` counts
   admission refusals. [These counts](metrics.md#linux-rdma-manager)
   can sum to fewer than the total SDK submissions.
-- `devices` reports READ credits, the rate limit in bytes/s and sampled
+- `devices` shows [per-NIC usage and limits](rdma-capacity.md#nic-limits)
+  as `used/limit` for local READ work requests (`READ_WR`), outgoing
+  writes (`REMOTE_WRITE`) and reads by peers (`PEER_READ`, `off` by
+  default). It also reports the rate limit in bytes/s and sampled
   throughput in Gbit/s. `connections` lists paths, including
   [current and cumulative QP stalls](rdma-connection.md#fast-stall-detection)
   (`STALLED` and `STALLS`).

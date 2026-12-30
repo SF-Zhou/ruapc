@@ -158,7 +158,7 @@ the [remote-memory API](remote-memory.md). Their Rust types are crate-private.
 |---|---|---|---|
 | `MemoryService/read_inline` | `{ request_id, ranges }` with ordered `[src_offset, len]` pairs | `()` after the packed frames | TCP/WS/HTTP stream read into the reader's local destination plan. |
 | `MemoryService/read_into_target` | `{ request_id, ops }` with a `CopyOp` batch and source in `MsgMeta.read_regions` | `()` | Client reads the server buffers into its write target using RDMA READ. |
-| `MemoryService/validate_read_source` | `{ request_id }` | `()` | Post-READ validation serviced by the original borrowing future. |
+| `MemoryService/validate_read_source` | `{ request_id, credit_id? }` | `()` | Post-READ validation serviced by the original borrowing future. |
 
 The [binding](safe-boundaries.md#routes-belong-to-the-requests-connection)
 must match the original stream, RDMA application session or probe QP. A
@@ -187,7 +187,7 @@ a local RDMA pool.
 
 The connection pool uses these methods over the RDMA endpoint's declared
 bootstrap transport (`tcp`, `ws` or `http`).
-Peers must advertise bootstrap protocol version **10**.
+Peers must advertise bootstrap protocol version **11**.
 Bootstrap RPCs use the endpoint's full equivalent-address group. Every address
 must share the acceptor's `State`, opening batches and lease records. See
 [group identity](endpoints.md#identity-and-caller-obligations).
@@ -218,7 +218,12 @@ the [session](rdma-connection.md#logical-sessions) from that path.
 |---|---|---|---|
 | `RdmaService/activate_path` | `()` | `()` | Activate the prepared inbound QP and retire its lease. A successful reply on the same QP permits local publication by the initiator. |
 | `RdmaService/retire_path` | Acceptor connection ID (`u64`) | `()` | Close a sibling. An unknown ID has no effect. Zero or the receiving path's own ID is invalid. |
+| `RdmaService/acquire_read_credit` | `{ request_id, bytes, previous_credit_id?, read_timeout_limited }` | Credit ID (`u64`) | Reserve one [source credit and SEND bandwidth](rdma-capacity.md#nic-limits) for a planned READ batch on this path. |
 | `RdmaService/read_regions` | `{ request_id, read_timeout_limited }` | `Vec<RemoteBufferInfo>` | Ask a live borrowing future for source regions registered on this path's NIC. |
+
+When the original request sets `RDMA_READ_CREDIT_REQUIRED`, the reader
+must acquire a credit before each nonempty `remote_read` batch. It returns
+the credit ID in `MemoryService/validate_read_source` after READ completion.
 
 ### Health probe
 

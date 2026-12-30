@@ -26,7 +26,7 @@ use crate::{OutcomeExt, metrics::MethodCall};
 #[cfg(feature = "rdma")]
 use crate::{
     Socket,
-    rdma::RdmaSocket,
+    rdma::{RdmaSocket, SourceGuard},
     sockets::{SubmitError, SubmitResult},
 };
 #[cfg(feature = "rdma")]
@@ -196,7 +196,7 @@ impl Client {
         use super::attempt::AttemptDisposition;
         let path = ctx
             .rdma_control_path()
-            .expect("key refresh uses a physical QP");
+            .expect("READ control uses a physical QP");
         debug_assert_eq!(self.max_retries, 0);
         #[cfg(feature = "metrics")]
         let metrics = ctx
@@ -326,7 +326,7 @@ impl Client {
     /// One acquisition and submission attempt. Only transient failures
     /// before transport acceptance are eligible for retry.
     ///
-    /// The response budget starts after acquisition. Read attachments
+    /// The response budget starts after acquisition. By default, read attachments
     /// reserve bandwidth before waiter allocation. Large RDMA payloads
     /// reserve it during submission. Dropping the receiver removes its entry.
     async fn try_send<'a, 's, B: RequestBody>(
@@ -458,23 +458,24 @@ impl Client {
         // target before submission. Reverse handlers also need a matching
         // connection binding to look them up.
         let (read_source, mut source) = body.serve().unzip();
-        let routes = MemoryRoutes {
-            read_source,
-            write_target: write_target.cloned(),
-            #[cfg(feature = "rdma")]
-            source_guard,
-        };
         #[cfg(feature = "rdma")]
         if let (Some(service), Socket::RDMA(_)) = (&mut source, &socket) {
-            service.set_admission(
-                &bandwidth.attachment,
-                read_bytes,
-                routes.source_guard.as_ref(),
-            );
+            service.set_admission(&bandwidth.attachment, read_bytes, source_guard.as_ref());
         }
+        #[cfg(feature = "rdma")]
+        let credit_required = matches!(source_guard, Some(SourceGuard::PeerReads(_)));
         // Response waiting uses the periodic sweep. A full transport queue
         // separately bounds admission by this same absolute deadline.
-        let (msgid, receiver) = body.register(&ctx.state.waiter, response_deadline, routes);
+        let (msgid, receiver) = body.register(
+            &ctx.state.waiter,
+            response_deadline,
+            MemoryRoutes {
+                read_source,
+                write_target: write_target.cloned(),
+                #[cfg(feature = "rdma")]
+                source_guard,
+            },
+        );
         // SendRequest::bind writes the remaining budget from the registered deadline.
         let mut meta = MsgMeta::request(
             method_name.clone(),
@@ -491,7 +492,10 @@ impl Client {
         meta.read_regions = read_regions;
         meta.write_len = write_target.map_or(0, |target| target.write_len());
         #[cfg(feature = "rdma")]
-        meta.set_prefer_rdma_ingress(prefer_ingress);
+        {
+            meta.set_prefer_rdma_ingress(prefer_ingress);
+            meta.set_read_credit_required(credit_required);
+        }
         // Publication can precede send completion. Serve reverse requests while
         // sending as well as while waiting for the business response.
         // Keep a single send future in this frame. The optional source

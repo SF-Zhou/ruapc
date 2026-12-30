@@ -65,6 +65,7 @@ const MESSAGE_PACK: u8 = 1 << 2;
 const FRAMEWORK_ERROR: u8 = 1 << 3;
 const RDMA_PATH_BOUND: u8 = 1 << 4;
 const RDMA_PREFER_INGRESS: u8 = 1 << 5;
+const RDMA_READ_CREDIT_REQUIRED: u8 = 1 << 6;
 
 /// Flags of the borrowed metadata view for the internal delivery request.
 pub(crate) const PATH_MSGPACK_REQUEST: u8 = REQUEST | MESSAGE_PACK | RDMA_PATH_BOUND;
@@ -392,6 +393,18 @@ impl<M: Deref<Target = str>> Metadata<M> {
         set_flag(&mut self.flags, RDMA_PREFER_INGRESS, prefer);
     }
 
+    /// Whether a remote reader must request source admission before each READ batch.
+    #[inline]
+    pub fn requires_read_credit(&self) -> bool {
+        self.is_req() && self.flags & RDMA_READ_CREDIT_REQUIRED != 0
+    }
+
+    /// Advertise per-batch RDMA source admission for this request's read regions.
+    #[inline]
+    pub fn set_read_credit_required(&mut self, required: bool) {
+        set_flag(&mut self.flags, RDMA_READ_CREDIT_REQUIRED, required);
+    }
+
     /// Checks if this message is a request.
     ///
     /// # Examples
@@ -489,7 +502,7 @@ mod tests {
                 assert!(decoded.is_err());
             }
 
-            // Keep the codec, both routing hints and the reserved high bits.
+            // Preserve the codec, routing hints, credit flag and reserved bits.
             for (kind, expected) in [
                 (ReplyKind::Application, 0x02),
                 (ReplyKind::FrameworkError, 0x0a),
@@ -500,6 +513,26 @@ mod tests {
                 assert_eq!(reply.reply_header().unwrap().kind(), kind);
             }
         }
+    }
+
+    #[test]
+    fn read_credit_requirement_round_trips_independently() {
+        let mut meta = MsgMeta::request("Test/run".into(), 9, PayloadFormat::MessagePack);
+        meta.set_prefer_rdma_ingress(true);
+        let original = meta.clone();
+        assert!(!meta.requires_read_credit());
+        meta.set_read_credit_required(true);
+        let mut bytes = Vec::new();
+        meta.encode_to(&mut bytes).unwrap();
+        let mut decoded = MsgMeta::decode(&bytes).unwrap();
+        assert!(decoded.requires_read_credit());
+        assert!(
+            !decoded
+                .response_to(ReplyKind::Application)
+                .requires_read_credit()
+        );
+        decoded.set_read_credit_required(false);
+        assert_eq!(decoded, original);
     }
 
     #[test]

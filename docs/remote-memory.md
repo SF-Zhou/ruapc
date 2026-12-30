@@ -79,10 +79,12 @@ For either RDMA mode, even zero-length entries in a read attachment or a
 nonzero write space need backing memory. Call `set_len(0)` on an allocated
 buffer. `Buffer::empty` has no backing allocation.
 
-For RDMA, each sender port charges a read attachment's advertised length
-once, including across pre-acceptance retries. A reverse `remote_write`
-reserves a source slot and charges the sum of the copy lengths, including
-repeated source ranges. See [NIC limits](rdma-capacity.md#nic-limits).
+By default, RDMA reserves SEND bandwidth for the advertised attachment
+length once per source port, including across pre-acceptance retries.
+With [peer read limits](rdma-capacity.md#nic-limits) enabled, the client
+reserves bandwidth only for the ranges requested by each `remote_read`.
+A `remote_write` always reserves a separate source slot and charges the
+sum of the copy lengths, including repeated ranges.
 
 ## Stream transports: data frames
 
@@ -210,9 +212,10 @@ remaining time. Data frames must enter the send queue within that budget.
 
 An independent [RDMA READ timeout](rdma-capacity.md#deadlines-and-settlement)
 covers path selection, key refresh, bandwidth and work request admission,
-and completion. Changing paths does not reset it. To refresh keys,
-`RdmaService/read_regions` uses the earlier READ or request deadline.
-It uses the default client timeout only if neither deadline exists.
+[optional client credits](rdma-capacity.md#nic-limits) and completion.
+Changing paths does not reset it. Both `RdmaService/read_regions` and
+`RdmaService/acquire_read_credit` use the earlier READ or request deadline.
+They use the default client timeout only if neither deadline exists.
 After the READs complete, `remote_read` validates the source with a
 separate reverse RPC.
 

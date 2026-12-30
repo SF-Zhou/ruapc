@@ -181,11 +181,13 @@ The handler retains the ingress QP's remote registration domain and port
 even after QP destruction. A sibling with the same domain and port can
 reuse the keys and bandwidth reservation. Before a READ on a different
 domain or port, the reader calls `RdmaService/read_regions` on the selected
-QP. The peer checks the ID against that QP's session and obtains bandwidth
-admission for the selected port. Exporting fresh keys requires polling the
-original borrowing future. The ordered region lengths must match the original
-list. This also applies to the reverse request behind
-`remote_write`. Fresh keys provide no READ completion or validation evidence.
+QP. The peer checks the ID against that QP's session. For requests that require
+[peer read credits](rdma-capacity.md#nic-limits), a separate control RPC on
+that QP reserves bandwidth for each READ batch. Other requests, including
+the reverse request behind `remote_write`, reserve bandwidth during key
+refresh. Exporting fresh keys requires polling the original borrowing
+future. The ordered region lengths must match the original list.
+Fresh keys provide no READ completion or validation evidence.
 
 IDs are predictable. A failed route lookup gives `Timeout` for a missing
 request, wrong connection or unary HTTP exchange. A method can reject
@@ -210,7 +212,9 @@ all-zero-length batches validate the connected request, advertised space and
 copy ranges, then return the local buffers without I/O or a source-validation
 probe.
 
-The validation handler routes the probe to the original request future. A
+For a credited READ, the validation handler releases the matching source
+credit on the original session. It then routes the probe to the original
+request future. Credit accounting is independent of source validation. A
 positive answer is produced only while that future is polled with its immutable
 source borrow. Background waiter membership alone cannot answer positively.
 Assuming no request-ID reuse during the READ and validation window, a positive

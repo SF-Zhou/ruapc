@@ -14,7 +14,7 @@ enum Command {
     Stats,
     /// Fail on an unresponsive daemon or missing or expired worker probe.
     Health,
-    /// Show QP counts, READ limits and throughput per device.
+    /// Show QP counts, remote memory limits and throughput per device.
     Devices,
     /// Show each client's memory and admission counters. A1, A2, ... group clients by scheduling account.
     Clients,
@@ -181,7 +181,7 @@ impl Report<'_> {
 
     fn devices(&self) {
         println!(
-            "DEVICE\tQP_COUNT\tREAD_WR\tREMOTE_WRITE\tLIMIT_B/s\tREAD_BYTES\tREAD_Gb/s\tRATE_LIMITED"
+            "DEVICE\tQP_COUNT\tREAD_WR\tREMOTE_WRITE\tPEER_READ\tLIMIT_B/s\tREAD_BYTES\tREAD_Gb/s\tRATE_LIMITED"
         );
         for d in &self.view.rdma.devices {
             let metric = |report: &Snapshot, name: &str| {
@@ -192,8 +192,12 @@ impl Report<'_> {
                     .map(|s| s.value)
             };
             let bytes = |report: &Snapshot| metric(report, "ruapc.rdma.read.bytes.total");
+            let peer_reads = match d.peer_read_limit {
+                0 => "off".into(),
+                limit => format!("{}/{limit}", d.peer_reads_in_use),
+            };
             println!(
-                "{}\t{}\t{}/{}\t{}/{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}/{}\t{}/{}\t{peer_reads}\t{}\t{}\t{}\t{}",
                 d.device,
                 d.connections,
                 d.read_wrs_in_use,

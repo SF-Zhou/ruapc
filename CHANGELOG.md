@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- Set [`rdma.remote_memory.max_inflight_peer_reads`](docs/rdma-capacity.md#nic-limits)
+  on the client or `ruapcd` to limit concurrent peer reads per NIC and
+  charge only requested bytes. The default of zero skips the extra RPC.
 - Limit concurrent RDMA `remote_write` calls on each source NIC with
   [`rdma.remote_memory.max_inflight_remote_writes`](docs/rdma-capacity.md#nic-limits)
   (default 32). Device reports include the limit and current usage.
@@ -47,10 +50,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Changed
 
 - Update exhaustive `RdmaRemoteMemoryConfig` literals with
-  `max_inflight_remote_writes`. `RdmaDeviceLoad` adds `remote_write_limit`
-  and `remote_writes_in_use`.
-- Upgrade RDMA servers and initiators together for bootstrap v10. Prepare
-  requests now carry `service_level`. Include this field in exhaustive
+  `max_inflight_remote_writes` and `max_inflight_peer_reads`. `RdmaDeviceLoad`
+  adds `remote_write_limit`, `remote_writes_in_use`, `peer_read_limit` and
+  `peer_reads_in_use`.
+- Upgrade RDMA servers and initiators together for bootstrap v11. Both
+  peers must support source read credits. Prepare requests now carry
+  `service_level`. Include this field in exhaustive
   `RdmaConnectionTuningConfig` and `QpConnectionConfig` literals.
 - RDMA connection setup now uses [dedicated threads per local NIC](docs/rdma-connection.md#establishment-and-activation).
   Each device starts two threads on first use. Configure the count with

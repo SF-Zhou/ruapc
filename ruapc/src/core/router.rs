@@ -483,6 +483,7 @@ mod tests {
             "RdmaService/prepare_connection",
             "RdmaService/probe",
             "RdmaService/read_regions",
+            "RdmaService/acquire_read_credit",
             "RdmaService/retire_path",
             "RdmaService/drain_path",
             "RdmaService/check_path",

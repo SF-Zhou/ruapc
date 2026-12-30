@@ -169,6 +169,7 @@ impl RdmaSocketPool {
                 device = %load.device,
                 read_wr_limit = load.read_wr_limit,
                 remote_write_limit = load.remote_write_limit,
+                peer_read_limit = load.peer_read_limit,
                 read_bytes_per_sec_limit = ?load.read_bytes_per_sec_limit,
                 "RDMA remote memory admission configured"
             );
@@ -2761,6 +2762,81 @@ mod session_tests {
     }
 
     #[tokio::test]
+    async fn path_loss_cancels_only_unpublished_read_credits() {
+        use crate::{
+            rdma::{RdmaService, SourceGuard, rdma_service::AcquireReadCreditRequest},
+            remote_memory::{ReadSource, serve_read_source},
+            task::MemoryRoutes,
+        };
+        use futures_util::FutureExt;
+
+        let mut config = small_rdma_config();
+        config
+            .rdma
+            .as_mut()
+            .unwrap()
+            .remote_memory
+            .max_inflight_peer_reads = 1;
+        let fixture = Fixture::with_config(config, Router::default()).await;
+        let paths = fixture.connect(&fixture.endpoint).await;
+        let socket = &paths[0].0;
+        let sibling = &paths[1].0;
+        let state = &fixture.context.state;
+        let deadline = Instant::now() + WAIT;
+        let source = ReadSource::new(&[]);
+        let (route, _owner) = serve_read_source(&source);
+        let (request_id, pending) = state.waiter.alloc_until(
+            deadline,
+            MemoryRoutes {
+                read_source: Some(route),
+                source_guard: Some(SourceGuard::PeerReads(Default::default())),
+                ..Default::default()
+            },
+        );
+        let session = socket.session.conn_id;
+        state.waiter.bind_connection(request_id, session);
+        let request = AcquireReadCreditRequest {
+            request_id,
+            bytes: 1,
+            previous_credit_id: None,
+            read_timeout_limited: false,
+        };
+        let acquire = |path: &Arc<RdmaSocket>, id| {
+            let ctx = Context::on_connection(
+                state.clone(),
+                ContextEndpoint::RdmaControl(path.clone()),
+                MsgMeta::request(Default::default(), id, PayloadFormat::MessagePack),
+                Some(deadline),
+            );
+            let request = &request;
+            async move { ().acquire_read_credit(&ctx, request).await }
+        };
+        let first = acquire(socket, 11).await.unwrap();
+        let mut waiting = Box::pin(acquire(socket, 12));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        socket.retire_from_peer();
+        let error = waiting
+            .now_or_never()
+            .expect("QP closure must wake admission")
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ConnectionClosed);
+
+        // A published grant can still cover an in-flight READ. Only
+        // validation releases it for the sibling's next batch.
+        let mut next = Box::pin(acquire(sibling, 13));
+        assert!(next.as_mut().now_or_never().is_none());
+        assert!(
+            state
+                .waiter
+                .validation_source(request_id, session, Some(first))
+                .is_some()
+        );
+        assert_eq!(next.await.unwrap(), 13);
+        drop(pending);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn sibling_qps_share_remote_write_capacity_until_the_reverse_reply() {
         let mut config = small_rdma_config();
         let memory = &mut config.rdma.as_mut().unwrap().remote_memory;
@@ -2816,10 +2892,10 @@ mod session_tests {
         rdma.remote_memory.max_inflight_remote_writes = 1;
         let fixture = Fixture::with_config(config, Router::default()).await;
         let paths = fixture.connect_both_nics().await;
-        let busy = &paths[0].1.bandwidth_limiter.remote_writes;
+        let busy = &paths[0].1.bandwidth_limiter.source_slots.remote_writes;
         assert!(!Arc::ptr_eq(
             busy,
-            &paths[1].1.bandwidth_limiter.remote_writes
+            &paths[1].1.bandwidth_limiter.source_slots.remote_writes
         ));
         let held = busy.try_acquire().unwrap();
         // write_on explicitly prefers this ingress. Only the sibling NIC
@@ -2875,6 +2951,7 @@ mod session_tests {
             paths[1]
                 .1
                 .bandwidth_limiter
+                .source_slots
                 .remote_writes
                 .available_permits(),
             1
@@ -2898,7 +2975,7 @@ mod session_tests {
             .await
             .unwrap_err();
         assert_eq!(expired.into_error().kind, ErrorKind::Timeout);
-        assert_eq!(port.remote_writes.available_permits(), 1);
+        assert_eq!(port.source_slots.remote_writes.available_permits(), 1);
 
         // At 20 transfers/s, each grant after the first must wait 50 ms.
         port.update_rate(Some(4096 * 20));
@@ -2909,7 +2986,7 @@ mod session_tests {
             let mut write =
                 Box::pin(server.admit_source(4096, true, binding, deadline, &mut ports));
             assert!(futures_util::poll!(&mut write).is_pending());
-            assert_eq!(port.remote_writes.available_permits(), 0);
+            assert_eq!(port.source_slots.remote_writes.available_permits(), 0);
             if resume_late {
                 // Both the bandwidth timer and the deadline are ready.
                 tokio::time::sleep_until(deadline.into()).await;
@@ -2917,9 +2994,9 @@ mod session_tests {
                 assert_eq!(err.into_error().kind, ErrorKind::Timeout);
             } else {
                 let _grant = write.await.unwrap().unwrap();
-                assert_eq!(port.remote_writes.available_permits(), 0);
+                assert_eq!(port.source_slots.remote_writes.available_permits(), 0);
             }
-            assert_eq!(port.remote_writes.available_permits(), 1);
+            assert_eq!(port.source_slots.remote_writes.available_permits(), 1);
         }
         fixture.shutdown().await;
     }

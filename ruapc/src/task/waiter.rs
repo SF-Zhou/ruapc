@@ -526,6 +526,45 @@ impl Waiter {
         })
     }
 
+    /// Match the validation to the original attempt and release its exact
+    /// batch in the same lookup. The caller must still probe the live borrow.
+    pub(crate) fn validation_source(
+        &self,
+        msgid: u64,
+        conn_id: u64,
+        credit_id: Option<u64>,
+    ) -> Option<(ReadSourceSender, Instant)> {
+        self.on_connection(msgid, conn_id, |routes, deadline| {
+            let routes = routes?;
+            let source = routes.read_source.as_ref()?;
+            #[cfg(feature = "rdma")]
+            match (&routes.source_guard, credit_id) {
+                (Some(SourceGuard::PeerReads(owner)), Some(id)) => owner.release(id).ok()?,
+                (None, None) => {}
+                _ => return None,
+            }
+            #[cfg(not(feature = "rdma"))]
+            if credit_id.is_some() {
+                return None;
+            }
+            Some((source.clone(), deadline))
+        })
+    }
+
+    #[cfg(feature = "rdma")]
+    pub(crate) fn peer_read_grants(
+        &self,
+        msgid: u64,
+        conn_id: u64,
+    ) -> Option<(Arc<crate::rdma::PeerReadGrants>, Instant)> {
+        self.on_connection(msgid, conn_id, |routes, deadline| {
+            let SourceGuard::PeerReads(owner) = routes?.source_guard.as_ref()? else {
+                return None;
+            };
+            Some((owner.handle(), deadline))
+        })
+    }
+
     /// Returns the pending request's shared write target only on its bound
     /// connection. A READ takes exclusive ownership of the destinations.
     pub(crate) fn write_target(&self, msgid: u64, conn_id: u64) -> Option<Arc<WriteTarget>> {
