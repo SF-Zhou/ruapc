@@ -23,6 +23,7 @@ bytes = "1.12"
 cc = "1.15"
 clap = { version = "4.6", features = ["derive"] }
 crc-fast = "1.10"
+crossbeam-utils = { version = "0.8", default-features = false }
 dashmap = "6.2"
 enumflags2 = { version = "0.7", features = ["serde"] }
 foldhash = "0.2"

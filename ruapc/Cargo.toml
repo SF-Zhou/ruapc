@@ -58,6 +58,7 @@ arc-swap = { workspace = true, optional = true }
 bitflags.workspace = true
 bytes.workspace = true
 clap.workspace = true
+crossbeam-utils.workspace = true
 dashmap.workspace = true
 foldhash.workspace = true
 getrandom = { workspace = true, optional = true }

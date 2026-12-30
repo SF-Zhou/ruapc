@@ -1,5 +1,6 @@
 #[cfg(feature = "rdma")]
 use crate::rdma::SourceGuard;
+use crossbeam_utils::CachePadded;
 use foldhash::fast::RandomState;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -134,7 +135,8 @@ pub(crate) const FIRST_MSGID: u64 = 1;
 /// the response route. Reverse RPCs can look them up only while the request
 /// is pending and bound to the matching connection.
 pub struct Waiter {
-    index: AtomicU64,
+    // Submissions advance this counter while completions read the map metadata.
+    next_msgid: CachePadded<AtomicU64>,
     id_map: dashmap::DashMap<u64, WaiterEntry, RandomState>,
     #[cfg(all(feature = "rdma", target_os = "linux"))]
     pub(crate) completions: std::sync::OnceLock<Completions>,
@@ -143,7 +145,7 @@ pub struct Waiter {
 impl Default for Waiter {
     fn default() -> Self {
         Self {
-            index: AtomicU64::new(FIRST_MSGID),
+            next_msgid: CachePadded::new(AtomicU64::new(FIRST_MSGID)),
             id_map: Default::default(),
             #[cfg(all(feature = "rdma", target_os = "linux"))]
             completions: Default::default(),
@@ -247,7 +249,7 @@ impl Waiter {
     #[cfg(all(feature = "rdma", target_os = "linux"))]
     pub(crate) fn reserve_ids(&self) -> Result<u64> {
         use crate::managed::{ID_ALIGN, ID_COUNT};
-        self.index
+        self.next_msgid
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
                 id.checked_next_multiple_of(ID_ALIGN)?.checked_add(ID_COUNT)
             })
@@ -256,7 +258,7 @@ impl Waiter {
     }
 
     fn reserve(&self, count: u64) -> Option<u64> {
-        self.index
+        self.next_msgid
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 v.checked_add(count)
             })
@@ -627,11 +629,11 @@ mod tests {
     fn an_exhausted_lease_cannot_wrap_the_waiter_or_consume_direct_ids() {
         let waiter = Waiter::default();
         waiter
-            .index
+            .next_msgid
             .store(u64::MAX - crate::managed::ID_COUNT, Ordering::Relaxed);
         assert!(waiter.reserve_ids().is_err());
         assert_eq!(waiter.reserve(1), Some(u64::MAX - crate::managed::ID_COUNT));
-        waiter.index.store(u64::MAX, Ordering::Relaxed);
+        waiter.next_msgid.store(u64::MAX, Ordering::Relaxed);
         assert!(waiter.reserve_ids().is_err());
         assert_eq!(waiter.reserve(1), None);
     }
