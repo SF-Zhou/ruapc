@@ -107,6 +107,28 @@ impl DevicePollers {
             .map_err(|err| Error::new(err.kind, format!("RDMA device {name}: {}", err.msg)))
     }
 
+    #[cfg(feature = "test-support")]
+    pub(crate) fn hold_capacity(&self, paths: &[Arc<super::RdmaSocket>]) -> Result<super::CqHold> {
+        // Serialize the snapshot, reservation and counter baseline with admissions.
+        let inner = self.inner.lock().unwrap();
+        let poller = inner
+            .devices
+            .values()
+            .flat_map(|device| &device.shards)
+            .find(|poller| paths.iter().all(|path| path.belongs_to(poller)))
+            .ok_or(crate::ErrorKind::ConnectionClosed)?;
+        let budget = &poller.shared.budget;
+        let spare = budget
+            .spare(paths.len())?
+            .map(|demand| poller.reserve(demand))
+            .transpose()?;
+        Ok(super::CqHold {
+            _spare: spare,
+            shared: poller.shared.clone(),
+            baseline: budget.rejections(),
+        })
+    }
+
     pub(crate) fn report(&self) -> Vec<RdmaCqLoad> {
         let inner = self.inner.lock().unwrap();
         let mut result = Vec::new();

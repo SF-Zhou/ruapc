@@ -35,6 +35,7 @@ enum Role {
 #[serde(rename_all = "lowercase")]
 enum Fault {
     One,
+    Capacity,
     All,
     Restart,
     Pause,
@@ -44,6 +45,7 @@ enum Fault {
 enum Command {
     Status,
     Inject { fault: Fault, session: u64 },
+    Release,
     Finish,
 }
 
@@ -110,21 +112,38 @@ async fn server(config: SocketPoolConfig, address: SocketAddr) -> Result<()> {
     let (mut server, address) = start(&config, address, &audit).await?;
     println!("{}", serde_json::to_string(&address)?);
     let mut retired: Vec<std::sync::Weak<ruapc::State>> = Vec::new();
+    let mut pressure: Option<bench_support::CqPressure> = None;
     loop {
         match receive()? {
             Command::Status => {
                 retired.retain(|state| state.strong_count() != 0);
                 let mut view = View::local(server.state(), None).await?;
                 view.retired = retired.len();
+                view.cq_rejections = pressure.as_ref().map(|hold| hold.rejections());
                 println!("{}", serde_json::to_string(&view)?);
             }
+            Command::Release => {
+                let hold = pressure.take().ok_or("no CQ pressure to release")?;
+                let rejected = hold.rejections();
+                drop(hold);
+                println!("{rejected}");
+            }
             Command::Inject { fault, session } => {
+                if pressure.is_some() {
+                    return Err("previous CQ pressure has not been released".into());
+                }
                 let view = View::local(server.state(), None).await?;
                 if !view.primary.covered() || view.primary.session != Some(session) {
                     return Err("server session changed before injection".into());
                 }
                 if fault == Fault::Pause {
                     pause()?;
+                } else if fault == Fault::Capacity {
+                    pressure = Some(bench_support::fail_inbound_at_capacity(
+                        server.state(),
+                        session,
+                    )?);
+                    println!("1");
                 } else if fault == Fault::Restart {
                     retired.push(Arc::downgrade(server.state()));
                     server.stop();
@@ -139,6 +158,9 @@ async fn server(config: SocketPoolConfig, address: SocketAddr) -> Result<()> {
                 }
             }
             Command::Finish => {
+                if pressure.is_some() {
+                    return Err("cannot finish with CQ pressure active".into());
+                }
                 // join() alone does not drain application handlers. Hold on to
                 // the audit until no context from any generation can use it.
                 retired.push(Arc::downgrade(server.state()));

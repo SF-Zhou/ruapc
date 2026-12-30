@@ -7,6 +7,11 @@ use crate::Endpoint;
 use crate::rdma::{RdmaPathEntry, RdmaPathReport, StripePhase};
 
 impl RdmaSocketPool {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn receive_ring_bytes(&self) -> usize {
+        self.ring_bytes.load(Ordering::Acquire)
+    }
+
     /// Collect published outbound paths and live inbound paths. Device
     /// counts and READ budgets are sampled separately.
     pub(crate) async fn path_report(&self) -> RdmaPathReport {

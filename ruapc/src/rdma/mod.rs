@@ -40,6 +40,8 @@ mod rdma_state;
 pub(crate) use rdma_state::{RdmaState, SendPermit};
 
 mod poller;
+#[cfg(feature = "test-support")]
+pub(crate) use poller::CqHold;
 pub(crate) use poller::{DevicePollers, PollerConfig, RegisterConn};
 
 mod session;

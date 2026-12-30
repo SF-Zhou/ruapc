@@ -14,7 +14,7 @@ pub(super) struct Peers {
     pub healthy: Option<Endpoint>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct Membership {
     pub session: Option<u64>,
     qps: Vec<u32>,
@@ -34,11 +34,14 @@ pub(super) struct View {
     connections: usize,
     registered: usize,
     reserved: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cq_rejections: Option<usize>,
     reads: u64,
     // Managed snapshots expose SDK admission slots instead of the daemon's
     // internal waiter table. An unavailable counter must not look like zero.
     waiters: Option<usize>,
     leases: Option<usize>,
+    ring_bytes: Option<usize>,
     slots: Option<usize>,
     pub retired: usize,
 }
@@ -49,6 +52,7 @@ impl View {
         let (waiters, leases) = bench_support::outstanding(state);
         view.waiters = Some(waiters);
         view.leases = Some(leases);
+        view.ring_bytes = bench_support::receive_ring_bytes(state);
         Ok(view)
     }
 
@@ -141,13 +145,16 @@ impl View {
             && self.registered == paths
             && self.reserved > 0
             && baseline.is_none_or(|old| {
-                self.reserved == old.reserved && self.connections == old.connections
+                self.reserved == old.reserved
+                    && self.connections == old.connections
+                    && self.ring_bytes == old.ring_bytes
             })
             && self.reads == 0
             && matches!(
-                (self.waiters, self.leases, self.slots),
-                (Some(0), Some(0), None) | (None, None, Some(0))
+                (self.waiters, self.leases, self.ring_bytes, self.slots),
+                (Some(0), Some(0), Some(1..), None) | (None, None, None, Some(0))
             )
+            && self.cq_rejections.is_none()
             && self.retired == 0
     }
 }
@@ -170,6 +177,14 @@ impl Membership {
         self.session != old.session || self.qps != old.qps
     }
 
+    // A failed QP can still be registered and a replacement can be pending.
+    // Only active, healthy members may carry the surviving traffic.
+    pub fn retains(&self, survivors: &Self) -> bool {
+        self.session == survivors.session
+            && survivors.qps.len() == PATHS - 1
+            && survivors.qps.iter().all(|qp| self.qps.contains(qp))
+    }
+
     pub fn detected(&self, old: &Self, fault: Fault) -> bool {
         if fault == Fault::Pause {
             self.stalls > old.stalls
@@ -184,7 +199,7 @@ impl Membership {
         }
         match fault {
             Fault::Pause => !self.changed(old),
-            Fault::One => {
+            Fault::One | Fault::Capacity => {
                 self.session == old.session
                     && self.qps.iter().filter(|n| old.qps.contains(n)).count() == PATHS - 1
             }
@@ -238,6 +253,27 @@ mod tests {
     }
 
     #[test]
+    fn capacity_requires_the_same_three_original_members_through_refill() {
+        let old = view(1).primary;
+        let mut survivors = old.clone();
+        assert!(!old.retains(&survivors));
+        survivors.qps.pop();
+        survivors.filling = true;
+        assert!(old.retains(&survivors));
+        assert!(!survivors.recovered(&old, Fault::Capacity));
+        let mut current = old.clone();
+        current.qps[3] = 5;
+        assert!(current.retains(&survivors));
+        assert!(current.recovered(&old, Fault::Capacity));
+        current.qps.swap(3, 2);
+        current.qps[3] = 4;
+        assert!(current.recovered(&old, Fault::Capacity));
+        assert!(!current.retains(&survivors));
+        survivors.session = Some(2);
+        assert!(!old.retains(&survivors));
+    }
+
+    #[test]
     fn service_can_recover_before_credits_and_memory() {
         let old = view(1);
         let mut current = view(2);
@@ -255,7 +291,22 @@ mod tests {
         assert!(!current.settled(Some(&old)));
         current.waiters = Some(0);
         current.leases = Some(1);
-        assert!(!current.settled(Some(&old)));
+        current.ring_bytes = Some(1024);
+        assert!(!current.settled(None));
+        current.leases = Some(0);
+        assert!(current.settled(None));
+        let direct = View {
+            waiters: Some(0),
+            leases: Some(0),
+            ring_bytes: Some(2048),
+            slots: None,
+            ..view(1)
+        };
+        assert!(!current.settled(Some(&direct)));
+        current.ring_bytes = direct.ring_bytes;
+        assert!(current.settled(Some(&direct)));
+        current.cq_rejections = Some(0);
+        assert!(!current.settled(Some(&direct)));
     }
 
     #[test]

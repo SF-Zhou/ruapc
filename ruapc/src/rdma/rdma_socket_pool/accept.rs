@@ -140,18 +140,41 @@ impl RdmaSocketPool {
     }
 
     #[cfg(feature = "test-support")]
+    fn active_inbound(&self, session_id: u64) -> impl Iterator<Item = Arc<RdmaSocket>> {
+        self.inbound_paths()
+            .filter(move |p| p.session.conn_id == session_id && p.is_active() && p.state.is_ok())
+    }
+
+    #[cfg(feature = "test-support")]
     pub(crate) fn fail_inbound(&self, session_id: u64, all: bool) -> usize {
         // Freeze the victim set before detaching any path. Recovery can
         // publish replacements while the old QPs are still closing.
         let paths: Vec<_> = self
-            .inbound_paths()
-            .filter(|p| p.session.conn_id == session_id && p.is_active() && p.state.is_ok())
+            .active_inbound(session_id)
             .take(if all { usize::MAX } else { 1 })
             .collect();
         for path in &paths {
             path.retire_from_peer();
         }
         paths.len()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn fail_inbound_at_capacity(
+        &self,
+        session_id: u64,
+    ) -> Result<(Vec<Arc<RdmaSocket>>, super::super::CqHold)> {
+        if self.devices.len() != 1 || self.config.polling.poll_threads_per_device != 1 {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "CQ pressure requires one RDMA device with one CQ shard".into(),
+            ));
+        }
+        let paths: Vec<_> = self.active_inbound(session_id).collect();
+        let path = paths.first().ok_or(ErrorKind::ConnectionClosed)?;
+        let hold = self.pollers.hold_capacity(&paths)?;
+        path.retire_from_peer();
+        Ok((paths, hold))
     }
 
     #[cfg(feature = "test-support")]
@@ -593,6 +616,50 @@ mod tests {
             .unwrap()
             .member(outbound.accepted_id)
             .unwrap()
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn cq_pressure_fails_only_the_target_session_and_counts_denied_setup() {
+        use crate::bench_support::fail_inbound_at_capacity;
+
+        let connection = RdmaConnection::establish().await;
+        let server = connection.server.state();
+        let pool = server.socket_pool.rdma_pool().unwrap();
+        let session_id = inbound_for(pool, &connection.socket).session.conn_id;
+        let local = pool.rdma_peer_advertisement().unwrap();
+        let pair = pool.enumerate_path_candidates(&local).unwrap().remove(0);
+        let prepare =
+            || pool.prepare_local_connection(pair.local_device_index, &pair.remote, pair.config);
+
+        assert!(fail_inbound_at_capacity(server, connection.socket.session.conn_id).is_err());
+        // A concurrent setup owns a reservation before joining the session.
+        let setup = prepare().unwrap();
+        assert!(fail_inbound_at_capacity(server, session_id).is_err());
+        assert!(inbound_for(pool, &connection.socket).is_active());
+        drop(setup);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.pollers.report()[0].connections != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let pressure = fail_inbound_at_capacity(server, session_id).unwrap();
+        assert!(pool.inbound_paths().next().is_none());
+        assert_eq!(pressure.rejections(), 0);
+        assert!(matches!(prepare(), Err(err) if err.kind == ErrorKind::Overloaded));
+        assert_eq!(pressure.rejections(), 1);
+        drop(pressure);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.pollers.report()[0].reserved != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(prepare().unwrap());
+        connection.shutdown().await;
     }
 
     fn opening_for(pool: &RdmaSocketPool, session: &Arc<RdmaSession>) -> SessionRequest {

@@ -30,7 +30,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - An optional [Echo middleware benchmark](docs/benchmark.md#echo-middleware)
   in `ruapc-demo` for client layers, metadata and extensions.
 - The [two-host RDMA recovery test](ruapc-demo/README.md#two-host-rdma-recovery)
-  checks per-call metadata, including calls to a healthy peer.
+  checks per-call metadata and receive ring reclamation. The optional
+  `capacity` fault exercises refill under CQ pressure with direct RDMA
+  and `ruapcd`.
 
 ### Changed
 

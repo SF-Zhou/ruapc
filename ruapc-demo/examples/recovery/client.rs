@@ -1,6 +1,7 @@
 //! Keep the same client and server audit across all injections. Quiesce
 //! between faults so residual work is observable independently of recovery.
 
+mod capacity;
 mod isolation;
 
 use std::{
@@ -154,6 +155,7 @@ struct Phase {
     baseline: OnceLock<Instant>,
     injected: OnceLock<(Fault, Instant)>,
     acknowledged: AtomicBool,
+    cq_blocked: AtomicBool,
     stop: OnceLock<Instant>,
 }
 
@@ -169,7 +171,7 @@ impl Phase {
             // available, a stalled QP can yield ConnectionClosed. The final
             // audit also requires these calls to have no handler entry.
             Some(Fault::Pause) => *kind == ErrorKind::ConnectionClosed,
-            Some(Fault::One | Fault::All | Fault::Restart) => matches!(
+            Some(Fault::One | Fault::Capacity | Fault::All | Fault::Restart) => matches!(
                 kind,
                 ErrorKind::Timeout
                     | ErrorKind::ConnectionClosed
@@ -189,6 +191,7 @@ impl Phase {
 struct Progress {
     ready: AtomicBool,
     first_ok: OnceLock<Instant>,
+    survived: AtomicBool,
 }
 
 #[derive(Default)]
@@ -230,6 +233,7 @@ async fn traffic(
         // must succeed on each worker, even if it succeeded on a survivor earlier.
         let final_check = phase.stop.get().is_some();
         let after = phase.acknowledged.load(Ordering::Acquire);
+        let blocked = phase.cq_blocked.load(Ordering::Acquire);
         let sent = Instant::now();
         let seq = record.count;
         record.count += 1;
@@ -238,6 +242,9 @@ async fn traffic(
                 let now = Instant::now();
                 if after {
                     progress.first_ok.get_or_init(|| now);
+                }
+                if blocked {
+                    progress.survived.store(true, Ordering::Release);
                 }
                 progress.ready.store(true, Ordering::Release);
                 stats.latency.record((now - sent).as_nanos() as u64)?;
@@ -375,7 +382,7 @@ async fn exercise(
     let ack = start.elapsed();
     let expected = match fault {
         Fault::Pause => 0,
-        Fault::One => 1,
+        Fault::One | Fault::Capacity => 1,
         Fault::All | Fault::Restart => PATHS,
     };
     if closed != expected {
@@ -387,6 +394,7 @@ async fn exercise(
     let mut detected = None;
     let mut covered = None;
     let mut restored = false;
+    let mut pressure = (fault == Fault::Capacity).then(capacity::Check::default);
     loop {
         let sample = owner.sample().await?;
         before.check_healthy(&sample)?;
@@ -404,6 +412,9 @@ async fn exercise(
         }
         if view.detected(&before.local.primary, fault) {
             detected.get_or_insert(elapsed);
+        }
+        if let Some(check) = &mut pressure {
+            check.observe(&before, view, &phase, &progress, start)?;
         }
         // A few outstanding calls may never fill a SEND window. In that
         // case a pause can preserve every QP without arming a stall clock.
@@ -424,6 +435,9 @@ async fn exercise(
             return Err("worker stopped during injection".into());
         }
         sleep(Duration::from_millis(5)).await;
+    }
+    if let Some(check) = &pressure {
+        check.finish()?;
     }
     // Drain and final verification cannot supply missing recovery milestones.
     let successes = progress
@@ -466,8 +480,14 @@ async fn exercise(
     if let Some(report) = isolation {
         event["isolation"] = report;
     }
+    if let Some(check) = &pressure {
+        event["capacity"] = json!(check);
+    }
     println!("{event}");
     let idle = idle?;
+    if let Some(check) = pressure {
+        check.verify(&idle)?;
+    }
     if !restored
         || !all
         || (fault != Fault::Pause && detected.is_none())
@@ -593,7 +613,13 @@ mod tests {
 
     #[test]
     fn only_allow_transport_failures_consistent_with_the_injection() {
-        for fault in [Fault::One, Fault::All, Fault::Restart, Fault::Pause] {
+        for fault in [
+            Fault::One,
+            Fault::Capacity,
+            Fault::All,
+            Fault::Restart,
+            Fault::Pause,
+        ] {
             let phase = Phase::default();
             assert!(!phase.tolerates(&ErrorKind::ConnectionClosed));
             phase.injected.set((fault, Instant::now())).unwrap();

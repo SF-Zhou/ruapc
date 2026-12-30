@@ -15,6 +15,42 @@ pub fn fail_inbound(state: &crate::State, session_id: u64, all: bool) -> usize {
         .map_or(0, |pool| pool.fail_inbound(session_id, all))
 }
 
+/// Pins the session's QPs and spare CQ credits until drop. Released
+/// reservations follow the normal retirement and CQ drain rules.
+#[cfg(feature = "rdma")]
+#[must_use]
+pub struct CqPressure {
+    _paths: Vec<std::sync::Arc<crate::rdma::RdmaSocket>>,
+    hold: crate::rdma::CqHold,
+}
+
+#[cfg(feature = "rdma")]
+impl CqPressure {
+    /// Number of admissions denied for lack of credits on this CQ since activation.
+    pub fn rejections(&self) -> usize {
+        self.hold.rejections()
+    }
+}
+
+/// Fill the sole CQ on a dedicated, single-device server and silently fail
+/// one healthy inbound path in the specified server-local session.
+/// All outstanding reservations must belong to this session's active paths.
+#[cfg(feature = "rdma")]
+pub fn fail_inbound_at_capacity(
+    state: &crate::State,
+    session_id: u64,
+) -> crate::Result<CqPressure> {
+    let pool = state
+        .socket_pool
+        .rdma_pool()
+        .ok_or(crate::ErrorKind::InvalidArgument)?;
+    let (paths, hold) = pool.fail_inbound_at_capacity(session_id)?;
+    Ok(CqPressure {
+        _paths: paths,
+        hold,
+    })
+}
+
 /// Sample local response waiters and outstanding RDMA accept leases.
 /// Managed network state belongs to the daemon, not the SDK.
 #[cfg(feature = "rdma")]
@@ -24,6 +60,15 @@ pub fn outstanding(state: &crate::State) -> (usize, usize) {
         .rdma_pool()
         .map_or(0, |pool| pool.pending_accept_leases());
     (state.waiter.pending_count(), leases)
+}
+
+/// Registered bytes reserved for receive rings by this process's RDMA pool.
+#[cfg(feature = "rdma")]
+pub fn receive_ring_bytes(state: &crate::State) -> Option<usize> {
+    state
+        .socket_pool
+        .rdma_pool()
+        .map(|pool| pool.receive_ring_bytes())
 }
 
 pub struct BenchOptions {

@@ -153,7 +153,13 @@ def main():
     parser.add_argument("--bytes", type=int)
     parser.add_argument("--workers", type=int)
     parser.add_argument("--cycles", type=int)
-    parser.add_argument("--faults", help="comma-separated fault sequence")
+    parser.add_argument(
+        "--faults",
+        help=(
+            "Comma-separated sequence, defaults to one,all,restart,pause. "
+            "Include capacity to block path replacement with CQ pressure."
+        ),
+    )
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")

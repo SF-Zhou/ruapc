@@ -363,12 +363,15 @@ with a lent destination. The last three use `--bytes` (1 byte to 4 MiB,
 default 1 MiB). Small typed bodies may fit inline. Each worker must succeed
 before injection, after acknowledgement and again after coverage returns.
 
-One cycle runs `--faults one,all,restart,pause` in order. Select a subset
-with a comma-separated list. None of the faults changes the physical link.
+The default cycle runs `--faults one,all,restart,pause` in order. To include
+CQ pressure, pass `--faults one,capacity,all,restart,pause`. Use
+`--faults capacity --cycles 5 --isolation` to repeat only that fault with
+a healthy peer. None of the faults changes the physical link.
 
 | Fault | Server action | Expected recovery on both sides |
 |---|---|---|
 | `one` | Silently retire one active inbound QP. | Same session, three original QP numbers and one replacement. |
+| `capacity` | Reserve all spare CQ credits, retire one inbound path and retain its QP until release. | Every worker completes a new call on the original survivors while refill is blocked. Only the lost path is replaced. |
 | `all` | Retire all four inbound QPs in the selected session. | New session with four active QPs. |
 | `restart` | Stop and recreate the server in the same process at the same address, preserving the audit. | New session and release of the old server state. |
 | `pause` | Suspend only the example server process for 350 ms. | Same session and QP numbers, with no suspect paths left. |
@@ -386,6 +389,8 @@ locally on each host. Immediate reuse of a QP number can obscure a replacement.
 
 `reclaimed_ms` includes draining workers and observing both ends idle.
 Connections, registered QPs and reserved CQ credits must return to baseline.
+Direct clients and both servers also check the bytes reserved for receive
+rings (`ring_bytes`) against their own baseline.
 READ usage, outstanding waiters, pending accept leases and retired server
 states must clear. The daemon reports SDK admission slots in place of internal
 waiters and leases. Unavailable counters are `null`. These observations bound
@@ -408,6 +413,26 @@ before accessing any attachment. A missing, stale or extra field fails
 the audit even if the reply is lost. The final `metadata.empty` and
 `metadata.traced` counts sum to `issued - failed + failed_after_entry`
 on the primary and to `issued` on the healthy peer.
+
+#### CQ pressure
+
+The opt-in `capacity` fault uses a dedicated primary server with one
+device and one CQ shard. A test-only reservation fills the remaining
+[software CQ budget](../docs/rdma-capacity.md). Holding the failed QP
+keeps its own credits charged. The poller continues to drain completions.
+The server counts actual admissions denied by that CQ, so keep unrelated
+traffic off the test server.
+
+The `capacity` object records the first observed denial (`first_rejection_ms`)
+and the three original active paths on each side (`local`, `remote`).
+Only calls started after observing a denial count toward `workers_ok`.
+The client waits for all workers and at least two denials before requesting
+release. It checks the cumulative `rejections` against a conservative upper
+bound of one initial attempt plus one per 100 ms since injection, based on
+the [minimum backoff](../docs/rdma-connection.md#acquisition-repair-and-backoff).
+`release_ms` records the acknowledgement of dropping the hold. Credits
+still follow [normal retirement](../docs/rdma-capacity.md#retirement-and-credit-reuse).
+The same three paths must survive refill and the idle check on both ends.
 
 #### Peer isolation
 
