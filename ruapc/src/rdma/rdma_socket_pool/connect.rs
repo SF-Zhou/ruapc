@@ -35,6 +35,13 @@ impl RdmaSocketPool {
         let prepared = self
             .prepare_stripe(peer, state, candidate, batch, attempt_id)
             .await?;
+        // The controller polls both contenders in one FuturesUnordered.
+        // After a successful activation it publishes or rolls back that QP
+        // before polling its sibling again.
+        let _activation = match &batch.activation {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         prepared.socket().release_sends();
         let budget = self.bootstrap_client.timeout.min(Duration::from_secs(1));
         prepared

@@ -45,6 +45,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   `rdma.connection.setup_threads_per_device`. A blocked QP transition no
   longer occupies a Tokio worker. Outbound setup can switch local devices
   when a provider call stalls and another eligible device has a free worker.
+- [Single-slot RDMA opens](docs/rdma-connection.md#acquisition-repair-and-backoff)
+  can try a second remote NIC after 250 ms. The first verified connection
+  serves the request while the pool cleans up the other attempt.
 - Upgrade the Linux SDK and `ruapcd` together for local protocol `RUAIPC20`.
   Submission descriptors carry per-request metadata. Shared requests
   reserve header space based on the size of the encoded map.

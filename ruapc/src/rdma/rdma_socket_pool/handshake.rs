@@ -6,17 +6,17 @@ use std::{
     time::Instant,
 };
 
-use tokio::sync::watch;
+use tokio::sync::{Mutex, oneshot, watch};
 use tracing::Instrument as _;
 
 use super::super::{
-    ConnectionLease, DeviceSelection, PrepareConnectionRequest, RdmaConnectionLimits,
-    RdmaService as _, RdmaSession, RdmaSocket,
+    ConnectionLease, DeviceSelection, PrepareConnectionRequest, PrepareConnectionResponse,
+    RdmaConnectionLimits, RdmaService as _, RdmaSession, RdmaSocket,
 };
 use super::super::{endpoint::SessionRequest, rdma_service::DrainPathRequest};
 use super::connect::{PathFailure, PathResult};
 use super::placement::PathCandidate;
-use super::setup::at_stage;
+use super::setup::{LocalConnection, at_stage};
 use super::setup_workers::Registered;
 use super::{PeerState, RdmaSocketPool, next_attempt_id};
 use crate::{Client, Context, Error, ErrorKind, State, TaskSupervisorHandle};
@@ -32,20 +32,37 @@ struct BootstrapRollback {
     context: Context,
 }
 
+struct PrepareReply {
+    rollback: BootstrapRollback,
+    request: PrepareConnectionRequest,
+    response: PrepareConnectionResponse,
+    local: Box<LocalConnection>,
+}
+
 impl BootstrapRollback {
-    fn new(
-        pool: &RdmaSocketPool,
-        peer: &PeerState,
-        state: &Arc<State>,
-        lease: ConnectionLease,
-    ) -> Self {
-        Self {
-            socket: None,
-            lease: Some(lease),
-            supervisor: pool.task_supervisor.handle(),
-            client: pool.bootstrap_client.clone(),
-            context: peer.bootstrap_context(state),
+    /// Keep ownership of the local QP and arm cancellation before handing a
+    /// reply back to the controller. If a hedge won in the meantime, dropping
+    /// the reply revokes only this attempt's lease, even on a malformed reply.
+    async fn prepare(
+        mut self,
+        request: PrepareConnectionRequest,
+        local: Box<LocalConnection>,
+    ) -> crate::Result<PrepareReply> {
+        let response = self
+            .client
+            .prepare_connection(&self.context, &request)
+            .await?;
+        if response.lease.attempt_id == request.attempt_id
+            && response.lease.accepted_connection_id != 0
+        {
+            self.lease = Some(response.lease);
         }
+        Ok(PrepareReply {
+            rollback: self,
+            request,
+            response,
+            local,
+        })
     }
 
     fn disarm(mut self) {
@@ -151,6 +168,9 @@ pub(super) struct HandshakeBatch {
     expected_generation: Option<u64>,
     request: SessionRequest,
     session: OnceLock<Arc<RdmaSession>>,
+    /// Single-slot contenders may prepare together but only one can make
+    /// its QP eligible for server replies at a time.
+    pub(super) activation: Option<Arc<Mutex<()>>>,
 }
 
 impl HandshakeBatch {
@@ -180,7 +200,16 @@ impl HandshakeBatch {
             expected_generation,
             request: SessionRequest::OpenBatch(id),
             session: OnceLock::new(),
+            activation: None,
         })
+    }
+
+    pub(super) fn enable_hedge(&mut self, gate: &mut Option<Arc<Mutex<()>>>) -> bool {
+        if matches!(self.request, SessionRequest::OpenBatch(_)) {
+            self.activation = Some(gate.get_or_insert_with(Default::default).clone());
+            return true;
+        }
+        false
     }
 
     fn join(session: Arc<RdmaSession>) -> Self {
@@ -188,6 +217,7 @@ impl HandshakeBatch {
             expected_generation: Some(session.conn_id),
             request: SessionRequest::Join(session.token),
             session: OnceLock::from(session),
+            activation: None,
         }
     }
 
@@ -404,39 +434,63 @@ impl RdmaSocketPool {
             limits: RdmaConnectionLimits::from(local.config),
             traffic_class: local.config.traffic_class,
         };
-        let ctx = peer.bootstrap_context(state);
         let registration = self.start_registration();
         let prepared_at = Instant::now();
-        let response = self
-            .bootstrap_client
-            .prepare_connection(&ctx, &request)
-            .await
-            .map_err(|err| {
-                self.invalidate_advertisement_cache(peer);
-                let err = at_stage("peer prepare RPC", err);
-                match err.kind {
-                    ErrorKind::RdmaSessionGone if batch.reject_join(request.session) => {
-                        PathFailure::SessionGone(err)
+        let rollback = BootstrapRollback {
+            socket: None,
+            lease: None,
+            supervisor: self.task_supervisor.handle(),
+            client: self.bootstrap_client.clone(),
+            context: peer.bootstrap_context(state),
+        };
+        let prepare = rollback.prepare(request, local);
+        let reply = if batch.activation.is_some() {
+            // Dropping a still-pending RPC would lose the lease ID. Only
+            // hedgeable opens need the RPC to outlive their reservation.
+            let (send, receive) = oneshot::channel();
+            self.task_supervisor
+                .handle()
+                .try_spawn(
+                    async move {
+                        if !send.is_closed() {
+                            let _ = send.send(prepare.await);
+                        }
                     }
-                    // The acceptor's CQ can be full on just this NIC.
-                    ErrorKind::Overloaded => PathFailure::PrepareOverloaded(err),
-                    // A provider can reject just this route on the acceptor.
-                    ErrorKind::RdmaError(ruapc_rdma::ErrorKind::IBModifyQueuePairFail) => {
-                        PathFailure::TryNext(err)
-                    }
-                    _ => PathFailure::Stop(err),
+                    .in_current_span(),
+                )
+                .ok_or_else(|| PathFailure::Local(ErrorKind::ConnectionClosed.into()))?;
+            receive
+                .await
+                .map_err(|_| PathFailure::Local(ErrorKind::ConnectionClosed.into()))?
+        } else {
+            prepare.await
+        };
+        let PrepareReply {
+            mut rollback,
+            request,
+            response,
+            local,
+        } = reply.map_err(|err| {
+            self.invalidate_advertisement_cache(peer);
+            let err = at_stage("peer prepare RPC", err);
+            match err.kind {
+                ErrorKind::RdmaSessionGone if batch.reject_join(session) => {
+                    PathFailure::SessionGone(err)
                 }
-            })?;
-        // Only cancel a lease belonging to this attempt. A lost/malformed lease
-        // response is reclaimed by the acceptor's finite preparation lease.
-        let rollback = (response.lease.attempt_id == attempt_id
-            && response.lease.accepted_connection_id != 0)
-            .then(|| BootstrapRollback::new(self, peer, state, response.lease));
+                // The acceptor's CQ can be full on just this NIC.
+                ErrorKind::Overloaded => PathFailure::PrepareOverloaded(err),
+                // A provider can reject just this route on the acceptor.
+                ErrorKind::RdmaError(ruapc_rdma::ErrorKind::IBModifyQueuePairFail) => {
+                    PathFailure::TryNext(err)
+                }
+                _ => PathFailure::Stop(err),
+            }
+        })?;
         response.validate_for(&request).map_err(|err| {
             self.invalidate_advertisement_cache(peer);
             PathFailure::Stop(at_stage("validate prepare response", err))
         })?;
-        let mut rollback = rollback.expect("validated connection lease");
+        debug_assert!(rollback.lease.is_some());
         tracing::Span::current().record("remote_qp", response.endpoint.qp_num);
         tracing::debug!(
             accepted_conn_id = response.lease.accepted_connection_id,

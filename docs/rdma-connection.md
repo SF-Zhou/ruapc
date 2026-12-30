@@ -21,8 +21,9 @@ these QPs across its local NICs. It starts up to eight handshakes concurrently.
 The first verified path can serve requests while the others finish. See
 [path policy and maintenance](#path-policy-and-maintenance) for examples.
 
-The initial prepares all carry `OpenBatch(id)` with the same nonzero
-128-bit random ID chosen by the initiator. Each QP has its own `attempt_id`.
+Initial prepares for paths that will share a session carry `OpenBatch(id)`
+with the same nonzero 128-bit random ID chosen by the initiator. Each QP
+has its own `attempt_id`.
 The acceptor coalesces the batch in its pool and issues a distinct nonzero
 128-bit random session token. The initiator binds the batch to one local
 session and requires every successful prepare to return the same token.
@@ -262,9 +263,10 @@ allocate receive buffers, post initial receives and register the socket.
 Waiting for a worker, negotiating with the peer and activating a path are
 asynchronous. A blocked provider call leaves the RPC runtime and other
 devices' setup threads available. Independent candidates can still run
-within the peer's [connection targets](#connection-targets). A serial
-attempt can still wait for its only slot. Server-wide handler limits, shared
-provider internals and buffer registration across devices can also delay setup.
+within the peer's [connection targets](#connection-targets). A single-slot
+open can also [try a second remote NIC](#acquisition-repair-and-backoff).
+Server-wide handler limits, shared provider internals and buffer registration
+across devices can still delay setup.
 
 For outbound setup, the initiator checks for a free worker on an eligible
 alternative local NIC every 250 ms while creating, connecting or registering
@@ -363,7 +365,8 @@ as needed to meet the total floor. A remote NIC that cannot be reached can
 leave coverage incomplete even when the total floor is met. CQ capacity
 and [receive-ring memory](rdma-capacity.md#completion-credit-budget) can
 also limit the number of QPs. A planned replacement temporarily needs one
-extra QP during setup and drain.
+extra QP during setup and drain. A single-slot open that tries two remote
+NICs concurrently also needs temporary capacity for one extra QP.
 
 For example, suppose the server advertises compatible NICs A and B.
 With the default floor and cap, these are possible steady states.
@@ -414,10 +417,9 @@ Ethernet GID pair.
    inbound and outbound QPs, then by the fewest changes to the plan.
    Among equally preferred port and GID pairs on the chosen NICs,
    favor the pair with fewer active and reserved paths in this session.
-4. Launch only as many connections as the free handshake slots allow.
-   Reserve each chosen path until its attempt fails or the controller
-   publishes the QP. Each publication can serve requests immediately.
-   Recompute the plan as slots become free.
+4. Fill the free handshake slots. Reserve each path until its attempt
+   fails, loses a single-slot race or publishes the QP. Each publication
+   can serve requests immediately. Recompute the plan as slots become free.
 
 For example, suppose A can use Y or Z, while B and C can each use X or Y.
 Each remote needs one connection. Choosing Y for A would leave Z idle.
@@ -467,6 +469,26 @@ the slot and checks the identity of the incumbent.
 
 The controller runs up to eight additions in parallel or stages one
 replacement. Handshakes continue even if all callers leave.
+
+When opening a new session with a target of one active connection, the
+controller starts one attempt. If it is still pending after 250 ms, the
+controller can start one extra attempt against a different remote NIC.
+This applies on cold start and when reopening after loss of the last path.
+The second attempt can use the same local NIC. It respects required subnets,
+remote backoff, caller avoidance and path penalties. An early failure
+continues through normal failover without waiting for the timer.
+
+Single-slot contenders use separate opening batches and attempt IDs.
+This lets one attempt survive even if the other fails activation and loses
+its last session member. They can prepare concurrently. Only one enters
+activation at a time.
+The first verified path admitted by the controller wins the slot. A failed
+backup leaves the original attempt running. When a winner is published,
+an outstanding prepare can finish under its own bootstrap deadline so the
+initiator can revoke a late lease. Lost replies still rely on lease expiry.
+Callers keep their own connection deadlines. A caller with less than 250 ms
+remaining may time out before the second attempt starts. This mechanism
+never sends a second copy of the application request.
 
 | Fill state | Transition |
 |---|---|

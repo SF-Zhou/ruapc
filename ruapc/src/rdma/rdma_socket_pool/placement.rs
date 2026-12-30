@@ -8,7 +8,7 @@ use ruapc_rdma::{Gid, GidType, LinkLayer, Port, ibv_gid};
 use ruapc_rdma_policy::{
     Candidate, Path, PathClass, PathPreference, alternate_local_devices,
     assignment::{AdditionPlan, plan_additions},
-    choose_path,
+    choose_hedge, choose_path,
     coverage::eligible_remote_nics,
 };
 
@@ -289,6 +289,33 @@ impl RdmaSocketPool {
             self.for_attempt(chosen, &views, preference)
         })
         .collect()
+    }
+
+    /// A speculative attempt must use a different remote NIC. The plan
+    /// already excludes remotes in backoff and local devices ruled out by
+    /// this pass. Do not hedge onto a route we are trying to avoid.
+    pub(super) fn plan_hedge(
+        &self,
+        peer: &PeerState,
+        plan: &ConnectPlan,
+        projected: &[RdmaPathInfo],
+        avoided: &HashSet<String>,
+    ) -> Option<PathCandidate> {
+        let [first] = projected else { return None };
+        let views = self.placement_snapshot(peer, &plan.candidates, &plan.remote_info, projected);
+        let index = choose_hedge(
+            &views,
+            &first.remote.device,
+            avoided,
+            self.config.path.subnet_policy,
+            [self.pseudo_random(), self.pseudo_random()],
+        )?;
+        let chosen = &plan.candidates[index];
+        let preference = PathPreference {
+            remote_device: Some(&chosen.path.remote.device),
+            avoided_remote_nics: avoided,
+        };
+        Some(self.for_attempt(chosen, &views, preference))
     }
 
     fn for_attempt(

@@ -149,6 +149,34 @@ pub fn choose_path(
         });
     }
     retain_if_any(&mut eligible, |(_, candidate)| !candidate.blacklisted);
+    rank_paths(eligible, draws)
+}
+
+/// Select a second remote NIC while a single-slot open is still pending.
+/// The same local NIC can reach both. Exclude the pending remote, avoided
+/// NICs and penalized pairs unconditionally, then apply normal path ranking.
+/// Return the original candidate index, or `None` to keep waiting.
+pub fn choose_hedge(
+    candidates: &[Candidate<'_>],
+    pending_remote: &str,
+    avoided: &HashSet<String>,
+    subnet_policy: RdmaSubnetPolicy,
+    draws: [u64; 2],
+) -> Option<usize> {
+    let eligible = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.path.remote != pending_remote
+                && !c.blacklisted
+                && !avoided.contains(c.path.remote)
+                && c.path.allowed(subnet_policy)
+        })
+        .collect();
+    rank_paths(eligible, draws)
+}
+
+fn rank_paths(mut eligible: Vec<(usize, &Candidate<'_>)>, draws: [u64; 2]) -> Option<usize> {
     // Session counts remain significant after every NIC has a path. Other
     // sessions can affect tie-breaking without concentrating this peer.
     let rank = |candidate: &Candidate<'_>| {
@@ -239,6 +267,28 @@ fn path_candidate(remote: &str, same_connectivity_domain: bool) -> Path<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hedge_requires_a_distinct_eligible_remote_even_on_the_same_local_device() {
+        let mut paths = [
+            candidate(0, "a", false),
+            candidate(0, "a", false),
+            candidate(0, "b", true),
+            candidate(0, "c", false),
+            candidate(1, "d", false),
+            candidate(0, "e", false),
+        ];
+        paths[1].path.local_index = 1;
+        paths[4].path.same_connectivity_domain = true;
+        let avoided = HashSet::from(["c".to_owned()]);
+        let pick =
+            |paths: &[Candidate<'_>], policy| choose_hedge(paths, "a", &avoided, policy, [0, 1]);
+        assert_eq!(pick(&paths[..4], RdmaSubnetPolicy::Prefer), None);
+        assert_eq!(pick(&paths, RdmaSubnetPolicy::Prefer), Some(4));
+        paths[4].blacklisted = true;
+        assert_eq!(pick(&paths, RdmaSubnetPolicy::Require), None);
+        assert_eq!(pick(&paths, RdmaSubnetPolicy::Prefer), Some(5));
+    }
 
     #[test]
     fn setup_alternatives_respect_subnets_and_route_penalties() {

@@ -328,6 +328,9 @@ impl PlacementPass<'_> {
             ref mut timers,
         } = *self;
         const PARALLELISM: usize = 8;
+        const HEDGE_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+        let mut hedge = NextPass::Idle;
+        let mut activation = None;
         let mut pending = FuturesUnordered::new();
         let mut reserved = Reservations::default();
         let mut batch: Option<Arc<HandshakeBatch>> = None;
@@ -340,6 +343,7 @@ impl PlacementPass<'_> {
                 // Drop every reservation and rollback guard from a closed
                 // generation before launching the next batch.
                 pending.clear();
+                hedge = NextPass::Idle;
                 published.clear();
                 reserved = Reservations::default();
                 batch = None;
@@ -367,19 +371,40 @@ impl PlacementPass<'_> {
                     .map(|s| s.socket.path.clone())
                     .chain(reserved.paths().cloned())
                     .collect();
-                for candidate in pool.plan_additions(
+                let mut additions = pool.plan_additions(
                     peer,
                     &plan,
                     &projected,
                     avoided,
                     cap,
                     PARALLELISM - pending.len(),
-                ) {
+                );
+                if matches!(hedge, NextPass::Now) {
+                    hedge = NextPass::Idle;
+                    // Only the original attempt is pending. Its reservation
+                    // stays in place until either contender is published.
+                    additions.extend(pool.plan_hedge(peer, &plan, &projected, avoided));
+                }
+                for candidate in additions {
                     let batch = match &batch {
                         Some(current) => current.clone(),
                         None => {
                             peer.request_fill();
-                            batch.insert(Arc::new(HandshakeBatch::new(peer)?)).clone()
+                            let mut opening = HandshakeBatch::new(peer)?;
+                            if cap == 1
+                                && remotes.len() > 1
+                                && opening.enable_hedge(&mut activation)
+                            {
+                                // Only one contender can publish. Give each its own
+                                // opening batch so a failed activation cannot close
+                                // the other attempt's generation on either host.
+                                if pending.is_empty() {
+                                    hedge = NextPass::At(Instant::now() + HEDGE_DELAY);
+                                }
+                                Arc::new(opening)
+                            } else {
+                                batch.insert(Arc::new(opening)).clone()
+                            }
                         }
                     };
                     let id = reserved.reserve(&existing, &candidate.path);
@@ -401,15 +426,26 @@ impl PlacementPass<'_> {
                 // An empty stream ends the pass immediately. Timers only
                 // overlap live attempts, never delay a foreground failure.
                 result = pending.next() => result,
+                () = hedge.due() => {
+                    hedge = NextPass::Now;
+                    continue;
+                }
                 () = retry.due(), if !pending.is_empty() => continue,
             };
             let Some((id, candidate, resumed, result)) = completed else {
                 break;
             };
+            hedge = NextPass::Idle;
             let slot = reserved.release(id);
             let remote = &candidate.path.remote.device;
             let Err(failure) = result.and_then(|path| peer.admit_established(path, slot)) else {
                 published.insert(remote.clone());
+                if cap == 1 {
+                    // Never poll the losing activation after admission.
+                    // Prepared QPs roll back and late leases are cancelled.
+                    pending.clear();
+                    break;
+                }
                 continue;
             };
             // A rejected generation invalidates the entire batch, including
@@ -1198,6 +1234,10 @@ mod tests {
     }
 
     impl PendingPrepare {
+        fn request(&self) -> crate::rdma::PrepareConnectionRequest {
+            self.payload.deserialize(self.context.msg_meta()).unwrap()
+        }
+
         fn release(self) {
             (self.handler)(self.context, self.payload).unwrap();
         }
@@ -1267,7 +1307,7 @@ mod tests {
             };
             // Issue the real lease now. Delay only the response that binds
             // the initiating batch to the acceptor's session.
-            let request = held.payload.deserialize(held.context.msg_meta()).unwrap();
+            let request = held.request();
             let reply = ().prepare_connection(&held.context, &request).await.unwrap();
             let token = reply.session_token;
             assert!(acceptor.accept_leases.contains_key(&request.attempt_id));
@@ -1309,19 +1349,26 @@ mod tests {
         tokio::join!(state.socket_pool.join(), server.join());
     }
 
-    #[tokio::test]
-    async fn cold_open_falls_back_after_remote_rtr_failure_without_rpc_retries() {
-        use crate::Client;
-        use crate::core::ContextEndpoint;
-        use crate::rdma::{PrepareConnectionRequest, RdmaService as _};
+    const ALIAS_NIC: &str = "other-rdma-nic";
 
-        const BAD: &str = "rtr-failure";
+    async fn single_slot_with_two_remotes(
+        alias_index: usize,
+        configure: impl FnOnce(&mut Router),
+    ) -> (
+        Server,
+        Context,
+        crate::Client,
+        mpsc::UnboundedReceiver<PendingPrepare>,
+    ) {
+        use crate::core::ContextEndpoint;
+
         let mut config = small_rdma_config();
         let peers = &mut config.rdma.as_mut().unwrap().peers;
         peers.connections_per_remote_nic = 1;
         peers.preconnect_max_per_peer = 1;
-        let (mut router, mut prepares) = gated_router();
-        // Single-NIC CI: advertise a second compatible device first over TCP.
+        let (mut router, prepares) = gated_router();
+        configure(&mut router);
+        // Single-NIC CI: advertise a second compatible device over TCP.
         // The application RPC over RDMA still returns the real device list.
         router.wrap_method("RdmaService/discover", |original| {
             Box::new(move |mut ctx, payload| {
@@ -1329,9 +1376,9 @@ mod tests {
                     return original(ctx, payload);
                 }
                 let mut info = ctx.state.socket_pool.rdma_peer_advertisement()?;
-                let mut bad = info.devices[0].clone();
-                bad.name = BAD.into();
-                info.devices.insert(0, bad);
+                let mut alias = info.devices[0].clone();
+                alias.name = ALIAS_NIC.into();
+                info.devices.insert(alias_index, alias);
                 tokio::spawn(async move { ctx.send_rsp(Ok::<_, Error>(info)).await });
                 Ok(())
             })
@@ -1340,19 +1387,26 @@ mod tests {
         let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
         let ctx = Context::create(&config).unwrap().with_endpoint(endpoint);
-        let client = Client {
+        let client = crate::Client {
             max_retries: 0,
-            ..Client::default()
+            ..crate::Client::default()
         };
-        // The single slot prevents a parallel success from masking a failure
-        // to try another remote within this acquisition.
+        (server, ctx, client, prepares)
+    }
+
+    #[tokio::test]
+    async fn cold_open_falls_back_after_remote_rtr_failure_without_rpc_retries() {
+        use crate::rdma::RdmaService as _;
+
+        let (server, ctx, client, mut prepares) = single_slot_with_two_remotes(0, |_| {}).await;
+        // An immediate failure should advance to the other remote within
+        // this acquisition, without waiting for a speculative attempt.
         let (reply, good) = tokio::join!(client.discover(&ctx, &()), async {
             let mut rejected = false;
             loop {
                 let mut held = next_prepare(&mut prepares).await;
-                let request: PrepareConnectionRequest =
-                    held.payload.deserialize(held.context.msg_meta()).unwrap();
-                if request.target.device_name != BAD {
+                let request = held.request();
+                if request.target.device_name != ALIAS_NIC {
                     assert!(rejected);
                     held.release();
                     break request.target.device_name;
@@ -1373,11 +1427,249 @@ mod tests {
         tokio::join!(ctx.state.socket_pool.join(), server.join());
     }
 
+    #[tokio::test]
+    async fn single_slot_skips_a_stalled_remote_prepare_and_cancels_its_late_lease() {
+        use crate::rdma::RdmaService as _;
+
+        let (server, ctx, mut client, mut prepares) = single_slot_with_two_remotes(0, |_| {}).await;
+        client.connect_timeout = Duration::from_secs(2);
+        let acceptor = server.state().socket_pool.rdma_pool().unwrap();
+        let good = acceptor.devices[0].info().name.clone();
+        let mut rpc = Box::pin(client.discover(&ctx, &()));
+        let started = Instant::now();
+        assert!(futures_util::poll!(&mut rpc).is_pending());
+        let mut first = next_prepare(&mut prepares).await;
+        let mut stalled = first.request();
+        assert_eq!(stalled.target.device_name, ALIAS_NIC);
+        // Issue a real lease for the alias, withholding only the TCP response.
+        stalled.target.device_name = good.clone();
+        let late = ().prepare_connection(&first.context, &stalled).await.unwrap();
+
+        // A short-lived caller joins the same acquisition and can time out
+        // without cancelling it or extending the longer caller's budget.
+        let short = crate::Client {
+            connect_timeout: Duration::from_millis(50),
+            max_retries: 0,
+            ..Default::default()
+        };
+        let error = short.discover(&ctx, &()).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout);
+        let second = timeout(Duration::from_secs(3), next_prepare(&mut prepares))
+            .await
+            .expect("waiting for the first prepare would consume the entire 5s bootstrap budget");
+        assert!(second.received_at >= started + Duration::from_millis(200));
+        let winner = second.request();
+        assert_ne!(stalled.session, winner.session);
+        assert_ne!(stalled.attempt_id, winner.attempt_id);
+        assert_eq!(winner.target.device_name, good);
+        second.release();
+        timeout(Duration::from_secs(5), rpc)
+            .await
+            .expect("the first RPC waited for the stalled remote")
+            .unwrap();
+        assert!(acceptor.accept_leases.contains_key(&stalled.attempt_id));
+        first.context.send_rsp(Ok::<_, Error>(late)).await;
+        timeout(Duration::from_secs(5), async {
+            while acceptor.accept_leases.contains_key(&stalled.attempt_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a late prepare must be cancelled before its 30s lease expires");
+        wait_for_stripes(&ctx, &server, 1).await;
+        client.discover(&ctx, &()).await.unwrap();
+        let report = ctx.state.rdma_path_report().await.unwrap();
+        assert_eq!(report.paths.len(), 1);
+        assert_eq!(report.paths[0].path.remote.device, good);
+        assert_eq!(report.paths[0].qp_num, winner.endpoint.qp_num);
+        assert!(prepares.try_recv().is_err());
+        ctx.state.socket_pool.stop();
+        server.stop();
+        tokio::join!(ctx.state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test]
+    async fn single_slot_keeps_the_slow_prepare_when_the_alternative_fails_first() {
+        use crate::rdma::RdmaService as _;
+
+        let (server, ctx, client, mut prepares) = single_slot_with_two_remotes(1, |_| {}).await;
+        let mut rpc = Box::pin(client.discover(&ctx, &()));
+        assert!(futures_util::poll!(&mut rpc).is_pending());
+        let first = next_prepare(&mut prepares).await;
+        let original = first.request();
+        assert_ne!(original.target.device_name, ALIAS_NIC);
+        let mut second = timeout(Duration::from_secs(3), next_prepare(&mut prepares))
+            .await
+            .expect("the slow prepare never got a second route");
+        assert_eq!(second.request().target.device_name, ALIAS_NIC);
+        assert_eq!(ctx.state.waiter.pending_count(), 2);
+        second
+            .context
+            .send_err_rsp(ErrorKind::Overloaded.into())
+            .await;
+        // Wait for the backup error to reach the client before replying on
+        // the original route. Only the first prepare should remain.
+        timeout(Duration::from_secs(3), async {
+            while ctx.state.waiter.pending_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the failed backup did not leave a single outstanding prepare");
+        first.release();
+        timeout(Duration::from_secs(5), rpc)
+            .await
+            .expect("a backup failure discarded the original prepare")
+            .unwrap();
+        wait_for_stripes(&ctx, &server, 1).await;
+        let report = ctx.state.rdma_path_report().await.unwrap();
+        assert_eq!(report.paths.len(), 1);
+        assert_eq!(
+            report.paths[0].path.remote.device,
+            original.target.device_name
+        );
+        assert_eq!(report.paths[0].qp_num, original.endpoint.qp_num);
+        assert!(prepares.try_recv().is_err());
+        ctx.state.socket_pool.stop();
+        server.stop();
+        tokio::join!(ctx.state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test]
+    async fn single_slot_keeps_the_original_lease_when_backup_activation_fails() {
+        use crate::rdma::RdmaService as _;
+
+        let activations = Arc::new(AtomicUsize::new(0));
+        let (server, ctx, mut client, mut prepares) = single_slot_with_two_remotes(1, |router| {
+            let calls = activations.clone();
+            router.wrap_method("RdmaService/activate_path", move |original| {
+                Box::new(move |mut ctx, payload| {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        tokio::spawn(async move {
+                            ctx.send_err_rsp(ErrorKind::Overloaded.into()).await
+                        });
+                        return Ok(());
+                    }
+                    original(ctx, payload)
+                })
+            });
+        })
+        .await;
+        client.connect_timeout = Duration::from_secs(4);
+        let acceptor = server.state().socket_pool.rdma_pool().unwrap();
+        let mut rpc = Box::pin(client.discover(&ctx, &()));
+        assert!(futures_util::poll!(&mut rpc).is_pending());
+
+        // The first path already has a valid server lease. Delay only its
+        // reply until the backup has failed activation and detached.
+        let mut first = next_prepare(&mut prepares).await;
+        let a = first.request();
+        assert_ne!(a.target.device_name, ALIAS_NIC);
+        let late = ().prepare_connection(&first.context, &a).await.unwrap();
+        let mut second = next_prepare(&mut prepares).await;
+        let mut b = second.request();
+        assert_eq!(b.target.device_name, ALIAS_NIC);
+        b.target.device_name.clone_from(&a.target.device_name);
+        let backup = ().prepare_connection(&second.context, &b).await.unwrap();
+        assert_ne!(backup.session_token, late.session_token);
+        second.context.send_rsp(Ok::<_, Error>(backup)).await;
+
+        // The initiator has attached only the backup. Wait for its failed
+        // activation and rollback before letting the original attempt bind.
+        timeout(Duration::from_secs(3), async {
+            while acceptor.accept_leases.contains_key(&b.attempt_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed backup activation did not roll back its lease");
+        assert_eq!(activations.load(Ordering::SeqCst), 1);
+        assert!(acceptor.accept_leases.contains_key(&a.attempt_id));
+        first.context.send_rsp(Ok::<_, Error>(late)).await;
+        tokio::select! {
+            result = rpc => { result.unwrap(); }
+            _ = prepares.recv() => panic!("discarded the original prepare and started a third"),
+        }
+        assert_eq!(activations.load(Ordering::SeqCst), 2);
+        assert!(acceptor.accept_leases.is_empty());
+        wait_for_stripes(&ctx, &server, 1).await;
+        let report = ctx.state.rdma_path_report().await.unwrap();
+        assert_eq!(report.paths[0].qp_num, a.endpoint.qp_num);
+        assert!(prepares.try_recv().is_err());
+        ctx.state.socket_pool.stop();
+        server.stop();
+        tokio::join!(ctx.state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test]
+    async fn single_slot_simultaneous_prepares_publish_only_one_path() {
+        use crate::rdma::RdmaService as _;
+
+        let (server, ctx, client, mut prepares) = single_slot_with_two_remotes(0, |_| {}).await;
+        let acceptor = server.state().socket_pool.rdma_pool().unwrap();
+        let initiator = ctx.state.socket_pool.rdma_pool().unwrap();
+        let mut rpc = Box::pin(client.discover(&ctx, &()));
+        assert!(futures_util::poll!(&mut rpc).is_pending());
+        let mut first = next_prepare(&mut prepares).await;
+        let mut second = next_prepare(&mut prepares).await;
+        let mut a = first.request();
+        let b = second.request();
+        assert_ne!(a.target.device_name, b.target.device_name);
+        a.target.device_name.clone_from(&b.target.device_name);
+        let a = ().prepare_connection(&first.context, &a).await.unwrap();
+        let b = ().prepare_connection(&second.context, &b).await.unwrap();
+        assert_ne!(a.session_token, b.session_token);
+        assert_eq!(acceptor.accept_leases.len(), 2);
+        tokio::join!(
+            first.context.send_rsp(Ok::<_, Error>(a)),
+            second.context.send_rsp(Ok::<_, Error>(b)),
+        );
+        rpc.await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while !acceptor.accept_leases.is_empty()
+                || acceptor.pollers.report()[0].connections != 1
+                || initiator.pollers.report()[0].connections != 1
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a losing QP or its reservation was retained");
+        wait_for_stripes(&ctx, &server, 1).await;
+        client.discover(&ctx, &()).await.unwrap();
+        assert!(prepares.try_recv().is_err());
+        ctx.state.socket_pool.stop();
+        server.stop();
+        tokio::join!(ctx.state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test]
+    async fn single_slot_fast_prepare_never_dials_the_other_remote() {
+        use crate::rdma::RdmaService as _;
+
+        let (server, ctx, client, mut prepares) = single_slot_with_two_remotes(1, |_| {}).await;
+        let (reply, ()) = tokio::join!(client.discover(&ctx, &()), async {
+            let first = next_prepare(&mut prepares).await;
+            assert_ne!(first.request().target.device_name, ALIAS_NIC);
+            first.release();
+        });
+        reply.unwrap();
+        // Allow a stray 250ms failover timer to fire after the fast response.
+        assert!(
+            timeout(Duration::from_millis(400), prepares.recv())
+                .await
+                .is_err()
+        );
+        ctx.state.socket_pool.stop();
+        server.stop();
+        tokio::join!(ctx.state.socket_pool.join(), server.join());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cold_open_serves_on_a_sibling_while_local_rtr_is_blocked() {
         use super::super::setup::ConnectGate;
         use crate::Client;
-        use crate::rdma::{PrepareConnectionRequest, RdmaService as _};
+        use crate::rdma::RdmaService as _;
 
         let mut config = small_rdma_config();
         config
@@ -1406,12 +1698,8 @@ mod tests {
         // only once the first local QP has actually reached INIT.
         let first = next_prepare(&mut prepares).await;
         let second = next_prepare(&mut prepares).await;
-        let stalled: PrepareConnectionRequest =
-            first.payload.deserialize(first.context.msg_meta()).unwrap();
-        let sibling: PrepareConnectionRequest = second
-            .payload
-            .deserialize(second.context.msg_meta())
-            .unwrap();
+        let stalled = first.request();
+        let sibling = second.request();
         let (blocked, release) = ConnectGate::arm(pool, stalled.endpoint.qp_num);
         first.release();
         timeout(Duration::from_secs(5), blocked)
