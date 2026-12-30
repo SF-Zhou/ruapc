@@ -398,8 +398,9 @@ locally on each host. Immediate reuse of a QP number can obscure a replacement.
 Connections, registered QPs and reserved CQ credits must return to baseline.
 Direct clients and both servers also check the bytes reserved for receive
 rings (`ring_bytes`) against their own baseline.
-READ usage, outstanding waiters, pending accept leases and retired server
-states must clear. The daemon reports SDK admission slots in place of internal
+READ WR usage, source slots (`peer_reads_in_use` and `remote_writes_in_use`),
+outstanding waiters, pending accept leases and retired server states must
+clear. The daemon reports SDK admission slots in place of internal
 waiters and leases. Unavailable counters are `null`. These observations bound
 reclamation time and do not establish individual DMA completion.
 
@@ -420,6 +421,25 @@ before accessing any attachment. A missing, stale or extra field fails
 the audit even if the reply is lost. The final `metadata.empty` and
 `metadata.traced` counts sum to `issued - failed + failed_after_entry`
 on the primary and to `issued` on the healthy peer.
+
+#### Source credit recovery
+
+Add `--source-credits` to the mixed workload to exercise both
+[source limits](../docs/rdma-capacity.md#nic-limits). The direct client or
+private `ruapcd` grants one peer read per NIC. The server allows one
+outgoing remote write per NIC. Use at least eight workers to give each
+direction two or more callers. For example, append
+`--source-credits --faults one,capacity,all,restart,pause --isolation`
+to the two-host command above. Run cold-start RTR tests separately.
+
+Each fault record reports the peak observed `peer_reads` on the client
+and `remote_writes` on the primary server in two windows. Both must reach
+one in `source_credits.before` before injection and again in
+`source_credits.after_coverage` after both peers recover their paths and
+all workers resume. The samples are independent and do not establish
+simultaneous occupancy at the instant of failure. Each worker must then
+complete a fresh call. The final `resources` snapshot must show both
+counters back at zero, including on the optional healthy echo peer.
 
 #### Cold start with one failing server NIC
 

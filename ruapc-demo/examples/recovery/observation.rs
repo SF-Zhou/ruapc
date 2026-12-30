@@ -55,6 +55,10 @@ pub(super) struct View {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cq_rejections: Option<usize>,
     reads: u64,
+    peer_read_limit: u64,
+    peer_reads_in_use: u64,
+    remote_write_limit: u64,
+    remote_writes_in_use: u64,
     // Managed snapshots expose SDK admission slots instead of the daemon's
     // internal waiter table. An unavailable counter must not look like zero.
     waiters: Option<usize>,
@@ -62,6 +66,29 @@ pub(super) struct View {
     ring_bytes: Option<usize>,
     slots: Option<usize>,
     pub retired: usize,
+}
+
+/// The two processes are sampled independently. A read and a write need
+/// not be in flight at the same instant to prove that both limits were hit.
+#[derive(Debug, Default, Serialize)]
+pub(super) struct CreditPeaks {
+    peer_reads: u64,
+    remote_writes: u64,
+}
+
+impl CreditPeaks {
+    pub fn observe(&mut self, client: &View, server: &View) -> Result<bool> {
+        if client.peer_read_limit != 1 || server.remote_write_limit != 1 {
+            return Err(format!(
+                "expected one source credit per direction, got peer_read_limit={} remote_write_limit={}",
+                client.peer_read_limit, server.remote_write_limit
+            )
+            .into());
+        }
+        self.peer_reads = self.peer_reads.max(client.peer_reads_in_use);
+        self.remote_writes = self.remote_writes.max(server.remote_writes_in_use);
+        Ok(self.peer_reads == 1 && self.remote_writes == 1)
+    }
 }
 
 impl View {
@@ -102,12 +129,6 @@ impl View {
             healthy: peers
                 .and_then(|p| p.healthy.as_ref())
                 .map(|_| Membership::default()),
-            connections: report.devices.iter().map(|d| d.connections).sum(),
-            reads: report
-                .devices
-                .iter()
-                .map(|d| u64::from(d.read_wrs_in_use))
-                .sum(),
             registered: report
                 .completion_queues
                 .iter()
@@ -132,6 +153,19 @@ impl View {
                 .sum(),
             ..Default::default()
         };
+        for device in report.devices {
+            if device.peer_reads_in_use > device.peer_read_limit
+                || device.remote_writes_in_use > device.remote_write_limit
+            {
+                return Err(format!("source credit limit exceeded: {device:?}").into());
+            }
+            view.connections += device.connections;
+            view.reads += u64::from(device.read_wrs_in_use);
+            view.peer_read_limit += u64::from(device.peer_read_limit);
+            view.peer_reads_in_use += u64::from(device.peer_reads_in_use);
+            view.remote_write_limit += u64::from(device.remote_write_limit);
+            view.remote_writes_in_use += u64::from(device.remote_writes_in_use);
+        }
         for path in report.paths {
             let membership = match (peers, path.direction, path.peer.as_ref()) {
                 (None, RdmaConnDirection::Inbound, None) => {
@@ -210,8 +244,12 @@ impl View {
                 self.reserved == old.reserved
                     && self.connections == old.connections
                     && self.ring_bytes == old.ring_bytes
+                    && self.peer_read_limit == old.peer_read_limit
+                    && self.remote_write_limit == old.remote_write_limit
             })
             && self.reads == 0
+            && self.peer_reads_in_use == 0
+            && self.remote_writes_in_use == 0
             && matches!(
                 (self.waiters, self.leases, self.ring_bytes, self.slots),
                 (Some(0), Some(0), Some(1..), None) | (None, None, None, Some(0))
@@ -417,6 +455,67 @@ mod tests {
         assert!(current.settled(Some(&direct)));
         current.cq_rejections = Some(0);
         assert!(!current.settled(Some(&direct)));
+    }
+
+    #[test]
+    fn source_credits_must_be_reclaimed_on_every_device() {
+        let mut report: RdmaPathReport = serde_json::from_value(json!({
+            "paths": [],
+            "completion_queues": [{"device":"a", "shard":0, "capacity":512,
+                "reserved":128, "connections":4, "registered_qps":4,
+                "next_sequence_floor":1, "sequence_bits":32}],
+            "devices": [
+                {"device":"a", "connections":4, "peer_read_limit":1, "peer_reads_in_use":1},
+                {"device":"b", "connections":0, "remote_write_limit":1, "remote_writes_in_use":1}
+            ]
+        }))
+        .unwrap();
+        let snapshot = |report: &RdmaPathReport| {
+            let mut current = View::from_report(report.clone(), None).unwrap();
+            current.slots = Some(0);
+            serde_json::from_value::<View>(serde_json::to_value(current).unwrap()).unwrap()
+        };
+        let busy = snapshot(&report);
+        assert_eq!((busy.peer_reads_in_use, busy.remote_writes_in_use), (1, 1));
+        for (read, write) in [(0, 1), (1, 0), (0, 0)] {
+            report.devices[0].peer_reads_in_use = read;
+            report.devices[1].remote_writes_in_use = write;
+            let current = snapshot(&report);
+            assert_eq!(
+                current.resources_settled(PATHS, None),
+                read == 0 && write == 0
+            );
+        }
+        let idle = snapshot(&report);
+        assert!(idle.resources_settled(PATHS, Some(&idle)));
+        report.devices[1].remote_write_limit = 32;
+        assert!(!snapshot(&report).resources_settled(PATHS, Some(&idle)));
+        // Spare capacity on another NIC cannot mask a local overrun.
+        report.devices[1].peer_read_limit = 1;
+        report.devices[0].peer_reads_in_use = 2;
+        assert!(View::from_report(report, None).is_err());
+    }
+
+    #[test]
+    fn credit_peaks_require_both_sources_in_each_window() {
+        let mut client = view(1);
+        let mut server = view(2);
+        let mut before = CreditPeaks::default();
+        assert!(before.observe(&client, &server).is_err());
+        client.peer_read_limit = 1;
+        server.remote_write_limit = 1;
+        client.peer_reads_in_use = 1;
+        assert!(!before.observe(&client, &server).unwrap());
+        client.peer_reads_in_use = 0;
+        server.remote_writes_in_use = 1;
+        assert!(before.observe(&client, &server).unwrap());
+        let mut after = CreditPeaks::default();
+        assert!(!after.observe(&client, &server).unwrap());
+        server.remote_writes_in_use = 0;
+        client.peer_reads_in_use = 1;
+        assert!(after.observe(&client, &server).unwrap());
+        server.remote_write_limit = 32;
+        assert!(after.observe(&client, &server).is_err());
     }
 
     #[test]
