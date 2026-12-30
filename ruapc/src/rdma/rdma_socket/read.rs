@@ -22,7 +22,11 @@ pub(super) use pending::PendingReads;
 use super::RdmaSocket;
 use crate::{
     Buffer, Client, Context, CopyOp, Error, ErrorKind, RemoteIoError, RemoteSpace, Result,
-    rdma::{RecvReservations, rdma_service::ReadRegionsRequest},
+    core::RdmaIngress,
+    rdma::{
+        RecvReservations,
+        rdma_service::{AcquireReadCreditRequest, ReadRegionsRequest},
+    },
     remote_memory::{
         MemoryService, ValidateSourceRequest, WriteTarget,
         transfer::{PreparedRead, ReadRoute},
@@ -127,11 +131,11 @@ impl ReadDeadline {
         Ok(())
     }
 
-    async fn wait_for_regions(
+    async fn wait_for_control<T>(
         self,
-        refresh: impl Future<Output = SubmitResult<Vec<RemoteBufferInfo>>>,
-    ) -> SubmitResult<Vec<RemoteBufferInfo>> {
-        match tokio::time::timeout_at(self.at.into(), refresh).await {
+        control: impl Future<Output = SubmitResult<T>>,
+    ) -> SubmitResult<T> {
+        match tokio::time::timeout_at(self.at.into(), control).await {
             // The control waiter or send queue can observe our deadline before
             // timeout_at does. Preserve a source's own earlier Timeout.
             Ok(Err(SubmitError::Terminal(error)))
@@ -142,6 +146,49 @@ impl ReadDeadline {
             Ok(result) => result,
             Err(_) => Err(SubmitError::Terminal(read_failure_error(self.reason))),
         }
+    }
+}
+
+/// Each nonempty application READ gets its own source grant. The registration
+/// domain and port survive a failed QP without keeping that QP alive.
+struct ReadCredit<'a> {
+    ctx: &'a Context,
+    grant: Option<(u64, Arc<RdmaIngress>)>,
+}
+
+impl ReadCredit<'_> {
+    fn id(&self) -> Option<u64> {
+        self.grant.as_ref().map(|(id, _)| *id)
+    }
+
+    async fn acquire(
+        &mut self,
+        path: &Arc<RdmaSocket>,
+        bytes: u64,
+        deadline: Option<ReadDeadline>,
+    ) -> SubmitResult<()> {
+        if let Some((_, ingress)) = &self.grant
+            && path.same_source_port(ingress)
+        {
+            return Ok(());
+        }
+        // Only an unposted batch can move. Transfer its previous grant to
+        // the new source port instead of waiting for a second source slot.
+        let request = AcquireReadCreditRequest {
+            request_id: self.ctx.msg_meta().msgid,
+            bytes,
+            previous_credit_id: self.id(),
+            read_timeout_limited: deadline.is_some_and(|d| d.reason == ReadFailure::Timeout),
+        };
+        let id = Box::pin(path.read_control(
+            self.ctx,
+            deadline,
+            &request,
+            crate::__method_name!("RdmaService/acquire_read_credit"),
+        ))
+        .await?;
+        self.grant = Some((id, path.ingress.clone()));
+        Ok(())
     }
 }
 
@@ -217,7 +264,7 @@ pub(super) enum PayloadReadFailure {
 impl RdmaSocket {
     /// Transport and application memory use the same owned plans and completion evidence.
     pub(super) async fn read_payload(
-        &self,
+        self: &Arc<Self>,
         regions: &[RemoteBufferInfo],
         buffers: Vec<Buffer>,
         request_deadline: Option<Instant>,
@@ -234,6 +281,7 @@ impl RdmaSocket {
             reads,
             buffers,
             &mut ReadAdmission::new(self.read_timeout, request_deadline, RdmaBinding::Path),
+            None,
         )
         .await
         .map_err(|(failure, buffers)| {
@@ -257,15 +305,23 @@ impl RdmaSocket {
     /// cross this layer's interface. Failed/cancelled batches stay in the QP
     /// until all posted requests complete or it is successfully destroyed.
     async fn execute_reads(
-        &self,
+        self: &Arc<Self>,
         reads: Vec<ReadRequest>,
         local: Vec<Buffer>,
         admission: &mut ReadAdmission,
+        credit: Option<&mut ReadCredit<'_>>,
     ) -> ReadAttempt {
         let bytes = match self.admit_reads(&reads, admission).await {
             Ok(bytes) => bytes,
             Err(error) => return Err((error, Some(local))),
         };
+        // Reserve local bandwidth first. No SQ or NIC WR permit is held
+        // while the source waits for its own bandwidth and concurrency.
+        if let Some(credit) = credit
+            && let Err(error) = credit.acquire(self, bytes, admission.deadline).await
+        {
+            return Err((error, Some(local)));
+        }
         let _load = self
             .session
             .has_multiple_members()
@@ -530,13 +586,20 @@ impl RdmaSocket {
         result.map_err(SubmitError::Terminal)
     }
 
-    /// Fetch fresh keys and charge SEND bandwidth on this replacement path.
-    /// Only local withdrawal can move this READ. Peer errors are terminal.
-    async fn refresh_read_regions(
+    fn same_source_port(&self, ingress: &RdmaIngress) -> bool {
+        ingress.remote_domain == self.remote_domain
+            && ingress.remote_port == self.path.remote.port_num
+    }
+
+    /// A control request follows the selected physical QP and shares the
+    /// original READ budget. Only a local refusal before acceptance can move.
+    async fn read_control<Req: serde::Serialize, Rsp: serde::de::DeserializeOwned>(
         self: &Arc<Self>,
         ctx: &Context,
         deadline: Option<ReadDeadline>,
-    ) -> SubmitResult<Vec<RemoteBufferInfo>> {
+        request: &Req,
+        method: crate::MethodName,
+    ) -> SubmitResult<Rsp> {
         let expires = deadline.map(|d| d.at);
         let path_ctx = self.control_context(ctx.state.clone(), expires);
         let mut client = Client {
@@ -546,20 +609,30 @@ impl RdmaSocket {
         if let Some(at) = expires {
             client.timeout = at.saturating_duration_since(Instant::now());
         }
+        let control = client.read_control(&path_ctx, request, method);
+        // The control waiter's sweep may run after the absolute READ deadline.
+        match deadline {
+            Some(d) => d.wait_for_control(control).await,
+            None => control.await,
+        }
+    }
+
+    async fn refresh_read_regions(
+        self: &Arc<Self>,
+        ctx: &Context,
+        deadline: Option<ReadDeadline>,
+    ) -> SubmitResult<Vec<RemoteBufferInfo>> {
         let request = ReadRegionsRequest {
             request_id: ctx.msg_meta().msgid,
             read_timeout_limited: deadline.is_some_and(|d| d.reason == ReadFailure::Timeout),
         };
-        let refresh = client.read_control(
-            &path_ctx,
+        self.read_control(
+            ctx,
+            deadline,
             &request,
             crate::__method_name!("RdmaService/read_regions"),
-        );
-        // The control waiter's sweep may run after the absolute READ deadline.
-        match deadline {
-            Some(d) => d.wait_for_regions(refresh).await,
-            None => refresh.await,
-        }
+        )
+        .await
     }
 }
 
@@ -605,9 +678,7 @@ impl ReadRoute<'_> {
                 .acquire(admission.expires())
                 .await
                 .map_err(|e| admission.timeout(e))?;
-            if ingress.remote_domain == path.remote_domain
-                && ingress.remote_port == path.path.remote.port_num
-            {
+            if path.same_source_port(ingress) {
                 return Ok((path, None));
             }
             // A normal READ carries only a pointer-sized slot for this RPC.
@@ -666,6 +737,10 @@ impl ReadRoute<'_> {
         let ctx = transfer.ctx;
         let mut local = transfer.local;
         let mut admission = self.admission(ctx);
+        let mut credit = ctx
+            .msg_meta()
+            .requires_read_credit()
+            .then_some(ReadCredit { ctx, grant: None });
         let local = loop {
             let plan = self
                 .source_path(ctx, &transfer.remote, &admission)
@@ -686,7 +761,7 @@ impl ReadRoute<'_> {
                 Err(error) => return Err(RemoteIoError::new(error, Some(local.into_buffers()))),
             };
             match path
-                .execute_reads(reads, local.into_buffers(), &mut admission)
+                .execute_reads(reads, local.into_buffers(), &mut admission, credit.as_mut())
                 .await
             {
                 Ok(buffers) => break buffers,
@@ -700,6 +775,7 @@ impl ReadRoute<'_> {
         };
         let request = ValidateSourceRequest {
             request_id: ctx.msg_meta().msgid,
+            credit_id: credit.as_ref().and_then(ReadCredit::id),
         };
         local
             .validate(Client::default().validate_read_source(ctx, &request))
@@ -734,16 +810,16 @@ mod timeout_tests {
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
     #[tokio::test]
-    async fn key_refresh_distinguishes_source_loss_from_an_expired_local_waiter() {
+    async fn read_control_distinguishes_source_loss_from_an_expired_local_waiter() {
         let now = std::time::Instant::now();
-        let timeout = || std::future::ready(Err(ErrorKind::Timeout.into()));
+        let timeout = || std::future::ready(Err::<(), _>(ErrorKind::Timeout.into()));
         let watchdog = |at| super::ReadDeadline {
             at,
             reason: ruapc_rdma::ReadFailure::Timeout,
         };
         assert_eq!(
             watchdog(now + TEST_TIMEOUT)
-                .wait_for_regions(timeout())
+                .wait_for_control(timeout())
                 .await
                 .unwrap_err()
                 .into_error()
@@ -753,7 +829,7 @@ mod timeout_tests {
         // Tokio polls an already-ready control result before its timer.
         assert_eq!(
             watchdog(now)
-                .wait_for_regions(timeout())
+                .wait_for_control(timeout())
                 .await
                 .unwrap_err()
                 .into_error()
@@ -826,6 +902,105 @@ mod timeout_tests {
         assert_eq!(failure.into_error().kind, ErrorKind::InvalidCopyOp);
         assert!(requests.try_recv().is_err());
         drop(ctx);
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn read_credit_follows_the_source_port_across_unposted_attempts() {
+        use super::{AcquireReadCreditRequest, RdmaIngress, ReadCredit};
+        use crate::{Error, MsgMeta, PayloadFormat, Socket, rdma::test_utils::RdmaConnection};
+
+        let (sent, mut requests) = mpsc::unbounded_channel();
+        let mut router = Router::default();
+        router.wrap_method("RdmaService/acquire_read_credit", move |_| {
+            Box::new(move |mut ctx, payload| {
+                assert!(ctx.rdma_control_path().is_some());
+                let request: AcquireReadCreditRequest = payload.deserialize(ctx.msg_meta())?;
+                let id = ctx.msg_meta().msgid;
+                sent.send((request, id)).unwrap();
+                tokio::spawn(async move { ctx.send_rsp(Ok::<_, Error>(id)).await });
+                Ok(())
+            })
+        });
+        let connection = RdmaConnection::with_router(router).await;
+        let path = &connection.socket;
+        let ctx = Context::server_ctx(
+            &connection.context.state,
+            Socket::RDMA(path.clone()),
+            MsgMeta::request(Default::default(), 37, PayloadFormat::MessagePack),
+        );
+        let mut credit = ReadCredit {
+            ctx: &ctx,
+            grant: None,
+        };
+        let domain = path.remote_domain;
+        let port = path.path.remote.port_num;
+        let mut previous = None;
+        // Simulate the evidence left by the previous path after its QP dies.
+        // Either a different port on that device or a change of domain needs
+        // a new grant, while a sibling on the same port needs no new RPC.
+        for (old_domain, old_port) in [(domain, port), (domain, port ^ 1), (domain ^ 1, port)] {
+            if let Some(id) = previous {
+                credit.grant = Some((
+                    id,
+                    Arc::new(RdmaIngress {
+                        session: path.session.clone(),
+                        path: Weak::new(),
+                        remote_domain: old_domain,
+                        remote_port: old_port,
+                    }),
+                ));
+            }
+            credit.acquire(path, 123, None).await.unwrap();
+            let (request, id) = requests.try_recv().unwrap();
+            assert_eq!(request.request_id, 37);
+            assert_eq!(request.bytes, 123);
+            assert_eq!(request.previous_credit_id, previous);
+            assert!(!request.read_timeout_limited);
+            assert_eq!(credit.id(), Some(id));
+            assert_ne!(previous, Some(id));
+            previous = Some(id);
+            credit.acquire(path, 123, None).await.unwrap();
+            assert!(requests.try_recv().is_err());
+        }
+        drop(ctx);
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stalled_read_credit_expires_at_the_read_watchdog() {
+        use super::{AcquireReadCreditRequest, ReadCredit, ReadDeadline, SubmitError};
+        use crate::rdma::test_utils::RdmaConnection;
+
+        let (sent, mut requests) = mpsc::unbounded_channel();
+        let mut router = Router::default();
+        router.wrap_method("RdmaService/acquire_read_credit", move |_| {
+            Box::new(move |ctx, payload| {
+                let request: AcquireReadCreditRequest = payload.deserialize(ctx.msg_meta())?;
+                assert!(request.read_timeout_limited);
+                sent.send(ctx)
+                    .map_err(|_| ErrorKind::ConnectionClosed.into())
+            })
+        });
+        let connection = RdmaConnection::with_router(router).await;
+        let path = &connection.socket;
+        let mut credit = ReadCredit {
+            ctx: &connection.context,
+            grant: None,
+        };
+        let deadline = ReadDeadline {
+            at: std::time::Instant::now() + REQUEST_TIMEOUT,
+            reason: ruapc_rdma::ReadFailure::Timeout,
+        };
+        let error = tokio::time::timeout(TEST_TIMEOUT, credit.acquire(path, 1, Some(deadline)))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(error, SubmitError::Terminal(_)));
+        assert_eq!(error.into_error().kind, ErrorKind::RdmaReadTimeout);
+        assert_eq!(credit.id(), None);
+        drop(requests.try_recv().expect("the control was accepted"));
+        assert!(requests.try_recv().is_err());
         connection.shutdown().await;
     }
 
@@ -1165,6 +1340,20 @@ mod borrowed_source_tests {
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
     const CONTENTS: &[u8] = b"borrowed RDMA source";
 
+    fn test_client() -> Client {
+        Client {
+            timeout: TEST_TIMEOUT,
+            ..Default::default()
+        }
+    }
+
+    fn source_buffer(context: &Context) -> Buffer {
+        let mut source = context.state.buffer_pool.allocate(CONTENTS.len()).unwrap();
+        source.set_len(CONTENTS.len());
+        source.copy_from_slice(CONTENTS);
+        source
+    }
+
     #[derive(Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
     struct ReadByte {
         session: u64,
@@ -1176,7 +1365,8 @@ mod borrowed_source_tests {
     trait BorrowedReadRpc {
         async fn ping(&self, ctx: &Context, req: &()) -> Result<()>;
         async fn read_byte(&self, ctx: &Context, req: &()) -> Result<ReadByte>;
-        async fn read_and_report(&self, ctx: &Context, req: &()) -> Result<()>;
+        async fn read_pair(&self, ctx: &Context, req: &()) -> Result<()>;
+        async fn read_and_report(&self, ctx: &Context, propagate: &bool) -> Result<()>;
     }
 
     struct CompletedRead {
@@ -1195,6 +1385,7 @@ mod borrowed_source_tests {
         }
 
         async fn read_byte(&self, ctx: &Context, _req: &()) -> Result<ReadByte> {
+            assert!(!ctx.msg_meta().requires_read_credit());
             let cloned = ctx.clone();
             // Both sources must be live before either handler starts its READ.
             self.both_ready.wait().await;
@@ -1206,7 +1397,16 @@ mod borrowed_source_tests {
             })
         }
 
-        async fn read_and_report(&self, ctx: &Context, _req: &()) -> Result<()> {
+        async fn read_pair(&self, ctx: &Context, _: &()) -> Result<()> {
+            assert!(ctx.msg_meta().requires_read_credit());
+            let (a, b) = tokio::try_join!(ctx.remote_read_all(), ctx.remote_read_all())?;
+            for buffers in [a, b] {
+                assert_eq!(buffers[0].as_slice(), CONTENTS);
+            }
+            Ok(())
+        }
+
+        async fn read_and_report(&self, ctx: &Context, propagate: &bool) -> Result<()> {
             assert!(ctx.rdma_ingress().is_some());
             let mut destination = ctx.state.buffer_pool.allocate(CONTENTS.len()).unwrap();
             destination.set_len(CONTENTS.len());
@@ -1217,18 +1417,20 @@ mod borrowed_source_tests {
                     vec![destination],
                 )
                 .await;
+            let outcome = result.as_ref().map(|_| ()).map_err(|e| e.error.clone());
             self.completed
                 .send(CompletedRead {
                     destination: pointer,
                     result,
                 })
                 .unwrap_or_else(|_| panic!("test must observe the remote READ result"));
-            Ok(())
+            if *propagate { outcome } else { Ok(()) }
         }
     }
 
     async fn setup(
         client_router: Router,
+        peer_reads: u32,
     ) -> (Server, Context, mpsc::UnboundedReceiver<CompletedRead>) {
         let mut config = small_rdma_config();
         let rdma = config.rdma.as_mut().unwrap();
@@ -1244,6 +1446,9 @@ mod borrowed_source_tests {
         .ruapc_export(&mut router);
         let server = Server::create(router, &config).unwrap();
         let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let memory = &mut config.rdma.as_mut().unwrap().remote_memory;
+        assert_eq!(memory.max_inflight_peer_reads, 0);
+        memory.max_inflight_peer_reads = peer_reads;
         let context = Context::create_with_router(client_router, &config)
             .unwrap()
             .with_endpoint(Endpoint::rdma(Transport::TCP, [address]).unwrap());
@@ -1255,19 +1460,24 @@ mod borrowed_source_tests {
     async fn concurrent_reads_validate_their_own_sources_on_one_session() {
         let (validated, mut probes) = mpsc::unbounded_channel();
         let mut router = Router::default();
+        let (requested, mut requests) = mpsc::unbounded_channel();
+        router.wrap_method("RdmaService/acquire_read_credit", move |original| {
+            Box::new(move |ctx, payload| {
+                requested.send(()).unwrap();
+                original(ctx, payload)
+            })
+        });
         router.wrap_method("MemoryService/validate_read_source", move |original| {
             Box::new(move |ctx, payload| {
                 let request: ValidateSourceRequest = payload.deserialize(ctx.msg_meta())?;
                 let parent = ctx.msg_meta().parent_msgid.unwrap().get();
+                assert!(request.credit_id.is_none());
                 validated.send((parent, request.request_id)).unwrap();
                 original(ctx, payload)
             })
         });
-        let (server, context, _) = setup(router).await;
-        let client = Client {
-            timeout: TEST_TIMEOUT,
-            ..Default::default()
-        };
+        let (server, context, _) = setup(router, 0).await;
+        let client = test_client();
         let sources = [1, 2].map(|byte| {
             let mut source = context.state.buffer_pool.allocate(1).unwrap();
             source.set_len(1);
@@ -1281,9 +1491,135 @@ mod borrowed_source_tests {
         assert_eq!(first.session, second.session);
         assert_ne!(first.request_id, second.request_id);
         assert_eq!((first.byte, second.byte), (1, 2));
+        assert!(requests.try_recv().is_err());
         let probes = [probes.try_recv().unwrap(), probes.try_recv().unwrap()];
         for id in [first.request_id, second.request_id] {
             assert!(probes.contains(&(id, id)));
+        }
+        server.stop();
+        server.join().await;
+    }
+
+    /// Pause after the server completed the READ and before its validation
+    /// can release the client credit. Keep the actual reverse handler intact.
+    fn hold_validations(
+        router: &mut Router,
+    ) -> mpsc::UnboundedReceiver<(Context, impl FnOnce(Context) -> Result<()> + use<>)> {
+        let (arrived, pending) = mpsc::unbounded_channel();
+        router.wrap_method("MemoryService/validate_read_source", move |original| {
+            let original = Arc::new(original);
+            Box::new(move |ctx, payload| {
+                let request: ValidateSourceRequest = payload.deserialize(ctx.msg_meta())?;
+                assert!(request.credit_id.is_some());
+                let original = original.clone();
+                arrived
+                    .send((ctx, move |ctx| original(ctx, payload)))
+                    .map_err(|_| ErrorKind::ConnectionClosed.into())
+            })
+        });
+        pending
+    }
+
+    #[tokio::test]
+    async fn concurrent_reads_of_one_source_share_one_credit_until_validation() {
+        let mut router = Router::default();
+        let mut probes = hold_validations(&mut router);
+        let (arrived, mut requests) = mpsc::unbounded_channel();
+        router.wrap_method("RdmaService/acquire_read_credit", move |original| {
+            Box::new(move |ctx, payload| {
+                let path = ctx.rdma_control_path().unwrap();
+                arrived
+                    .send(
+                        path.bandwidth_limiter
+                            .source_slots
+                            .peer_reads
+                            .clone()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                original(ctx, payload)
+            })
+        });
+        let (server, context, _) = setup(router, 1).await;
+        let source = source_buffer(&context);
+        let client = test_client();
+        let attached = client.with_read_buffer(&source);
+        let check = async {
+            let credits = requests.recv().await.unwrap();
+            assert!(Arc::ptr_eq(&credits, &requests.recv().await.unwrap()));
+            // Both requests reached the same NIC. Waiting for its only slot
+            // must leave the source mailbox free to answer the first probe.
+            for _ in 0..2 {
+                let (ctx, resume) = probes.recv().await.unwrap();
+                assert_eq!(credits.available_permits(), 0);
+                assert!(probes.try_recv().is_err());
+                resume(ctx).unwrap();
+            }
+            credits
+        };
+        let (result, credits) = tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(attached.read_pair(&context, &()), check)
+        })
+        .await
+        .expect("validation must release the first credit before the original call returns");
+        result.unwrap();
+        assert_eq!(credits.available_permits(), 1);
+        assert!(requests.try_recv().is_err());
+        server.stop();
+        server.join().await;
+    }
+
+    #[tokio::test]
+    async fn unvalidated_read_credit_returns_when_the_call_ends_or_is_dropped() {
+        let mut router = Router::default();
+        let mut probes = hold_validations(&mut router);
+        let (server, context, mut completion) = setup(router, 1).await;
+        let source = source_buffer(&context);
+        let client = test_client();
+        let attached = client.with_read_buffer(&source);
+        for (cancel, propagate) in [(false, false), (false, true), (true, false)] {
+            let mut call = Box::pin(attached.read_and_report(&context, &propagate));
+            let (mut ctx, resume) = tokio::select! {
+                result = &mut call => panic!("call ended before validation: {result:?}"),
+                probe = tokio::time::timeout(TEST_TIMEOUT, probes.recv()) => probe.unwrap().unwrap(),
+            };
+            let path = ctx.rdma_ingress().unwrap();
+            let credits = path
+                .bandwidth_limiter
+                .source_slots
+                .peer_reads
+                .as_ref()
+                .unwrap();
+            assert_eq!(credits.available_permits(), 0);
+            if cancel {
+                drop(call);
+                assert_eq!(credits.available_permits(), 1);
+                resume(ctx).unwrap();
+            } else {
+                // Reject the probe without dispatching validation. The handler
+                // may either swallow the READ failure or return it to the caller.
+                ctx.send_err_rsp(ErrorKind::Overloaded.into()).await;
+                if propagate {
+                    assert_eq!(call.await.unwrap_err().kind, ErrorKind::Overloaded);
+                } else {
+                    call.await.unwrap();
+                }
+                assert_eq!(credits.available_permits(), 1);
+            }
+            let report = tokio::time::timeout(TEST_TIMEOUT, completion.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let error = report.result.unwrap_err();
+            assert_eq!(
+                error.error.kind,
+                if cancel {
+                    ErrorKind::Timeout
+                } else {
+                    ErrorKind::Overloaded
+                }
+            );
+            assert_eq!(error.recovered_buffers().unwrap()[0].as_slice(), CONTENTS);
         }
         server.stop();
         server.join().await;
@@ -1323,17 +1659,15 @@ mod borrowed_source_tests {
                 Ok(())
             })
         });
-        let (server, context, mut completion) = setup(router).await;
+        let (server, context, mut completion) = setup(router, 0).await;
         let client = Client {
             timeout: Duration::from_secs(3),
             max_retries: 0,
             ..Default::default()
         };
-        let mut source = context.state.buffer_pool.allocate(CONTENTS.len()).unwrap();
-        source.set_len(CONTENTS.len());
-        source.copy_from_slice(CONTENTS);
+        let mut source = source_buffer(&context);
         let attached = client.with_read_buffer(&source);
-        let mut call = Box::pin(attached.read_and_report(&context, &()));
+        let mut call = Box::pin(attached.read_and_report(&context, &false));
         let request_id = tokio::time::timeout(TEST_TIMEOUT, async {
             tokio::select! {
                 result = &mut call => panic!("call finished before validation was gated: {result:?}"),

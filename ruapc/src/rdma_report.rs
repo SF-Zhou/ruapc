@@ -116,6 +116,12 @@ pub struct RdmaDeviceLoad {
     /// Source slots held by remote writes across all ports and peers.
     #[serde(default)]
     pub remote_writes_in_use: u32,
+    /// Per-NIC source credits for peers reading attachments. Zero disables credit RPCs.
+    #[serde(default)]
+    pub peer_read_limit: u32,
+    /// Reserved or granted source credits across all ports and peers.
+    #[serde(default)]
+    pub peer_reads_in_use: u32,
     /// Aggregate payload bytes/s across usable ports with known rates.
     /// Each port is limited independently. None disables bandwidth shaping.
     #[serde(default, skip_serializing_if = "Option::is_none")]

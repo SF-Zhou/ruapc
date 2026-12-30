@@ -27,6 +27,7 @@ fn identity(buffers: &[Buffer]) -> Vec<(*const u8, usize)> {
 trait ManagedMemory {
     async fn scatter(&self, ctx: &Context, fail: &bool) -> ResultBufferReply<u64>;
     async fn echo(&self, ctx: &Context, req: &()) -> Result<()>;
+    async fn credited_reads(&self, ctx: &Context, req: &()) -> Result<()>;
     async fn invalid(&self, ctx: &Context, read: &bool) -> Result<()>;
     async fn empty(&self, ctx: &Context, req: &()) -> ResultBufferReply<()>;
     async fn gated(&self, ctx: &Context, read: &bool) -> Result<()>;
@@ -56,6 +57,23 @@ impl ManagedMemory for Service {
 
     async fn echo(&self, ctx: &Context, _req: &()) -> Result<()> {
         ctx.remote_write_all(&ctx.remote_read_all().await?).await?;
+        Ok(())
+    }
+
+    async fn credited_reads(&self, ctx: &Context, _req: &()) -> Result<()> {
+        assert!(ctx.msg_meta().requires_read_credit());
+        // Each validation must return the daemon's only credit while this
+        // request is still active. Repeated reads each consume SEND bytes.
+        let ops = [CopyOp::new(128, 0, 256)];
+        for _ in 0..2 {
+            let data = ctx.remote_read(&ops, vec![filled(ctx, &[0; 256])]).await?;
+            assert_eq!(data[0].as_slice(), &[0x5a; 256]);
+        }
+        let err = ctx
+            .remote_read(&ops, vec![filled(ctx, &[0; 256])])
+            .await
+            .unwrap_err();
+        assert_eq!(err.into_parts().0.kind, ErrorKind::RdmaRateLimited);
         Ok(())
     }
 
@@ -166,6 +184,32 @@ async fn echo_repeatedly(ctx: &Context, client: &Client, seed: u8) {
     let buffers = wrapper.take_write_buffers().into_available().unwrap();
     assert_eq!(identity(&buffers), original);
     assert_eq!(buffers[1].as_slice(), bytes);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_read_credits_charge_only_the_ranges_read() {
+    let server = config();
+    let mut manager = server.clone();
+    let memory = &mut manager.rdma.as_mut().unwrap().remote_memory;
+    memory.max_inflight_peer_reads = 1;
+    // At the 1 B/s minimum the 640-byte burst admits two 256-byte READs
+    // plus verification probes. A third READ cannot fit within this call.
+    memory.bandwidth_limit_ratio = 1e-15;
+    memory.bandwidth_limit_burst_ms = 640_000;
+    memory.bandwidth_limit_max_wait_ms = 0;
+    let daemon = Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &manager).await;
+    let fixture = Fixture::new(&server, &daemon.client_config()).await;
+    let client = Client {
+        timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let source = filled(&fixture.ctx, &[0x5a; 4096]);
+    let wrapper = client.with_read_buffer(&source);
+    // Advertising the whole source without reading it must leave the
+    // daemon's SEND budget available for the next call.
+    wrapper.empty(&fixture.ctx, &()).await.unwrap();
+    wrapper.credited_reads(&fixture.ctx, &()).await.unwrap();
+    fixture.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -485,12 +485,19 @@ impl RdmaSession {
         reservations: &SendReservations,
         deadline: Instant,
     ) -> Option<Arc<RdmaSocket>> {
-        if selected.bandwidth_limiter.remote_writes.available_permits() != 0 {
+        let has_slot = |path: &RdmaSocket| {
+            path.bandwidth_limiter
+                .source_slots
+                .remote_writes
+                .available_permits()
+                != 0
+        };
+        if has_slot(selected) {
             return None;
         }
         self.select_where(bytes, &self.cursor, |path| {
             !path.state.is_suspect()
-                && path.bandwidth_limiter.remote_writes.available_permits() != 0
+                && has_slot(path)
                 && reservations.can_reserve_source(&path.bandwidth_limiter, bytes, deadline)
         })
     }

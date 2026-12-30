@@ -1,5 +1,6 @@
 #[cfg(feature = "rdma")]
 use crate::rdma::SourceGuard;
+use crossbeam_utils::CachePadded;
 use foldhash::fast::RandomState;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -134,7 +135,8 @@ pub(crate) const FIRST_MSGID: u64 = 1;
 /// the response route. Reverse RPCs can look them up only while the request
 /// is pending and bound to the matching connection.
 pub struct Waiter {
-    index: AtomicU64,
+    // Submissions advance this counter while completions read the map metadata.
+    next_msgid: CachePadded<AtomicU64>,
     id_map: dashmap::DashMap<u64, WaiterEntry, RandomState>,
     #[cfg(all(feature = "rdma", target_os = "linux"))]
     pub(crate) completions: std::sync::OnceLock<Completions>,
@@ -143,7 +145,7 @@ pub struct Waiter {
 impl Default for Waiter {
     fn default() -> Self {
         Self {
-            index: AtomicU64::new(FIRST_MSGID),
+            next_msgid: CachePadded::new(AtomicU64::new(FIRST_MSGID)),
             id_map: Default::default(),
             #[cfg(all(feature = "rdma", target_os = "linux"))]
             completions: Default::default(),
@@ -247,7 +249,7 @@ impl Waiter {
     #[cfg(all(feature = "rdma", target_os = "linux"))]
     pub(crate) fn reserve_ids(&self) -> Result<u64> {
         use crate::managed::{ID_ALIGN, ID_COUNT};
-        self.index
+        self.next_msgid
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
                 id.checked_next_multiple_of(ID_ALIGN)?.checked_add(ID_COUNT)
             })
@@ -256,7 +258,7 @@ impl Waiter {
     }
 
     fn reserve(&self, count: u64) -> Option<u64> {
-        self.index
+        self.next_msgid
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 v.checked_add(count)
             })
@@ -526,6 +528,45 @@ impl Waiter {
         })
     }
 
+    /// Match the validation to the original attempt and release its exact
+    /// batch in the same lookup. The caller must still probe the live borrow.
+    pub(crate) fn validation_source(
+        &self,
+        msgid: u64,
+        conn_id: u64,
+        credit_id: Option<u64>,
+    ) -> Option<(ReadSourceSender, Instant)> {
+        self.on_connection(msgid, conn_id, |routes, deadline| {
+            let routes = routes?;
+            let source = routes.read_source.as_ref()?;
+            #[cfg(feature = "rdma")]
+            match (&routes.source_guard, credit_id) {
+                (Some(SourceGuard::PeerReads(owner)), Some(id)) => owner.release(id).ok()?,
+                (None, None) => {}
+                _ => return None,
+            }
+            #[cfg(not(feature = "rdma"))]
+            if credit_id.is_some() {
+                return None;
+            }
+            Some((source.clone(), deadline))
+        })
+    }
+
+    #[cfg(feature = "rdma")]
+    pub(crate) fn peer_read_grants(
+        &self,
+        msgid: u64,
+        conn_id: u64,
+    ) -> Option<(Arc<crate::rdma::PeerReadGrants>, Instant)> {
+        self.on_connection(msgid, conn_id, |routes, deadline| {
+            let SourceGuard::PeerReads(owner) = routes?.source_guard.as_ref()? else {
+                return None;
+            };
+            Some((owner.handle(), deadline))
+        })
+    }
+
     /// Returns the pending request's shared write target only on its bound
     /// connection. A READ takes exclusive ownership of the destinations.
     pub(crate) fn write_target(&self, msgid: u64, conn_id: u64) -> Option<Arc<WriteTarget>> {
@@ -588,11 +629,11 @@ mod tests {
     fn an_exhausted_lease_cannot_wrap_the_waiter_or_consume_direct_ids() {
         let waiter = Waiter::default();
         waiter
-            .index
+            .next_msgid
             .store(u64::MAX - crate::managed::ID_COUNT, Ordering::Relaxed);
         assert!(waiter.reserve_ids().is_err());
         assert_eq!(waiter.reserve(1), Some(u64::MAX - crate::managed::ID_COUNT));
-        waiter.index.store(u64::MAX, Ordering::Relaxed);
+        waiter.next_msgid.store(u64::MAX, Ordering::Relaxed);
         assert!(waiter.reserve_ids().is_err());
         assert_eq!(waiter.reserve(1), None);
     }

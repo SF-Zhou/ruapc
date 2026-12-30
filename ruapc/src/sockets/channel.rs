@@ -3,6 +3,7 @@
 use std::{future::Future, sync::Arc, time::Instant};
 
 use bytes::BytesMut;
+use crossbeam_utils::CachePadded;
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -34,6 +35,9 @@ pub(crate) const MAX_DEFERRED_RESPONSES: usize = STREAM_QUEUE_CAPACITY;
 
 #[derive(Debug)]
 pub(crate) struct ChannelConnection {
+    // This zero-sized field aligns the whole channel away from the Arc
+    // reference counts without padding any of its fields individually.
+    _align: CachePadded<()>,
     sender: mpsc::Sender<Outbound>,
     lifecycle: ConnectionLifecycle,
     /// The transport's name in error messages.
@@ -53,6 +57,7 @@ pub(crate) struct ChannelConnection {
 impl ChannelConnection {
     pub(crate) fn new(sender: mpsc::Sender<Outbound>, transport: &'static str) -> Self {
         Self {
+            _align: CachePadded::new(()),
             sender,
             lifecycle: ConnectionLifecycle::new(),
             transport,

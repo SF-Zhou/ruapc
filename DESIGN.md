@@ -110,11 +110,13 @@ Pools key connections by the
    happens within each acquisition. Nested calls cap both connection and
    response budgets at the parent's remaining time.
 3. **Admit.** The response budget starts once a connection is available.
-   It includes bandwidth and send-queue admission. The client reserves
-   bandwidth for read attachments before allocating the network waiter
-   with its source mailbox and write target, if present. Large RDMA payloads
-   reserve bandwidth separately during submission. The request future
-   handles source copies and validation while submitting and awaiting a reply.
+   It includes bandwidth and send-queue admission. By default the client
+   reserves RDMA bandwidth for read attachments before allocating the network
+   waiter. With [peer read limits](docs/rdma-capacity.md#nic-limits) enabled,
+   the client charges each batch when the peer asks to read it. The waiter
+   owns the grants. Large RDMA payloads reserve bandwidth separately during
+   submission. The request future handles source copies and validation while
+   submitting and awaiting a reply.
 4. **Submit.** The transport binds the waiter before checking closure.
    A full queue waits for capacity, expiry or closure. The sender rechecks
    the request and advertises its remaining budget in milliseconds, rounded

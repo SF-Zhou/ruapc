@@ -100,9 +100,11 @@ client adds half the time to transmit the attached bytes. This estimates
 when the average byte would arrive given the backlog. A small transfer
 can use an idle slower path while a larger transfer benefits from waiting
 for the faster one. Reverse calls for remote writes use the copy plan's
-byte count. Sampling consumes no credits or bandwidth. [Admission](rdma-capacity.md#nic-limits)
-charges the full transfer on the selected port. Cancelling a READ can
-remove its byte estimate while posted WRs retain credits until settlement.
+byte count. Sampling consumes no credits or bandwidth. With
+[peer read limits](rdma-capacity.md#nic-limits) enabled, routing still
+uses the advertised length but admission charges each planned read.
+Cancelling a READ can remove its byte estimate while posted WRs retain
+credits until settlement.
 
 ### Managed traffic classes
 
@@ -177,9 +179,11 @@ The recovery task checks each request in a packed manager buffer
 independently. Cancelled, completed and expired calls are skipped.
 The sender refreshes the remaining wire budget and uses the new QP's
 ordinary submission gate, window and queue. A change of sender port
-requires the original source future to export READ regions and account for
-bandwidth on that port. A change of device rechecks local registration of
-direct write destinations. The advertised write length stays the same.
+requires the original source future to export READ regions. With peer read
+limits enabled the reader requests bandwidth later on its selected port.
+Otherwise the export includes bandwidth admission. A change of device
+rechecks local registration of direct write destinations. The advertised
+write length stays the same.
 Managed requests holding a per-device scheduling reservation need a sibling
 on that device. The re-encoded frame must fit the new QP's inline limit.
 If handoff fails, only that request's waiter receives the error. Physical
@@ -244,7 +248,7 @@ Paths are relative to the repository root.
 
 ## Establishment and activation
 
-Discovery must return bootstrap protocol version **10**. The controller
+Discovery must return bootstrap protocol version **11**. The controller
 negotiates queue and message limits separately for each candidate.
 A successful prepare means that the acceptor brought its QP to RTS,
 posted receives, registered the QP with a poller and granted a lease.
@@ -668,9 +672,9 @@ stalled QP while a healthy sibling exists on the original NIC, the retry
 uses that sibling without spending another attempt.
 
 Replies and READs waiting for their first post can move within their deadlines.
-If a change of port or registration domain requires fresh keys, the
-`read_regions` control RPC stays on the chosen QP once accepted. A drain
-cannot turn a peer error or a lost reply into permission to replay it.
+The `read_regions` and `acquire_read_credit` control RPCs stay on the
+chosen QP once accepted. A drain cannot turn a peer error or a lost reply
+into permission to replay it.
 If all paths are suspect the session can still use them. A stall alone
 leaves accepted sends on their QP.
 Only [hard closure](#unposted-requests-on-a-failed-qp) transfers unposted
@@ -831,8 +835,9 @@ InfiniBand service level. The default is 0. For managed clients set it on
 in the QP address vector. RoCE paths use `traffic_class` and ignore SL.
 Native InfiniBand paths ignore `traffic_class`.
 
-Bootstrap v10 requires `service_level` in every prepare request. Upgrade
-the RDMA server and initiators, including `ruapcd`, together.
+Bootstrap v11 requires support for [source read credits](rdma-capacity.md#nic-limits)
+and `service_level` in every prepare request. Upgrade the RDMA server and
+initiators, including `ruapcd`, together.
 
 Replace the version 6 configuration key `max_large_msg_size` with
 `max_body_bytes`. The new limit

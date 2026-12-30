@@ -307,11 +307,9 @@ CQ space even when it can no longer release memory.
 ### NIC limits
 
 Configure each end of the transfer in the process that owns its QPs.
-For a server's `remote_write`, the server limits concurrent writes and
-outgoing bytes. The client (or `ruapcd` for managed clients) issues the
-READs and limits local READ work requests and incoming bytes. For
-`remote_read` the server issues the READs. A large payload is read by its
-receiver. The following fragment shows the defaults in `SocketPoolConfig`.
+For managed clients, configure `ruapcd`. All SDKs connected to the same
+daemon share its limits. The following fragment shows the defaults in
+`SocketPoolConfig`.
 
 ```json
 {
@@ -319,26 +317,38 @@ receiver. The following fragment shows the defaults in `SocketPoolConfig`.
     "remote_memory": {
       "max_inflight_read_wrs": 32,
       "max_inflight_remote_writes": 32,
+      "max_inflight_peer_reads": 0,
       "bandwidth_limit_ratio": 0.95
     }
   }
 }
 ```
 
-One local RDMA device owns the READ credits for all its ports, QPs, peers
-and CQ shards. All SDKs connected to one daemon share these credits.
-Independently opened devices in separate runtimes or daemons have separate
-budgets. Each WR in a chain needs a credit, even within a single RPC.
+Each NIC has three independent concurrency limits shared by all its ports,
+QPs, peers and CQ shards. Separate runtimes or daemons that open the same
+device have separate budgets. Of these three limits, only
+`max_inflight_peer_reads` accepts zero.
 
-Every posted READ holds both a per-connection SQ permit (`K`) and a shared
+| Setting | Configure on | Unit | Released when |
+|---|---|---|---|
+| `max_inflight_read_wrs` | Reader (data receiver) | One local READ WR | The WR completes or QP destruction succeeds. |
+| `max_inflight_remote_writes` | Server supplying `remote_write` data | One nonempty write call | The reverse RPC ends. |
+| `max_inflight_peer_reads` | Client supplying `remote_read` data | One nonempty read batch | Validation arrives or the original call ends. |
+
+#### Local READ work requests
+
+The server issues READs for `remote_read` and the client issues them for
+`remote_write`. A large payload is read by its receiver. Every posted WR
+in a chain holds both a per-connection SQ permit (`K`) and a shared
 per-local-NIC permit (`H`, default 32). The SQ permit is acquired first so a
 congested connection does not reserve NIC capacity while waiting for its own
 queue. Connection closure wakes blocked admission tasks without closing the
 NIC semaphore used by other connections.
 
+#### Outgoing writes
+
 Each nonempty `remote_write` or `remote_write_all` reserves one source slot
 on the selected NIC before reserving SEND bandwidth and advertising keys.
-All ports, QPs and peers on that NIC share `max_inflight_remote_writes`.
 If the selected NIC has no free slot, the sender first looks for a healthy
 path in the same session with a free slot and enough SEND bandwidth
 within the remaining budget. Otherwise it waits on the selected NIC.
@@ -348,9 +358,9 @@ reverse call completes, fails or is dropped. A successful reply follows READ
 completion. On failure or cancellation, [remote DMA may still be in
 flight](safe-boundaries.md#remote_write-and-transport-payloads).
 
-This limit counts calls. Only the reader knows the destination layout and
-the number of WRs it will post. Source slots are independent of local READ
-credits so concurrent writes in opposite directions can both make progress.
+Only the reader knows the destination layout and the number of WRs it will
+post. Separate source slots and local READ credits let concurrent writes
+in opposite directions make progress.
 Stream writes consume no source slots.
 
 During path recovery, a new port on the same NIC reuses the slot.
@@ -365,13 +375,49 @@ The earlier of the request and refresh deadlines bounds the wait, including
 when two writes moving in opposite directions each hold the other's slot.
 Ending the write releases all its slots and wakes pending refreshes.
 
-For `remote_read`, the client reserves SEND bandwidth for the full length
-of the advertised `read_regions` once per source port. Ordinary read
-attachments consume no source slots. The server may skip the read, read a
-subset or read the same ranges several times. Holding a slot until the RPC
-returns could block new calls while the handler does unrelated work after
-the READ. Each server limits its own READs. The client has no aggregate
-limit on concurrent READs from multiple servers against its NIC.
+#### Reads by peers
+
+By default, `max_inflight_peer_reads = 0` disables the client-side limit
+and skips the extra RPC. The client reserves SEND bandwidth for the full
+length of the advertised `read_regions` once per source port, even if the
+server reads only part of the attachment or skips the read entirely.
+
+Set `rdma.remote_memory.max_inflight_peer_reads` to a positive value such
+as `32` to limit concurrent reads across all servers per client NIC and
+charge SEND bandwidth for the ranges each server requests.
+
+1. Advertising or refreshing regions consumes no SEND bandwidth. A handler
+   that skips the read or requests zero bytes uses no credit.
+2. After planning a nonempty `remote_read` or `remote_read_all` and
+   reserving local RECV bandwidth, the reader calls
+   `RdmaService/acquire_read_credit` on the chosen QP. The source reserves
+   one slot for this batch and charges the selected port for the actual
+   copy lengths, including repeated ranges. No READ WR is posted before
+   the grant. Each batch adds one round trip.
+3. Once the READs complete, the existing
+   [validation RPC](safe-boundaries.md#read-first-then-validate) returns
+   that batch's slot before asking the borrowing future to validate the
+   source. The handler can continue working without holding the slot.
+   If validation never arrives, the original request releases all remaining
+   slots on success, error, cancellation, timeout or session failure.
+   Abandoning a single READ without validation can therefore hold a slot
+   until the enclosing call ends.
+
+The client dispatches both acquisition and validation through its handler
+pool. If `max_inflight_requests` is set, leave room for these reverse RPCs.
+An acquisition that finds no free credit and no remaining handler capacity
+returns `Overloaded` so a validation can run.
+
+Closing a QP cancels pending acquisitions on that QP. The original
+request keeps grants already issued, since a READ may be in flight.
+A batch that has posted no WRs can reuse its grant on the same source
+port. On migration it transfers the grant, releasing the old NIC's slot
+before waiting for another NIC.
+Returning to a previously charged port does not spend bandwidth twice.
+A credit controls admission only. It cannot authorize buffer reuse or
+replace completion or source validation.
+
+#### Port bandwidth
 
 Each physical port has independent send and receive budgets, each set to
 the configured fraction of its active link speed. A 200 Gb/s link admits
@@ -386,8 +432,8 @@ above this payload rate.
 The port refresher runs every 15 seconds. A successful refresh updates
 existing QPs in place and preserves previously reserved link time. Down
 ports and ports with unknown speed reject new reservations. A ratio of
-zero disables shaping and allows active links with unknown speed. The WR
-limit and source slot limit still apply.
+zero disables shaping and allows active links with unknown speed. All
+configured concurrency limits still apply.
 
 Reservations allow a burst of `bandwidth_limit_burst_ms` (default 0, clamped
 to at least 1 ms) or one complete transfer plan, whichever is larger.
@@ -406,8 +452,8 @@ cannot stall the port. Longer waits use a timer alone.
 
 `rdma.remote_memory.read_timeout_ms` defaults to 10000. Its budget starts
 before attachment path selection and covers QP activation, remote key refresh
-(including sender-port admission), local RECV bandwidth, SQ/NIC permit waits
-and completion. A QP that closes or drains before the provider accepts the
+(including sender-port admission), source credits, local RECV bandwidth,
+SQ/NIC permit waits and completion. A QP that closes or drains before the provider accepts the
 first WR can be replaced within that same budget. RECV bandwidth reservations
 are reused on the same local port during this retry. Once any WR is accepted,
 the executing QP owns the entire batch through settlement. The request's
@@ -415,8 +461,9 @@ remaining budget independently limits the same stages. Setting the READ
 budget to zero leaves request deadlines in force. With neither deadline,
 an internal READ relies on completion or connection closure.
 
-During key refresh the reader identifies which budget limits admission.
-The source enforces both its original deadline and the refresh deadline.
+During key refresh and credit acquisition the reader identifies which budget
+limits admission. The source enforces both its original deadline and the
+control RPC deadline.
 If it refuses bandwidth in advance, it uses the reader's budget choice
 to distinguish `RdmaReadTimeout` from `Timeout`. Rounding the remaining
 RPC time to milliseconds cannot change that choice. An expired or missing
@@ -479,7 +526,8 @@ owns the physical QPs. For a managed client, use the
 
 `report.devices` reports each NIC's `read_wr_limit`,
 `read_wrs_in_use` (reserved and posted), `remote_write_limit`,
-`remote_writes_in_use` (held source slots) and `read_bytes_per_sec_limit`
+`remote_writes_in_use` (held write slots), `peer_read_limit`,
+`peer_reads_in_use` (reserved or granted) and `read_bytes_per_sec_limit`
 (sum across usable ports with known speeds, absent when disabled).
 Startup logs include the limits under `RDMA remote memory admission configured`.
 
@@ -496,6 +544,7 @@ The implementation and adjacent tests are in
 [shard selection](../ruapc/src/rdma/poller/shards.rs),
 [device budgets](../ruapc/src/rdma/rdma_device.rs),
 [bandwidth reservations](../ruapc/src/rdma/rate_limiter.rs),
+[source admission](../ruapc/src/rdma/source_admission.rs),
 [READ execution](../ruapc/src/rdma/rdma_socket/read.rs) and
 [READ admission and credits](../ruapc/src/rdma/rdma_socket/read/credits.rs), with
 [deadline tracking](../ruapc/src/rdma/rdma_socket/read/pending.rs) in the core.

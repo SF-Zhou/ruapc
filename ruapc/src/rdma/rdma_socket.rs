@@ -219,6 +219,7 @@ impl RdmaSocket {
             "RdmaService/activate_path"
             | "RdmaService/retire_path"
             | "RdmaService/read_regions"
+            | "RdmaService/acquire_read_credit"
             | "RdmaService/probe" => binding == RdmaBinding::Path,
             _ => binding == RdmaBinding::Session,
         };

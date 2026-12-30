@@ -28,6 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crossbeam_utils::CachePadded;
 use ruapc_bufpool::{Buffer, BufferPool, BufferPoolBuilder};
 
 use ruapc_rdma::{
@@ -237,11 +238,6 @@ fn ledger_lifecycle(config: &Config, name: &str, pool: &Arc<BufferPool>, wrs: u6
     }
 }
 
-// Keep publication and completion counters on distinct cache lines. Their
-// synchronization is harness overhead, included in the two-thread result.
-#[repr(align(128))]
-struct Progress(AtomicU64);
-
 fn wait_until(counter: &AtomicU64, expected: u64) {
     let mut spins = 0u32;
     while counter.load(Ordering::Acquire) < expected {
@@ -257,8 +253,9 @@ fn wait_until(counter: &AtomicU64, expected: u64) {
 fn ledger_threads(config: &Config, name: &str, pool: &Arc<BufferPool>, wrs: u64) {
     let state = Ledger::new();
     let (batch, receiver) = ledger_batch(config, pool, wrs);
-    let published = Progress(AtomicU64::new(0));
-    let completed = Progress(AtomicU64::new(0));
+    // Synchronizing these counters contributes to the two-thread result.
+    let published = CachePadded::new(AtomicU64::new(0));
+    let completed = CachePadded::new(AtomicU64::new(0));
     let barrier = Barrier::new(2);
     std::thread::scope(|scope| {
         // A failed affinity request must not strand the poster at the barrier.
@@ -272,10 +269,10 @@ fn ledger_threads(config: &Config, name: &str, pool: &Arc<BufferPool>, wrs: u64)
             for iterations in phases(config) {
                 barrier.wait();
                 for _ in 0..iterations {
-                    wait_until(&published.0, sequence + wrs);
+                    wait_until(&published, sequence + wrs);
                     complete_group(&state, sequence, wrs);
                     sequence += wrs;
-                    completed.0.store(sequence, Ordering::Release);
+                    completed.store(sequence, Ordering::Release);
                 }
                 barrier.wait();
             }
@@ -286,12 +283,12 @@ fn ledger_threads(config: &Config, name: &str, pool: &Arc<BufferPool>, wrs: u64)
             barrier.wait();
             let start = Instant::now();
             for _ in 0..iterations {
-                wait_until(&completed.0, (sequence + wrs).saturating_sub(LEDGER_WINDOW));
+                wait_until(&completed, (sequence + wrs).saturating_sub(LEDGER_WINDOW));
                 insert_group(&state, &batch, sequence, wrs);
                 sequence += wrs;
-                published.0.store(sequence, Ordering::Release);
+                published.store(sequence, Ordering::Release);
             }
-            wait_until(&completed.0, sequence);
+            wait_until(&completed, sequence);
             let elapsed = start.elapsed();
             barrier.wait();
             if phase != 0 {

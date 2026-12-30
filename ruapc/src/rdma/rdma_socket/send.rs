@@ -24,7 +24,8 @@ use crate::{
 };
 
 impl RdmaSocket {
-    /// Acquire a write slot before charging SEND bandwidth for the attachment.
+    /// Only application attachments can defer SEND admission to the peer's
+    /// actual READs. Probes and reverse writes always pay before submission.
     pub(crate) async fn admit_source(
         &self,
         bytes: u64,
@@ -35,6 +36,10 @@ impl RdmaSocket {
     ) -> SubmitResult<Option<SourceGuard>> {
         let write = if remote_write {
             Some(self.admit_remote_write(binding, deadline).await?)
+        } else if binding == RdmaBinding::Session
+            && self.bandwidth_limiter.source_slots.peer_reads.is_some()
+        {
+            return Ok(Some(SourceGuard::PeerReads(Default::default())));
         } else {
             None
         };
@@ -52,7 +57,7 @@ impl RdmaSocket {
         deadline: Instant,
     ) -> SubmitResult<tokio::sync::OwnedSemaphorePermit> {
         self.check_route(binding)?;
-        let slots = &self.bandwidth_limiter.remote_writes;
+        let slots = &self.bandwidth_limiter.source_slots.remote_writes;
         let permit = match slots.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => tokio::select! {

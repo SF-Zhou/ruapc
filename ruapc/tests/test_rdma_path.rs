@@ -73,6 +73,8 @@ async fn test_rdma_path_report() {
     assert_eq!(load.read_wrs_in_use, 0);
     assert_eq!(load.remote_write_limit, 32);
     assert_eq!(load.remote_writes_in_use, 0);
+    assert_eq!(load.peer_read_limit, 0);
+    assert_eq!(load.peer_reads_in_use, 0);
     assert!(load.read_bytes_per_sec_limit.is_some_and(|rate| rate > 0));
 
     // Server side: the mirrored inbound path, including the client's

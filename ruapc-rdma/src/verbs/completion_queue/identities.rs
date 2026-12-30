@@ -8,6 +8,8 @@ use std::{
     },
 };
 
+use crossbeam_utils::CachePadded;
+
 use super::CompletionQueue;
 use crate::{ErrorKind, Result, WRID, WRType};
 
@@ -115,7 +117,8 @@ pub(crate) struct IdentityLease {
     /// This guard covers allocation, ownership registration and provider post,
     /// preserving SQ order without another atomic counter.
     send_next: Mutex<u64>,
-    recv_next: AtomicU64,
+    // The CQ thread replenishes receives while other threads post sends.
+    recv_next: CachePadded<AtomicU64>,
 }
 
 /// Reserves one SQ sequence and serializes posting until the guard is dropped.
@@ -139,7 +142,7 @@ impl IdentityLease {
             cq,
             identity,
             send_next: Mutex::new(identity.first_sequence),
-            recv_next: AtomicU64::new(identity.first_sequence),
+            recv_next: CachePadded::new(AtomicU64::new(identity.first_sequence)),
         }
     }
 

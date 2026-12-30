@@ -508,7 +508,12 @@ mod tests {
         ports: &SendReservations,
         bytes: u64,
     ) -> SourceGuard {
-        let slot = port.remote_writes.clone().try_acquire_owned().unwrap();
+        let slot = port
+            .source_slots
+            .remote_writes
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
         let guard = SourceGuard::remote_write(slot, ports, bytes);
         service.set_admission(ports, bytes, Some(&guard));
         guard
@@ -519,8 +524,8 @@ mod tests {
     async fn remote_write_waits_for_one_replacement_slot_without_blocking_validation() {
         let initial = test_port(1);
         let replacement = test_port(2);
-        let first = &initial.remote_writes;
-        let second = &replacement.remote_writes;
+        let first = &initial.source_slots.remote_writes;
+        let second = &replacement.source_slots.remote_writes;
         let source = ReadSource::new(&[]);
         let (sender, mut service) = serve_read_source(&source);
         // The port has room for exactly one charge within the deadline.
@@ -563,7 +568,11 @@ mod tests {
         let source = ReadSource::new(&[]);
         let (sender, mut service) = serve_read_source(&source);
         let _guard = serve_write(&mut service, &initial, &SendReservations::default(), 3000);
-        let busy = replacement.remote_writes.try_acquire().unwrap();
+        let busy = replacement
+            .source_slots
+            .remote_writes
+            .try_acquire()
+            .unwrap();
         let limit = Instant::now() + Duration::from_millis(25);
         let err = service
             .drive(sender.regions(0, &replacement, limit, false))
@@ -572,7 +581,10 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::Timeout);
         assert!(Instant::now() >= limit);
         drop(busy);
-        assert_eq!(replacement.remote_writes.available_permits(), 1);
+        assert_eq!(
+            replacement.source_slots.remote_writes.available_permits(),
+            1
+        );
         assert_eq!(
             replacement.reserve_send_delay(3000, deadline()).unwrap(),
             Duration::ZERO
@@ -588,7 +600,7 @@ mod tests {
         let source = ReadSource::new(&[]);
         let (sender, mut service) = serve_read_source(&source);
         let guard = serve_write(&mut service, &initial, &SendReservations::default(), 8);
-        let busy = full.remote_writes.try_acquire().unwrap();
+        let busy = full.source_slots.remote_writes.try_acquire().unwrap();
         let limit = Instant::now() + Duration::from_secs(30);
         slow.reserve_send_delay(3000, limit).unwrap();
         let mut slot = Box::pin(sender.regions(0, &full, limit, false));
@@ -600,7 +612,7 @@ mod tests {
         }
         assert!(futures_util::poll!(&mut slot).is_pending());
         assert!(futures_util::poll!(&mut bandwidth).is_pending());
-        assert_eq!(slow.remote_writes.available_permits(), 0);
+        assert_eq!(slow.source_slots.remote_writes.available_permits(), 0);
         // Keep the mailbox open, as with a forgotten borrowing future.
         drop(guard);
         for wait in [slot, bandwidth] {
@@ -612,7 +624,7 @@ mod tests {
         }
         drop(busy);
         for port in [initial, full, slow] {
-            assert_eq!(port.remote_writes.available_permits(), 1);
+            assert_eq!(port.source_slots.remote_writes.available_permits(), 1);
         }
     }
 
@@ -626,7 +638,7 @@ mod tests {
             0,
             Duration::ZERO,
             Duration::ZERO,
-            initial.remote_writes.clone(),
+            initial.source_slots.clone(),
         ));
         let replacement = test_port(1);
         let waiter = crate::Waiter::default();
@@ -643,6 +655,7 @@ mod tests {
             },
         );
         waiter.bind_connection(id, 7);
+        assert!(waiter.validation_source(id, 7, None).is_none());
         let admission = service.admission.as_mut().unwrap();
         for port in [&other_port, &replacement, &initial, &replacement] {
             assert!(
@@ -652,8 +665,11 @@ mod tests {
                     .is_none()
             );
         }
-        assert_eq!(initial.remote_writes.available_permits(), 0);
-        assert_eq!(replacement.remote_writes.available_permits(), 0);
+        assert_eq!(initial.source_slots.remote_writes.available_permits(), 0);
+        assert_eq!(
+            replacement.source_slots.remote_writes.available_permits(),
+            0
+        );
         waiter.expire(expires);
         assert_eq!(
             admission
@@ -662,8 +678,11 @@ mod tests {
                 .kind,
             ErrorKind::Timeout
         );
-        assert_eq!(initial.remote_writes.available_permits(), 1);
-        assert_eq!(replacement.remote_writes.available_permits(), 1);
+        assert_eq!(initial.source_slots.remote_writes.available_permits(), 1);
+        assert_eq!(
+            replacement.source_slots.remote_writes.available_permits(),
+            1
+        );
     }
 
     #[cfg(feature = "rdma")]
@@ -732,8 +751,11 @@ mod tests {
         assert!(delay > Duration::from_secs(900) && delay < Duration::from_secs(1100));
         drop(guard);
         drop(service);
-        assert_eq!(initial.remote_writes.available_permits(), 1);
-        assert_eq!(replacement.remote_writes.available_permits(), 1);
+        assert_eq!(initial.source_slots.remote_writes.available_permits(), 1);
+        assert_eq!(
+            replacement.source_slots.remote_writes.available_permits(),
+            1
+        );
         assert_eq!(second.await.unwrap_err().kind, ErrorKind::Timeout);
     }
 

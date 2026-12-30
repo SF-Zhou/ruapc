@@ -63,6 +63,9 @@ pub(crate) struct ReadIntoTargetRequest {
 pub(crate) struct ValidateSourceRequest {
     /// Message ID of the original request.
     pub(crate) request_id: u64,
+    /// The grant for this completed READ, if the source requested admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) credit_id: Option<u64>,
 }
 
 /// Reverse RPCs for inline reads, client-side RDMA READs and post-READ source
@@ -173,7 +176,15 @@ impl MemoryService for () {
     }
 
     async fn validate_read_source(&self, ctx: &Context, req: &ValidateSourceRequest) -> Result<()> {
-        let (source, deadline) = read_source(ctx, req.request_id, "validate_read_source")?;
+        let (source, deadline) = ctx
+            .conn_id()
+            .and_then(|conn| {
+                ctx.state
+                    .waiter
+                    .validation_source(req.request_id, conn, req.credit_id)
+            })
+            .ok_or_else(|| request_gone("validate_read_source", "read"))?;
+        let deadline = ctx.deadline.map_or(deadline, |parent| parent.min(deadline));
         source.validate(deadline).await
     }
 }
@@ -597,7 +608,10 @@ mod tests {
     #[tokio::test]
     async fn source_validation_requires_the_original_future_not_just_a_waiter() {
         let (ctx, conn_id, _queue) = connected();
-        let missing = ValidateSourceRequest { request_id: 9999 };
+        let missing = ValidateSourceRequest {
+            request_id: 9999,
+            credit_id: None,
+        };
         assert_eq!(
             ().validate_read_source(&ctx, &missing)
                 .await
@@ -609,7 +623,10 @@ mod tests {
         // A pending request without a read attachment has no source to validate.
         let (request_id, _rx) = ctx.state.waiter.alloc(Duration::from_secs(1));
         ctx.state.waiter.bind_connection(request_id, conn_id);
-        let unattached = ValidateSourceRequest { request_id };
+        let unattached = ValidateSourceRequest {
+            request_id,
+            credit_id: None,
+        };
         assert_eq!(
             ().validate_read_source(&ctx, &unattached)
                 .await
@@ -629,7 +646,10 @@ mod tests {
             },
         );
         ctx.state.waiter.bind_connection(request_id, conn_id);
-        let pending = ValidateSourceRequest { request_id };
+        let pending = ValidateSourceRequest {
+            request_id,
+            credit_id: None,
+        };
         service
             .drive(().validate_read_source(&ctx, &pending))
             .await
@@ -673,7 +693,10 @@ mod tests {
             request_id,
             ranges: vec![(0, 4)],
         };
-        let validate = ValidateSourceRequest { request_id };
+        let validate = ValidateSourceRequest {
+            request_id,
+            credit_id: None,
+        };
         let into_target = with_read_region(&other);
         let read_into = ReadIntoTargetRequest {
             request_id,

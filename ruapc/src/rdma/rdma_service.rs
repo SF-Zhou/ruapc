@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use ruapc_bufpool::RemoteBufferInfo;
 use ruapc_rdma::{DeviceInfo, Gid, LinkLayer, Port};
+use ruapc_wire::RdmaBinding;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,7 @@ use crate::{
 };
 
 /// Version of the RDMA bootstrap protocol.
-pub(crate) const RDMA_BOOTSTRAP_PROTOCOL_VERSION: u32 = 10;
+pub(crate) const RDMA_BOOTSTRAP_PROTOCOL_VERSION: u32 = 11;
 
 fn port_is_connectable(port: &Port) -> bool {
     port.is_usable() && (!port.port_attr.link_layer.is_ethernet() || !port.gids.is_empty())
@@ -153,6 +154,18 @@ pub(crate) struct ReadRegionsRequest {
     pub(crate) read_timeout_limited: bool,
 }
 
+/// One planned application READ batch, routed on the QP that will post it.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct AcquireReadCreditRequest {
+    pub(crate) request_id: u64,
+    /// Sum of the validated copy lengths, including repeated ranges.
+    pub(crate) bytes: u64,
+    /// A previous grant can move only before the first WR was posted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_credit_id: Option<u64>,
+    pub(crate) read_timeout_limited: bool,
+}
+
 /// Identity of an activated path as seen by the acceptor.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct CheckPathRequest {
@@ -221,6 +234,14 @@ pub(crate) trait RdmaService {
 
     /// Checks membership without sending work on a stalled QP.
     async fn check_path(&self, ctx: &Context, request: &CheckPathRequest) -> Result<PathStatus>;
+
+    /// Charge SEND bandwidth and return a credit ID for this READ batch.
+    /// Validation or request cleanup releases the source slot.
+    async fn acquire_read_credit(
+        &self,
+        ctx: &Context,
+        request: &AcquireReadCreditRequest,
+    ) -> Result<u64>;
 
     /// Exports a session request's source for this QP's local device.
     async fn read_regions(
@@ -318,6 +339,42 @@ impl RdmaService for () {
         } else {
             PathStatus::PathGone
         })
+    }
+
+    async fn acquire_read_credit(
+        &self,
+        ctx: &Context,
+        request: &AcquireReadCreditRequest,
+    ) -> Result<u64> {
+        let path = control_socket(ctx)?;
+        let (grants, deadline) = ctx
+            .state
+            .waiter
+            .peer_read_grants(request.request_id, path.session.conn_id)
+            .ok_or(ErrorKind::Timeout)?;
+        let deadline = ctx.deadline.map_or(deadline, |parent| deadline.min(parent));
+        // A validation also needs a handler. Do not park the last handler
+        // waiting for a credit that only a validation could release.
+        let cap = ctx.state.max_inflight_requests;
+        let can_wait = cap == 0
+            || ctx
+                .state
+                .server_inflight
+                .load(std::sync::atomic::Ordering::Relaxed)
+                < cap;
+        // The reply can only travel on this QP. Stop waiting if it closes,
+        // but leave published grants with the session's request waiter.
+        tokio::select! {
+            biased;
+            failure = path.send_closed(RdmaBinding::Path) => Err(failure.into_error()),
+            result = grants.acquire(
+                ctx.msg_meta().msgid,
+                request,
+                &path.bandwidth_limiter,
+                deadline,
+                can_wait,
+            ) => result,
+        }
     }
 
     async fn read_regions(

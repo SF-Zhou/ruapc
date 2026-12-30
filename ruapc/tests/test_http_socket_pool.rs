@@ -77,6 +77,8 @@ async fn test_http_openapi_includes_builtin_methods() {
         #[cfg(feature = "rdma")]
         "/RdmaService/probe",
         #[cfg(feature = "rdma")]
+        "/RdmaService/acquire_read_credit",
+        #[cfg(feature = "rdma")]
         "/RdmaService/read_regions",
         #[cfg(feature = "rdma")]
         "/RdmaService/retire_path",
@@ -154,6 +156,12 @@ async fn test_http_builtin_methods_dispatch_and_validate_context() {
         (
             "/RdmaService/activate_path",
             serde_json::Value::Null,
+            ErrorKind::InvalidArgument,
+        ),
+        #[cfg(feature = "rdma")]
+        (
+            "/RdmaService/acquire_read_credit",
+            serde_json::json!({"request_id":17,"bytes":1,"read_timeout_limited":false}),
             ErrorKind::InvalidArgument,
         ),
         #[cfg(feature = "rdma")]

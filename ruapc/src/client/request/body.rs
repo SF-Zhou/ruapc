@@ -54,7 +54,8 @@ pub(super) trait RequestBody {
 
     fn metadata(&self) -> &Metadata;
 
-    /// Bytes for path selection and up-front SEND admission.
+    /// Bytes for path selection and up-front SEND admission. With peer
+    /// credits enabled, each read reserves its actual bytes separately.
     #[cfg(feature = "rdma")]
     fn read_charge(&self) -> u64;
 
