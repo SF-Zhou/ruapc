@@ -35,6 +35,9 @@ impl RdmaSocketPoolConfig {
 #[derive(Deserialize, Serialize, Debug, PartialEq, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct RdmaConnectionTuningConfig {
+    /// Requested limits for each queue pair. Peers negotiate the send and
+    /// receive queue depths. Scatter/gather limits and inline SEND capacity
+    /// are local to each peer.
     pub qp: RdmaQueuePairConfig,
     /// Dedicated setup threads per local device, started on first use.
     /// Incoming and outgoing connections share these threads. Range 1–64.
@@ -42,6 +45,8 @@ pub struct RdmaConnectionTuningConfig {
     /// Requested receive depth. The data SEND window is half the negotiated
     /// depth, rounded down to a minimum of one work request.
     pub recv_queue_len: u32,
+    /// Index into the local port's partition key (P_Key) table used when
+    /// the QP enters INIT. Each peer selects its own index. Defaults to 0.
     pub pkey_index: u16,
     /// Selective signaling interval. Must be nonzero.
     pub send_signal_interval: u32,
@@ -57,6 +62,9 @@ pub struct RdmaConnectionTuningConfig {
     /// cover `max_body_bytes`. Sources and destinations reserve their rounded
     /// buffer capacities from this local limit as they allocate storage.
     pub max_inflight_large_bytes: u64,
+    /// Combine queued RPC frames into one RDMA SEND when they fit, without
+    /// waiting for more frames. Also enables request batching in `ruapcd`.
+    /// Enabled by default.
     pub msg_aggregation: bool,
     /// RoCE GRH traffic class selected by the connection initiator.
     pub traffic_class: u8,
