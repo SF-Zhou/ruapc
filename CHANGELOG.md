@@ -14,9 +14,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Limit concurrent RDMA `remote_write` calls on each source NIC with
   [`rdma.remote_memory.max_inflight_remote_writes`](docs/rdma-capacity.md#nic-limits)
   (default 32). Device reports include the limit and current usage.
-- Select the [native InfiniBand service level](docs/rdma-connection.md#parameter-negotiation-and-validation)
-  with `rdma.connection.service_level` on the initiator or `ruapcd`.
-  Both QPs use the requested value (0–15, default 0).
+- Select [RDMA QoS](docs/rdma-connection.md#request-level-rdma-qos) with
+  `SocketPoolConfig::default_rdma_qos`, `Client::rdma_qos` or
+  `client.with_rdma_qos(qos)` for a request. Both direct clients and SDKs
+  using `ruapcd` select the InfiniBand service level and RoCE traffic class.
+  Path reports show the pair requested for each session.
+- [Drain idle QoS sessions](docs/rdma-connection.md#idle-session-retirement)
+  after `rdma.peers.qos_idle_timeout_ms` (default five minutes). At the
+  endpoint's connection limit, a new pair can reclaim a slot from the least
+  recently used idle session even with the timeout disabled.
 - [RPC middleware](docs/middleware.md) for generated services, typed clients
   and dynamic JSON calls. Use `Router::new` to share a chain across all
   generated RPCs, including built-ins. Compose layers with `Middleware::then`
@@ -55,8 +61,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   `peer_reads_in_use`.
 - Upgrade RDMA servers and initiators together for bootstrap v11. Both
   peers must support source read credits. Prepare requests now carry
-  `service_level`. Include this field in exhaustive
-  `RdmaConnectionTuningConfig` and `QpConnectionConfig` literals.
+  `service_level`. Include this field in exhaustive `QpConnectionConfig` literals.
+- Move `rdma.connection.traffic_class` and `rdma.connection.service_level`
+  to the SDK's top-level `default_rdma_qos` object. Remove these fields from
+  `RdmaConnectionTuningConfig` and daemon connection settings. The SDK
+  always supplies the effective pair, which defaults to two zeros.
+  With the [CLI](docs/cli.md), move these settings out of the
+  `--rdma-config` file and use `--traffic-class` and `--service-level`.
+- Update exhaustive Rust literals with `SocketPoolConfig::default_rdma_qos`,
+  `RdmaPeerPoolConfig::qos_idle_timeout_ms` and `RdmaPathEntry::qos`.
+  `preconnect_max_per_peer` is shared across the endpoint's QoS pairs.
 - RDMA connection setup now uses [dedicated threads per local NIC](docs/rdma-connection.md#establishment-and-activation).
   Each device starts two threads on first use. Configure the count with
   `rdma.connection.setup_threads_per_device`. A blocked QP transition no
@@ -65,15 +79,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - [Single-slot RDMA opens](docs/rdma-connection.md#acquisition-repair-and-backoff)
   can try a second remote NIC after 250 ms. The first verified connection
   serves the request while the pool cleans up the other attempt.
-- Upgrade the Linux SDK and `ruapcd` together for local protocol `RUAIPC20`.
-  Submission descriptors carry per-request metadata. Shared requests
-  reserve header space based on the size of the encoded map.
+- Upgrade the Linux SDK and `ruapcd` together for local protocol `RUAIPC21`.
+  Add `service_level` and `traffic_class` to `ruapc_wire::ipc::Submission`
+  literals. The fixed `Descriptor::Submit` header now stores the traffic
+  class in the high byte of the template field. Template indices must fit
+  in 0–255. Shared requests reserve header space based on the size of the
+  encoded metadata map.
 - The wire codec reuses the encoded application fields across ordinary
   requests, attempts and daemon forwarding. It rejects trailing bytes
   inside a message's declared metadata section.
 - `Client` and `ClientWithBuffers` now have a defaulted middleware type.
-  Add `middleware: ()` to exhaustive client literals or use
-  `..Client::default()`. Serialized client settings keep their existing fields.
+  Add `middleware: ()` and `rdma_qos: None` to exhaustive client literals or
+  use `..Client::default()`.
   Dynamic JSON requests must implement `Sync`. Replace `JsonReply::is_ok`
   field access with `reply.is_ok()` or match `reply.status` to distinguish
   application and remote framework errors.

@@ -292,10 +292,10 @@ Feature-enabled builds also expose `--poll-threads`, `--poll-spin-us`,
 `--dispatch-workers`, `--dispatch-spin-us` and `--recv-queue-len`.
 Inspect `--help` with `--features rdma` for their defaults.
 
-For native InfiniBand, add `--service-level 3` to the direct client command
-to select SL 3 (range 0–15, default 0). The acceptor uses the initiator's
-selection. For managed clients, set `rdma.connection.service_level` in
-the `ruapcd` configuration. RoCE uses `--traffic-class` for the GRH traffic class.
+Add `--service-level 3` to the client command to select SL 3 on native
+InfiniBand (range 0–15), or `--traffic-class 104` to set the RoCE GRH traffic
+class (range 0–255). Both flags default to zero and work with direct RDMA
+and `--ruapcd`. The acceptor uses the initiator's selection.
 See [RDMA connection setup](../docs/rdma-connection.md) for path selection and
 configuration details.
 

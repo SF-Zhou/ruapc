@@ -11,7 +11,7 @@ and return types for its server implementation and generated clients.
 [migration notes](https://github.com/SF-Zhou/ruapc/blob/main/CHANGELOG.md)
 before upgrading. The quick start uses
 [0.2.0-alpha.12](https://github.com/SF-Zhou/ruapc/blob/v0.2.0-alpha.12/ruapc/README.md).
-RPC middleware, `ClientRequest` and request metadata are available on
+RPC middleware, `ClientRequest`, request metadata and per-call RDMA QoS are available on
 `main` and have yet to ship in a release.
 
 For the design and a complete service using remote reads and writes across
@@ -154,8 +154,8 @@ attachments. HTTP mode also serves `/openapi.json` and `/rapidoc`.
 Endpoint strings use numeric IP addresses and ports. A comma-separated group,
 such as `tcp://127.0.0.1:8000,127.0.0.1:8001`, provides alternative addresses for
 the same server. All addresses must share server state and, for RDMA, lease
-records. The complete normalized group identifies a connection-pool entry;
-different groups remain independent even when they overlap. See the
+records. The complete normalized group and scheme identify the peer.
+Different groups remain independent even when they overlap. See the
 [endpoint guide](https://github.com/SF-Zhou/ruapc/blob/main/docs/endpoints.md)
 for syntax, identity and address fallback.
 
@@ -167,6 +167,12 @@ for syntax, identity and address fallback.
 | `timeout` | 1 s | Response budget once connected, including send-queue admission |
 | `max_retries` | 2 | Additional attempts for transient failures before transport acceptance |
 | `use_msgpack` | `true` | Set to `false` for JSON payloads |
+
+On `main`, `Client::rdma_qos` defaults to `None` and inherits
+`SocketPoolConfig::default_rdma_qos`. Use
+`client.with_rdma_qos(qos).echo(&ctx, &req).await` to select a
+[service level and traffic class](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-connection.md#request-level-rdma-qos)
+for one call, including through `ruapcd`.
 
 After acceptance, a missing reply can mean the method already ran. RuaPC
 never automatically replays such calls. Nested calls inherit the parent's

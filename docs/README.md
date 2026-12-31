@@ -16,6 +16,7 @@ Add `--features rdma` to include direct RDMA APIs.
 | Address one server through multiple equivalent addresses | [Server endpoints](endpoints.md) |
 | Explore services, export OpenAPI, call and benchmark methods | [RuaPC CLI](cli.md) |
 | Configure RDMA paths and diagnose connection failures | [Connection lifecycle](rdma-connection.md) |
+| Select a service level or traffic class for an RPC | [Request-level RDMA QoS](rdma-connection.md#request-level-rdma-qos) |
 | Share RDMA resources across Linux client processes and containers | [Client communication manager](rdma-manager.md) |
 | Run examples, HTTP calls or verified load tests | [Demo](../ruapc-demo/README.md) |
 | Attach buffers, copy logical ranges and recover memory | [Remote memory](remote-memory.md) |

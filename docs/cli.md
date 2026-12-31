@@ -121,6 +121,12 @@ to connection acquisition and `Client::timeout` to the response, including
 send queue admission. A call that needs a new connection can take longer
 than `--timeout-ms` in total. A timeout can leave the handler running.
 
+For any `+rdma` URL, the client selects [QoS for both ends](rdma-connection.md#request-level-rdma-qos).
+Use `--service-level 3` for native InfiniBand (0–15) and `--traffic-class 104`
+for the RoCE GRH traffic class (0–255, including DSCP and ECN bits).
+Both flags default to zero and apply to discovery, `call` and `bench`,
+including through `ruapcd`.
+
 ### Direct RDMA
 
 `+rdma` addresses use direct RDMA by default and require a CLI built
@@ -146,10 +152,6 @@ printf '%s\n' '{"path":{"device_filter":["mlx5_0"]},"polling":{"poll_spin_us":50
 ruapc tcp+rdma://192.0.2.10:8000 --rdma-config rdma.json
 ```
 
-For native InfiniBand, use `{"connection":{"service_level":3}}` in
-`rdma.json` to request [SL 3 on both ends](rdma-connection.md#parameter-negotiation-and-validation).
-With `--ruapcd`, set `rdma.connection.service_level` in the daemon configuration.
-
 Use `--pool-mem-mb N` to set the client buffer pool limit in MiB. Zero
 keeps the SDK default. Size both peers for the [receive rings and concurrent
 traffic](rdma-capacity.md). This flag leaves the daemon's pool unchanged.
@@ -163,7 +165,7 @@ with `ruapcd --sock` to `--ruapcd PATH` or set `RUAPC_RUAPCD` to its path.
 ```bash
 ruapc tcp+rdma://192.0.2.10:8000 --ruapcd /run/ruapc/manager.sock
 ruapc tcp+rdma://192.0.2.10:8000/EchoService/echo call \
-  --ruapcd /run/ruapc/manager.sock --text hello
+  --ruapcd /run/ruapc/manager.sock --service-level 3 --text hello
 ```
 
 For `http+rdma://`, omit the base path from the URL and configure it on
@@ -345,9 +347,14 @@ by default. Use the same control socket path as for managed calls.
 ruapc admin health --ruapcd /run/ruapc/manager.sock
 export RUAPC_RUAPCD=/run/ruapc/manager.sock
 ruapc admin clients --sample-ms 1000
+ruapc admin connections
 ruapc admin stats --json
 ```
 
 `admin` calls `RuapcdService/snapshot` locally and displays the
 requested view. An explicit `--ruapcd` overrides `RUAPC_RUAPCD`.
 `RUAPC_URL` has no effect on this command.
+
+The `connections` view groups paths by session. The `SL` and `TC` columns
+show each session's requested service level and traffic class. In JSON, a
+missing `qos` field means both values default to zero.
