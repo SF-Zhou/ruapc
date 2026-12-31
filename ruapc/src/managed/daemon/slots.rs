@@ -15,6 +15,7 @@ use super::{Attachments, Peer, Permit, reply};
 use crate::{
     Error, Message, MsgMeta, Payload, ReplyHeader, Result,
     managed::protocol::{MAX_CALLS, invalid},
+    rdma::SessionUse,
 };
 use ruapc_bufpool::managed::Region;
 
@@ -93,6 +94,7 @@ struct Entry {
     // On retry this differs from route.id(), the original SDK ticket.
     wire_id: u64,
     binding: Binding,
+    activity: SessionUse,
     peer: Arc<Peer>,
     // Materialize only for reverse calls and large response deliveries.
     route: Option<Arc<Attachments>>,
@@ -106,8 +108,8 @@ impl Entry {
             && !matches!(self.phase, Phase::Raced(_))
     }
 
-    fn finish(self, result: Result<Completion>, batch: Option<&mut ReplyBatch>) {
-        let result = self.binding.finish_response(result);
+    fn finish(mut self, result: Result<Completion>, batch: Option<&mut ReplyBatch>) {
+        let result = self.binding.finish_response(result, &mut self.activity);
         let permit = match self.phase {
             Phase::Waiting(pending) => return pending.finish(result),
             Phase::Accepted(permit) => permit,
@@ -147,12 +149,13 @@ pub(super) struct Submission<'a> {
 }
 
 impl Submission<'_> {
-    pub(super) fn commit(mut self, permit: Permit) {
+    pub(super) fn commit(mut self, permit: Permit, activity: SessionUse) {
         let completed = {
             let mut bucket = self.bucket.lock().unwrap();
             let slot = &mut bucket.inline[self.index];
             let entry = slot.as_mut().expect("submitting");
             debug_assert_eq!(entry.wire_id, self.id);
+            entry.activity = activity;
             self.committed = true;
             match std::mem::replace(&mut entry.phase, Phase::Accepted(permit)) {
                 Phase::Submitting => None,
@@ -190,11 +193,15 @@ impl Completions {
         wire_id: u64,
         deadline: Instant,
         route: Arc<Attachments>,
-        pending: Pending<Completion>,
+        mut pending: Pending<Completion>,
     ) {
+        // Handoff can discard the worker's pending receiver while a network
+        // response is still outstanding. The entry survives that handoff.
+        let activity = std::mem::take(&mut pending.routes.activity);
         self.bucket(wire_id).lock().unwrap().insert(Entry {
             wire_id,
             binding: Binding::new(deadline),
+            activity,
             peer: route.peer.clone(),
             route: Some(route),
             phase: Phase::Waiting(Box::new(pending)),
@@ -303,6 +310,7 @@ impl Completions {
         let mut binding = Binding::new(deadline);
         binding.bind(conn)?;
         slots.inline[index] = Some(Entry {
+            activity: SessionUse::default(),
             wire_id: id,
             binding,
             peer: peer.clone(),
@@ -616,7 +624,7 @@ mod tests {
                 assert_eq!(waiter.pending_count(), 1);
                 assert_eq!(peer.slots.available(), MAX_CALLS - 1);
             }
-            ticket.commit(permit);
+            ticket.commit(permit, Default::default());
             if !raced {
                 assert_eq!(peer.slots.available(), MAX_CALLS - 1);
                 assert!(!table.device_bound(id, 7));
@@ -641,7 +649,7 @@ mod tests {
 
         let id = base + 2;
         let ticket = table.prepare(id, 7, end, &peer).unwrap();
-        ticket.commit(peer.slots.acquire(1).unwrap());
+        ticket.commit(peer.slots.acquire(1).unwrap(), Default::default());
         let request = SendRequest::resume(&waiter, 7, id).unwrap();
         waiter.cancel_managed(&peer, Some(id));
         assert_eq!(request.check().unwrap_err().kind, ErrorKind::Timeout);
@@ -834,7 +842,7 @@ mod tests {
         let end = Instant::now() + Duration::from_secs(30);
         let table = waiter.completions.get_or_init(Completions::default);
         let ticket = table.prepare(id, 1, end, &peer).unwrap();
-        ticket.commit(peer.slots.acquire(1).unwrap());
+        ticket.commit(peer.slots.acquire(1).unwrap(), Default::default());
         assert!(waiter.managed_route(id, 1).is_some());
         let mut batch = ReplyBatch::default();
         waiter.post_response(

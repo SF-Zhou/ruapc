@@ -360,13 +360,19 @@ impl Client {
         #[cfg(feature = "rdma")]
         let remote_write =
             read_bytes != 0 && method_name.as_str() == crate::remote_memory::READ_INTO_TARGET;
-        let socket = acquire_for_attempt(
+        let crate::sockets::Acquired {
+            socket,
+            #[cfg(feature = "rdma")]
+            activity,
+        } = acquire_for_attempt(
             ctx,
             reroute_deadline.map_or(connect_deadline, |d| d.min(connect_deadline)),
             remaining_acquire_attempts,
             avoided_remote_nics,
             #[cfg(feature = "rdma")]
             read_bytes,
+            #[cfg(feature = "rdma")]
+            None,
         )
         .await?;
         // Route before exporting regions or reserving bandwidth. On a
@@ -474,6 +480,8 @@ impl Client {
                 write_target: write_target.cloned(),
                 #[cfg(feature = "rdma")]
                 source_guard,
+                #[cfg(feature = "rdma")]
+                activity,
             },
         );
         // SendRequest::bind writes the remaining budget from the registered deadline.

@@ -58,6 +58,7 @@ impl RdmaSocketPool {
     pub(super) fn enumerate_path_candidates(
         &self,
         remote_info: &RdmaPeerAdvertisement,
+        qos: crate::RdmaQos,
     ) -> Result<Vec<PathCandidate>> {
         let local_devices = &self.devices;
         if local_devices.is_empty() {
@@ -81,8 +82,8 @@ impl RdmaSocketPool {
                     self.resolve_connection_config(
                         local_device,
                         remote_device.limits,
-                        self.config.connection.traffic_class,
-                        self.config.connection.service_level,
+                        qos.traffic_class,
+                        qos.service_level,
                     )
                     .inspect_err(|err| {
                         tracing::debug!(
@@ -741,9 +742,7 @@ mod path_selection_tests {
             devices.iter().map(|device| device.registrar()).collect(),
         )
         .build();
-        let mut config = RdmaSocketPoolConfig::default();
-        config.connection.traffic_class = 96;
-        config.connection.service_level = 3;
+        let config = RdmaSocketPoolConfig::default();
         let pool = RdmaSocketPool::new(devices, buffer_pool, config).unwrap();
         let rdma_devices = &pool.devices;
         let device = &rdma_devices[0];
@@ -751,12 +750,7 @@ mod path_selection_tests {
         // Client path: local config wins over the remote advertisement.
         let advertised = test_connection_config().into();
         let negotiated = pool
-            .resolve_connection_config(
-                device,
-                advertised,
-                pool.config.connection.traffic_class,
-                pool.config.connection.service_level,
-            )
+            .resolve_connection_config(device, advertised, 96, 3)
             .unwrap();
         assert_eq!(negotiated.traffic_class, 96);
         assert_eq!(negotiated.service_level, 3);

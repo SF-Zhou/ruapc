@@ -28,10 +28,12 @@ pub(crate) fn next_conn_id() -> u64 {
         .expect("process connection identity space exhausted")
 }
 
-/// Remote-memory routes of one request, published together with its waiter
+/// Memory routes and session use for one request, published with its waiter
 /// entry and reachable only from the connection that carries the request.
 #[derive(Default)]
 pub(crate) struct MemoryRoutes {
+    #[cfg(feature = "rdma")]
+    pub(crate) activity: crate::rdma::SessionUse,
     /// Mailbox of the borrowing future. Carries no buffer references and
     /// cannot itself confirm that the read source is still valid.
     pub(crate) read_source: Option<ReadSourceSender>,
@@ -65,9 +67,18 @@ impl Binding {
 
     // The sweep wakes idle calls. A matching response can win the table
     // entry before that sweep, including after RDMA source validation.
-    pub(crate) fn finish_response<T>(&self, response: Result<T>) -> Result<T> {
+    pub(crate) fn finish_response<T>(
+        &self,
+        response: Result<T>,
+        #[cfg(feature = "rdma")] activity: &mut crate::rdma::SessionUse,
+    ) -> Result<T> {
+        // Release the session before publishing even an error. The next
+        // call can immediately need its slot for a different QoS pair.
+        let now = Instant::now();
+        #[cfg(feature = "rdma")]
+        activity.finish_at(now);
         response.and_then(|value| {
-            if Instant::now() >= self.deadline {
+            if now >= self.deadline {
                 Err(crate::ErrorKind::Timeout.into())
             } else {
                 Ok(value)
@@ -313,7 +324,14 @@ impl Waiter {
             .id_map
             .remove_if(&msgid, |_, entry| entry.binding.matches(conn_id))
         {
-            entry.pending.finish(entry.binding.finish_response(result));
+            #[cfg(feature = "rdma")]
+            let mut entry = entry;
+            let result = entry.binding.finish_response(
+                result,
+                #[cfg(feature = "rdma")]
+                &mut entry.pending.routes.activity,
+            );
+            entry.pending.finish(result);
         } else {
             self.warn_unmatched_response(msgid, conn_id);
         }
@@ -862,6 +880,8 @@ mod tests {
                 write_target: Some(target),
                 #[cfg(feature = "rdma")]
                 source_guard: None,
+                #[cfg(feature = "rdma")]
+                activity: Default::default(),
             },
         );
         let (conn_id, other) = (next_conn_id(), next_conn_id());

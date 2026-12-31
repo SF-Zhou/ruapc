@@ -275,16 +275,20 @@ impl RdmaPathPolicyConfig {
 #[derive(Deserialize, Serialize, Debug, PartialEq, Eq, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct RdmaPeerPoolConfig {
-    /// Desired active QPs per compatible remote NIC. Defaults to one.
-    /// Zero requests only the group-wide minimum.
+    /// Desired active QPs per compatible remote NIC in each QoS session.
+    /// Defaults to one. Zero requests only the session minimum.
     pub connections_per_remote_nic: u32,
-    /// Additional lower bound on the total across the endpoint group.
+    /// Additional target for the total in each QoS session.
     /// Defaults to one, so per-NIC targets normally determine the count.
     pub connections_per_peer: u32,
-    /// Maximum active connections per peer. Coverage takes priority over
-    /// extra stripes on an already covered NIC. Replacements drain separately.
+    /// Maximum connection slots across all QoS pairs of one endpoint.
+    /// Within a session, coverage takes priority over extra stripes on an
+    /// already covered NIC. Retired connections drain separately.
     /// Defaults to `u32::MAX`. CQ and memory limits always apply.
     pub preconnect_max_per_peer: u32,
+    /// Retire a QoS session after this many idle milliseconds (default 300,000).
+    /// Zero disables the timer. Idle sessions can still yield to new pairs.
+    pub qos_idle_timeout_ms: u64,
     /// Acceptor budget from preparation to explicit activation. Initiators
     /// abandon setup that has used half of it. At least 15,000 milliseconds.
     pub connect_lease_ms: u64,
@@ -296,6 +300,7 @@ impl Default for RdmaPeerPoolConfig {
             connections_per_peer: 1,
             connections_per_remote_nic: 1,
             preconnect_max_per_peer: u32::MAX,
+            qos_idle_timeout_ms: 300_000,
             connect_lease_ms: 30_000,
         }
     }
@@ -672,6 +677,14 @@ mod tests {
         let err = config.validate().unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidArgument);
         assert!(err.msg.contains("service_level"));
+    }
+
+    #[test]
+    fn qos_idle_timeout_defaults_to_five_minutes_and_can_be_disabled() {
+        let mut config = RdmaPeerPoolConfig::default();
+        assert_eq!(config.qos_idle_timeout_ms, 300_000);
+        config.qos_idle_timeout_ms = 0;
+        config.validate().unwrap();
     }
 
     #[test]

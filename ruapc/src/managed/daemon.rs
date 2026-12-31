@@ -702,7 +702,7 @@ mod tests {
                 assert!(!waiter.contains_message_id(id));
                 continue;
             }
-            ticket.commit(permit);
+            ticket.commit(permit, Default::default());
             waiter.cancel_managed(&other, Some(id));
             waiter.cancel_managed(&other, None);
             match n {
@@ -850,7 +850,7 @@ mod tests {
             slots
                 .prepare(id, 7, deadline, peer)
                 .unwrap()
-                .commit(peer.slots.acquire(1).unwrap());
+                .commit(peer.slots.acquire(1).unwrap(), Default::default());
         }
         let (ready, started) = oneshot::channel();
         let task = tokio::spawn({
@@ -892,7 +892,10 @@ mod tests {
             let id = waiter.reserve_ids().unwrap() + 7;
             ids.push(id);
             let permit = peer.slots.acquire(1).unwrap();
-            slots.prepare(id, 7, deadline, peer).unwrap().commit(permit);
+            slots
+                .prepare(id, 7, deadline, peer)
+                .unwrap()
+                .commit(permit, Default::default());
             let response = reply(id, Bytes::from(vec![n as u8]));
             waiter.post_response(id, Some(7), response, Some(&mut batch));
         }

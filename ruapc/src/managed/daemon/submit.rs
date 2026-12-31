@@ -200,11 +200,14 @@ impl Prepared {
         let plan = RequestPlan::new(request, data.len(), false)?;
         if plan.mode != Mode::Worker
             && self.session
-            && let Some(Ok(Socket::RDMA(path))) = base
+            && let Some(Ok(crate::sockets::Acquired {
+                socket: Socket::RDMA(path),
+                activity,
+            })) = base
                 .state
                 .socket_pool
                 .try_acquire(&self.spec.endpoint, AcquireOptions::default())
-            && self.submit_ready(base, peer, ids, pending, &path, plan)?
+            && self.submit_ready(base, peer, ids, pending, (&path, activity), plan)?
         {
             return Ok(());
         }
@@ -222,7 +225,7 @@ impl Prepared {
         peer: &Arc<Peer>,
         ids: &mut Issued,
         pending: &mut Pending<'_>,
-        path: &RdmaSocket,
+        (path, activity): (&RdmaSocket, crate::rdma::SessionUse),
         first: RequestPlan,
     ) -> Result<bool> {
         const MAX_FRAMES: usize = 16;
@@ -371,12 +374,35 @@ impl Prepared {
             Some(buffer) => path.try_submit_frames(&self.meta, buffer, end),
             None => gather.submit(path, &self.meta, end),
         };
-        for (ticket, permit, plan) in ready[..count].iter_mut().filter_map(Option::take) {
-            let frame = pending.next().unwrap();
-            if matches!(sent, Ok(TrySubmit::Accepted)) {
-                ticket.commit(permit);
-                continue;
+        // The local use protects all submissions through acceptance, even
+        // if a response races the SEND. Only accepted members need their
+        // own use. Move the original into the last entry (often the only one).
+        let ready = ready[..count].iter_mut().map(|entry| entry.take().unwrap());
+        if matches!(sent, Ok(TrySubmit::Accepted)) {
+            let mut activity = activity;
+            for (i, (ticket, permit, _)) in ready.enumerate() {
+                let _frame = pending.next().unwrap();
+                let member = if i + 1 == count {
+                    std::mem::take(&mut activity)
+                } else {
+                    activity.clone()
+                };
+                ticket.commit(permit, member);
             }
+            #[cfg(feature = "metrics")]
+            {
+                peer.metrics.submitted(count);
+                if let Some(traffic) = peer.traffic.get() {
+                    traffic.accepted.increment(count as u64);
+                }
+            }
+            return Ok(true);
+        }
+        // Nothing was accepted. Release this route before reporting a
+        // failure or forwarding a call that will acquire its own route.
+        drop(activity);
+        for (ticket, permit, plan) in ready {
+            let frame = pending.next().unwrap();
             drop(ticket);
             if Instant::now() >= end {
                 let Op(Descriptor::Submit { request, .. }) = frame.0 else {
@@ -404,13 +430,6 @@ impl Prepared {
                 Ok(TrySubmit::Accepted) => unreachable!(),
             };
             self.forward(base, peer, frame, permit, plan, resume)?;
-        }
-        #[cfg(feature = "metrics")]
-        if matches!(sent, Ok(TrySubmit::Accepted)) {
-            peer.metrics.submitted(count);
-            if let Some(traffic) = peer.traffic.get() {
-                traffic.accepted.increment(count as u64);
-            }
         }
         Ok(true)
     }
@@ -692,7 +711,10 @@ mod tests {
                     &peer,
                     &mut ids,
                     &mut ready.drain(..),
-                    &connection.socket,
+                    (
+                        &connection.socket,
+                        connection.socket.session.try_use().unwrap(),
+                    ),
                     RequestPlan::new(&request(id, None), 0, false).unwrap(),
                 )
                 .unwrap();
@@ -902,7 +924,7 @@ mod tests {
                     reply.clone().into(),
                 ),
             );
-            ticket.commit(peer.slots.acquire(1).unwrap());
+            ticket.commit(peer.slots.acquire(1).unwrap(), Default::default());
             let mut buf = bytes::BytesMut::new();
             reader.read(&mut buf, ring::CAPACITY).unwrap();
             let (control, data) = ruapc_wire::ipc::decode_frame::<Control>(&mut buf)

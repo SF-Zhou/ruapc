@@ -69,6 +69,11 @@ async fn admin_groups_rows_and_accepts_missing_optional_path_fields() {
                 "session_id":42, "peer":peer, "direction":"Outbound", "qp_num":5,
                 "healthy":true, "suspect":false,
                 "path":{"local":nic, "remote":nic, "same_connectivity_domain":false}
+            }, {
+                "session_id":43, "peer":peer, "direction":"Outbound", "qp_num":8,
+                "qos":{"service_level":3, "traffic_class":104},
+                "healthy":true, "suspect":false,
+                "path":{"local":nic, "remote":nic, "same_connectivity_domain":false}
             }]
         }
     });
@@ -99,7 +104,11 @@ async fn admin_groups_rows_and_accepts_missing_optional_path_fields() {
 
     assert_eq!(
         report.lines().nth(1).unwrap(),
-        format!("S1\t5\tmlx5_0/1\tmlx5_0/1\tActive\ttrue\tfalse\tfalse\t0\t{peer}")
+        format!("S1\t5\tmlx5_0/1\tmlx5_0/1\tActive\ttrue\tfalse\tfalse\t0\t{peer}\t0\t0")
+    );
+    assert_eq!(
+        report.lines().nth(2).unwrap(),
+        format!("S2\t8\tmlx5_0/1\tmlx5_0/1\tActive\ttrue\tfalse\tfalse\t0\t{peer}\t3\t104")
     );
     let groups: Vec<_> = clients
         .lines()
@@ -114,6 +123,11 @@ async fn admin_groups_rows_and_accepts_missing_optional_path_fields() {
     assert_eq!(stats["metrics"][0]["value"], 21);
     assert_eq!(stats["pid"], 1);
     assert_eq!(stats["rdma"]["paths"][0]["peer"], peer);
+    assert!(stats["rdma"]["paths"][0].get("qos").is_none());
+    assert_eq!(
+        stats["rdma"]["paths"][1]["qos"],
+        snapshot["rdma"]["paths"][1]["qos"]
+    );
     assert_eq!(
         stats["rdma"]["paths"],
         serde_json::from_str::<Value>(&paths).unwrap()

@@ -13,10 +13,15 @@ use super::{
     DevicePollers, PollerConfig, RdmaDevice, RdmaPathInfo, RdmaSocket, RdmaSocketPoolConfig,
     start_device_refresher,
 };
-use crate::{BufferPool, Client, Endpoint, Result, Socket, State, TaskSupervisor};
+#[cfg(test)]
+use crate::Socket;
+use crate::{BufferPool, Client, Endpoint, Result, State, TaskSupervisor};
 
 mod peer;
+mod qos;
 pub(crate) use peer::PeerState;
+pub(super) use qos::Activity;
+pub(crate) use qos::SessionUse;
 mod accept;
 use accept::{AcceptLease, OpenBatch};
 mod connect;
@@ -37,7 +42,7 @@ mod slots;
 
 pub(super) type InboundSessions = dashmap::DashMap<[u64; 2], Weak<super::RdmaSession>, RandomState>;
 type PathKey = (String, u8, u8, String, u8, u8);
-type PeerMap = dashmap::DashMap<Endpoint, Arc<PeerState>, RandomState>;
+type PeerMap = dashmap::DashMap<Endpoint, qos::PeerGroup, RandomState>;
 
 #[cfg(feature = "test-support")]
 pub(crate) struct InboundRtrFault {
@@ -226,27 +231,39 @@ impl RdmaSocketPool {
         deadline: Option<Instant>,
         state: &Arc<State>,
     ) -> Result<Socket> {
-        self.acquire_for_read(endpoint, avoided_remote_nics, deadline, state, 0)
-            .await
+        self.acquire_for_read(
+            endpoint,
+            Default::default(),
+            avoided_remote_nics,
+            deadline,
+            state,
+            0,
+        )
+        .await
+        .map(|a| a.socket)
     }
 
     pub(crate) async fn acquire_for_read(
         &self,
         endpoint: &Endpoint,
+        qos: crate::RdmaQos,
         avoided_remote_nics: &HashSet<String>,
         deadline: Option<Instant>,
         state: &Arc<State>,
         read_charge: u64,
-    ) -> Result<Socket> {
-        if let Some(socket) = self.try_acquire_for_read(endpoint, avoided_remote_nics, read_charge)
+    ) -> Result<crate::sockets::Acquired> {
+        if let Some(socket) =
+            self.try_acquire_for_read(endpoint, qos, avoided_remote_nics, read_charge)
         {
             return Ok(socket);
         }
 
-        let peer = self.peer(endpoint);
-        self.mailbox(&peer, state)
+        let (peer, activity) = self.acquire_peer(endpoint, qos, state)?;
+        let socket = self
+            .mailbox(&peer, state)
             .acquire(&peer, avoided_remote_nics, deadline, read_charge)
-            .await
+            .await?;
+        Ok(crate::sockets::Acquired { socket, activity })
     }
 
     #[cfg(test)]
@@ -255,33 +272,31 @@ impl RdmaSocketPool {
         endpoint: &Endpoint,
         avoided_remote_nics: &HashSet<String>,
     ) -> Option<Socket> {
-        self.try_acquire_for_read(endpoint, avoided_remote_nics, 0)
+        self.try_acquire_for_read(endpoint, Default::default(), avoided_remote_nics, 0)
+            .map(|a| a.socket)
     }
 
     pub(crate) fn try_acquire_for_read(
         &self,
         endpoint: &Endpoint,
+        qos: crate::RdmaQos,
         avoided_remote_nics: &HashSet<String>,
         read_charge: u64,
-    ) -> Option<Socket> {
-        let peer = self.existing_peer(endpoint)?;
+    ) -> Option<crate::sockets::Acquired> {
+        let group = self.peers.get(endpoint)?;
+        let peer = group.find(qos)?;
         // A lock-free snapshot: requests neither contend with each other nor
         // wait for stripe writers or the peer's connect lock, which background
         // handshakes hold for whole round trips.
         let socket = peer.pick_stripe_for_read(avoided_remote_nics, read_charge)?;
-        peer.touch(Instant::now());
-        Some(socket)
+        // The map read guard excludes retirement until we own a use.
+        let activity = peer.activity.indexed_use();
+        Some(crate::sockets::Acquired { socket, activity })
     }
 
-    fn peer(&self, endpoint: &Endpoint) -> Arc<PeerState> {
-        self.peers
-            .entry(endpoint.clone())
-            .or_insert_with(|| Arc::new(PeerState::new(endpoint.clone())))
-            .clone()
-    }
-
+    #[cfg(test)]
     fn existing_peer(&self, endpoint: &Endpoint) -> Option<Arc<PeerState>> {
-        self.peers.get(endpoint).map(|peer| peer.clone())
+        self.peers.get(endpoint)?.find(Default::default()).cloned()
     }
 
     /// Cheap pseudo-random draw for P2C sampling and interval jitter;
@@ -293,7 +308,7 @@ impl RdmaSocketPool {
 
     /// Penalizes a NIC pair towards this peer after setup or physical verification failed.
     fn blacklist_path(&self, peer: &PeerState, path: &RdmaPathInfo) {
-        peer.controller.discovery.lock().unwrap().blacklist.insert(
+        peer.controller.blacklist.lock().unwrap().insert(
             Self::path_key(path),
             Instant::now() + Self::PATH_BLACKLIST_TTL,
         );
@@ -313,11 +328,10 @@ impl RdmaSocketPool {
     /// Whether the candidate's NIC pair towards this peer is currently
     /// penalized; expired entries are pruned on the way.
     fn is_blacklisted(&self, peer: &PeerState, candidate: &PathCandidate) -> bool {
-        let mut meta = peer.controller.discovery.lock().unwrap();
+        let mut blacklist = peer.controller.blacklist.lock().unwrap();
         let now = Instant::now();
-        meta.blacklist.retain(|_, until| *until > now);
-        meta.blacklist
-            .contains_key(&Self::path_key(&candidate.path))
+        blacklist.retain(|_, until| *until > now);
+        blacklist.contains_key(&Self::path_key(&candidate.path))
     }
 
     /// Poll thread tunables derived from the pool configuration.
@@ -428,6 +442,7 @@ mod group_tests {
         assert!(
             pool.existing_peer(&equivalent)
                 .unwrap()
+                .activity
                 .last_used
                 .get()
                 .is_some_and(|used| used.max(now) - used.min(now) < Duration::from_millis(1)),
@@ -464,8 +479,8 @@ mod group_tests {
         assert!(overlapping.controller.pass.try_lock().is_ok());
         assert!(subset.controller.pass.try_lock().is_ok());
         first.touch(Instant::now());
-        assert!(overlapping.last_used.get().is_none());
-        assert!(subset.last_used.get().is_none());
+        assert!(overlapping.activity.last_used.get().is_none());
+        assert!(subset.activity.last_used.get().is_none());
     }
 
     fn mark_closed(socket: &Socket) -> bool {

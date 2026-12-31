@@ -685,6 +685,8 @@ mod tests {
                 write_target: Some(target.clone()),
                 #[cfg(feature = "rdma")]
                 source_guard: None,
+                #[cfg(feature = "rdma")]
+                activity: Default::default(),
             },
         );
         ctx.state.waiter.bind_connection(request_id, conn_id);

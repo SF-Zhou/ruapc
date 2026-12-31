@@ -58,7 +58,7 @@ pub(crate) use rdma_socket::{RdmaSocket, RdmaSocketConfig};
 mod rdma_socket_pool;
 #[cfg(feature = "test-support")]
 pub(crate) use rdma_socket_pool::InboundRtrFault;
-pub(crate) use rdma_socket_pool::{ConnCountGuard, RdmaSocketPool};
+pub(crate) use rdma_socket_pool::{ConnCountGuard, RdmaSocketPool, SessionUse};
 
 #[cfg(test)]
 pub(crate) mod test_utils;

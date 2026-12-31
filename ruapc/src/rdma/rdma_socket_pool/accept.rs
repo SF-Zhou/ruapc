@@ -68,7 +68,12 @@ impl RdmaSocket {
 }
 
 impl RdmaSocketPool {
-    fn new_session(&self, state: &Arc<State>, batch_id: [u64; 2]) -> Result<Arc<RdmaSession>> {
+    fn new_session(
+        &self,
+        state: &Arc<State>,
+        batch_id: [u64; 2],
+        qos: crate::RdmaQos,
+    ) -> Result<Arc<RdmaSession>> {
         let random = || {
             getrandom::u64().map_err(|err| {
                 Error::new(
@@ -84,6 +89,8 @@ impl RdmaSocketPool {
                     token,
                     Arc::downgrade(&state.waiter),
                     Arc::downgrade(&self.inbound),
+                    qos,
+                    None,
                 ));
             }
         }
@@ -92,10 +99,36 @@ impl RdmaSocketPool {
     /// A prepare can race the first member's data-plane activation: the
     /// initiator already has its token and may be preconnecting more QPs.
     /// Only sockets accepted by this pool can introduce another member.
+    #[cfg(test)]
     fn accept_session(
         &self,
         request: SessionRequest,
         state: &Arc<State>,
+    ) -> Result<Arc<RdmaSession>> {
+        self.session_for_qos(request, state, Default::default())
+    }
+
+    fn session_for_qos(
+        &self,
+        request: SessionRequest,
+        state: &Arc<State>,
+        qos: crate::RdmaQos,
+    ) -> Result<Arc<RdmaSession>> {
+        let session = self.find_or_open_session(request, state, qos)?;
+        if session.qos != qos {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "RDMA QoS does not match the existing session".into(),
+            ));
+        }
+        Ok(session)
+    }
+
+    fn find_or_open_session(
+        &self,
+        request: SessionRequest,
+        state: &Arc<State>,
+        qos: crate::RdmaQos,
     ) -> Result<Arc<RdmaSession>> {
         match request {
             SessionRequest::OpenBatch(id) => {
@@ -117,7 +150,7 @@ impl RdmaSocketPool {
                     }
                     return Ok(session);
                 }
-                let session = self.new_session(state, id)?;
+                let session = self.new_session(state, id, qos)?;
                 entry.insert(OpenBatch {
                     session: Arc::downgrade(&session),
                     expires_at: Instant::now() + self.accept_lease_duration(),
@@ -336,7 +369,7 @@ impl RdmaSocketPool {
             expired.expire(request.attempt_id);
         }
 
-        let session = self.accept_session(request.session, state)?;
+        let session = self.session_for_qos(request.session, state, request.qos())?;
         let (device_index, device) = self.find_device_by_name(&request.target)?;
         let config = self
             .resolve_connection_config(
@@ -739,7 +772,7 @@ mod tests {
         let advertised = pool.rdma_peer_advertisement().unwrap();
         assert_eq!(advertised.devices[0].name, device);
         let pair = client
-            .enumerate_path_candidates(&advertised)
+            .enumerate_path_candidates(&advertised, Default::default())
             .unwrap()
             .remove(0);
         let source = client
@@ -805,7 +838,10 @@ mod tests {
         let pool = server.socket_pool.rdma_pool().unwrap();
         let session_id = inbound_for(pool, &connection.socket).session.conn_id;
         let local = pool.rdma_peer_advertisement().unwrap();
-        let pair = pool.enumerate_path_candidates(&local).unwrap().remove(0);
+        let pair = pool
+            .enumerate_path_candidates(&local, Default::default())
+            .unwrap()
+            .remove(0);
         let prepare =
             || pool.prepare_local_connection(pair.local_device_index, &pair.remote, pair.config);
 
@@ -988,10 +1024,20 @@ mod tests {
         let request = SessionRequest::Join(connection.socket.session.token);
         let session = acceptor.accept_session(request, server).unwrap();
         let batch = opening_for(acceptor, &session);
-        assert!(Arc::ptr_eq(
-            &session,
-            &acceptor.accept_session(batch, server).unwrap()
-        ));
+        for join in [request, batch] {
+            for (service_level, traffic_class) in [(1, 0), (0, 8)] {
+                let qos = crate::RdmaQos {
+                    service_level,
+                    traffic_class,
+                };
+                let error = acceptor.session_for_qos(join, server, qos).unwrap_err();
+                assert_eq!(error.kind, ErrorKind::InvalidArgument);
+            }
+            assert!(Arc::ptr_eq(
+                &session,
+                &acceptor.accept_session(join, server).unwrap()
+            ));
+        }
         let inbound = inbound_for(acceptor, &connection.socket);
         assert!(Arc::ptr_eq(&inbound.session, &session));
         assert!(initiator.accept_session(request, client).is_err());
@@ -1025,7 +1071,10 @@ mod tests {
         // Pause two real inbound registrations at the boundary before
         // issue_lease. Both are on the poller but neither has a lease.
         let local = pool.rdma_peer_advertisement().unwrap();
-        let pair = pool.enumerate_path_candidates(&local).unwrap().remove(0);
+        let pair = pool
+            .enumerate_path_candidates(&local, Default::default())
+            .unwrap()
+            .remove(0);
         let prepare = || {
             pool.prepare_local_connection(pair.local_device_index, &pair.remote, pair.config)
                 .unwrap()
@@ -1229,7 +1278,7 @@ mod tests {
         let connection = RdmaConnection::establish().await;
         let state = &connection.context.state;
         let initiator = state.socket_pool.rdma_pool().unwrap();
-        let peer = initiator.peers.iter().next().unwrap().value().clone();
+        let peer = initiator.peer_snapshot().pop().unwrap();
         let connect = peer.controller.pass.lock().await;
         let plan = initiator.prepare_connect_plan(&peer, state).await.unwrap();
         let prepared = initiator
@@ -1265,7 +1314,7 @@ mod tests {
         let connection = RdmaConnection::establish().await;
         let state = &connection.context.state;
         let initiator = state.socket_pool.rdma_pool().unwrap();
-        let peer = initiator.peers.iter().next().unwrap().value().clone();
+        let peer = initiator.peer_snapshot().pop().unwrap();
         let connect = peer.controller.pass.lock().await;
         let plan = initiator.prepare_connect_plan(&peer, state).await.unwrap();
         let prepared = initiator
@@ -1315,7 +1364,7 @@ mod tests {
         let connection = RdmaConnection::establish().await;
         let state = &connection.context.state;
         let initiator = state.socket_pool.rdma_pool().unwrap();
-        let peer = initiator.peers.iter().next().unwrap().value().clone();
+        let peer = initiator.peer_snapshot().pop().unwrap();
         let connect = peer.controller.pass.lock().await;
         let plan = initiator.prepare_connect_plan(&peer, state).await.unwrap();
         let prepare = || initiator.connect_stripe(&peer, state, &plan.candidates[0]);
@@ -1359,7 +1408,7 @@ mod tests {
         let connection = RdmaConnection::establish().await;
         let state = &connection.context.state;
         let initiator = state.socket_pool.rdma_pool().unwrap();
-        let peer = initiator.peers.iter().next().unwrap().value().clone();
+        let peer = initiator.peer_snapshot().pop().unwrap();
         let connect = peer.controller.pass.lock().await;
         let plan = initiator.prepare_connect_plan(&peer, state).await.unwrap();
         let staged = initiator

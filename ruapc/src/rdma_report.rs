@@ -64,6 +64,9 @@ pub struct RdmaPathEntry {
     /// Process-local identity shared by members of the same logical connection.
     /// The peer assigns its own independent identity.
     pub session_id: u64,
+    /// Requested QoS shared by all paths in this session.
+    #[serde(default, skip_serializing_if = "crate::RdmaQos::is_default")]
+    pub qos: crate::RdmaQos,
     /// RDMA endpoint containing the complete bootstrap address group
     /// (outbound connections only).
     pub peer: Option<Endpoint>,
@@ -73,6 +76,7 @@ pub struct RdmaPathEntry {
     pub path: RdmaPathInfo,
     /// Zero-based connection slot on the remote NIC for outbound paths.
     /// A replacement can share this number with the old draining QP.
+    /// Inbound paths and paths draining after session retirement have no slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<usize>,
     /// Local queue pair number.
@@ -159,15 +163,16 @@ pub struct RdmaPathReport {
     /// Published outbound paths and live inbound paths, including prepared
     /// inbound QPs. Device counts can include unpublished outbound QPs.
     pub paths: Vec<RdmaPathEntry>,
-    /// Peers filling their connection targets or awaiting another attempt.
+    /// Endpoints filling their connection targets or awaiting another attempt.
+    /// Each affected QoS session contributes one entry, so an endpoint can repeat.
     /// Targets include the total floor (`connections_per_peer`) and per-NIC
     /// coverage (`connections_per_remote_nic`). A pending fill alone does
     /// not keep an idle peer alive.
     #[serde(default)]
     pub pending_fill_peers: Vec<Endpoint>,
     /// The subset of `pending_fill_peers` recovering from active path loss.
-    /// They stay eligible for repair until they meet their targets, even
-    /// when no connections remain.
+    /// Recovery continues even with no connections left, until the session
+    /// meets its target or the pool retires it.
     #[serde(default)]
     pub recovering_peers: Vec<Endpoint>,
 }

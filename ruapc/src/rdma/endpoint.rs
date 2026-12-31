@@ -276,6 +276,13 @@ pub struct PrepareConnectionRequest {
 }
 
 impl PrepareConnectionRequest {
+    pub(super) fn qos(&self) -> crate::RdmaQos {
+        crate::RdmaQos {
+            service_level: self.service_level,
+            traffic_class: self.traffic_class,
+        }
+    }
+
     /// Validate peer input before allocating a session or starting QP setup.
     pub(crate) fn validate(&self) -> Result<()> {
         if self.attempt_id == 0 {
@@ -286,7 +293,7 @@ impl PrepareConnectionRequest {
         }
         self.endpoint.validate()?;
         self.limits.validate()?;
-        RdmaConnectionTuningConfig::validate_service_level(self.service_level)
+        self.qos().validate()
     }
 }
 

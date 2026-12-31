@@ -25,30 +25,42 @@ impl RdmaSocketPool {
         let mut paths = Vec::new();
         let mut pending_fill_peers = Vec::new();
         let mut recovering_peers = Vec::new();
-        for peer in self.peers.iter() {
-            let peer = peer.value();
-            let (stripes, fill) = peer.snapshot();
-            if fill != super::peer::FillState::Idle {
-                pending_fill_peers.push(peer.endpoint.clone());
+        for group in self.peers.iter() {
+            for peer in &group.draining {
+                if let Some(session) = peer.current_session() {
+                    for socket in session.registered_paths() {
+                        paths.push(path_entry(
+                            &socket,
+                            Some(peer.endpoint.clone()),
+                            None,
+                            StripePhase::Draining,
+                        ));
+                    }
+                }
             }
-            if fill == super::peer::FillState::Recovering {
-                recovering_peers.push(peer.endpoint.clone());
-            }
-            for (phase, entries) in [
-                (StripePhase::Active, stripes.active.as_slice()),
-                (StripePhase::Draining, stripes.draining.as_slice()),
-            ] {
-                for stripe in entries {
-                    paths.push(path_entry(
-                        &stripe.socket,
-                        Some(peer.endpoint.clone()),
-                        Some(stripe.slot),
-                        phase,
-                    ));
+            for peer in &group.live {
+                let (stripes, fill) = peer.snapshot();
+                if fill != super::peer::FillState::Idle {
+                    pending_fill_peers.push(peer.endpoint.clone());
+                }
+                if fill == super::peer::FillState::Recovering {
+                    recovering_peers.push(peer.endpoint.clone());
+                }
+                for (phase, entries) in [
+                    (StripePhase::Active, stripes.active.as_slice()),
+                    (StripePhase::Draining, stripes.draining.as_slice()),
+                ] {
+                    for stripe in entries {
+                        paths.push(path_entry(
+                            &stripe.socket,
+                            Some(peer.endpoint.clone()),
+                            Some(stripe.slot),
+                            phase,
+                        ));
+                    }
                 }
             }
         }
-
         for socket in self.inbound_paths() {
             paths.push(path_entry(&socket, None, None, socket.phase()));
         }
@@ -71,6 +83,7 @@ fn path_entry(
     let (suspect, stalled, stall_count) = socket.state.path_health();
     RdmaPathEntry {
         session_id: socket.session.conn_id,
+        qos: socket.session.qos,
         peer,
         slot,
         direction: socket.direction,

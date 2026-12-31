@@ -312,20 +312,24 @@ impl State {
         if channel.is_some_and(|ch| ch.close_requested()) {
             return Err(ErrorKind::ConnectionClosed.into());
         }
-        let ctx = Context::server_ctx_until(self, socket, msg.meta, deadline);
         #[cfg(all(feature = "rdma", target_os = "linux"))]
-        if let Some(parent) = ctx.msg_meta.parent_msgid
-            && method.is_none()
-            && let Some(conn_id) = ctx.conn_id()
-            && let Some((route, deadline)) = self.waiter.managed_route(parent.get(), conn_id)
+        if method.is_none()
+            && let Some(parent) = msg.meta.parent_msgid
+            && let Some(conn_id) = socket.received_rpc_id(&msg.meta)
+            && let Some((route, parent_deadline)) = self.waiter.managed_route(parent.get(), conn_id)
         {
-            // The relative wire budget starts at arrival and may extend
-            // past the original request while the callback is in transit.
-            let mut ctx = ctx;
-            ctx.deadline = Some(ctx.deadline.map_or(deadline, |d| d.min(deadline)));
-            route.callback(ctx, msg.payload);
+            // Cap both the callback and its session use before starting
+            // the timer. The relative wire budget starts at arrival.
+            let deadline = deadline.min(parent_deadline);
+            if let Some(ctx) = Context::server_ctx_until(self, socket, msg.meta, deadline) {
+                route.callback(ctx, msg.payload);
+            }
             return Ok(());
         }
+        let Some(ctx) = Context::server_ctx_until(self, socket, msg.meta, deadline) else {
+            // Retirement won the race. There is no route for a callback reply.
+            return Ok(());
+        };
         Router::dispatch_resolved(method, ctx, msg.payload);
         // A rejection can exhaust the deferral limit and request closure.
         // Stop this batch now, before dispatching more buffered requests.

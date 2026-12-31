@@ -80,7 +80,7 @@ impl RdmaSocketPool {
         state: &Arc<State>,
     ) -> Result<ConnectPlan> {
         let remote_info = self.fetch_peer_advertisement(peer, state).await?;
-        let candidates = match self.enumerate_path_candidates(&remote_info) {
+        let candidates = match self.enumerate_path_candidates(&remote_info, peer.qos) {
             Ok(candidates) => candidates,
             Err(err) => {
                 self.invalidate_advertisement_cache(peer);
@@ -236,7 +236,7 @@ impl RdmaSocketPool {
             ));
         }
         let info = Arc::new(info);
-        peer.controller.discovery.lock().unwrap().device_cache = Some(CachedPeerAdvertisement {
+        *peer.advertisement.lock().unwrap() = Some(CachedPeerAdvertisement {
             info: info.clone(),
             cached_at: Instant::now(),
         });
@@ -244,8 +244,8 @@ impl RdmaSocketPool {
     }
 
     fn get_cached_advertisement(peer: &PeerState) -> Option<Arc<RdmaPeerAdvertisement>> {
-        let meta = peer.controller.discovery.lock().unwrap();
-        let cached = meta.device_cache.as_ref()?;
+        let cache = peer.advertisement.lock().unwrap();
+        let cached = cache.as_ref()?;
         if cached.cached_at.elapsed() < Self::ADVERTISEMENT_CACHE_TTL {
             Some(cached.info.clone())
         } else {
@@ -265,7 +265,7 @@ impl RdmaSocketPool {
     }
 
     pub(super) fn invalidate_advertisement_cache(&self, peer: &PeerState) {
-        peer.controller.discovery.lock().unwrap().device_cache = None;
+        *peer.advertisement.lock().unwrap() = None;
     }
 }
 
@@ -360,6 +360,9 @@ impl ConnectPlan {
         true
     }
 }
+
+/// Device discovery is independent of the QoS requested for a QP.
+pub(super) type AdvertisementCache = Arc<std::sync::Mutex<Option<CachedPeerAdvertisement>>>;
 
 pub(super) struct CachedPeerAdvertisement {
     info: Arc<RdmaPeerAdvertisement>,

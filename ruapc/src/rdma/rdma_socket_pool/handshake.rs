@@ -248,10 +248,21 @@ impl HandshakeBatch {
         false
     }
 
-    fn bind(&self, token: [u64; 2], state: &State) -> PathResult<Arc<RdmaSession>> {
-        let session = self
-            .session
-            .get_or_init(|| RdmaSession::new(token, Arc::downgrade(&state.waiter)));
+    fn bind(
+        &self,
+        token: [u64; 2],
+        state: &State,
+        peer: &PeerState,
+    ) -> PathResult<Arc<RdmaSession>> {
+        let session = self.session.get_or_init(|| {
+            RdmaSession::with_index(
+                token,
+                Arc::downgrade(&state.waiter),
+                Default::default(),
+                peer.qos,
+                Some(peer.activity.clone()),
+            )
+        });
         if session.token != token {
             return Err(PathFailure::Stop(Error::new(
                 ErrorKind::ConnectionClosed,
@@ -526,7 +537,7 @@ impl RdmaSocketPool {
                 )));
             }
         }
-        let session = batch.bind(response.session_token, state)?;
+        let session = batch.bind(response.session_token, state, peer)?;
         tracing::Span::current().record("session_id", session.conn_id);
         let path = candidate.path.clone();
         let peer = peer.clone();
@@ -696,7 +707,7 @@ mod tests {
         let connection = RdmaConnection::establish().await;
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let guard = peer.controller.pass.lock().await;
         let verified = verify_addition(&peer, state).await;
         let failed = verified.socket().clone();
@@ -721,7 +732,7 @@ mod tests {
         let connection = RdmaConnection::establish().await;
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let guard = peer.controller.pass.lock().await;
         let verified = verify_addition(&peer, state).await;
         let path = verified.socket().clone();
@@ -747,7 +758,7 @@ mod tests {
         let connection = RdmaConnection::establish().await;
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let guard = peer.controller.pass.lock().await;
         let batch = HandshakeBatch::new(&peer).unwrap();
         let join = batch.request();
@@ -776,7 +787,7 @@ mod tests {
         let connection = RdmaConnection::establish().await;
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let guard = peer.controller.pass.lock().await;
         let verify = || verify_addition(&peer, state);
 
@@ -839,7 +850,7 @@ mod tests {
         let connection = RdmaConnection::establish().await;
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let pass = peer.controller.pass.lock().await;
         let verified = verify_addition(&peer, state).await;
         let new = verified.socket().clone();
@@ -870,7 +881,7 @@ mod tests {
         let connection = RdmaConnection::establish().await;
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let guard = peer.controller.pass.lock().await;
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let prepare = || pool.connect_stripe(&peer, state, &plan.candidates[0]);
@@ -929,7 +940,7 @@ mod tests {
         let connection = RdmaConnection::establish().await;
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let connect = peer.controller.pass.lock().await;
         let plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
         let new_path = || pool.connect_stripe(&peer, state, &plan.candidates[0]);

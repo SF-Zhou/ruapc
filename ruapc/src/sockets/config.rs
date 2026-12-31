@@ -6,6 +6,43 @@ use serde::{Deserialize, Serialize};
 use crate::rdma::RdmaSocketPoolConfig;
 use crate::{DEFAULT_BUFFER_POOL_MEMORY, Error, ErrorKind, ListenMode, Result};
 
+/// Network QoS for an outbound RDMA session.
+///
+/// The initiator selects both values for the session. Native InfiniBand uses
+/// the service level and RoCE uses the traffic class. Both values default to
+/// zero. Linux applications using `ruapcd` can set them without the `rdma`
+/// feature.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, schemars::JsonSchema,
+)]
+#[serde(default, deny_unknown_fields)]
+pub struct RdmaQos {
+    /// Native InfiniBand service level (0..=15).
+    pub service_level: u8,
+    /// RoCE GRH traffic class, including DSCP and ECN bits.
+    pub traffic_class: u8,
+}
+
+impl RdmaQos {
+    /// Checks that the InfiniBand service level fits in four bits.
+    pub fn validate(&self) -> Result<()> {
+        if self.service_level > 15 {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!(
+                    "RDMA service_level must be in 0..=15, got {}",
+                    self.service_level
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Socket pool configuration.
 ///
 /// Configures listener behavior and transport resources.

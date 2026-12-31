@@ -19,9 +19,30 @@ use crate::{
     ws::WebSocketPool,
 };
 
+/// Hold the selected session from lookup through request admission. The
+/// response waiter takes over once the request has a message ID.
+pub(crate) struct Acquired {
+    pub(crate) socket: Socket,
+    #[cfg(feature = "rdma")]
+    pub(crate) activity: crate::rdma::SessionUse,
+}
+
+impl From<Socket> for Acquired {
+    fn from(socket: Socket) -> Self {
+        Self {
+            socket,
+            #[cfg(feature = "rdma")]
+            activity: Default::default(),
+        }
+    }
+}
+
 /// Constraints and budget applied when acquiring a connection.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AcquireOptions<'a> {
+    /// None uses the local default (e.g. an explicit pool warmup).
+    #[cfg(feature = "rdma")]
+    pub(crate) rdma_qos: Option<crate::RdmaQos>,
     /// Remote RDMA NICs to avoid when picking or establishing a
     /// connection (soft constraint; only the RDMA pool reads it).
     #[cfg_attr(not(feature = "rdma"), expect(dead_code))]
@@ -49,6 +70,8 @@ impl AcquireOptions<'_> {
 /// [`Endpoint::transport`](crate::Endpoint::transport); `listen_mode` only
 /// controls how accepted streams are decoded.
 pub struct SocketPool {
+    #[cfg(feature = "rdma")]
+    pub(crate) default_rdma_qos: crate::RdmaQos,
     tcp: TcpSocketPool,
     ws: WebSocketPool,
     http: HttpSocketPool,
@@ -102,6 +125,13 @@ impl SocketPool {
         });
 
         Ok(Self {
+            #[cfg(feature = "rdma")]
+            default_rdma_qos: config.rdma.as_ref().map_or_else(Default::default, |pool| {
+                crate::RdmaQos {
+                    service_level: pool.connection.service_level,
+                    traffic_class: pool.connection.traffic_class,
+                }
+            }),
             tcp,
             ws,
             http,
@@ -116,6 +146,7 @@ impl SocketPool {
     pub async fn acquire(&self, endpoint: &RpcEndpoint, state: &Arc<State>) -> Result<Socket> {
         self.acquire_with_options(endpoint, AcquireOptions::default(), state)
             .await
+            .map(|a| a.socket)
     }
 
     /// Acquires within the caller's budget, including address fallback and
@@ -125,28 +156,29 @@ impl SocketPool {
         endpoint: &RpcEndpoint,
         options: AcquireOptions<'_>,
         state: &Arc<State>,
-    ) -> Result<Socket> {
+    ) -> Result<Acquired> {
         match endpoint.transport() {
-            Transport::TCP => {
-                self.tcp
-                    .acquire_with_deadline(endpoint, options.deadline, state)
-                    .await
-            }
-            Transport::WS => {
-                self.ws
-                    .acquire_with_deadline(endpoint, options.deadline, state)
-                    .await
-            }
-            Transport::HTTP => {
-                self.http
-                    .acquire_with_deadline(endpoint, options.deadline, state)
-                    .await
-            }
+            Transport::TCP => self
+                .tcp
+                .acquire_with_deadline(endpoint, options.deadline, state)
+                .await
+                .map(Into::into),
+            Transport::WS => self
+                .ws
+                .acquire_with_deadline(endpoint, options.deadline, state)
+                .await
+                .map(Into::into),
+            Transport::HTTP => self
+                .http
+                .acquire_with_deadline(endpoint, options.deadline, state)
+                .await
+                .map(Into::into),
             #[cfg(feature = "rdma")]
             Transport::RDMA => match &self.rdma {
                 Some(pool) => {
                     pool.acquire_for_read(
                         endpoint,
+                        options.rdma_qos.unwrap_or(self.default_rdma_qos),
                         options.avoided_nics(),
                         options.deadline,
                         state,
@@ -170,15 +202,29 @@ impl SocketPool {
         &self,
         endpoint: &RpcEndpoint,
         options: AcquireOptions<'_>,
-    ) -> Option<Result<Socket>> {
+    ) -> Option<Result<Acquired>> {
         match endpoint.transport() {
-            Transport::TCP => self.tcp.try_acquire(endpoint).map(Ok),
-            Transport::WS => self.ws.try_acquire(endpoint).map(Ok),
-            Transport::HTTP => self.http.try_acquire(endpoint).map(Ok),
+            Transport::TCP => self
+                .tcp
+                .try_acquire(endpoint)
+                .map(|socket| Ok(socket.into())),
+            Transport::WS => self
+                .ws
+                .try_acquire(endpoint)
+                .map(|socket| Ok(socket.into())),
+            Transport::HTTP => self
+                .http
+                .try_acquire(endpoint)
+                .map(|socket| Ok(socket.into())),
             #[cfg(feature = "rdma")]
             Transport::RDMA => match &self.rdma {
                 Some(pool) => pool
-                    .try_acquire_for_read(endpoint, options.avoided_nics(), options.read_charge)
+                    .try_acquire_for_read(
+                        endpoint,
+                        options.rdma_qos.unwrap_or(self.default_rdma_qos),
+                        options.avoided_nics(),
+                        options.read_charge,
+                    )
                     .map(Ok),
                 None => Some(Err(Error::new(
                     ErrorKind::InvalidArgument,
@@ -192,29 +238,18 @@ impl SocketPool {
 
     /// Like [`SocketPool::try_acquire`], but wait for an in-progress cache
     /// update. A dial never holds the cache lock.
-    #[cfg_attr(not(feature = "rdma"), expect(unused_variables))]
     pub(crate) fn acquire_existing(
         &self,
         endpoint: &RpcEndpoint,
         options: AcquireOptions<'_>,
-    ) -> Option<Result<Socket>> {
-        match endpoint.transport() {
-            Transport::TCP => self.tcp.acquire_existing(endpoint).map(Ok),
-            Transport::WS => self.ws.acquire_existing(endpoint).map(Ok),
-            Transport::HTTP => self.http.acquire_existing(endpoint).map(Ok),
-            #[cfg(feature = "rdma")]
-            Transport::RDMA => match &self.rdma {
-                Some(pool) => pool
-                    .try_acquire_for_read(endpoint, options.avoided_nics(), options.read_charge)
-                    .map(Ok),
-                None => Some(Err(Error::new(
-                    ErrorKind::InvalidArgument,
-                    "RDMA endpoint requires SocketPoolConfig.rdma = Some(...)".into(),
-                ))),
-            },
-            #[cfg(not(feature = "rdma"))]
-            Transport::RDMA => Some(Err(Self::rdma_feature_required())),
-        }
+    ) -> Option<Result<Acquired>> {
+        let socket = match endpoint.transport() {
+            Transport::TCP => self.tcp.acquire_existing(endpoint),
+            Transport::WS => self.ws.acquire_existing(endpoint),
+            Transport::HTTP => self.http.acquire_existing(endpoint),
+            Transport::RDMA => return self.try_acquire(endpoint, options),
+        }?;
+        Some(Ok(socket.into()))
     }
 
     #[cfg(feature = "rdma")]

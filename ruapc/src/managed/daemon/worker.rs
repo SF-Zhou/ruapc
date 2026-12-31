@@ -327,6 +327,8 @@ impl Work {
                 drop(slot);
                 if let Err(error) = result {
                     route.peer.worker.reject(ctx, error.for_failed_reply());
+                } else {
+                    ctx.finish_callback();
                 }
             }
             Self::Reject {

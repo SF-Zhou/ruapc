@@ -826,7 +826,7 @@ mod tests {
             .get_or_init(Completions::default)
             .prepare(parent, connection.socket.session.conn_id, deadline, &peer)
             .unwrap()
-            .commit(peer.slots.acquire(1).unwrap());
+            .commit(peer.slots.acquire(1).unwrap(), Default::default());
 
         let confirmed = deadline - Duration::from_secs(5);
         for (timeout_ms, read_deadline) in [
