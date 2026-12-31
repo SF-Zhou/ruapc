@@ -25,14 +25,16 @@ buffers. TCP, WebSocket and HTTP/2 use validated copies with the same API.
 - **Shared listeners.** TCP, WebSocket and HTTP can share one port.
   HTTP also serves unary JSON calls, OpenAPI and RapiDoc.
 - **Call controls.** Choose MessagePack or JSON, propagate deadlines, limit
-  concurrent handlers and track [RPC metrics](docs/metrics.md).
+  concurrent handlers and track [RPC metrics](docs/metrics.md). Use
+  [middleware](docs/middleware.md) to check request metadata and share
+  typed values with handlers.
 
 The [two-host benchmark results](docs/benchmark-results.md) compare 16 B echo
 latency, concurrent RPC throughput and verified 1 MiB reads and writes across
 TCP, WebSocket, HTTP/2 and RDMA, including `ruapcd`.
 
 See the [website](https://sf-zhou.github.io/ruapc/) and
-[API reference](https://docs.rs/ruapc/0.2.0-alpha.12/ruapc/).
+[API reference](https://docs.rs/ruapc/0.2.0-alpha.13/ruapc/).
 
 ## Example
 
@@ -50,7 +52,7 @@ For this example, add the following to your application's `Cargo.toml`.
 rdma = ["ruapc/rdma"]
 
 [dependencies]
-ruapc = "0.2.0-alpha.12"
+ruapc = "0.2.0-alpha.13"
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -220,7 +222,7 @@ accepts `ws+rdma` and `http+rdma`. Only the bootstrap transport changes.
 With the feature enabled, the default configuration initializes RDMA resources.
 See [RDMA requirements](ruapc-rdma/README.md#requirements-and-discovery)
 for libraries and devices, and the [connection guide](docs/rdma-connection.md)
-for bootstrap and path configuration.
+for bootstrap, path configuration and [per-call QoS](docs/rdma-connection.md#request-level-rdma-qos).
 
 On Linux, mutually trusted clients can share RDMA sessions through
 [`ruapcd`](docs/rdma-manager.md). Set `SocketPoolConfig::rdma_manager_sock`

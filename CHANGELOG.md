@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.2.0-alpha.13] - 2026-12-31
+
+Upgrade RDMA servers and initiators together for bootstrap v11 (previously
+v9). The Linux SDK and `ruapcd` must both use `RUAIPC21` (previously
+`RUAIPC19`). Before restarting, migrate [durations and sizes](docs/configuration.md)
+in configuration files and scripts. Move RDMA traffic class selection to
+the initiating application, including for managed clients.
+
 ### Added
 
 - Set [`rdma.remote_memory.max_inflight_peer_reads`](docs/rdma-capacity.md#nic-limits)
@@ -14,6 +22,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Limit concurrent RDMA `remote_write` calls on each source NIC with
   [`rdma.remote_memory.max_inflight_remote_writes`](docs/rdma-capacity.md#nic-limits)
   (default 32). Device reports include the limit and current usage.
+- [RDMA READ wait metrics](docs/metrics.md#rdma-read-waits) now distinguish
+  source permit waits, SEND bandwidth waits and read-credit RPC latency.
 - Select [RDMA QoS](docs/rdma-connection.md#request-level-rdma-qos) with
   `SocketPoolConfig::default_rdma_qos`, `Client::rdma_qos` or
   `client.with_rdma_qos(qos)` for a request. Both direct clients and SDKs
@@ -47,7 +57,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - The [two-host RDMA recovery test](ruapc-demo/README.md#two-host-rdma-recovery)
   checks per-call metadata and receive ring reclamation. The optional
   `capacity` fault exercises refill under CQ pressure with direct RDMA
-  and `ruapcd`.
+  and `ruapcd`. Add [`--source-credits`](ruapc-demo/README.md#source-credit-recovery)
+  to verify that both peers can reuse source slots after recovery and
+  release them when traffic stops.
 - A [two-NIC RDMA cold-start test](ruapc-demo/README.md#cold-start-with-one-failing-server-nic)
   verifies that clients can establish a session and keep serving calls when
   one advertised server NIC fails every transition to RTR. An optional
@@ -55,26 +67,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
-- **Breaking** Pool configuration, `ruapcd`, the CLI and demo tools require
-  [explicit time and size units](docs/configuration.md). Replace
-  `"qos_idle_timeout_ms": 3600000` with `"qos_idle_timeout": "1h"` and
-  `--pool-mem-mb 1024` with `--pool-mem 1GiB`. Rust settings retain their
-  field names and integer types. Use `ruapc::units` for checked conversion.
-- Update exhaustive `RdmaRemoteMemoryConfig` literals with
+- **Breaking** Pool settings, `ruapcd`, the CLI and demo tools
+  require [explicit time and size units](docs/configuration.md). For example,
+  replace `"read_timeout_ms": 10000` with `"read_timeout": "10s"`,
+  `--pool-mem-mb 1024` with `--pool-mem 1GiB` and `--timeout-ms 500` with
+  `--timeout 500ms`. Rust duration and size fields keep their names and
+  types. Use `ruapc::units` for checked conversion.
+- **Breaking** Update exhaustive `RdmaRemoteMemoryConfig` literals with
   `max_inflight_remote_writes` and `max_inflight_peer_reads`. `RdmaDeviceLoad`
   adds `remote_write_limit`, `remote_writes_in_use`, `peer_read_limit` and
   `peer_reads_in_use`.
-- Upgrade RDMA servers and initiators together for bootstrap v11. Both
-  peers must support source read credits. Prepare requests now carry
-  `service_level`. Include this field in exhaustive `QpConnectionConfig` literals.
-- Move `rdma.connection.traffic_class` and `rdma.connection.service_level`
-  to the SDK's top-level `default_rdma_qos` object. Remove these fields from
-  `RdmaConnectionTuningConfig` and daemon connection settings. The SDK
-  always supplies the effective pair, which defaults to two zeros.
-  With the [CLI](docs/cli.md), move these settings out of the
-  `--rdma-config` file and use `--traffic-class` and `--service-level`.
-- Update exhaustive Rust literals with `SocketPoolConfig::default_rdma_qos`,
-  `RdmaPeerPoolConfig::qos_idle_timeout_ms` and `RdmaPathEntry::qos`.
+- **Breaking** Both RDMA peers must support source read credits. Prepare
+  requests now carry `service_level`. Include this field in exhaustive
+  `QpConnectionConfig` literals.
+- **Breaking** Move `rdma.connection.traffic_class` to the SDK's top-level
+  `default_rdma_qos` object. Set the new InfiniBand `service_level` there
+  as well. Both default to zero. Remove `traffic_class` from daemon settings
+  and [CLI](docs/cli.md) `--rdma-config` files. The CLI accepts
+  `--traffic-class` and `--service-level`.
+- **Breaking** In `RdmaConnectionTuningConfig` literals remove
+  `traffic_class` and add `setup_threads_per_device` (default 2). Add
+  `default_rdma_qos` and `http_metadata_headers` to `SocketPoolConfig`,
+  `qos_idle_timeout_ms` to `RdmaPeerPoolConfig` and `qos` to `RdmaPathEntry`.
   `preconnect_max_per_peer` is shared across the endpoint's QoS pairs.
 - RDMA connection setup now uses [dedicated threads per local NIC](docs/rdma-connection.md#establishment-and-activation).
   Each device starts two threads on first use. Configure the count with
@@ -84,24 +98,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - [Single-slot RDMA opens](docs/rdma-connection.md#acquisition-repair-and-backoff)
   can try a second remote NIC after 250 ms. The first verified connection
   serves the request while the pool cleans up the other attempt.
-- Upgrade the Linux SDK and `ruapcd` together for local protocol `RUAIPC21`.
-  Add `service_level` and `traffic_class` to `ruapc_wire::ipc::Submission`
-  literals. The fixed `Descriptor::Submit` header now stores the traffic
+- **Breaking** Add `metadata`, `service_level` and `traffic_class` to
+  `ruapc_wire::ipc::Submission` literals. Use `AppMetadata::new()` for a
+  call without metadata. The fixed `Descriptor::Submit` header stores the traffic
   class in the high byte of the template field. Template indices must fit
   in 0–255. Shared requests reserve header space based on the size of the
   encoded metadata map.
 - The wire codec reuses the encoded application fields across ordinary
   requests, attempts and daemon forwarding. It rejects trailing bytes
   inside a message's declared metadata section.
-- `Client` and `ClientWithBuffers` now have a defaulted middleware type.
-  Add `middleware: ()` and `rdma_qos: None` to exhaustive client literals or
-  use `..Client::default()`.
-  Dynamic JSON requests must implement `Sync`. Replace `JsonReply::is_ok`
+- **Breaking** Handle `Unauthenticated` and `PermissionDenied` in exhaustive
+  matches on `ErrorKind`.
+- **Breaking** `Client` and `ClientWithBuffers` now have a defaulted middleware
+  type. Add `middleware: ()` and `rdma_qos: None` to exhaustive `Client`
+  literals or use `..Client::default()`.
+- **Breaking** Dynamic JSON requests must implement `Sync`. Replace `JsonReply::is_ok`
   field access with `reply.is_ok()` or match `reply.status` to distinguish
   application and remote framework errors.
-- `ruapc_export` accepts `&mut Router<M>`, `&mut Routes` or an owned `Routes`.
-  When reusing a mutable router reference, pass `&mut *router` to reborrow
-  it. `Router::default()` keeps the empty root chain.
+- **Breaking** `ruapc_export` accepts `&mut Router<M>`, `&mut Routes` or an
+  owned `Routes`. When reusing a mutable router reference, pass `&mut *router`
+  to reborrow it. `Router::default()` keeps the empty root chain.
 
 ## [0.2.0-alpha.12] - 2026-12-29
 
