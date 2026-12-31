@@ -22,7 +22,9 @@
   /* Header state and scrollspy -------------------------------------------- */
 
   const navLinks = Array.from(document.querySelectorAll('.site-nav a[href^="#"]'));
-  const spyTargets = ["top", "why", "code", "memory", "transports", "kit", "quickstart"]
+  const spyTargets = [
+    "top", "why", "code", "memory", "transports", "middleware", "kit", "quickstart",
+  ]
     .map((id) => document.getElementById(id))
     .filter(Boolean);
 
@@ -335,6 +337,16 @@
 
   for (const button of document.querySelectorAll("[data-copy-text], [data-copy-panel]")) {
     button.addEventListener("click", () => handleCopy(button));
+  }
+
+  /* New-tab hints --------------------------------------------------------- */
+
+  for (const link of document.querySelectorAll('a[target="_blank"]')) {
+    if (link.querySelector(".sr-only")) continue;
+    const hint = document.createElement("span");
+    hint.className = "sr-only";
+    hint.textContent = " (opens in a new tab)";
+    link.append(hint);
   }
 
   /* First paint ----------------------------------------------------------- */
