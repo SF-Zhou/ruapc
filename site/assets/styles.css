@@ -4187,7 +4187,9 @@ pre {
   .board-stage,
   .board-stage:hover,
   .mem-card,
-  .mem-card:hover {
+  .mem-card:hover,
+  .mw-card,
+  .mw-card:hover {
     transform: none;
   }
 }

@@ -66,7 +66,9 @@ README and the checker, then uploads it as the Pages artifact.
 - The "Wrap every call" section summarizes
   [`docs/middleware.md`](../docs/middleware.md) and
   [`docs/builtin-services.md#unary-http-request-metadata`](../docs/builtin-services.md#unary-http-request-metadata).
-  Keep its layer names, limits and auth error kinds aligned with those guides.
+  Its snippet extends the three tabs with application-supplied credentials
+  and a `verify_credentials(&[u8]) -> Option<Principal>` function. Keep both
+  buffer attachments on the `uppercase` call.
 - The "QoS per request" strip and "RDMA under control" card summarize
   [`docs/rdma-connection.md`](../docs/rdma-connection.md) and
   [`docs/rdma-capacity.md`](../docs/rdma-capacity.md). Keep settings and names

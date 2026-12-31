@@ -341,11 +341,17 @@
 
   /* New-tab hints --------------------------------------------------------- */
 
+  const newTabHint = " (opens in a new tab)";
   for (const link of document.querySelectorAll('a[target="_blank"]')) {
     if (link.querySelector(".sr-only")) continue;
+    const label = link.getAttribute("aria-label");
+    if (label) {
+      link.setAttribute("aria-label", label + newTabHint);
+      continue;
+    }
     const hint = document.createElement("span");
     hint.className = "sr-only";
-    hint.textContent = " (opens in a new tab)";
+    hint.textContent = newTabHint;
     link.append(hint);
   }
 
