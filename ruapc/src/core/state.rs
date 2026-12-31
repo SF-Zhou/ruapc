@@ -362,8 +362,8 @@ impl State {
         self.socket_pool.drop_guard()
     }
 
-    /// Reports published outbound paths, live inbound paths, per-device
-    /// connection counts and READ admission budgets.
+    /// Reports RDMA paths and their requested QoS, per-device connection
+    /// counts, remote memory admission and completion queue usage.
     ///
     /// # Errors
     ///

@@ -80,8 +80,9 @@ impl RdmaSocket {
         Ok(permit)
     }
 
-    /// Reserves SEND bandwidth before advertising local read buffers to the
-    /// peer, which is expected to read the complete logical space.
+    /// Charge this port for the advertised source length, the planned
+    /// remote write or the encoded large payload. With peer read credits,
+    /// application read attachments defer this charge to each READ batch.
     pub(crate) async fn reserve_send_bandwidth(
         &self,
         bytes: u64,

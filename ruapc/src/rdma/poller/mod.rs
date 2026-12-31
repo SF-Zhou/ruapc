@@ -4,7 +4,7 @@
 //! poll thread. Admission selects a shard by available completion credits:
 //!
 //! - **Busy phase**: after any completion, the thread keeps polling the CQ
-//!   for a configurable spin window (`poll_spin_us`), eliminating the
+//!   for a configurable spin window (`rdma.polling.poll_spin`), eliminating the
 //!   interrupt + epoll + task-wakeup latency of the event-driven path.
 //! - **Idle phase**: once the spin window expires, the thread arms the CQ
 //!   notification (`req_notify`), re-polls to close the race, and then

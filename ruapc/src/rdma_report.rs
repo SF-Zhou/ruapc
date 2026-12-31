@@ -1,8 +1,8 @@
 //! RDMA path awareness: NIC identities and path reports.
 //!
 //! A *path* is the pair of NICs an RDMA connection runs on. Peers are
-//! identified by their bootstrap transport and complete address group; the
-//! path belongs to each individual connection (stripe).
+//! identified by their bootstrap transport and complete address group.
+//! Each requested QoS pair selects a session with its own paths.
 
 use std::net::IpAddr;
 
@@ -52,7 +52,7 @@ pub enum StripePhase {
     /// Eligible to carry new session traffic.
     #[default]
     Active,
-    /// Completing accepted work during migration.
+    /// Completing accepted work during path replacement or session retirement.
     Draining,
     /// The connection has yet to be published or activated.
     Prepared,
@@ -74,7 +74,7 @@ pub struct RdmaPathEntry {
     pub direction: RdmaConnDirection,
     /// The NIC pair the connection runs on.
     pub path: RdmaPathInfo,
-    /// Zero-based connection slot on the remote NIC for outbound paths.
+    /// Zero-based outbound slot on the remote NIC within this QoS session.
     /// A replacement can share this number with the old draining QP.
     /// Inbound paths and paths draining after session retirement have no slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,10 +158,11 @@ pub struct RdmaCqLoad {
 pub struct RdmaPathReport {
     /// CQ shard capacities and current reserved completion credits.
     pub completion_queues: Vec<RdmaCqLoad>,
-    /// Per-device connection counts and READ admission budgets.
+    /// Per-device connection counts, local READ credits, source limits and usage.
     pub devices: Vec<RdmaDeviceLoad>,
-    /// Published outbound paths and live inbound paths, including prepared
-    /// inbound QPs. Device counts can include unpublished outbound QPs.
+    /// Published outbound paths, draining paths from retired sessions and
+    /// live inbound paths, including prepared inbound QPs. Device counts
+    /// can include unpublished outbound QPs.
     pub paths: Vec<RdmaPathEntry>,
     /// Endpoints filling their connection targets or awaiting another attempt.
     /// Each affected QoS session contributes one entry, so an endpoint can repeat.

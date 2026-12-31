@@ -1,14 +1,14 @@
 # Two-host benchmark results
 
-On 2026-12-29 (UTC) we measured RuaPC 0.2.0-alpha.12 at
-[`bbb34a1`](https://github.com/SF-Zhou/ruapc/commit/bbb34a1a4d17bce43c6ed90d2e2e6b285a57dd67)
+On 2026-12-31 (UTC) we tested the RuaPC 0.2.0-alpha.13 release candidate at
+[`ab060ce`](https://github.com/SF-Zhou/ruapc/commit/ab060ce358c6c4e086b847b898b1c332ddac505e)
 on two physical hosts over 200 Gb/s Ethernet. The server, client and
 `ruapcd` used [jemalloc](benchmark.md#allocator) with `metrics` disabled.
 
-With one call at a time, a 16 B echo took **16.4 µs at p50** over direct
+With one call at a time, a 16 B echo took **16.3 µs at p50** over direct
 RDMA and **18.9 µs** through `ruapcd`.
-At 256 concurrent calls, the client completed **3.13 million RPC/s**
-directly and **2.69 million RPC/s** through `ruapcd`. Both modes delivered
+At 256 concurrent calls, the client completed **3.15 million RPC/s**
+directly and **2.82 million RPC/s** through `ruapcd`. Both modes delivered
 about **190 Gb/s** in the verified 1 MiB read and write tests, close to
 the default port limit.
 
@@ -25,20 +25,20 @@ coroutines the rate counts completed RPCs across the whole client process.
 
 | Coroutines | Transport | RPC/s | Range (RPC/s) | p50 (µs) | p99 (µs) | p99 range (µs) |
 |---:|---|---:|---:|---:|---:|---:|
-| 1 | TCP | 31,673 | 31,408–32,583 | 31.4 | 34.9 | 33.7–35.0 |
-| 1 | WebSocket | 21,621 | 21,425–21,680 | 46.1 | 54.4 | 54.2–54.6 |
-| 1 | HTTP/2 | 26,111 | 22,903–26,260 | 38.0 | 42.2 | 41.9–108.2 |
-| 1 | Direct RDMA | 56,810 | 56,683–57,105 | 16.4 | 27.4 | 26.6–27.5 |
-| 1 | RDMA via `ruapcd` | 49,783 | 49,114–51,015 | 18.9 | 30.5 | 29.6–32.1 |
-| 256 | TCP | 820,112 | 788,003–823,269 | 282.4 | 588.3 | 581.1–604.7 |
-| 256 | WebSocket | 599,910 | 587,426–600,148 | 390.7 | 825.3 | 809.0–826.4 |
-| 256 | HTTP/2 | 412,967 | 406,047–413,128 | 576.0 | 1,094.7 | 1,093.6–1,106.9 |
-| 256 | Direct RDMA | 3,128,200 | 3,119,569–3,134,295 | 79.4 | 143.6 | 143.6–143.9 |
-| 256 | RDMA via `ruapcd` | 2,686,531 | 2,685,708–2,713,824 | 93.7 | 151.3 | 149.9–151.9 |
+| 1 | TCP | 31,720 | 12,953–31,868 | 31.3 | 34.9 | 34.4–103.3 |
+| 1 | WebSocket | 21,438 | 21,346–21,651 | 46.5 | 54.9 | 54.2–54.9 |
+| 1 | HTTP/2 | 25,703 | 25,551–25,782 | 38.7 | 42.2 | 42.0–42.5 |
+| 1 | Direct RDMA | 57,158 | 56,189–57,267 | 16.3 | 27.1 | 26.5–29.3 |
+| 1 | RDMA via `ruapcd` | 49,659 | 49,175–50,037 | 18.9 | 30.0 | 30.0–32.4 |
+| 256 | TCP | 843,480 | 825,855–875,582 | 276.2 | 570.9 | 550.4–592.9 |
+| 256 | WebSocket | 648,907 | 642,893–649,705 | 348.9 | 761.3 | 758.3–768.0 |
+| 256 | HTTP/2 | 435,947 | 432,221–443,664 | 538.1 | 1,046.0 | 1,046.0–1,046.5 |
+| 256 | Direct RDMA | 3,146,818 | 3,099,902–3,177,047 | 79.0 | 140.8 | 139.8–143.6 |
+| 256 | RDMA via `ruapcd` | 2,819,971 | 2,812,685–2,830,496 | 89.0 | 147.2 | 146.2–147.6 |
 
-With one outstanding call, HTTP/2 p99 reached 108.2 µs in the third run.
-That run also had the lowest HTTP/2 rate at this concurrency. All three
-runs passed reply verification.
+Single-call TCP latency varied across runs. Its p50 was 98.6 µs in the
+first run, 31.2 µs in the second and 31.3 µs in the third. All three runs
+passed reply verification and are included in the table.
 
 ## 1 MiB remote memory
 
@@ -53,16 +53,16 @@ allocation, write pattern generation and per-call checks.
 
 | Operation | Transport | MiB/s | Range (MiB/s) | p50 (µs) | p99 (µs) | p99 range (µs) |
 |---|---|---:|---:|---:|---:|---:|
-| Read | TCP | 4,235.3 | 4,042.6–4,302.6 | 3,774.5 | 4,268.0 | 4,184.1–4,444.2 |
-| Read | WebSocket | 2,616.7 | 2,615.7–2,635.3 | 6,033.4 | 9,986.0 | 9,969.7–10,313.7 |
-| Read | HTTP/2 | 1,732.3 | 1,723.1–1,774.6 | 9,207.8 | 10,395.6 | 10,133.5–10,485.8 |
-| Read | Direct RDMA | 22,646.5 | 22,646.4–22,646.6 | 698.9 | 935.4 | 910.3–945.2 |
-| Read | RDMA via `ruapcd` | 22,646.3 | 22,646.1–22,646.5 | 700.4 | 914.4 | 905.2–932.9 |
-| Write | TCP | 3,978.6 | 3,727.0–4,231.8 | 4,010.0 | 4,714.5 | 4,276.2–4,804.6 |
-| Write | WebSocket | 2,718.9 | 2,629.6–2,902.2 | 5,787.6 | 6,524.9 | 6,086.7–7,450.6 |
-| Write | HTTP/2 | 2,141.5 | 2,116.4–2,175.1 | 7,483.4 | 8,601.6 | 8,585.2–8,749.1 |
-| Write | Direct RDMA | 22,646.7 | 22,646.4–22,646.9 | 698.9 | 989.7 | 980.0–1,006.6 |
-| Write | RDMA via `ruapcd` | 22,646.5 | 22,646.3–22,646.9 | 699.4 | 995.8 | 993.3–1,001.0 |
+| Read | TCP | 4,077.2 | 4,008.4–4,131.0 | 3,921.9 | 4,472.8 | 4,431.9–4,579.3 |
+| Read | WebSocket | 2,537.3 | 2,381.3–2,609.3 | 6,189.1 | 10,330.1 | 10,190.8–11,100.2 |
+| Read | HTTP/2 | 1,778.9 | 1,691.0–1,785.8 | 8,945.7 | 10,281.0 | 10,149.9–10,879.0 |
+| Read | Direct RDMA | 22,646.4 | 22,646.0–22,646.7 | 699.4 | 917.0 | 902.1–939.0 |
+| Read | RDMA via `ruapcd` | 22,646.3 | 22,643.4–22,646.6 | 700.4 | 913.4 | 904.7–923.6 |
+| Write | TCP | 3,903.1 | 3,797.9–4,193.8 | 4,098.0 | 4,608.0 | 4,390.9–4,739.1 |
+| Write | WebSocket | 2,816.5 | 2,692.1–2,844.1 | 5,644.3 | 6,430.7 | 6,025.2–7,036.9 |
+| Write | HTTP/2 | 2,109.5 | 2,048.1–2,136.9 | 7,598.1 | 8,765.4 | 8,691.7–9,044.0 |
+| Write | Direct RDMA | 22,646.8 | 22,646.4–22,647.1 | 698.9 | 999.4 | 965.6–999.9 |
+| Write | RDMA via `ruapcd` | 22,647.1 | 22,646.6–22,647.1 | 699.9 | 984.6 | 965.6–1,013.8 |
 
 MiB/s counts the application payload once per successful call. Both RDMA
 operations use READ at the receiving end. The [default port limit](rdma-capacity.md#nic-limits)
@@ -79,13 +79,13 @@ After two seconds of warmup, each client issued measured calls for five
 seconds. The [measured duration](../ruapc-demo/README.md#load-testing)
 includes time to finish outstanding calls.
 
-All 60 clients passed warmup and verified **119,000,942 measured calls
+All 60 clients passed warmup and verified **122,768,470 measured calls
 with zero failures**. We matched all 96 queue pairs (QPs) to server
 activations by `attempt_id`, four per RDMA sample.
 
 When a direct client or `ruapcd` exits, its QPs become invalid. A subsequent
 server send can exhaust its retries. The server logged one expected
-`IBV_WC_RETRY_EXC_ERR` per QP, 15.7–17.9 seconds after the corresponding
+`IBV_WC_RETRY_EXC_ERR` per QP, 16.9–17.8 seconds after the corresponding
 client reported its results. There were no other warnings or errors.
 
 ## Test setup
@@ -110,11 +110,17 @@ All cases used MessagePack and one server IP. Each process set
 [separate budgets](rdma-manager.md#capacity) for transport, staging and replies.
 Each stream client used one connection. HTTP/2 used the
 [typed bidirectional stream](../ruapc-demo/README.md#http-and-openapi).
+
 Both RDMA modes used TCP bootstrap, four CQ pollers, 16 dispatch tasks
-and eight posted receives per QP. With one eligible server NIC, the direct
-client's [minimum of four QPs per peer](rdma-connection.md#connection-targets)
+and eight posted receives per QP. Each sample used one [QoS session](rdma-connection.md#request-level-rdma-qos)
+with the default service level and traffic class (both zero). With one
+eligible server NIC, the direct client's [minimum of four QPs per session](rdma-connection.md#connection-targets)
 matched the daemon's target of four per remote NIC. In managed runs, one
 application shared the client CPU budget with the daemon.
+
+We kept the default [per-NIC limits](rdma-capacity.md#nic-limits) of 32
+outstanding READ work requests and 32 concurrent `remote_write` calls.
+Peer read credits were disabled (`max_inflight_peer_reads = 0`).
 
 ## Reproduce the measurements
 
@@ -124,7 +130,7 @@ ignored `Cargo.lock` from another version. Install the
 and build once from the workspace root. If you have the original `Cargo.lock`,
 copy it there first. A fresh resolution can change dependencies.
 The lockfile SHA-256 for this build was
-`6a4c80349d1d83dca856249f10dce8b85121499be7ab3569a352ac671fe304aa`.
+`996c5e22aac053eb58c14f8e1b541f3d9ffd15642bbfd4fde39835ff96df309f`.
 
 ```bash
 set -euo pipefail
@@ -148,14 +154,11 @@ binaries select their allocator independently of the linked `ruapc` library.
 
 Both hosts need Bash, `numactl` and enough locked memory for RDMA. Copy
 `target/release/server` to the server host. Copy `client` and `ruapcd` from
-the same build plus [`ruapcd-throughput.json`](https://github.com/SF-Zhou/ruapc/blob/bbb34a1a4d17bce43c6ed90d2e2e6b285a57dd67/ruapc-demo/ruapcd-throughput.json)
+the same build plus [`ruapcd-throughput.json`](https://github.com/SF-Zhou/ruapc/blob/ab060ce358c6c4e086b847b898b1c332ddac505e/ruapc-demo/ruapcd-throughput.json)
 from the measured revision to the client host.
 
-The commands below retain the measured revision's numeric arguments.
-For a current build, use the [current daemon configuration](../ruapc-demo/ruapcd-throughput.json)
-and specify [explicit units](configuration.md) with `--pool-mem 1GiB`,
-`--poll-spin 50us`, `--duration 7s --warmup 2s` and either
-`--payload-size 16B` or `--buffer-size 1MiB`.
+Use [explicit units](configuration.md) for durations and sizes in both the
+CLI and the daemon configuration.
 
 In both shells, replace `addr` with the server's listening address and
 `nic` with the local RDMA device. Choose
@@ -166,7 +169,7 @@ NIC and check that the IP route uses the same port.
 addr=192.0.2.1:8000
 nic=mlx5_0
 rdma=(--rdma-devices "$nic" --conns-per-peer 4 --poll-threads 4
-      --dispatch-workers 16 --recv-queue-len 8 --poll-spin-us 50)
+      --dispatch-workers 16 --recv-queue-len 8 --poll-spin 50us)
 ```
 
 Start the server in the directory containing the binary.
@@ -176,7 +179,7 @@ out=$(mktemp -d)
 echo "Logs in $out"
 RUST_LOG=info,ruapc::rdma::rdma_socket_pool::accept=debug \
   numactl -C 0-27 -m 0 ./server "$addr" --listen-mode unified \
-  --worker-threads 22 --pool-mem-mb 1024 "${rdma[@]}" >"$out/server.log" 2>&1
+  --worker-threads 22 --pool-mem 1GiB "${rdma[@]}" >"$out/server.log" 2>&1
 ```
 
 Once the server is listening, run the script below on the client host
@@ -200,8 +203,8 @@ sample() (
   local mode=$1 rpc=$2 count=$3
   local log="$out/$round-$rpc-$count-$mode"
   local scheme=$mode cpus=0-27 workers=22
-  local route=() size=(--buffer-size 1048576)
-  if [[ $rpc == echo ]]; then size=(--payload-size 16); fi
+  local route=() size=(--buffer-size 1MiB)
+  if [[ $rpc == echo ]]; then size=(--payload-size 16B); fi
   case $mode in
     direct)
       scheme=tcp+rdma
@@ -222,8 +225,8 @@ sample() (
       route=(--ruapcd "$log.sock") ;;
   esac
   numactl -C "$cpus" -m 0 ./client "$scheme://$addr" "${route[@]}" \
-    --worker-threads "$workers" --pool-mem-mb 1024 --bench --use-msgpack \
-    --secs 7 --warmup-secs 2 --rpc "$rpc" --coroutines "$count" "${size[@]}" \
+    --worker-threads "$workers" --pool-mem 1GiB --bench --use-msgpack \
+    --duration 7s --warmup 2s --rpc "$rpc" --coroutines "$count" "${size[@]}" \
     >"$log.client" 2>&1
   grep -E 'requests: [1-9][0-9]* ok, 0 fails,' "$log.client"
 )

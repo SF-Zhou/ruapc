@@ -1,5 +1,5 @@
 //! The controller owns a bounded set of attempts. A slot is local to one
-//! remote NIC in one peer. Draining QPs no longer occupy their old slots.
+//! remote NIC in one QoS session. Draining QPs no longer occupy their old slots.
 
 use super::{RdmaPathInfo, Stripe, next_attempt_id};
 

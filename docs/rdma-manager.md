@@ -345,7 +345,7 @@ smallest of twice the startup QP estimate, lanes per SDK and Tokio thread
 count, with a minimum of one. The count stays fixed for the daemon's lifetime.
 A data worker is a Tokio task. It can move between runtime threads.
 
-When comparing a single session with several QoS pairs, hold the number
+When comparing one QoS pair with several, hold the number
 of workers and lanes constant as well as the total number of active QPs.
 For example, with 12 lanes and 16 Tokio threads, one session targeting
 four QPs selects eight workers. Two sessions targeting two QPs each
@@ -512,9 +512,9 @@ call uses a full named MessagePack control. Both forms carry the request
 size information, deadlines, QoS pair, optional memory descriptors and
 [application metadata](middleware.md#metadata-and-extensions). Each
 submission owns its fields. The template never caches their values.
-The descriptor decoder checks the read and write counts independently against
-the [per-space limit](remote-memory.md#spaces-and-copy-operations) before
-allocation. For a full control the daemon checks them after decoding,
+The descriptor decoder checks the read, write and body region counts
+independently against the [per-space limit](remote-memory.md#spaces-and-copy-operations)
+before allocation. For a full control the daemon checks them after decoding,
 before admission.
 
 The [fixed descriptors](../ruapc-wire/src/ipc/descriptor.rs) use the
@@ -533,7 +533,8 @@ use the named `Control::Failed` message.
 | Close pending READ | 16 | ID |
 | Inline reply | 16 | ID, `ReplyHeader` and inline length |
 | Reused request buffer | 32 | ID, `ReplyHeader`, grant generation and payload length |
-| RX reply | 32 | ID, `ReplyHeader`, publication generation, offset and payload length |
+| Single-block RX reply | 32 | ID, `ReplyHeader`, publication generation, slot and payload length |
+| Grouped RX reply | 24 plus 8 per block | ID, `ReplyHeader`, publication generation, block count and ordered slot/length pairs |
 | Cancel | 16 | ID |
 
 Submit encodes the service level in the high four option bits, followed
@@ -780,7 +781,7 @@ for cancellation, publication races and DMA settlement.
 | Resource | Scope |
 |---|---|
 | RDMA sessions, paths and connection establishment | One shared daemon state. Each [complete endpoint](endpoints.md) has a session per admitted QoS pair. Each call carries its SDK client's timeout and retry settings. |
-| READ concurrency and throughput | All clients share the daemon's [NIC limits](rdma-capacity.md#nic-limits) for READs issued by the daemon |
+| RDMA transfers | All clients share the daemon's [NIC limits](rdma-capacity.md#nic-limits) for local READs, outgoing writes and reads by peers, and its per-port bandwidth budgets. |
 | CQ capacity and path selection | The daemon's [RDMA settings](rdma-capacity.md) across all clients |
 | Application buffers | One [application pool](#application-memory) per SDK state sized by the client's `buffer_pool_memory`. The application's cgroup controls container memory. |
 | Serialized request staging | Additional, lazy pool. Each SDK state caps staging at its `buffer_pool_memory`; all SDKs share a separate daemon staging budget capped by the daemon's `buffer_pool_memory`. Both caps have a ceiling of 4 GiB + 64 MiB on 64-bit hosts, leaving room for allocation rounding when serving a maximum body |
@@ -843,9 +844,9 @@ credits and provide no evidence of DMA completion.
 
 Each direction shares a [ring budget](../ruapc-bufpool/README.md#ipc-rings)
 across lanes. A single lane gets 1 MiB in each direction. With 12 lanes,
-each ring has 128 KiB. Without a memory extension, 4096 submissions
-with a request grant need 256 KiB of descriptor space. Region lists can span
-additional drains. A busy lane can still fill its
+each ring has 128 KiB. With a request grant and no memory extension or
+application metadata, 4096 submissions need 256 KiB of descriptor space.
+Region lists and metadata can span additional drains. A busy lane can still fill its
 own ring, especially with inline bytes. Larger frames span several reads.
 IPC admission counts logical calls across connections, while a single RDMA
 SEND can carry multiple RPC frames. Changing physical QP depth or negotiating

@@ -726,7 +726,7 @@ includes prepared inbound QPs and draining paths.
 |---|---|
 | `session_id`, `qp_num` | Local logical session and physical QP number. |
 | `qos` | Requested service level and traffic class for this session. Omitted when both are zero. |
-| `slot` | Outbound slot on a remote NIC. A draining path and its active replacement can share one. |
+| `slot` | Outbound slot on a remote NIC within one QoS session. A draining path and its active replacement can share one. Inbound paths and paths draining after session retirement have no slot. |
 | `healthy`, `suspect` | A healthy QP has no transport error. It must also be active for session routing. A timeout or progress stall can lower its preference. |
 | `stalled`, `stall_count` | A stall includes recovery verification. The count covers distinct episodes over the QP's lifetime, including the current one. |
 | `pending_fill_peers` | Endpoints filling targets or waiting for a retry, including during the first batch. An endpoint can appear once per QoS pair. |
@@ -799,8 +799,8 @@ per-device recovery slots and stop on progress, drain or closure.
 
 Only explicit absence retires a path (`PathGone`) or its entire original
 generation (`SessionGone`). Presence says nothing about transport health.
-Errors, timeouts and older peers without this method leave the path and
-periodic timeout count unchanged. No result permits replay of an accepted RPC.
+Errors and timeouts leave the path and periodic timeout count unchanged.
+No result permits replay of an accepted RPC.
 
 A lone request can lose its reply without either clock firing. With both
 fast detection and RPC probes enabled, the poller samples one request ID
@@ -947,12 +947,11 @@ Bootstrap v11 requires support for [source read credits](rdma-capacity.md#nic-li
 and `service_level` in every prepare request. Upgrade the RDMA server and
 initiators, including `ruapcd`, together.
 
-Replace the version 6 configuration key `max_large_msg_size` with
-`max_body_bytes`. The new limit
-counts only encoded payload bytes. The inline limit still counts the full
-frame, including metadata and any transfer descriptors. An advertisement
-omits `max_body_bytes` when zero. A missing field or an explicit zero on
-either peer selects inline-only transfer in both directions.
+`max_body_bytes` counts only encoded payload bytes. The inline limit
+`max_msg_size` counts the full frame, including metadata and any transfer
+descriptors. An advertisement omits `max_body_bytes` when zero. A missing
+field or an explicit zero on either peer selects inline-only transfer in
+both directions.
 
 Each peer sets its own
 [`max_inflight_large_bytes` budget](rdma-capacity.md#large-payload-admission-and-cleanup),

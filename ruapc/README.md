@@ -9,10 +9,7 @@ and return types for its server implementation and generated clients.
 
 **Alpha releases can break compatibility.** Check the
 [migration notes](https://github.com/SF-Zhou/ruapc/blob/main/CHANGELOG.md)
-before upgrading. The quick start uses
-[0.2.0-alpha.12](https://github.com/SF-Zhou/ruapc/blob/v0.2.0-alpha.12/ruapc/README.md).
-RPC middleware, `ClientRequest`, request metadata and per-call RDMA QoS are available on
-`main` and have yet to ship in a release.
+before upgrading.
 
 For the design and a complete service using remote reads and writes across
 transports, see the [project README](https://github.com/SF-Zhou/ruapc#example).
@@ -26,7 +23,7 @@ libraries. Add these dependencies to your application's `Cargo.toml`.
 
 ```toml
 [dependencies]
-ruapc = "0.2.0-alpha.12"
+ruapc = "0.2.0-alpha.13"
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -89,7 +86,7 @@ To rename the trait without changing the wire name, set
 The request, application response and error types need Serde and
 `schemars::JsonSchema`. Custom errors also implement `std::error::Error`
 and `From<ruapc::Error>`. See the
-[service macro](https://docs.rs/ruapc-macro/0.2.0-alpha.12/ruapc_macro/#names)
+[service macro](https://docs.rs/ruapc-macro/0.2.0-alpha.13/ruapc_macro/#names)
 for naming and signature rules.
 
 `Context` holds shared runtime state and the selected endpoint. Reuse it or
@@ -108,8 +105,9 @@ check. Implement `ruapc::Middleware` to run code before and after
 Use `client.with_metadata(fields).echo(&ctx, &req).await` to supply
 request fields. The first layer sees them through `call.metadata()`.
 Client layers can edit them with `call.outgoing_metadata_mut()`.
-Handlers read them with `ctx.metadata()`. Server layers can pass typed
-local data to handlers through `ctx.extensions()`. For nested calls, use
+Handlers read them with `ctx.metadata()`. Server layers insert typed local
+values through `call.extensions_mut()`. Handlers read them through
+`ctx.extensions()`. For nested calls, use
 [`Propagate`](https://github.com/SF-Zhou/ruapc/blob/main/docs/middleware.md#nested-and-reverse-calls)
 to forward selected fields.
 
@@ -166,16 +164,16 @@ for syntax, identity and address fallback.
 
 ## Call settings
 
-| [`Client`](https://docs.rs/ruapc/0.2.0-alpha.12/ruapc/struct.Client.html) field | Default | Effect |
+| [`Client`](https://docs.rs/ruapc/0.2.0-alpha.13/ruapc/struct.Client.html) field | Default | Effect |
 |---|---|---|
 | `connect_timeout` | 5 s | Shared connection budget across attempts and addresses |
 | `timeout` | 1 s | Response budget once connected, including send-queue admission |
 | `max_retries` | 2 | Additional attempts for transient failures before transport acceptance |
 | `use_msgpack` | `true` | Set to `false` for JSON payloads |
+| `rdma_qos` | `None` | Inherit `SocketPoolConfig::default_rdma_qos` for outbound RDMA calls |
+| `middleware` | `()` | Empty chain. Add layers with `with_middleware` after loading client settings. |
 
-On `main`, `Client::rdma_qos` defaults to `None` and inherits
-`SocketPoolConfig::default_rdma_qos`. Use
-`client.with_rdma_qos(qos).echo(&ctx, &req).await` to select a
+Use `client.with_rdma_qos(qos).echo(&ctx, &req).await` to select a
 [service level and traffic class](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-connection.md#request-level-rdma-qos)
 for one call, including through `ruapcd`.
 
@@ -184,7 +182,7 @@ never automatically replays such calls. Nested calls inherit the parent's
 remaining deadline. Running handlers can check `Context::is_expired()` to
 stop cooperatively.
 
-Set [`SocketPoolConfig::max_inflight_requests`](https://docs.rs/ruapc/0.2.0-alpha.12/ruapc/struct.SocketPoolConfig.html#structfield.max_inflight_requests)
+Set [`SocketPoolConfig::max_inflight_requests`](https://docs.rs/ruapc/0.2.0-alpha.13/ruapc/struct.SocketPoolConfig.html#structfield.max_inflight_requests)
 to cap concurrent handlers across generated services and built-in methods.
 Zero disables the cap. Custom `Router::add_method` callbacks manage their
 own admission.
@@ -233,6 +231,7 @@ For this example, add `serde_json = "1"` to the quick start dependencies.
 async fn example(client: &ruapc::Client, ctx: &ruapc::Context) -> ruapc::Result<()> {
     let request = serde_json::json!({"message": "Rua!"});
     let reply = ruapc::call_json(client, ctx, "EchoService/echo", &request).await?;
+    assert!(reply.is_ok());
     assert_eq!(reply.body, r#"{"Ok":"Rua!"}"#);
     Ok(())
 }
@@ -247,8 +246,8 @@ For repeated calls, validate the name once with
 Reuse `method.call(client, ctx, &request).await?` across requests.
 The method stores only the wire name and performs no schema lookup.
 
-`reply.body` contains the original JSON result. Check the `reply.is_ok`
-field on alpha.12. On `main`, call `reply.is_ok()` or match `reply.status`
+`reply.body` contains the original JSON result. Call `reply.is_ok()`
+to check for success or match `reply.status`
 to distinguish `Status::ApplicationError` from `Status::FrameworkError(kind)`.
 A local, transport or reply decoding failure returns `Err`. Use the typed
 API for RDMA callbacks or buffer attachments.
@@ -290,7 +289,7 @@ Enable the `rdma` feature for direct RDMA clients, RDMA servers and
 over the daemon's control socket without this feature.
 
 ```toml
-ruapc = { version = "0.2.0-alpha.12", features = ["rdma"] }
+ruapc = { version = "0.2.0-alpha.13", features = ["rdma"] }
 ```
 
 RDMA builds require a C compiler, `pkg-config`, libclang and libibverbs
@@ -310,7 +309,7 @@ and [RDMA configuration](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-co
 
 ## Documentation
 
-- [API reference](https://docs.rs/ruapc/0.2.0-alpha.12/ruapc/)
+- [API reference](https://docs.rs/ruapc/0.2.0-alpha.13/ruapc/)
 - [Guides and contracts](https://github.com/SF-Zhou/ruapc/blob/main/docs/README.md)
 - [Runnable demos](https://github.com/SF-Zhou/ruapc/blob/main/ruapc-demo/README.md)
 - [Two-host benchmark results](https://github.com/SF-Zhou/ruapc/blob/main/docs/benchmark-results.md)

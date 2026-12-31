@@ -31,7 +31,7 @@ pub(super) enum FillState {
     Idle,
     /// An incomplete fill alone does not prevent idle eviction.
     Filling,
-    /// Losing an active path keeps the peer desired until its targets recover.
+    /// Keep repairing lost paths until targets recover or the session retires.
     Recovering,
 }
 

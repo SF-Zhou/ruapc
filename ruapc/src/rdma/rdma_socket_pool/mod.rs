@@ -102,8 +102,8 @@ pub struct RdmaSocketPool {
     /// Per-device completion poll threads. Dropped before `peers` so
     /// the threads are joined and release their `Arc<RdmaSocket>` clones.
     pollers: DevicePollers,
-    /// Per-peer connection state. Dropped after tasks stop, before memory
-    /// registration and device resources.
+    /// Each endpoint groups its QoS sessions and shared slot budget.
+    /// Dropped after tasks stop, before registration and device resources.
     peers: PeerMap,
     /// Live connection count per local RDMA device (outbound + inbound),
     /// indexed like `devices`. Drives least-connections
@@ -135,7 +135,7 @@ pub struct RdmaSocketPool {
     maintenance_started: AtomicBool,
     /// Whether the independent connection health probe task has started.
     probe_started: AtomicBool,
-    /// Round-robin cursor selecting the next peer to rebalance.
+    /// Round-robin cursor selecting the next QoS session to rebalance.
     rebalance_cursor: AtomicUsize,
     /// Buffer pool bytes pinned by the receive rings of live connections.
     ring_bytes: Arc<AtomicUsize>,

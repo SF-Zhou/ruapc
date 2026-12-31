@@ -81,7 +81,7 @@ fn read_failure_error(reason: ReadFailure) -> Error {
     match reason {
         ReadFailure::Timeout => Error::new(
             ErrorKind::RdmaReadTimeout,
-            "RDMA READ exceeded rdma.remote_memory.read_timeout_ms".into(),
+            "RDMA READ exceeded rdma.remote_memory.read_timeout".into(),
         ),
         ReadFailure::RequestTimeout => Error::new(
             ErrorKind::Timeout,
@@ -149,8 +149,9 @@ impl ReadDeadline {
     }
 }
 
-/// Each nonempty application READ gets its own source grant. The registration
-/// domain and port survive a failed QP without keeping that QP alive.
+/// When the source requires credits, each nonempty application READ batch
+/// gets its own grant. Its registration domain and port survive a failed QP
+/// without keeping that QP alive.
 struct ReadCredit<'a> {
     ctx: &'a Context,
     grant: Option<(u64, Arc<RdmaIngress>)>,

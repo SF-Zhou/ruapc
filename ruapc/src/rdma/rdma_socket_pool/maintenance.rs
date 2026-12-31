@@ -1,4 +1,4 @@
-//! Periodic upkeep: dead-path pruning, idle-peer eviction and rebalancing.
+//! Periodic upkeep of paths and retirement of idle QoS sessions.
 //! Connection replenishment is shared with first use and recovery in `reconcile`.
 
 use std::{
@@ -26,9 +26,9 @@ use crate::{
 impl RdmaSocketPool {
     pub(super) const DESIRED_PEER_IDLE_TTL: Duration = Duration::from_secs(60);
 
-    /// Starts the background maintenance task on first use (when an
-    /// `Arc<State>` is available). The task holds only a `Weak<State>`;
-    /// it exits when the pool's supervisor stops or the state is dropped.
+    /// Starts maintenance and any separate idle sweep on first use.
+    /// Both tasks hold only a `Weak<State>` between ticks and exit when
+    /// the pool's supervisor stops or the state is dropped.
     pub(super) fn ensure_maintenance_task(&self, state: &Arc<State>) {
         let interval_ms = self.config.maintenance.interval_ms;
         let ttl = self.config.peers.qos_idle_timeout_ms;
@@ -77,8 +77,8 @@ impl RdmaSocketPool {
         });
     }
 
-    /// One maintenance tick: fail connections on dead local ports, prune
-    /// dead stripes, and replenish peers below their connection targets.
+    /// Fail connections on dead local ports, retire idle sessions and
+    /// schedule replenishment and rebalancing for the remaining sessions.
     pub(crate) fn run_maintenance(&self, state: &Arc<State>) {
         self.fail_paths_on_dead_ports();
         let now = Instant::now();

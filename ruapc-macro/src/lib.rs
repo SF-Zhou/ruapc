@@ -63,8 +63,8 @@
 //! ## Responses with buffers
 //!
 //! Declare `Result<BufferReply<T>, E>` to return an application response together
-//! with the client's local destination availability. The handler and both client
-//! types implement this same signature. Type aliases such as
+//! with the client's local destination availability. The handler and all three
+//! client types implement this same signature. Type aliases such as
 //! `ruapc::ResultBufferReply<T>` work because dispatch uses the underlying type,
 //! not its spelling.
 //!

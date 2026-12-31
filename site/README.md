@@ -39,7 +39,7 @@ checker but do not deploy.
 |---|---|
 | `index.html` | The complete page and its metadata. |
 | `assets/styles.css` | Design tokens, layout, motion and responsive rules. |
-| `assets/main.js` | Transport preview, code tabs, copy buttons, navigation and reveals. |
+| `assets/main.js` | Transport preview, code tabs, copy buttons, navigation, reveals and new-tab hints. |
 | `assets/fonts/` | Self-hosted Bricolage Grotesque, Instrument Serif and IBM Plex Mono, with their OFL licenses. |
 | `assets/img/` | Optimized mascot and social preview artwork. |
 | `scripts/check-site.py` | Dependency-free pre-deploy validation. |
@@ -61,10 +61,27 @@ README and the checker, then uploads it as the Pages artifact.
   [example dependencies](../README.md#example) after editing the snippets.
 - The "Measured on two hosts" panel summarizes
   [`docs/benchmark-results.md`](../docs/benchmark-results.md). Refresh the
-  revision, concurrency and results together after a new two-host run.
-- The "Shared client pool on Linux" strip summarizes
+  release, revision, date, concurrency and results together after a new
+  two-host run.
+- The "Wrap every call" section summarizes
+  [`docs/middleware.md`](../docs/middleware.md) and
+  [`docs/builtin-services.md#unary-http-request-metadata`](../docs/builtin-services.md#unary-http-request-metadata).
+  Its snippet extends the three tabs with application-supplied credentials
+  and a `verify_credentials(&[u8]) -> Option<Principal>` function. Keep both
+  buffer attachments on the `uppercase` call.
+- The "QoS per request" strip and "RDMA under control" card summarize
+  [`docs/rdma-connection.md`](../docs/rdma-connection.md) and
+  [`docs/rdma-capacity.md`](../docs/rdma-capacity.md). Keep settings and names
+  aligned with those guides.
+- The "Shared client RDMA pool on Linux" strip summarizes
   [`docs/rdma-manager.md`](../docs/rdma-manager.md). Keep its capabilities and
   names aligned with that guide.
+- Landing-page updates ship with the next release; do not add an "on `main`"
+  banner for unreleased features.
+- Keep landing-page copy concise and the toolkit compact: state the core idea
+  in the hero, leave enhancements to later sections, lead with the main claim
+  and one concrete point, and leave parameter lists, defaults and edge cases
+  to the linked guides.
 - The canonical URL, Open Graph metadata, sitemap and `robots.txt` use
   `https://sf-zhou.github.io/ruapc/`. Update all of them (and the root README
   link) together if the site moves to a custom domain.

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>RuaPC — Safe remote memory. Every wire.</title>
-  <meta name="description" content="RuaPC makes remote memory part of an ordinary async Rust service call: attach buffers to a typed request, transform them in the handler and write them back. Zero-copy over RDMA; validated copies over TCP, WebSocket and HTTP/2.">
+  <meta name="description" content="Attach buffers and metadata to typed async RPCs in Rust. RuaPC supports middleware, zero-copy RDMA and validated copies over TCP, WebSocket and HTTP/2.">
   <meta name="author" content="SF-Zhou">
   <meta name="generator" content="DeepSeek V4.1 Flash">
   <meta name="theme-color" content="#f7f1e4">
@@ -15,18 +15,18 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="RuaPC">
   <meta property="og:title" content="RuaPC — Safe remote memory. Every wire.">
-  <meta property="og:description" content="Safe remote memory and typed RPC for Rust. Attach buffers to a typed call, then move them zero-copy over RDMA or by validated copy over TCP, WebSocket and HTTP/2.">
+  <meta property="og:description" content="Safe remote memory and typed RPC for Rust. Attach buffers and request metadata to a typed call, wrap clients and servers in middleware, then move bytes zero-copy over RDMA or by validated copy over TCP, WebSocket and HTTP/2.">
   <meta property="og:url" content="https://sf-zhou.github.io/ruapc/">
   <meta property="og:image" content="https://sf-zhou.github.io/ruapc/assets/img/og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:type" content="image/png">
-  <meta property="og:image:alt" content="RuaPC — safe remote memory over TCP, WebSocket, HTTP/2 and RDMA.">
+  <meta property="og:image:alt" content="RuaPC — safe remote memory and typed RPC for Rust, with zero-copy RDMA and validated copies on every other wire.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="RuaPC — Safe remote memory. Every wire.">
-  <meta name="twitter:description" content="Attach buffers to a typed Rust call; move them zero-copy over RDMA or by validated copy over TCP, WebSocket and HTTP/2.">
+  <meta name="twitter:description" content="Attach buffers and metadata to a typed Rust call, wrap it in middleware, and move bytes zero-copy over RDMA or by validated copy over TCP, WebSocket and HTTP/2.">
   <meta name="twitter:image" content="https://sf-zhou.github.io/ruapc/assets/img/og.png">
-  <meta name="twitter:image:alt" content="RuaPC — safe remote memory. Every wire.">
+  <meta name="twitter:image:alt" content="RuaPC — safe remote memory and typed RPC for Rust, with zero-copy RDMA and validated copies on every other wire.">
 
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="./assets/img/apple-touch-icon.png">
@@ -62,14 +62,14 @@
     "@context": "https://schema.org",
     "@type": "SoftwareSourceCode",
     "name": "RuaPC",
-    "description": "Safe remote memory and typed RPC for Rust, with zero-copy RDMA and a shared buffer API over TCP, WebSocket and HTTP/2.",
+    "description": "Safe remote memory and typed RPC for Rust, with zero-copy RDMA, validated copies on TCP, WebSocket and HTTP/2, middleware, request metadata and per-call RDMA QoS.",
     "codeRepository": "https://github.com/SF-Zhou/ruapc",
     "programmingLanguage": "Rust",
     "license": [
       "https://github.com/SF-Zhou/ruapc/blob/main/LICENSE-MIT",
       "https://github.com/SF-Zhou/ruapc/blob/main/LICENSE-APACHE"
     ],
-    "version": "0.2.0-alpha.12",
+    "version": "0.2.0-alpha.13",
     "sameAs": "https://crates.io/crates/ruapc",
     "url": "https://sf-zhou.github.io/ruapc/"
   }
@@ -100,6 +100,7 @@
     <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></symbol>
     <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4 6v5c0 5 3.5 8 8 10 4.5-2 8-5 8-10V6z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></symbol>
     <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5M3 17l9 5 9-5"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h3M11 12h9M4 18h7M15 18h5"/><circle cx="16" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="13" cy="18" r="2"/></symbol>
     <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
     <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 2c.7 5.7 4.3 9.3 10 10-5.7.7-9.3 4.3-10 10-.7-5.7-4.3-9.3-10-10 5.7-.7 9.3-4.3 10-10Z"/></symbol>
@@ -126,6 +127,7 @@
         <a href="#code">The API</a>
         <a href="#memory">Remote memory</a>
         <a href="#transports">Transports</a>
+        <a href="#middleware">Middleware</a>
         <a href="#kit">Toolkit</a>
         <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/README.md" target="_blank" rel="noopener">Docs <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>
       </nav>
@@ -147,8 +149,9 @@
       <a href="#code">The API <span>02</span></a>
       <a href="#memory">Remote memory <span>03</span></a>
       <a href="#transports">Transports <span>04</span></a>
-      <a href="#kit">Toolkit <span>05</span></a>
-      <a href="#quickstart">Get started <span>06</span></a>
+      <a href="#middleware">Middleware <span>05</span></a>
+      <a href="#kit">Toolkit <span>06</span></a>
+      <a href="#quickstart">Get started <span>07</span></a>
       <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/README.md" target="_blank" rel="noopener">Documentation <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>
       <a class="mobile-gh" href="https://github.com/SF-Zhou/ruapc" target="_blank" rel="noopener">
         <svg class="icon icon--fill" aria-hidden="true"><use href="#i-github"/></svg> GitHub
@@ -164,7 +167,7 @@
         <div class="hero-copy">
           <p class="eyebrow" data-rise style="--d: 40ms">
             <span class="status-dot" aria-hidden="true"></span>
-            Safe remote memory <span class="eyebrow-divider">/</span> v0.2.0-alpha.12
+            Safe remote memory <span class="eyebrow-divider">/</span> v0.2.0-alpha.13
           </p>
           <h1 class="hero-title">
             <span class="hero-line" data-rise style="--d: 100ms">Remote memory.</span>
@@ -172,8 +175,9 @@
           </h1>
           <p class="lede" data-rise style="--d: 260ms">
             Attach input and output buffers to a typed async call. The handler
-            reads the input, transforms it locally and writes the result back.
-            RDMA moves bytes directly between registered buffers.
+            reads the input, transforms it in place and writes the result back.
+            RDMA moves bytes directly between registered buffers. TCP, WebSocket
+            and HTTP/2 use validated copies.
           </p>
           <div class="hero-actions" data-rise style="--d: 330ms">
             <a class="btn btn--primary" href="#quickstart">Start building <svg class="icon" aria-hidden="true"><use href="#i-arrow-down"/></svg></a>
@@ -181,8 +185,8 @@
           </div>
           <div class="install-bar" data-rise style="--d: 400ms">
             <span class="install-prompt" aria-hidden="true">$</span>
-            <code>cargo add ruapc@0.2.0-alpha.12</code>
-            <button class="copy-btn" type="button" data-copy-text="cargo add ruapc@0.2.0-alpha.12" aria-label="Copy cargo add ruapc@0.2.0-alpha.12">
+            <code>cargo add ruapc@0.2.0-alpha.13</code>
+            <button class="copy-btn" type="button" data-copy-text="cargo add ruapc@0.2.0-alpha.13" aria-label="Copy cargo add ruapc@0.2.0-alpha.13">
               <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-copy"/></svg>
               <span class="copy-label">Copy</span>
             </button>
@@ -260,10 +264,10 @@
     <div class="marquee" aria-hidden="true">
       <div class="marquee-track">
         <div class="marquee-group">
-          <span>TCP</span><span class="spark">✦</span><span>WebSocket</span><span class="spark">✦</span><span>HTTP/2</span><span class="spark">✦</span><span>RDMA</span><span class="spark">✦</span><span>Managed RDMA</span><span class="spark">✦</span><span>Remote memory</span><span class="spark">✦</span><span>Reverse RPC</span><span class="spark">✦</span><span>OpenAPI</span><span class="spark">✦</span><span>MessagePack</span><span class="spark">✦</span>
+          <span>TCP</span><span class="spark">✦</span><span>WebSocket</span><span class="spark">✦</span><span>HTTP/2</span><span class="spark">✦</span><span>RDMA</span><span class="spark">✦</span><span>Managed RDMA</span><span class="spark">✦</span><span>Remote memory</span><span class="spark">✦</span><span>Reverse RPC</span><span class="spark">✦</span><span>Middleware</span><span class="spark">✦</span><span>Metadata</span><span class="spark">✦</span><span>Per-call QoS</span><span class="spark">✦</span><span>OpenAPI</span><span class="spark">✦</span><span>MessagePack</span><span class="spark">✦</span>
         </div>
         <div class="marquee-group">
-          <span>TCP</span><span class="spark">✦</span><span>WebSocket</span><span class="spark">✦</span><span>HTTP/2</span><span class="spark">✦</span><span>RDMA</span><span class="spark">✦</span><span>Managed RDMA</span><span class="spark">✦</span><span>Remote memory</span><span class="spark">✦</span><span>Reverse RPC</span><span class="spark">✦</span><span>OpenAPI</span><span class="spark">✦</span><span>MessagePack</span><span class="spark">✦</span>
+          <span>TCP</span><span class="spark">✦</span><span>WebSocket</span><span class="spark">✦</span><span>HTTP/2</span><span class="spark">✦</span><span>RDMA</span><span class="spark">✦</span><span>Managed RDMA</span><span class="spark">✦</span><span>Remote memory</span><span class="spark">✦</span><span>Reverse RPC</span><span class="spark">✦</span><span>Middleware</span><span class="spark">✦</span><span>Metadata</span><span class="spark">✦</span><span>Per-call QoS</span><span class="spark">✦</span><span>OpenAPI</span><span class="spark">✦</span><span>MessagePack</span><span class="spark">✦</span>
         </div>
       </div>
     </div>
@@ -274,7 +278,7 @@
           <p class="kicker reveal"><span class="kicker-num">01</span> Why RuaPC</p>
           <div class="section-head-main">
             <h2 class="reveal">The transport is a detail.<br><span class="serif-accent">Your bytes aren't.</span></h2>
-            <p class="section-lede reveal">Use one service and buffer API over TCP, WebSocket, HTTP/2 and RDMA. A call can time out while an RDMA READ still owns the destination. RuaPC waits for safe recovery before returning lent buffers.</p>
+            <p class="section-lede reveal">One service and buffer API across TCP, WebSocket, HTTP/2 and RDMA. If a call times out during an RDMA READ, RuaPC waits for the READ to settle before returning lent buffers.</p>
           </div>
         </div>
 
@@ -283,19 +287,19 @@
             <div class="icon-box" aria-hidden="true"><svg class="icon"><use href="#i-shield"/></svg></div>
             <span class="micro-label">A / Ownership</span>
             <h3>Borrow in. Lend out.</h3>
-            <p>Clients and handlers borrow immutable sources. Clients can lend destination buffers through <code>&amp;mut</code> slots or transfer ownership to the call.</p>
+            <p>Clients and handlers borrow immutable sources. Clients lend destinations through <code>&amp;mut</code> slots or transfer ownership to the call.</p>
           </article>
           <article class="principle reveal">
             <div class="icon-box" aria-hidden="true"><svg class="icon"><use href="#i-code"/></svg></div>
             <span class="micro-label">B / Codegen</span>
             <h3>Typed end to end.</h3>
-            <p><code>#[ruapc::service]</code> generates typed client methods, server dispatch and OpenAPI schemas. Handlers and clients share the declared return types, including <code>BufferReply&lt;T&gt;</code>.</p>
+            <p><code>#[ruapc::service]</code> generates typed clients, server dispatch and OpenAPI schemas. Client and server middleware wrap the same contract.</p>
           </article>
           <article class="principle reveal">
             <div class="icon-box" aria-hidden="true"><svg class="icon"><use href="#i-network"/></svg></div>
             <span class="micro-label">C / Transports</span>
             <h3>One endpoint contract.</h3>
-            <p>Each endpoint pairs a transport with one or more equivalent server addresses. Within a client pool, calls to the same endpoint share an entry.</p>
+            <p>An endpoint combines a transport with a complete group of equivalent server addresses. RDMA sessions also depend on the requested QoS pair.</p>
           </article>
         </div>
 
@@ -307,22 +311,22 @@
           <dl class="proof-stats">
             <div class="proof-stat">
               <dt>16 B echo, p50 · direct RDMA</dt>
-              <dd>16.4 <span>µs</span></dd>
+              <dd>16.3 <span>µs</span></dd>
             </div>
             <div class="proof-stat">
               <dt>256 concurrent calls · direct RDMA</dt>
-              <dd>3.13 <span>M RPC/s</span></dd>
+              <dd>3.15 <span>M RPC/s</span></dd>
             </div>
             <div class="proof-stat">
               <dt>256 concurrent calls · via ruapcd</dt>
-              <dd>2.69 <span>M RPC/s</span></dd>
+              <dd>2.82 <span>M RPC/s</span></dd>
             </div>
             <div class="proof-stat">
               <dt>1 MiB reads and writes · both RDMA modes</dt>
               <dd>~190 <span>Gb/s</span></dd>
             </div>
           </dl>
-          <p class="proof-note">Medians of three runs at <code>bbb34a1</code> on 200 Gb/s Ethernet with jemalloc enabled and metrics disabled. The 16 B echo tests used one outstanding call for latency and 256 for throughput. The client ran 16 verified transfers at a time under the default 95% port limit.</p>
+          <p class="proof-note">Medians of three runs for 0.2.0-alpha.13 (<code>ab060ce</code>, 2026-12-31) on 200 Gb/s Ethernet with jemalloc enabled and metrics disabled. The 16 B echo used one outstanding call for latency and 256 for throughput. The 1 MiB tests ran 16 verified transfers at a time under the default 95% port limit.</p>
         </div>
       </div>
     </section>
@@ -451,6 +455,7 @@
               <ul>
                 <li>A typed client with the handler's methods.</li>
                 <li>Server dispatch and an OpenAPI schema.</li>
+                <li>Same trait on <code>Client</code>, <code>ClientRequest</code> and <code>ClientWithBuffers</code>.</li>
                 <li>Both sides return <code>BufferReply&lt;T&gt;</code>. Only <code>T</code> is serialized on success.</li>
               </ul>
               <a class="text-link" href="https://github.com/SF-Zhou/ruapc/blob/main/ruapc-macro/src/lib.rs" target="_blank" rel="noopener">Service macro reference <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>
@@ -459,8 +464,8 @@
               <span class="micro-label">What you get</span>
               <h3>Bytes in place, ownership intact.</h3>
               <ul>
-                <li><code>remote_read</code> fills local buffers from the pool.</li>
-                <li>The handler transforms them in place, with no serialization.</li>
+                <li><code>remote_read</code> fills local buffers.</li>
+                <li>The handler transforms bytes in place, with no serialization.</li>
                 <li><code>remote_write</code> borrows the buffers and returns a receipt.</li>
               </ul>
               <a class="text-link" href="https://github.com/SF-Zhou/ruapc/blob/main/docs/remote-memory.md" target="_blank" rel="noopener">Remote memory guide <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>
@@ -471,7 +476,7 @@
               <ul>
                 <li>The client borrows <code>src</code> and lends <code>dst</code> through <code>&amp;mut</code>.</li>
                 <li>The same generated method works on every wire.</li>
-                <li>The call restores lent buffers before it returns.</li>
+                <li>A completed call restores lent buffers, even on error. A dropped call may leave the slot empty.</li>
               </ul>
               <a class="text-link" href="https://github.com/SF-Zhou/ruapc/blob/main/docs/safe-boundaries.md" target="_blank" rel="noopener">Buffer ownership contract <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>
             </div>
@@ -485,11 +490,11 @@
         <div class="memory-copy">
           <p class="kicker reveal"><span class="kicker-num">03</span> Remote memory</p>
           <h2 class="reveal">Move bytes.<br><span class="serif-accent">Keep ownership.</span></h2>
-          <p class="section-lede reveal">Several handlers can share immutable sources. Use <code>CopyOp</code> to select ranges across buffers. RuaPC checks bounds and rejects overlapping destinations within a batch.</p>
+          <p class="section-lede reveal">Share immutable sources across handlers. <code>CopyOp</code> selects ranges across buffers. RuaPC checks bounds and rejects overlapping destinations within a batch.</p>
           <ul class="checklist reveal">
             <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> Borrow sources and lend or transfer destinations.</li>
             <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> The runtime holds destinations until RDMA work settles.</li>
-            <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> The same buffer API over TCP, WebSocket, typed HTTP/2 and RDMA.</li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> The same buffer API on TCP, WebSocket, typed HTTP/2 and RDMA.</li>
           </ul>
           <div class="link-row reveal">
             <a class="text-link" href="https://github.com/SF-Zhou/ruapc/blob/main/docs/remote-memory.md" target="_blank" rel="noopener">Remote memory guide <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>
@@ -550,7 +555,7 @@
           <p class="kicker reveal"><span class="kicker-num">04</span> The wires</p>
           <div class="section-head-main">
             <h2 class="reveal">Pick a wire.<br><span class="serif-accent">Keep the code.</span></h2>
-            <p class="section-lede reveal">Choose the transport in the endpoint. The same service can copy buffers over TCP, WebSocket and HTTP/2 or use zero-copy RDMA between registered buffers.</p>
+            <p class="section-lede reveal">Choose the transport in the endpoint. The same service copies buffers on TCP, WebSocket and HTTP/2 or moves them zero-copy over RDMA. Middleware, metadata and deadlines work on every wire.</p>
           </div>
         </div>
 
@@ -561,7 +566,7 @@
               <svg class="icon" aria-hidden="true"><use href="#i-cable"/></svg>
             </div>
             <h3>TCP</h3>
-            <p class="t-desc">The default listener supports persistent TCP streams, reverse RPC and validated buffer copies.</p>
+            <p class="t-desc">Default listener with persistent streams, reverse RPC and validated buffer copies.</p>
             <code class="t-endpoint">tcp://127.0.0.1:8000</code>
             <ul class="t-tags">
               <li>persistent</li><li>reverse RPC</li><li>buffer copies</li>
@@ -575,7 +580,7 @@
               <svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg>
             </div>
             <h3>WebSocket</h3>
-            <p class="t-desc">An HTTP/1.1 upgrade opens a bidirectional WebSocket with the same buffer API.</p>
+            <p class="t-desc">HTTP/1.1 upgrade to a bidirectional WebSocket with the same buffer API.</p>
             <code class="t-endpoint">ws://127.0.0.1:8000</code>
             <ul class="t-tags">
               <li>persistent</li><li>HTTP upgrade</li><li>reverse RPC</li>
@@ -589,7 +594,7 @@
               <svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg>
             </div>
             <h3>HTTP/2</h3>
-            <p class="t-desc">Typed streams for reverse RPC and remote memory, plus plain JSON POST for ordinary callers.</p>
+            <p class="t-desc">Typed streams support reverse RPC and remote memory. Unary JSON POST imports selected headers as metadata.</p>
             <code class="t-endpoint">http://127.0.0.1:8000</code>
             <ul class="t-tags">
               <li>h2 streams</li><li>JSON POST</li><li>RapiDoc</li>
@@ -603,10 +608,10 @@
               <svg class="icon" aria-hidden="true"><use href="#i-chip"/></svg>
             </div>
             <h3>RDMA</h3>
-            <p class="t-desc">RDMA READ transfers bytes in both directions. TCP, WebSocket or HTTP carries setup. Sessions can move unposted requests to a surviving path.</p>
+            <p class="t-desc">RDMA READ moves bytes in both directions. TCP, WebSocket or HTTP carries bootstrap. Each call can select its own QoS pair.</p>
             <code class="t-endpoint">tcp+rdma://127.0.0.1:8000</code>
             <ul class="t-tags">
-              <li>optional</li><li>zero-copy</li><li>RDMA READ</li>
+              <li>optional</li><li>zero-copy</li><li>RDMA READ</li><li>per-call QoS</li>
             </ul>
             <p class="t-foot">feature = "rdma"</p>
           </article>
@@ -616,31 +621,131 @@
           <svg class="icon icon--large" aria-hidden="true"><use href="#i-server"/></svg>
           <div>
             <strong>Configurable listener</strong>
-            <p>Choose any combination of TCP, WebSocket and HTTP on one port. With RDMA enabled, the selected protocols also carry bootstrap.</p>
+            <p>Combine TCP, WebSocket and HTTP on one port. With RDMA enabled, the selected protocols also carry bootstrap.</p>
           </div>
           <code>ListenMode::UNIFIED</code>
+        </div>
+
+        <div class="unified-strip unified-strip--qos reveal">
+          <svg class="icon icon--large" aria-hidden="true"><use href="#i-layers"/></svg>
+          <div>
+            <strong>QoS per request</strong>
+            <p>Set <code>RdmaQos</code> on a call to override the client and pool defaults. Calls share a session when the endpoint, service level and traffic class match. Idle sessions can retire after <code>qos_idle_timeout</code> (default <code>1h</code>).</p>
+          </div>
+          <code>client.with_rdma_qos(qos)</code>
         </div>
 
         <div class="unified-strip unified-strip--managed reveal">
           <svg class="icon icon--large" aria-hidden="true"><use href="#i-share"/></svg>
           <div>
-            <strong>Shared client pool on Linux</strong>
-            <p>Mutually trusted clients share RDMA sessions through <code>ruapcd</code>. Each client allocates its own application pool. The daemon registers it and owns the devices. Use <code>ruapc admin</code> for live diagnostics.</p>
+            <strong>Shared client RDMA pool on Linux</strong>
+            <p>Mutually trusted Linux applications can share one <code>ruapcd</code>. The daemon registers the pool of each client, owns the devices and enforces limits. Use <code>ruapc admin</code> for read-only diagnostics, and keep the control socket private.</p>
           </div>
           <code>rdma_manager_sock</code>
         </div>
 
-        <p class="section-note reveal">Typed HTTP/2 streams support reverse RPC and remote memory. Ordinary HTTP POST calls are plain JSON and cannot attach buffers. Read the <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/endpoints.md" target="_blank" rel="noopener">transport contracts <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a> and the Linux <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-manager.md" target="_blank" rel="noopener">client manager guide <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>.</p>
+        <p class="section-note reveal">Unary HTTP is plain JSON and cannot attach buffers or carry reverse RPCs. Default routers expose <code>SchemaService/openapi</code> to peers. Restrict this RPC with <code>Router::new</code> middleware and protect HTTP GET documentation separately. Read the <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/endpoints.md" target="_blank" rel="noopener">transport contracts <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>, <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-connection.md" target="_blank" rel="noopener">RDMA guide <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a> and <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-manager.md" target="_blank" rel="noopener">client manager guide <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>.</p>
+      </div>
+    </section>
+
+    <section class="section middleware" id="middleware">
+      <div class="wrap middleware-grid">
+        <div class="middleware-copy">
+          <p class="kicker reveal"><span class="kicker-num">05</span> Control plane</p>
+          <h2 class="reveal">Wrap every call.<br><span class="serif-accent">Carry the context.</span></h2>
+          <p class="section-lede reveal">Client middleware wraps outgoing RPCs. Server middleware covers generated services, built-ins and unary HTTP. Attach request metadata, share typed local values with handlers and forward selected fields to nested calls.</p>
+          <ul class="checklist reveal">
+            <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> <span>Compose layers with <code>Middleware::then</code> and scope a group with <code>router.with_middleware(layer)</code>.</span></li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> <span>Read metadata in middleware and handlers. Unary HTTP imports <code>Authorization</code> by default.</span></li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> <span>Share typed extensions locally. Reject missing or invalid credentials with <code>ErrorKind::Unauthenticated</code> and insufficient permissions with <code>PermissionDenied</code>.</span></li>
+          </ul>
+          <p class="mw-note reveal">RuaPC enforces metadata limits. Your application verifies credentials. Scope authentication to a group because internal RDMA and memory calls carry no application credentials. Layers on <code>Router::new</code> also wrap built-ins such as <code>SchemaService/openapi</code>. HTTP GET docs and raw callbacks stay outside middleware.</p>
+          <div class="link-row reveal">
+            <a class="text-link" href="https://github.com/SF-Zhou/ruapc/blob/main/docs/middleware.md" target="_blank" rel="noopener">RPC middleware guide <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>
+            <a class="text-link" href="https://github.com/SF-Zhou/ruapc/blob/main/docs/builtin-services.md#unary-http-request-metadata" target="_blank" rel="noopener">Unary HTTP metadata <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>
+          </div>
+        </div>
+
+        <div class="middleware-visual reveal">
+          <div class="mw-card" role="img" aria-label="Client middleware layers wrap an outgoing RPC. Request metadata travels one way to server middleware, which wraps the handler. The handler reads metadata and typed extensions.">
+            <div class="mw-card-head">
+              <span>One request, layered</span>
+              <span class="mw-badge"><svg class="icon icon--tiny" aria-hidden="true"><use href="#i-shield"/></svg> client + server</span>
+            </div>
+            <div class="mw-row">
+              <span class="mw-row-label">Client</span>
+              <div class="mw-pills">
+                <span class="mw-pill">trace</span>
+                <span class="mw-pill">check</span>
+                <span class="mw-pill">Propagate</span>
+              </div>
+            </div>
+            <div class="mw-wire">
+              <div class="mw-meta">
+                <code>authorization=…</code>
+                <code>tenant=acme</code>
+                <code>trace-id=abc</code>
+              </div>
+              <span class="mw-wire-note">request metadata · one way</span>
+            </div>
+            <div class="mw-row">
+              <span class="mw-row-label">Server</span>
+              <div class="mw-pills">
+                <span class="mw-pill">log_method</span>
+                <span class="mw-pill">auth</span>
+                <span class="mw-pill">limit</span>
+              </div>
+            </div>
+            <div class="mw-handler">
+              <span class="mw-row-label">Handler</span>
+              <code>ctx.metadata()</code>
+              <code>ctx.extensions()</code>
+            </div>
+            <div class="mw-card-foot">
+              <code>Router::new(layer) · router.with_middleware(layer)</code>
+              <span><svg class="icon icon--tiny" aria-hidden="true"><use href="#i-check"/></svg> built-ins via root chain</span>
+            </div>
+          </div>
+
+          <div class="mem-snippet mw-snippet">
+            <div class="mem-snippet-bar"><span>middleware.rs</span><span>server group · client request</span></div>
+<pre><code><span class="tok-k">use</span> ruapc::{Call, ErrorKind};
+
+<span class="tok-c">// Share one auth layer across the group.</span>
+<span class="tok-k">let mut</span> group = router.with_middleware(authenticate);
+<span class="tok-t">Arc</span>::new(<span class="tok-t">Transform</span>).ruapc_export(<span class="tok-k">&amp;mut</span> group);
+
+<span class="tok-c">// Your verifier returns Option&lt;Principal&gt;.</span>
+<span class="tok-k">async fn</span> authenticate(
+    call: <span class="tok-k">&amp;mut</span> <span class="tok-t">Call</span>&lt;<span class="tok-a">'_</span>&gt;,
+) -&gt; <span class="tok-t">Result</span>&lt;()&gt; {
+    <span class="tok-k">let</span> user = call.metadata().get(<span class="tok-s">"authorization"</span>)
+        .and_then(verify_credentials)
+        .ok_or(<span class="tok-t">ErrorKind</span>::Unauthenticated)?;
+    call.extensions_mut().insert(user);
+    <span class="tok-t">Ok</span>(())
+}
+
+<span class="tok-c">// Add credentials to the buffer call above.</span>
+<span class="tok-k">let mut</span> fields = ruapc::<span class="tok-t">Metadata</span>::new();
+fields.insert(<span class="tok-s">"authorization"</span>, credentials)?;
+<span class="tok-k">let</span> reply = client.with_metadata(fields)
+    .with_read_buffer(<span class="tok-k">&amp;</span>src)
+    .with_write_buffer_mut(<span class="tok-k">&amp;mut</span> dst)
+    .uppercase(<span class="tok-k">&amp;</span>ctx, <span class="tok-k">&amp;</span><span class="tok-t">Request</span> { len: <span class="tok-n">4</span> })
+    .<span class="tok-k">await</span>?;</code></pre>
+          </div>
+        </div>
       </div>
     </section>
 
     <section class="section kit" id="kit">
       <div class="wrap">
         <div class="section-head">
-          <p class="kicker reveal"><span class="kicker-num">05</span> The toolkit</p>
+          <p class="kicker reveal"><span class="kicker-num">06</span> The toolkit</p>
           <div class="section-head-main">
             <h2 class="reveal">Batteries,<br><span class="serif-accent">not boilerplate.</span></h2>
-            <p class="section-lede reveal">RuaPC generates service schemas and API documentation, propagates deadlines and records per-method metrics.</p>
+            <p class="section-lede reveal">RuaPC generates schemas and docs, propagates deadlines and records metrics. Use explicit units like <code>500ms</code> and <code>1GiB</code> in settings and CLI flags.</p>
           </div>
         </div>
 
@@ -651,7 +756,7 @@
               <span class="kit-num">01</span>
             </div>
             <h3>Compile-time checks.</h3>
-            <p>The macro validates service names and method signatures. Set <code>name</code> to keep routes stable when renaming a trait.</p>
+            <p>The macro validates service names and signatures and generates typed clients and dispatch. Set <code>name</code> to keep routes stable when renaming a trait.</p>
             <span class="kit-tag">#[ruapc::service]</span>
           </article>
 
@@ -661,7 +766,7 @@
               <span class="kit-num">02</span>
             </div>
             <h3>Docs at the endpoint.</h3>
-            <p>Use the <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/cli.md" target="_blank" rel="noopener">CLI</a> to inspect services and methods over any transport. HTTP also serves RapiDoc at <code>/rapidoc</code> and OpenAPI at <code>/openapi.json</code>.</p>
+            <p>Inspect, call and benchmark services with the <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/cli.md" target="_blank" rel="noopener">CLI</a>, or fetch the OpenAPI document with <code>fetch_openapi</code>. HTTP serves RapiDoc and OpenAPI.</p>
             <span class="kit-tag">ruapc URL --schema</span>
           </article>
 
@@ -671,7 +776,7 @@
               <span class="kit-num">03</span>
             </div>
             <h3>MessagePack or JSON.</h3>
-            <p>Typed calls use MessagePack by default and can opt into JSON. Unary HTTP accepts JSON directly.</p>
+            <p>Typed calls default to MessagePack and can opt into JSON. Call methods by name with <code>call_json</code>, or send unary JSON POST.</p>
             <span class="kit-tag">rmp-serde · serde_json</span>
           </article>
 
@@ -681,8 +786,8 @@
               <span class="kit-num">04</span>
             </div>
             <h3>Deadlines that travel.</h3>
-            <p>Context deadlines propagate to transports. Nested calls are capped by the parent's remaining budget.</p>
-            <span class="kit-tag">ctx.deadline()</span>
+            <p>Deadlines propagate across transports and cap nested calls. Unary HTTP accepts <code>X-RuaPC-Timeout-Ms</code>.</p>
+            <span class="kit-tag">ctx.deadline() · X-RuaPC-Timeout-Ms</span>
           </article>
 
           <article class="kit-card reveal">
@@ -691,28 +796,28 @@
               <span class="kit-num">05</span>
             </div>
             <h3>Bring your own metrics.</h3>
-            <p>The default build emits through the metrics facade. Install a recorder before traffic to track calls, latency and outcomes.</p>
+            <p>Track calls, latency, outcomes and RDMA READ waits through the metrics facade. Bundled binaries can export to a collector.</p>
             <span class="kit-tag">metrics facade · default</span>
+          </article>
+
+          <article class="kit-card kit-card--half reveal">
+            <div class="kit-top">
+              <div class="icon-box" aria-hidden="true"><svg class="icon"><use href="#i-sliders"/></svg></div>
+              <span class="kit-num">06</span>
+            </div>
+            <h3>RDMA under control.</h3>
+            <p>Bound local READ work and remote writes per NIC, with opt-in peer-read limits. Dedicated setup threads keep blocked opens off Tokio workers.</p>
+            <span class="kit-tag">rdma.remote_memory · rdma.connection</span>
           </article>
 
           <article class="kit-card kit-card--ink reveal">
             <div class="kit-top">
               <div class="icon-box" aria-hidden="true"><svg class="icon"><use href="#i-shield"/></svg></div>
-              <span class="kit-num">06</span>
+              <span class="kit-num">07</span>
             </div>
             <h3>Safe at the core.</h3>
             <p><code>ruapc</code> forbids unsafe, as do the memory, wire, schema and policy crates. Allocation, registration and verbs stay behind safe APIs in <code>ruapc-bufpool</code> and <code>ruapc-rdma</code>.</p>
             <span class="kit-tag">#![forbid(unsafe_code)]</span>
-          </article>
-
-          <article class="kit-card kit-card--wide reveal">
-            <div class="kit-top">
-              <div class="icon-box" aria-hidden="true"><svg class="icon"><use href="#i-layers"/></svg></div>
-              <span class="kit-num">07</span>
-            </div>
-            <h3>Endpoint groups.</h3>
-            <p>One endpoint can name a sorted, deduplicated group of equivalent addresses. Pools cache by the complete group and handle fallback without merging overlapping sets.</p>
-            <span class="kit-tag">tcp://192.0.2.1:8000,192.0.2.2:8000</span>
           </article>
         </div>
       </div>
@@ -722,13 +827,13 @@
       <div class="wrap">
         <div class="cta reveal">
           <div class="cta-copy">
-            <p class="kicker kicker--light"><span class="kicker-num">06</span> Get started</p>
+            <p class="kicker kicker--light"><span class="kicker-num">07</span> Get started</p>
             <h2>Ready to <span class="serif-accent">Rua?</span></h2>
-            <p class="cta-lede">TCP, WebSocket and HTTP work without an RDMA toolchain. For direct RDMA, enable the <code>rdma</code> feature and use an endpoint such as <code>tcp+rdma://127.0.0.1:8000</code>.</p>
+            <p class="cta-lede">TCP, WebSocket and HTTP need no RDMA toolchain. For direct RDMA, enable <code>rdma</code>, use <code>SocketPoolConfig::default()</code> and a <code>tcp+rdma://</code> endpoint.</p>
             <div class="install-bar install-bar--light">
               <span class="install-prompt" aria-hidden="true">$</span>
-              <code>cargo add ruapc@0.2.0-alpha.12</code>
-              <button class="copy-btn" type="button" data-copy-text="cargo add ruapc@0.2.0-alpha.12" aria-label="Copy cargo add ruapc@0.2.0-alpha.12">
+              <code>cargo add ruapc@0.2.0-alpha.13</code>
+              <button class="copy-btn" type="button" data-copy-text="cargo add ruapc@0.2.0-alpha.13" aria-label="Copy cargo add ruapc@0.2.0-alpha.13">
                 <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-copy"/></svg>
                 <span class="copy-label">Copy</span>
               </button>
@@ -737,7 +842,7 @@
             <div class="cta-actions">
               <a class="btn btn--primary" href="https://github.com/SF-Zhou/ruapc/blob/main/README.md#example" target="_blank" rel="noopener">Quick start <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>
               <a class="btn btn--ghost-light" href="https://github.com/SF-Zhou/ruapc/blob/main/ruapc-demo/README.md" target="_blank" rel="noopener">Run the demos <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>
-              <a class="btn btn--ghost-light" href="https://docs.rs/ruapc/0.2.0-alpha.12/ruapc/" target="_blank" rel="noopener">API reference <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>
+              <a class="btn btn--ghost-light" href="https://docs.rs/ruapc/0.2.0-alpha.13/ruapc/" target="_blank" rel="noopener">API reference <svg class="icon icon--tiny" aria-hidden="true"><use href="#i-arrow-up-right"/></svg></a>
             </div>
             <p class="cta-note">Rust 1.100+ <span>·</span> MIT OR Apache-2.0 <span>·</span> currently in alpha</p>
           </div>
@@ -784,13 +889,17 @@
             <a href="#code">The API</a>
             <a href="#memory">Remote memory</a>
             <a href="#transports">Transports</a>
+            <a href="#middleware">Middleware</a>
             <a href="#kit">Toolkit</a>
           </div>
           <div>
             <h3>Documentation</h3>
             <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/README.md" target="_blank" rel="noopener">Documentation index</a>
-            <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/endpoints.md" target="_blank" rel="noopener">Server endpoints</a>
+            <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/middleware.md" target="_blank" rel="noopener">RPC middleware</a>
+            <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/configuration.md" target="_blank" rel="noopener">Time and size units</a>
+            <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/cli.md" target="_blank" rel="noopener">RuaPC CLI</a>
             <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/remote-memory.md" target="_blank" rel="noopener">Remote memory</a>
+            <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-connection.md" target="_blank" rel="noopener">RDMA connections</a>
             <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-manager.md" target="_blank" rel="noopener">Client manager</a>
             <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/safe-boundaries.md" target="_blank" rel="noopener">Safety boundaries</a>
             <a href="https://github.com/SF-Zhou/ruapc/blob/main/docs/benchmark-results.md" target="_blank" rel="noopener">Benchmark results</a>
@@ -800,7 +909,7 @@
             <h3>Project</h3>
             <a href="https://github.com/SF-Zhou/ruapc" target="_blank" rel="noopener">GitHub</a>
             <a href="https://crates.io/crates/ruapc" target="_blank" rel="noopener">crates.io</a>
-            <a href="https://docs.rs/ruapc/0.2.0-alpha.12/ruapc/" target="_blank" rel="noopener">docs.rs</a>
+            <a href="https://docs.rs/ruapc/0.2.0-alpha.13/ruapc/" target="_blank" rel="noopener">docs.rs</a>
             <a href="https://github.com/SF-Zhou/ruapc/blob/main/LICENSE-MIT" target="_blank" rel="noopener">MIT</a>
             <a href="https://github.com/SF-Zhou/ruapc/blob/main/LICENSE-APACHE" target="_blank" rel="noopener">Apache-2.0</a>
           </div>

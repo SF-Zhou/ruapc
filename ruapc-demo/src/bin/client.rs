@@ -98,7 +98,7 @@ struct Args {
     #[arg(long, value_enum, default_value_t = Rpc::Echo)]
     rpc: Rpc,
 
-    /// Read/write buffer length per worker, from 0 to 64 MiB.
+    /// Read/write buffer length per worker, from 0B to 64MiB.
     #[arg(long, value_name = "SIZE", default_value = "1MiB", value_parser = units::bytes::<usize>)]
     buffer_size: usize,
 
