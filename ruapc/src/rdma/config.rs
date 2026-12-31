@@ -269,7 +269,7 @@ pub struct RdmaPeerPoolConfig {
     /// already covered NIC. Retired connections drain separately.
     /// Defaults to `u32::MAX`. CQ and memory limits always apply.
     pub preconnect_max_per_peer: u32,
-    /// Retire a QoS session after this many idle milliseconds (default 300,000).
+    /// Idle time in milliseconds before a QoS session can retire. Defaults to one hour.
     /// Zero disables the timer. Idle sessions can still yield to new pairs.
     pub qos_idle_timeout_ms: u64,
     /// Acceptor budget from preparation to explicit activation. Initiators
@@ -283,7 +283,7 @@ impl Default for RdmaPeerPoolConfig {
             connections_per_peer: 1,
             connections_per_remote_nic: 1,
             preconnect_max_per_peer: u32::MAX,
-            qos_idle_timeout_ms: 300_000,
+            qos_idle_timeout_ms: 3_600_000,
             connect_lease_ms: 30_000,
         }
     }
@@ -646,9 +646,9 @@ mod tests {
     }
 
     #[test]
-    fn qos_idle_timeout_defaults_to_five_minutes_and_can_be_disabled() {
-        let mut config = RdmaPeerPoolConfig::default();
-        assert_eq!(config.qos_idle_timeout_ms, 300_000);
+    fn qos_idle_timeout_defaults_to_one_hour_and_can_be_disabled() {
+        let mut config = serde_json::from_str::<RdmaPeerPoolConfig>("{}").unwrap();
+        assert_eq!(config.qos_idle_timeout_ms, 3_600_000);
         config.qos_idle_timeout_ms = 0;
         config.validate().unwrap();
     }

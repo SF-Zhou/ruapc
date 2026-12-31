@@ -20,7 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   using `ruapcd` select the InfiniBand service level and RoCE traffic class.
   Path reports show the pair requested for each session.
 - [Drain idle QoS sessions](docs/rdma-connection.md#idle-session-retirement)
-  after `rdma.peers.qos_idle_timeout_ms` (default five minutes). At the
+  after `rdma.peers.qos_idle_timeout_ms` (default one hour). At the
   endpoint's connection limit, a new pair can reclaim a slot from the least
   recently used idle session even with the timeout disabled.
 - [RPC middleware](docs/middleware.md) for generated services, typed clients

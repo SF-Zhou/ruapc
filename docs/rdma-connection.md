@@ -418,7 +418,7 @@ managed clients, set these resource limits on `ruapcd`.
 | `peers.connections_per_remote_nic` | 1 | Desired active connections per compatible remote NIC in each session. Zero disables the per-NIC target. |
 | `peers.connections_per_peer` | 1 | Minimum target per session before applying the shared cap. Must be positive. |
 | `peers.preconnect_max_per_peer` | `u32::MAX` | Total connection slots across all QoS pairs for the complete endpoint. Must cover `connections_per_peer`. |
-| `peers.qos_idle_timeout_ms` | 300000 | Idle time before [session retirement](#idle-session-retirement). Zero disables timeout-based retirement of live sessions. |
+| `peers.qos_idle_timeout_ms` | 3600000 | Idle time before [session retirement](#idle-session-retirement). Zero disables timeout-based retirement of live sessions. |
 | `maintenance.interval_ms` | 5000 | Base interval for periodic upkeep and rebalancing. Zero disables both but leaves QoS expiry enabled. |
 | `maintenance.rebalance_threshold` | 2 | Minimum device load improvement for an optional migration outside a session-balancing sequence. |
 | `maintenance.drain_timeout_ms` | 10000 | Maximum local drain duration, including notice delivery, retries and outstanding work. |
@@ -628,8 +628,10 @@ fails connections on unusable local ports and skips busy controllers for
 replenishment and migration. It queues work for each idle controller,
 so a slow handshake cannot delay the next port check. It considers pairs
 with active or draining connections, use within the last 60 seconds, or
-pending recovery from verified path loss. An incomplete initial fill alone
-allows idle eviction.
+pending recovery from verified path loss. After 60 seconds of inactivity,
+the pool can discard an empty session with no pending recovery. This
+cleanup never closes a healthy connection.
+
 Initial connection attempts, repairs and the independent
 [health probes](#periodic-connection-probes) can run with periodic
 maintenance disabled.
@@ -644,14 +646,15 @@ deadline. The idle interval starts when the last active call ends.
 Probes, background repairs and requests on other pairs do not refresh it.
 Keeping a `ClientRequest` for reuse holds no session.
 
-- A periodic sweep retires idle pairs after `peers.qos_idle_timeout_ms`,
-  even with healthy QPs or pending recovery. Sweeps can run with
-  `maintenance.interval_ms = 0`. The timeout sets eligibility, so a busy
-  controller can delay retirement until a later sweep.
+- A session becomes eligible for retirement after `peers.qos_idle_timeout_ms`
+  of inactivity (one hour by default), even with healthy QPs or pending
+  recovery. A periodic sweep retires eligible sessions and skips busy
+  controllers until a later sweep. A nonzero timeout enables sweeps even
+  with `maintenance.interval_ms = 0`.
 - When all `peers.preconnect_max_per_peer` slots are reserved, a new pair
-  can claim a slot by retiring the least recently used eligible idle pair.
-  This still applies with `qos_idle_timeout_ms = 0`. If no pair can yield
-  a slot, the call returns `Overloaded`.
+  can claim a slot by retiring the least recently used idle pair before
+  the timeout. This also applies with `qos_idle_timeout_ms = 0`. If no
+  pair can yield a slot, the call returns `Overloaded`.
 
 Retirement stops new acquisitions and repairs for that generation, returns
 its logical slots and [drains its QPs](#replacement-and-drain). A later

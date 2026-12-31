@@ -449,7 +449,8 @@ mod tests {
         for peer in pool.peer_snapshot() {
             drop(peer.controller.pass.lock().await);
         }
-        pool.reap_idle(state, Instant::now() + Duration::from_secs(301));
+        let ttl = Duration::from_millis(pool.config.peers.qos_idle_timeout_ms);
+        pool.reap_idle(state, Instant::now() + ttl);
         assert!(pool.peer_snapshot().is_empty());
         state.socket_pool.stop();
         server.stop();
@@ -599,8 +600,11 @@ mod tests {
         short.await.unwrap().unwrap();
         let idle = pool.existing_peer(&endpoint).unwrap();
         drop(idle.controller.pass.lock().await);
-        let expired = Instant::now() + Duration::from_secs(301);
-        pool.reap_idle(state, expired);
+        let expires_at = idle.activity.last_used.get().unwrap() + Duration::from_secs(60 * 60);
+        pool.reap_idle(state, expires_at - Duration::from_millis(1));
+        assert!(!idle.activity.retired());
+        assert_eq!(pool.peer_snapshot().len(), 2);
+        pool.reap_idle(state, expires_at);
         assert!(idle.activity.retired());
         assert!(!idle.needs_connections());
         assert_eq!(pool.peer_snapshot().len(), 1);
