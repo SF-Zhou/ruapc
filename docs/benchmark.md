@@ -359,7 +359,8 @@ These harnesses need no RDMA libraries or device.
   and final destruction. There is no payload copying or device registration.
   `ns/buffer` reports amortized wall time.
 
-Contention accepts `RUAPC_BENCH_SIZE` (65536 or 1048576 bytes) and
+Specify [size units](configuration.md) when setting `RUAPC_BENCH_SIZE`.
+Contention accepts `RUAPC_BENCH_SIZE` (`64KiB` or `1MiB`) and
 `RUAPC_BENCH_THREADS` (1, 2, 4, 8 or 16) to select a case in a fresh process.
 On Linux, `RUAPC_BENCH_CPU_BASE=N` pins worker `i` to CPU `N+i` and the coordinator
 to `N+16`. For example, base 96 uses coordinator CPU 112. Choose available
@@ -368,7 +369,7 @@ permits workers to migrate between cores. Keep pool lifecycle and allocation
 history equivalent across runs.
 
 Handoff accepts `RUAPC_BENCH_ITERS` (positive batch count), `RUAPC_BENCH_SIZE`
-(16384, 65536 or 1048576), `RUAPC_BENCH_GATHER` (1, 4 or 16),
+(`16KiB`, `64KiB` or `1MiB`), `RUAPC_BENCH_GATHER` (1, 4 or 16),
 `RUAPC_BENCH_THREAD_CACHE` (0 or 1), and `RUAPC_BENCH_MODE` (`same_thread`,
 `cross_thread` or `reuse`). Unset selectors run all combinations. Its
 `RUAPC_BENCH_CPU_BASE=N` pins the producer to N and consumer to N+1, unlike
@@ -376,7 +377,7 @@ contention's coordinator convention. The `reuse` mode moves preallocated
 buffers through the same channels to isolate synchronization overhead.
 
 ```bash
-RUAPC_BENCH_ITERS=20000 RUAPC_BENCH_SIZE=65536 \
+RUAPC_BENCH_ITERS=20000 RUAPC_BENCH_SIZE=64KiB \
   RUAPC_BENCH_GATHER=16 RUAPC_BENCH_THREAD_CACHE=1 \
   RUAPC_BENCH_CPU_BASE=96 numactl --membind=1 \
   cargo bench -p ruapc-bufpool --bench handoff
@@ -387,7 +388,9 @@ RUAPC_BENCH_ITERS=20000 RUAPC_BENCH_SIZE=65536 \
 The [demo client](../ruapc-demo/README.md#load-testing) reports latency
 percentiles for successful calls in `--bench` mode. Workers prepare payloads,
 buffers and histograms before timing. Connections open on demand, so with
-`--warmup-secs 0` the first calls include connection setup.
+`--warmup 0s` the first calls include connection setup. The demo includes
+warmup in `--duration`, so `--duration 7s --warmup 2s` leaves five seconds
+to issue measured calls.
 
 Read/write latency includes per-call server allocation, CRC calculation
 and client verification. Writes also include pattern generation. MiB/s
@@ -425,7 +428,7 @@ the same client binary for all five cases.
 endpoint=tcp://192.0.2.10:8000
 run_echo() {
   target/release/client "$endpoint" --bench --use-msgpack --rpc echo \
-    --payload-size 16 --coroutines 256 --secs 7 --warmup-secs 2 \
+    --payload-size 16B --coroutines 256 --duration 7s --warmup 2s \
     --echo-middleware "$1"
 }
 for mode in plain one two extensions; do run_echo "$mode"; done

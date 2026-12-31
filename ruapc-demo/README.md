@@ -121,16 +121,16 @@ Ordinary HTTP POSTs use a single-address URL and cannot carry reverse calls.
 With the same server running, select `--rpc read` or `--rpc write`.
 
 ```bash
-cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 --rpc read --buffer-size 1048576
-cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 --rpc write --buffer-size 1048576
+cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 --rpc read --buffer-size 1MiB
+cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 --rpc write --buffer-size 1MiB
 ```
 
 `read` attaches an immutable client source, asks the server to read it and checks
 the returned CRC32C. `write` supplies client destinations, asks the server to fill
 them and checks their CRC32C against the response. `--rpc write-lent` also checks
 the CRC32C and verifies that `with_write_buffer_mut` returns the original address
-and length to the caller. `--buffer-size` accepts 0 through 67108864 bytes
-(64 MiB), inclusive. At zero bytes, the client still allocates a buffer and
+and length to the caller. `--buffer-size` accepts 0 B through 64 MiB, inclusive.
+At zero bytes, the client still allocates a buffer and
 sets its length to zero. The write handler replies with `ctx.sent_nothing()`.
 All three workloads work with TCP, WebSocket, typed HTTP and RDMA.
 
@@ -154,26 +154,27 @@ covers zero, one and two client layers, request metadata and local extensions.
 ```bash
 # Fixed-concurrency load with no warmup
 cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 \
-  --stress --coroutines 128 --secs 10
+  --stress --coroutines 128 --duration 10s
 
 # Serial echo latency with a 16-byte payload
 cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 \
-  --bench --coroutines 1 --payload-size 16 --secs 10 --warmup-secs 2
+  --bench --coroutines 1 --payload-size 16B --duration 10s --warmup 2s
 
 # Alternate sizes within each worker, including payloads on both sides of 32 bytes
 cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 \
-  --bench --use-msgpack --coroutines 256 --payload-size 16,32,64,128 --secs 10 --warmup-secs 2
+  --bench --use-msgpack --coroutines 256 --payload-size 16B,32B,64B,128B --duration 10s --warmup 2s
 
 # Target 20,000 requests per second with up to 32 simultaneous calls
 cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 \
-  --bench --offered-rps 20000 --coroutines 32 --payload-size 16 --secs 10 --warmup-secs 2
+  --bench --offered-rps 20000 --coroutines 32 --payload-size 16B --duration 10s --warmup 2s
 
 # Verified 1 MiB writes into client buffers
 cargo run -p ruapc-demo --release --bin client -- tcp://127.0.0.1:8000 \
-  --bench --rpc write --buffer-size 1048576 --coroutines 32 --secs 10 --warmup-secs 2
+  --bench --rpc write --buffer-size 1MiB --coroutines 32 --duration 10s --warmup 2s
 ```
 
-In bench mode `--secs` includes warmup and must exceed `--warmup-secs`.
+In bench mode `--duration` includes warmup and must exceed `--warmup`.
+Both take whole seconds. Pass `--warmup 0s` to measure from the first call.
 These examples allow 2 seconds of warmup and 8 seconds to issue measured
 calls. Stress mode has no warmup. Both modes set `Client::timeout` to
 5 seconds. One-shot calls use the 1-second default.
@@ -196,7 +197,8 @@ Pacing yields to Tokio near each deadline and costs CPU. Compare paced runs
 at the same rate and concurrency.
 
 Echo uses `--value` for individual calls and stress. In bench mode,
-`--payload-size` takes a byte count or a comma-separated list. Each worker
+`--payload-size` takes a size or a comma-separated list such as
+`16B,4KiB,1MiB`. Include a unit on every entry. Each worker
 prepares its strings before warmup and cycles through the list, starting at
 its worker index modulo the list length. Repeat a size to give it more
 turns. The reported throughput and percentiles cover the whole mix.
@@ -217,7 +219,8 @@ cargo run -p ruapc-demo --bin client -- --help
 ```
 
 Server and client share `--worker-threads` (0 uses Tokio's default) and
-`--pool-mem-mb` (MiB, 0 uses the library default of 256 MiB).
+`--pool-mem` (e.g. `--pool-mem 1GiB`). Pass `0B` to use the library default
+of 256 MiB. All sizes and durations require explicit units.
 `RUST_LOG` controls tracing, with `info` as the fallback.
 Size the pool for all workers' attachments plus transport
 and server transfer buffers, accounting for the pool's
@@ -285,12 +288,13 @@ cargo run -p ruapc-demo --release --features rdma --bin server -- \
 cargo run -p ruapc-demo --release --features rdma --bin client -- \
   tcp+rdma://192.0.2.10:8000 --rdma-devices mlx5_0,mlx5_1 \
   --rdma-subnets '192.0.2.0/24;198.51.100.0/24' --conns-per-remote-nic 2 \
-  --bench --coroutines 8 --secs 5 --warmup-secs 1
+  --bench --coroutines 8 --duration 5s --warmup 1s
 ```
 
-Feature-enabled builds also expose `--poll-threads`, `--poll-spin-us`,
-`--dispatch-workers`, `--dispatch-spin-us` and `--recv-queue-len`.
-Inspect `--help` with `--features rdma` for their defaults.
+Feature-enabled builds also expose `--poll-threads`, `--poll-spin`,
+`--dispatch-workers`, `--dispatch-spin` and `--recv-queue-len`.
+For example, `--poll-spin 50us --dispatch-spin 1ms` sets the two busy-poll
+windows independently. Both take whole microseconds.
 
 Add `--service-level 3` to the client command to select SL 3 on native
 InfiniBand (range 0–15), or `--traffic-class 104` to set the RoCE GRH traffic
@@ -322,10 +326,10 @@ which still use their local sockets. For `http+rdma://` with a prefix, set
 
 ```bash
 cargo run --release -p ruapc-demo --bin client -- tcp+rdma://127.0.0.1:8000 \
-  --ruapcd "$HOME"/.ruapc-demo/control.sock --rpc write-lent --buffer-size 1048576
+  --ruapcd "$HOME"/.ruapc-demo/control.sock --rpc write-lent --buffer-size 1MiB
 ```
 
-Add `--pool-mem-mb 10240 --pool-preallocate` to allocate and register a
+Add `--pool-mem 10GiB --pool-preallocate` to allocate and register a
 10 GiB application pool during client setup. Check the
 [application memory requirements](../docs/rdma-manager.md#application-memory)
 before launching the client. Without `--pool-preallocate` the pool grows
@@ -360,8 +364,8 @@ python3 ruapc-demo/benchmarks/recovery.py \
 ```
 
 By default the controller runs direct RDMA and then a private `ruapcd`.
-Select one with `--mode direct` or `--mode managed`. The timeout is 300 seconds
-per mode. Increase `--timeout` for longer runs. Each mode keeps one client
+Select one with `--mode direct` or `--mode managed`. The timeout is five minutes
+per mode. Pass `--timeout 10m` for a longer run. Each mode keeps one client
 across all cycles and sets `Client::max_retries = 0`. Workers (4–256, default 8)
 cycle through a 16-byte echo, a typed echo, `remote_read` and `remote_write`
 with a lent destination. The last three use `--bytes` (1 byte to 4 MiB,
@@ -465,7 +469,7 @@ It does not measure a provider timeout or physical link loss.
 
 Each cycle starts fresh server and client processes, including a fresh
 daemon in managed mode, for each of two cases. The controller resets
-`--timeout` (default 300 seconds) for each case. It leaves the client's
+`--timeout` (default `5m`) for each case. It leaves the client's
 five-second connection timeout unchanged. Run this separately from
 `--faults` and `--isolation`.
 
@@ -486,7 +490,8 @@ just one connection's CQ reservations and no outstanding setup leases.
 
 #### Blocking RTR during cold start
 
-Add `--rtr-block-ms` (1–4000) to hold one or two failing opens after INIT.
+Add `--rtr-block` (1ms to 4s) to hold one or two failing opens after INIT.
+This setting takes whole milliseconds.
 Each hold occupies a setup thread on the failing server NIC, retaining
 the QP and CQ credits until the injected error returns. Additional attempts
 on that NIC can wait for setup capacity. A real provider may also hold
@@ -497,7 +502,7 @@ python3 ruapc-demo/benchmarks/recovery.py \
   --server "$server_host" --client "$client_host" --address "$server_ip:0" \
   --server-device "$server_nic" --rtr-fail-device "$second_server_nic" \
   --client-device "$client_nic" --bin-dir "$bin_dir" \
-  --rtr-block-ms 1500 --rtr-block-count 2 \
+  --rtr-block 1500ms --rtr-block-count 2 \
   --server-workers 8 --server-dispatch-workers 8 \
   --cycles 3 > "$out/rtr-block.jsonl"
 ```
@@ -519,7 +524,7 @@ the requested count at both `blocked_at_start` and `blocked_after_reply`.
 
 The serial primary starts with one connection slot. After 250 ms of
 waiting for the failing server NIC it can try the other server NIC on
-the same client device. For `--rtr-block-ms` of 500 or more, the controller
+the same client device. For `--rtr-block` of 500 ms or more, the controller
 also requires the serial primary's verified reply before the first hold
 ends (`primary.require_before_release`). The extra 250 ms allows time for
 setup, the echo and a control round trip. Shorter holds still require a
@@ -624,12 +629,14 @@ and a four-client case needs 24. The manager's CPUs stay unused in direct runs.
 ```bash
 cargo build --release -p ruapc -p ruapc-demo --features rdma --bins
 python3 ruapc-demo/bench_rdma.py --device mlx5_0 --numa-node 0 --cpu-base 0 \
-  --output target/managed-bench/run1 --rounds 3 --warmup 1 --seconds 2
+  --output target/managed-bench/run1 --rounds 3 --warmup 1s --duration 2s
 ```
 
 Each trial starts fresh processes with MessagePack payloads and the same
 release client binary. The script alternates the order of direct and managed
-runs each round. `--seconds` specifies the measurement window after warmup.
+runs each round. The script's `--duration`
+specifies the measurement window after warmup. It adds the warmup time
+when setting the demo client's total duration.
 The manager uses a 1 GiB pool setting for its own storage. Each client
 sizes its application pool independently (default 256 MiB).
 
@@ -673,10 +680,10 @@ python3 ruapc-demo/bench_rdma.py --device mlx5_0 --numa-node 0 --cpu-base 0 \
   and `ruapcd`. Defaults are one CQ poll thread per device (`--poll-threads`),
   32 dispatch tasks (`--dispatch-workers`) and eight posted receives per
   connection (`--recv-queue-len`, range 2–64).
-  `--poll-spin-us` sets how long CQ threads busy-poll after a completion.
-  `--dispatch-spin-us` sets how long dispatch tasks check for more work
+  `--poll-spin` sets how long CQ threads busy-poll after a completion.
+  `--dispatch-spin` sets how long dispatch tasks check for more work
   after a batch. They yield to Tokio between short bursts of checks.
-  Both windows default to 50 µs. Set either to 0 to disable it.
+  Both windows default to 50 µs. Set either to `0us` to disable it.
 
 `echo16-p4` runs four clients with eight coroutines each. `mixed-p4` runs echo,
 read, write and write-lent in separate processes with four coroutines each.
@@ -710,7 +717,7 @@ day. Allow time for process startup and cleanup between waves.
 
 ```bash
 python3 -B ruapc-demo/benchmarks/soak_manager.py --device mlx5_0 --numa-node 0 \
-  --cpu-base 0 --seconds 86400 --interval 30 --output target/managed-bench/soak1
+  --cpu-base 0 --duration 24h --interval 30s --output target/managed-bench/soak1
 ```
 
 Four SDKs run echo, read, write and write-lent. Each wave starts a fifth

@@ -148,8 +148,14 @@ binaries select their allocator independently of the linked `ruapc` library.
 
 Both hosts need Bash, `numactl` and enough locked memory for RDMA. Copy
 `target/release/server` to the server host. Copy `client` and `ruapcd` from
-the same build plus [`ruapcd-throughput.json`](../ruapc-demo/ruapcd-throughput.json)
-to the client host.
+the same build plus [`ruapcd-throughput.json`](https://github.com/SF-Zhou/ruapc/blob/bbb34a1a4d17bce43c6ed90d2e2e6b285a57dd67/ruapc-demo/ruapcd-throughput.json)
+from the measured revision to the client host.
+
+The commands below retain the measured revision's numeric arguments.
+For a current build, use the [current daemon configuration](../ruapc-demo/ruapcd-throughput.json)
+and specify [explicit units](configuration.md) with `--pool-mem 1GiB`,
+`--poll-spin 50us`, `--duration 7s --warmup 2s` and either
+`--payload-size 16B` or `--buffer-size 1MiB`.
 
 In both shells, replace `addr` with the server's listening address and
 `nic` with the local RDMA device. Choose

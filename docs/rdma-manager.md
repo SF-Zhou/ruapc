@@ -45,12 +45,13 @@ Upgrade the SDK and daemon together. The daemon checks the local protocol
 ```bash
 cargo build --release -p ruapc --features rdma --bin ruapcd --bin ruapc
 install -d -m 0700 /run/ruapc
-printf '%s\n' '{"buffer_pool_memory":1073741824,"rdma":{"path":{"device_filter":["mlx5_0"]}}}' > /run/ruapc/config.json
+printf '%s\n' '{"buffer_pool_memory":"1GiB","rdma":{"path":{"device_filter":["mlx5_0"]}}}' > /run/ruapc/config.json
 target/release/ruapcd --sock /run/ruapc/manager.sock --config /run/ruapc/config.json
 ```
 
 Choose a directory writable by the service user and a device on this host.
-The optional JSON file is a `SocketPoolConfig`. Include `"rdma":{}` for
+The optional JSON file is a `SocketPoolConfig`. Specify
+[time and size units](configuration.md). Include `"rdma":{}` for
 default RDMA settings when supplying a file. Omitting the file selects
 `SocketPoolConfig::default()`. An empty device set or a recursive manager
 configuration fails startup. `TOKIO_WORKER_THREADS` selects the daemon's
@@ -112,7 +113,7 @@ buffers before `Context::create` returns.
 ```json
 {
   "rdma_manager_sock": "/run/ruapc/manager.sock",
-  "buffer_pool_memory": 10737418240,
+  "buffer_pool_memory": "10GiB",
   "buffer_pool_preallocate": true
 }
 ```
@@ -219,8 +220,8 @@ it across commands. The default view is `stats`.
 ```bash
 target/release/ruapc admin health --ruapcd /run/ruapc/manager.sock
 export RUAPC_RUAPCD=/run/ruapc/manager.sock
-target/release/ruapc admin clients --sample-ms 1000
-target/release/ruapc admin devices --sample-ms 1000
+target/release/ruapc admin clients --sample 1s
+target/release/ruapc admin devices --sample 1s
 target/release/ruapc admin connections
 target/release/ruapc admin stats --json
 ```
@@ -254,7 +255,7 @@ In a Tokio runtime, use the same socket path with
   group rows within one table. To correlate groups across snapshots of
   the same daemon instance, use `account` and `session_id` from `--json`.
 - `stats --json` returns the complete snapshot. Text `stats`, `clients` and
-  `devices` support `--sample-ms` for rates from two snapshots of the same
+  `devices` support `--sample` for rates from two snapshots of the same
   daemon instance. Resource values may change during collection.
 
 ### Tuning small RPCs
@@ -280,7 +281,7 @@ TOKIO_WORKER_THREADS=16 numactl -C 0-19 -m 0 target/release/ruapcd \
 Run the application on CPUs 20–27 with eight Tokio workers. The application
 still configures only `rdma_manager_sock`. Give the server its own cores and
 CQ pollers. For the demo server and direct client use
-`--worker-threads 22 --conns-per-remote-nic 4 --poll-threads 4 --dispatch-workers 16 --recv-queue-len 8 --poll-spin-us 50`.
+`--worker-threads 22 --conns-per-remote-nic 4 --poll-threads 4 --dispatch-workers 16 --recv-queue-len 8 --poll-spin 50us`.
 For a fair comparison give the direct client the combined client-side CPU
 set. Include the daemon in CPU and memory measurements. Twelve lanes
 map 3 MiB plus 6 KiB of shared ring storage per client. The two processes
@@ -296,9 +297,9 @@ the same concurrency. Each [IPC lane](#data-flow-and-resource-sizing) has
 an independent receive task, so busy lanes can use the extra workers.
 
 For latency-sensitive traffic with spare cores, try
-`--poll-spin-us 500 --dispatch-spin-us 500` on the demo server and direct
-client. For managed clients, set `rdma.polling.poll_spin_us` and
-`rdma.polling.dispatch_spin_us` to 500 in the daemon configuration.
+`--poll-spin 500us --dispatch-spin 500us` on the demo server and direct
+client. For managed clients, set `rdma.polling.poll_spin` and
+`rdma.polling.dispatch_spin` to `"500us"` in the daemon configuration.
 Both windows default to 50 µs. Longer [CQ polling](qp-registry.md#bounded-drains-and-maintenance)
 and [dispatch](qp-registry.md#receive-dispatch) windows can reduce wakeups
 at the cost of more CPU time between bursts. Compare tail latency,
@@ -444,8 +445,8 @@ Other clients' mappings remain installed.
 
 ### Worker watchdog
 
-`rdma_manager_watchdog_ms` is a daemon setting. The default is 30000 ms.
-Set it to zero to omit the watchdog task, heartbeat sockets and SDK
+`rdma_manager_watchdog` is a daemon setting. The default is `"30s"`.
+Set it to `"0s"` to omit the watchdog task, heartbeat sockets and SDK
 monitor threads. The daemon advertises the setting during the handshake.
 Upgrade the daemon and SDK together.
 
