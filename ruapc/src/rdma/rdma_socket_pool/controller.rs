@@ -1,4 +1,4 @@
-//! Per-endpoint ownership of slow-path handshakes and placement. Request
+//! Per-session ownership of slow-path handshakes and placement. Request
 //! futures wait for the result of shared work and can leave independently.
 
 use std::{
@@ -11,7 +11,7 @@ use foldhash::fast::RandomState;
 use tokio::sync::{Notify, mpsc, watch};
 
 use super::retry::RetryState;
-use super::{PathKey, PeerState, RdmaSocketPool, connect::CachedPeerAdvertisement, peer::Intent};
+use super::{PathKey, PeerState, RdmaSocketPool, peer::Intent};
 use crate::{Error, ErrorKind, Result, Socket, State};
 
 type Flight = watch::Receiver<Option<Result<Socket>>>;
@@ -23,17 +23,11 @@ type Flight = watch::Receiver<Option<Result<Socket>>>;
 pub(super) struct PeerController {
     mailbox: OnceLock<Mailbox>,
     pub(super) pass: tokio::sync::Mutex<RetryState>,
-    pub(super) discovery: Mutex<Discovery>,
+    pub(super) blacklist: Mutex<HashMap<PathKey, Instant, RandomState>>,
     /// Serializes generation changes with placement and repair decisions.
     pub(super) intent: Mutex<Intent>,
     pub(super) retry_wakeup: Arc<Notify>,
     pub(super) published: Notify,
-}
-
-#[derive(Default)]
-pub(super) struct Discovery {
-    pub(super) device_cache: Option<CachedPeerAdvertisement>,
-    pub(super) blacklist: HashMap<PathKey, Instant, RandomState>,
 }
 
 #[cfg(test)]
@@ -159,7 +153,6 @@ impl Mailbox {
             loop {
                 let published = peer.controller.published.notified();
                 if let Some(socket) = ready() {
-                    peer.touch(Instant::now());
                     return Ok(socket);
                 }
                 tokio::select! {
@@ -308,9 +301,6 @@ async fn acquire(
         }
     };
     drop(timers);
-    if outcome.is_ok() {
-        peer.touch(Instant::now());
-    }
     let fill = peer.needs_connections();
     peer.controller
         .mailbox

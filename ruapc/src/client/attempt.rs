@@ -7,14 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(feature = "rdma")]
-use crate::rdma::SendReservations;
 use crate::{
-    Context, Socket,
+    Context,
     core::ContextEndpoint,
     error::{Error, ErrorKind},
-    sockets::{AcquireOptions, SubmitError},
+    sockets::{AcquireOptions, Acquired, SubmitError},
 };
+#[cfg(feature = "rdma")]
+use crate::{Socket, rdma::SendReservations};
 
 pub(super) struct AttemptOptions<'a> {
     pub(super) connect_deadline: std::time::Instant,
@@ -202,20 +202,28 @@ pub(super) async fn acquire_for_attempt(
     remaining_acquire_attempts: u64,
     avoided_remote_nics: Option<&HashSet<String>>,
     #[cfg(feature = "rdma")] read_charge: u64,
-) -> std::result::Result<Socket, AttemptFailure> {
+    #[cfg(feature = "rdma")] rdma_qos: Option<crate::RdmaQos>,
+) -> std::result::Result<Acquired, AttemptFailure> {
     let state = &ctx.state;
     let endpoint = match &ctx.endpoint {
-        ContextEndpoint::Connected(socket) => return Ok(socket.clone()),
+        ContextEndpoint::Connected(socket) => return Ok(socket.clone().into()),
         #[cfg(feature = "rdma")]
-        ContextEndpoint::RdmaControl(path) => return Ok(Socket::RDMA(path.clone())),
+        ContextEndpoint::RdmaControl(path) => return Ok(Socket::RDMA(path.clone()).into()),
         #[cfg(feature = "rdma")]
         ContextEndpoint::RdmaSession(ingress) => {
-            return ingress
+            let activity = ingress
+                .session
+                .try_use()
+                .ok_or_else(|| AttemptFailure::acquire(ErrorKind::ConnectionClosed.into()))?;
+            let path = ingress
                 .session
                 .acquire_for_read(Some(connect_deadline), read_charge)
                 .await
-                .map(Socket::RDMA)
-                .map_err(AttemptFailure::acquire);
+                .map_err(AttemptFailure::acquire)?;
+            return Ok(Acquired {
+                socket: Socket::RDMA(path),
+                activity,
+            });
         }
         ContextEndpoint::Endpoint(endpoint) => endpoint,
         #[cfg(target_os = "linux")]
@@ -234,6 +242,8 @@ pub(super) async fn acquire_for_attempt(
         avoided_remote_nics,
         #[cfg(feature = "rdma")]
         read_charge,
+        #[cfg(feature = "rdma")]
+        rdma_qos,
         deadline: None,
     };
     if let Some(result) = state.socket_pool.try_acquire(endpoint, options) {

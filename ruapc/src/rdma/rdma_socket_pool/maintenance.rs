@@ -31,7 +31,29 @@ impl RdmaSocketPool {
     /// it exits when the pool's supervisor stops or the state is dropped.
     pub(super) fn ensure_maintenance_task(&self, state: &Arc<State>) {
         let interval_ms = self.config.maintenance.interval_ms;
-        if interval_ms == 0 || self.maintenance_started.swap(true, Ordering::Relaxed) {
+        let ttl = self.config.peers.qos_idle_timeout_ms;
+        if (interval_ms == 0 && ttl == 0) || self.maintenance_started.swap(true, Ordering::Relaxed)
+        {
+            return;
+        }
+        // A short idle timeout must also work when rebalancing runs slowly
+        // or is disabled. Otherwise the normal maintenance tick suffices.
+        if ttl != 0 && (interval_ms == 0 || interval_ms > ttl) {
+            let weak_state = Arc::downgrade(state);
+            let _ = self.task_supervisor.handle().try_spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(ttl.min(5_000))).await;
+                    let Some(state) = weak_state.upgrade() else {
+                        break;
+                    };
+                    let Some(pool) = state.socket_pool.rdma_pool() else {
+                        break;
+                    };
+                    pool.reap_idle(&state, Instant::now());
+                }
+            });
+        }
+        if interval_ms == 0 {
             return;
         }
         let weak_state = Arc::downgrade(state);
@@ -60,25 +82,8 @@ impl RdmaSocketPool {
     pub(crate) fn run_maintenance(&self, state: &Arc<State>) {
         self.fail_paths_on_dead_ports();
         let now = Instant::now();
-        let snapshot: Vec<Arc<PeerState>> =
-            self.peers.iter().map(|peer| peer.value().clone()).collect();
-        let mut peers = Vec::new();
-        for peer in snapshot {
-            if peer.is_desired(now, Self::DESIRED_PEER_IDLE_TTL) {
-                peers.push(peer);
-                continue;
-            }
-            let Ok(_connect) = peer.controller.pass.try_lock() else {
-                continue;
-            };
-            if Arc::strong_count(&peer) == 2 {
-                self.peers.remove_if(&peer.endpoint, |_, current| {
-                    Arc::ptr_eq(current, &peer)
-                        && Arc::strong_count(current) == 2
-                        && !current.is_desired(now, Self::DESIRED_PEER_IDLE_TTL)
-                });
-            }
-        }
+        self.reap_idle(state, now);
+        let peers = self.peer_snapshot();
         if peers.is_empty() {
             return;
         }
@@ -115,8 +120,8 @@ impl RdmaSocketPool {
                 socket.set_error();
             }
         };
-        for peer in self.peers.iter() {
-            for socket in peer.value().all_sockets() {
+        for peer in self.peer_snapshot() {
+            for socket in peer.all_sockets() {
                 fail_if_dead(&socket);
             }
         }
@@ -131,7 +136,10 @@ impl RdmaSocketPool {
         let Ok(mut timers) = peer.controller.pass.try_lock() else {
             return;
         };
-        if timers.background_retry_at().is_some() || peer.placement().draining.is_some() {
+        if peer.activity.retired()
+            || timers.background_retry_at().is_some()
+            || peer.placement().draining.is_some()
+        {
             return;
         }
         let Ok(plan) = self.prepare_connect_plan(peer, state).await else {

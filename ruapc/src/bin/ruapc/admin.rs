@@ -18,7 +18,7 @@ enum Command {
     Devices,
     /// Show each client's memory and admission counters. A1, A2, ... group clients by scheduling account.
     Clients,
-    /// Show paths and stalls. S1, S2, ... group paths by session.
+    /// Show paths, stalls and requested QoS. S1, S2, ... group paths by session.
     Connections,
     /// Show the daemon's cumulative metrics.
     Metrics,
@@ -237,10 +237,12 @@ impl Report<'_> {
     }
 
     fn connections(view: &Snapshot) {
-        println!("SESSION\tQPN\tLOCAL\tREMOTE\tPHASE\tHEALTHY\tSUSPECT\tSTALLED\tSTALLS\tPEER");
+        println!(
+            "SESSION\tQPN\tLOCAL\tREMOTE\tPHASE\tHEALTHY\tSUSPECT\tSTALLED\tSTALLS\tPEER\tSL\tTC"
+        );
         for (p, group) in grouped_rows(&view.rdma.paths, |p| p.session_id) {
             println!(
-                "S{group}\t{}\t{}/{}\t{}/{}\t{:?}\t{}\t{}\t{}\t{}\t{}",
+                "S{group}\t{}\t{}/{}\t{}/{}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 p.qp_num,
                 p.path.local.device,
                 p.path.local.port_num,
@@ -251,7 +253,9 @@ impl Report<'_> {
                 p.suspect,
                 p.stalled,
                 p.stall_count,
-                show(p.peer.as_ref())
+                show(p.peer.as_ref()),
+                p.qos.service_level,
+                p.qos.traffic_class,
             );
         }
     }

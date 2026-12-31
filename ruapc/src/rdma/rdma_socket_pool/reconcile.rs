@@ -166,6 +166,9 @@ impl RdmaSocketPool {
         state: &Arc<State>,
     ) -> NextPass {
         let mut timers = peer.controller.pass.lock().await;
+        if peer.activity.retired() {
+            return NextPass::Idle;
+        }
         peer.observe_losses();
         if peer.needs_connections() && !peer.is_desired(Instant::now(), Self::DESIRED_PEER_IDLE_TTL)
         {
@@ -230,6 +233,9 @@ impl PlacementPass<'_> {
         let Self {
             pool, peer, state, ..
         } = self;
+        if peer.activity.retired() {
+            return Err(ErrorKind::ConnectionClosed.into());
+        }
         pool.ensure_maintenance_task(state);
         pool.ensure_probe_task(state);
         peer.observe_losses();
@@ -302,7 +308,9 @@ impl PlacementPass<'_> {
             .blocked_remotes(&remotes, view.active.len(), fill);
         // Keep the same target through backoff and parallel handshakes.
         // A returning NIC may need to displace a fallback connection.
-        let cap = config.active_target(remotes.len());
+        let cap = peer
+            .slots
+            .target(config.active_target(remotes.len()), view.active.len());
         if view.active.len() >= cap && view.draining.is_none() {
             let work = self.restore_coverage(&mut plan, &view.active, &remotes, blocked, cap);
             let result = peer.until_path_failure(work).await.unwrap_or(Ok(false));
@@ -675,14 +683,7 @@ mod tests {
             assert!(timers.group.is_none());
             assert!(timers.local.is_some());
             assert!(timers.remotes.is_empty());
-            assert!(
-                peer.controller
-                    .discovery
-                    .lock()
-                    .unwrap()
-                    .blacklist
-                    .is_empty()
-            );
+            assert!(peer.controller.blacklist.lock().unwrap().is_empty());
         }
         assert_eq!(
             first.conn_id(),
@@ -1138,14 +1139,7 @@ mod tests {
         assert!(group.retry_at >= start + backoff_delay(1));
         let retry = next_prepare(&mut prepares).await;
         assert!(retry.received_at >= group.retry_at);
-        assert!(
-            peer.controller
-                .discovery
-                .lock()
-                .unwrap()
-                .blacklist
-                .is_empty()
-        );
+        assert!(peer.controller.blacklist.lock().unwrap().is_empty());
         assert!(peer.active_snapshot().is_empty());
         assert!(pool.try_acquire(&endpoint, &avoided).is_none());
         let report = state.rdma_path_report().await.unwrap();
@@ -1846,12 +1840,9 @@ mod tests {
     #[tokio::test]
     async fn a_newly_exhausted_remote_recovers_before_an_unrelated_prepare_finishes() {
         let mut config = small_rdma_config();
-        config
-            .rdma
-            .as_mut()
-            .unwrap()
-            .peers
-            .connections_per_remote_nic = 1;
+        let peers = &mut config.rdma.as_mut().unwrap().peers;
+        peers.connections_per_remote_nic = 1;
+        peers.preconnect_max_per_peer = 2;
         let (router, mut prepares) = gated_router();
         let server = Server::create(router, &config).unwrap();
         let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -1859,7 +1850,14 @@ mod tests {
         let ctx = Context::create(&config).unwrap();
         let state = &ctx.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peer(&endpoint);
+        let (peer, _activity) = pool
+            .acquire_peer(&endpoint, Default::default(), state)
+            .unwrap();
+        let other_qos = crate::RdmaQos {
+            service_level: 1,
+            traffic_class: 0,
+        };
+        let other = || pool.acquire_peer(&endpoint, other_qos, state);
         let mut guard = peer.controller.pass.lock().await;
         // Both labels use real QPs on the fixture's one physical pair.
         let mut plan = pool.prepare_connect_plan(&peer, state).await.unwrap();
@@ -1870,7 +1868,7 @@ mod tests {
 
         let (result, ()) = tokio::join!(
             pool.placement_pass(&peer, state, &mut guard)
-                .apply_placement(plan),
+                .apply_placement(plan.clone()),
             async {
                 let held = next_prepare(&mut prepares).await;
                 let mut rejected = next_prepare(&mut prepares).await;
@@ -1883,6 +1881,8 @@ mod tests {
                     .await
                     .expect("retry waited for the held prepare");
                 assert!(retry.received_at >= start + backoff_delay(1));
+                // One retry and one unpublished sibling occupy both slots.
+                assert!(matches!(other(), Err(e) if e.kind == ErrorKind::Overloaded));
                 retry.release();
                 timeout(Duration::from_secs(2), wait_for_stripes(&ctx, &server, 1))
                     .await
@@ -1899,6 +1899,27 @@ mod tests {
         );
         assert!(guard.remotes.is_empty());
         assert!(prepares.try_recv().is_err());
+
+        // Discovery lost a NIC, but its published QP still owns its slot.
+        plan.candidates.truncate(1);
+        pool.placement_pass(&peer, state, &mut guard)
+            .apply_placement(plan.clone())
+            .await
+            .unwrap();
+        assert!(matches!(other(), Err(e) if e.kind == ErrorKind::Overloaded));
+        let lost = active
+            .iter()
+            .find(|s| s.socket.path.remote.device == "second")
+            .unwrap();
+        lost.socket.set_error();
+        peer.observe_losses();
+        pool.placement_pass(&peer, state, &mut guard)
+            .apply_placement(plan)
+            .await
+            .unwrap();
+        assert_eq!(peer.healthy_count(), 1);
+        assert!(!peer.needs_connections());
+        assert!(other().is_ok());
         drop(guard);
         state.socket_pool.stop();
         server.stop();
@@ -2362,7 +2383,7 @@ mod tests {
         let connection = crate::rdma::test_utils::RdmaConnection::establish().await;
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let mut guard = peer.controller.pass.lock().await;
         let remote = &connection.socket.path.remote.device;
         guard.remotes.insert(
@@ -2455,14 +2476,7 @@ mod tests {
             .unwrap();
         failed.socket.set_error();
         peer.observe_losses();
-        assert!(
-            peer.controller
-                .discovery
-                .lock()
-                .unwrap()
-                .blacklist
-                .is_empty()
-        );
+        assert!(peer.controller.blacklist.lock().unwrap().is_empty());
         let start = Instant::now();
         assert!(
             !pool
@@ -2475,12 +2489,12 @@ mod tests {
         // A timeout during activation penalizes the attempted pair, even
         // though the QP delivered a response carrying that error.
         {
-            let meta = peer.controller.discovery.lock().unwrap();
+            let blacklist = peer.controller.blacklist.lock().unwrap();
             assert!(guard.group.is_none());
             assert_eq!(guard.remotes["second"].failures, 1);
             assert!(guard.remotes["second"].retry_at >= start + backoff_delay(1));
             let key = super::RdmaSocketPool::path_key(&failed.socket.path);
-            assert!(meta.blacklist.contains_key(&key));
+            assert!(blacklist.contains_key(&key));
         }
         assert_eq!(peer.healthy_count(), 1);
         guard.remote_succeeded("second");

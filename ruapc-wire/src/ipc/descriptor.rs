@@ -1,7 +1,9 @@
 //! The high bit of the first byte is unused by the bounded MessagePack
 //! envelope length. Set it for fixed operations on the same ordered stream.
 //! All integers are big endian. The common 16 bytes are opcode, options,
-//! template (u16), inline payload length (u32) and local request ID (u64).
+//! operation data (u16), inline payload length (u32) and local request ID (u64).
+//! Only Submit uses the high options nibble for SL and splits operation data
+//! into the traffic class byte and the lane-local template index.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use ruapc_bufpool::managed::Region;
@@ -22,6 +24,7 @@ const MEMORY: u8 = 4;
 const METADATA: u8 = 8;
 const DEADLINE: u8 = 1;
 const SHARED: u8 = 2;
+const SL_SHIFT: u32 = 4;
 const RX_REPLY: u8 = 0x87;
 const RX_GROUP: u8 = 0x89;
 const REGION_BYTES: usize = 32;
@@ -50,12 +53,22 @@ fn extension(read: usize, write: usize, body: usize) -> CodecResult<usize> {
     Ok(16 + (read + write + body) * REGION_BYTES)
 }
 
+fn is_zero(value: &u8) -> bool {
+    *value == 0
+}
+
 /// The per-call part of both template and fully described calls. All
 /// timestamps refer to the same monotonic clock on the local host.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Submission {
     pub id: u64,
     pub connect_by: u64,
+    /// Native InfiniBand service level, in 0..=15.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub service_level: u8,
+    /// RoCE GRH traffic class, including ECN.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub traffic_class: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_deadline: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,7 +84,7 @@ pub struct Submission {
 /// addresses or NIC keys. The runtime validates templates and grant ownership.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Descriptor {
-    /// Invoke an installed template.
+    /// Invoke an installed template with an index in 0..=255.
     Submit { template: u16, request: Submission },
     /// The response body follows the descriptor.
     Reply { id: u64, header: ReplyHeader },
@@ -129,15 +142,19 @@ impl Descriptor {
     pub fn header_len(&self) -> CodecResult<usize> {
         Ok(match self {
             Self::Submit {
+                template,
                 request:
                     Submission {
+                        service_level,
                         shared,
                         memory,
                         metadata,
                         ..
                     },
-                ..
             } => {
+                if *service_level > 15 || *template > u16::from(u8::MAX) {
+                    return Err(CodecErrorKind::InvalidArgument.into());
+                }
                 let fixed = 32
                     + usize::from(shared.is_some()) * REGION_BYTES
                     + metadata.field_size(size_of::<u16>());
@@ -174,6 +191,8 @@ impl Descriptor {
                     Submission {
                         id,
                         connect_by,
+                        service_level,
+                        traffic_class,
                         parent_deadline: deadline,
                         shared,
                         ref memory,
@@ -183,7 +202,10 @@ impl Descriptor {
                 dst.put_u64(id);
                 dst.put_u64(connect_by);
                 dst.put_u64(deadline.unwrap_or_default());
-                let mut options = if deadline.is_some() { DEADLINE } else { 0 };
+                let mut options = service_level << SL_SHIFT;
+                if deadline.is_some() {
+                    options |= DEADLINE;
+                }
                 if let Some(m) = memory {
                     options |= MEMORY;
                     dst.put_u16(m.read.len() as u16);
@@ -207,7 +229,7 @@ impl Descriptor {
                     dst.put_u16(bytes.len() as u16);
                     dst.put_slice(bytes);
                 }
-                (SUBMIT, options, template)
+                (SUBMIT, options, u16::from(traffic_class) << 8 | template)
             }
             Self::Reply { id, header } => {
                 dst.put_u64(id);
@@ -317,7 +339,7 @@ where
     let mut counts = None;
     let mut metadata_len = 0;
     let head = match op {
-        SUBMIT if options & !(DEADLINE | SHARED | MEMORY | METADATA) == 0 => {
+        SUBMIT => {
             let regions = usize::from(options & SHARED != 0);
             let mut size = 32 + regions * REGION_BYTES;
             if options & MEMORY != 0 {
@@ -385,11 +407,14 @@ where
                 src.advance(8);
                 (r, w, b, src.get_u64())
             });
+            let [traffic_class, index] = template.to_be_bytes();
             Descriptor::Submit {
-                template,
+                template: u16::from(index),
                 request: Submission {
                     id,
                     connect_by,
+                    service_level: options >> SL_SHIFT,
+                    traffic_class,
                     metadata,
                     parent_deadline: (options & DEADLINE != 0).then_some(deadline),
                     shared: (options & SHARED != 0).then(|| get_region(&mut src)),
@@ -479,10 +504,12 @@ mod tests {
 
     fn submit(shared: Option<Region>) -> Descriptor {
         Descriptor::Submit {
-            template: u16::MAX,
+            template: u16::from(u8::MAX),
             request: Submission {
                 id: u64::MAX,
                 connect_by: 0x1020_3040,
+                service_level: 0,
+                traffic_class: 0,
                 parent_deadline: Some(0),
                 shared,
                 memory: None,
@@ -511,6 +538,35 @@ mod tests {
             let (decoded, body) = decode_frame::<Control>(&mut buf).unwrap().unwrap();
             assert_eq!(decoded, named);
             assert!(body.is_empty() && buf.is_empty());
+        }
+    }
+
+    #[test]
+    fn submit_packs_qos_without_truncating_the_template_or_flags() {
+        let mut scratch = [0; INLINE_DESCRIPTOR];
+        for (slot, sl, tc) in [(0, 0, 255), (71, 3, 104), (255, 15, 0), (255, 15, 255)] {
+            let mut item = submit(None);
+            let Descriptor::Submit { template, request } = &mut item else {
+                unreachable!()
+            };
+            *template = slot;
+            request.service_level = sl;
+            request.traffic_class = tc;
+            let header = item.encode(0, &mut scratch).unwrap();
+            assert_eq!(&header[..4], &[SUBMIT, sl << 4 | DEADLINE, tc, slot as u8]);
+            roundtrip(item, 32, b"");
+        }
+        for (slot, sl) in [(256, 0), (u16::MAX, 15), (0, 16), (1, 255)] {
+            let mut item = submit(None);
+            let Descriptor::Submit { template, request } = &mut item else {
+                unreachable!()
+            };
+            *template = slot;
+            request.service_level = sl;
+            assert_eq!(
+                item.encode(0, &mut scratch).unwrap_err().kind,
+                CodecErrorKind::InvalidArgument,
+            );
         }
     }
 
@@ -565,6 +621,8 @@ mod tests {
             charge: 7,
             body: Vec::new(),
         }));
+        request.service_level = 15;
+        request.traffic_class = 104;
         request.metadata.insert("b+tag~v1", "two").unwrap();
         request.metadata.insert("a", [0, 255]).unwrap();
         let map = rmp_serde::to_vec_named(&request.metadata).unwrap();
@@ -572,7 +630,7 @@ mod tests {
         let mut scratch = vec![0; length];
         assert!(item.encode(0, &mut scratch[..length - 1]).is_err());
         let head = item.encode(0, &mut scratch).unwrap();
-        assert_eq!(head[1], DEADLINE | SHARED | MEMORY | METADATA);
+        assert_eq!(head[1], 0xf0 | DEADLINE | SHARED | MEMORY | METADATA);
         assert!(head.ends_with(&map));
         roundtrip(item, length, b"tail");
     }
@@ -687,6 +745,8 @@ mod tests {
             rmp_serde::from_slice::<Submission>(&encoded).unwrap(),
             request
         );
+        request.service_level = 3;
+        request.traffic_class = 104;
         request.metadata.insert("key", [0, 0xff]).unwrap();
         let encoded = rmp_serde::to_vec_named(&request).unwrap();
         assert_eq!(
@@ -938,7 +998,6 @@ mod tests {
             (cancel.clone(), 7, 1),
             (reply.clone(), 7, 1),
             (reply.clone(), 31, 1),
-            (submit(None), 1, 0x80),
             (submit(None), 4, 0xff),
         ] {
             let mut bytes = BytesMut::from(desc.encode(0, &mut scratch).unwrap());

@@ -245,7 +245,10 @@ impl Destination {
         by: Instant,
         buffers: Vec<Buffer>,
     ) -> crate::Result<()> {
-        let ctx = Context::server_ctx_until(state, &Socket::RDMA(socket.clone()), meta, by);
+        let Some(ctx) = Context::server_ctx_until(state, &Socket::RDMA(socket.clone()), meta, by)
+        else {
+            return Ok(());
+        };
         let bytes = buffers.iter().map(|b| b.len()).sum();
         let publication = self
             .0

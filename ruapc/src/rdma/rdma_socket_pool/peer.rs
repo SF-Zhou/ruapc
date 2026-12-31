@@ -1,4 +1,4 @@
-//! A peer identifies one bootstrap address group and publishes a session.
+//! Each QoS pair in a bootstrap address group publishes its own session.
 
 use std::{
     collections::HashSet,
@@ -76,7 +76,7 @@ pub(super) struct LastUsed {
 impl LastUsed {
     const NEVER: i64 = i64::MIN;
 
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             epoch: Instant::now(),
             millis: AtomicI64::new(Self::NEVER),
@@ -90,8 +90,10 @@ impl LastUsed {
             None => -i64::try_from(self.epoch.duration_since(at).as_micros().div_ceil(1000))
                 .unwrap_or(i64::MAX),
         };
-        if self.millis.load(Ordering::Relaxed) != millis {
-            self.millis.store(millis, Ordering::Relaxed);
+        // A completing task can be descheduled between sampling and
+        // publishing the clock. Never move the session's idle time back.
+        if self.millis.load(Ordering::Relaxed) < millis {
+            self.millis.fetch_max(millis, Ordering::Relaxed);
         }
     }
 
@@ -117,12 +119,30 @@ pub(crate) struct PeerState {
     session: ArcSwapOption<RdmaSession>,
     /// Equal-load rotation is independent across endpoint groups.
     next_stripe: AtomicUsize,
-    pub(super) last_used: LastUsed,
+    pub(super) qos: crate::RdmaQos,
+    pub(super) activity: Arc<super::Activity>,
+    pub(super) slots: super::qos::Slots,
     pub(super) controller: PeerController,
+    pub(super) advertisement: super::connect::AdvertisementCache,
 }
 
 impl PeerState {
+    #[cfg(test)]
     pub(super) fn new(endpoint: Endpoint) -> Self {
+        Self::for_qos(
+            endpoint,
+            Default::default(),
+            super::qos::Slots::isolated(),
+            Default::default(),
+        )
+    }
+
+    pub(super) fn for_qos(
+        endpoint: Endpoint,
+        qos: crate::RdmaQos,
+        slots: super::qos::Slots,
+        advertisement: super::connect::AdvertisementCache,
+    ) -> Self {
         let bootstrap_endpoint = endpoint
             .bootstrap_endpoint()
             .expect("RDMA peer endpoint declares a bootstrap transport");
@@ -131,7 +151,10 @@ impl PeerState {
             bootstrap_endpoint,
             session: ArcSwapOption::empty(),
             next_stripe: AtomicUsize::new(0),
-            last_used: LastUsed::new(),
+            qos,
+            slots,
+            advertisement,
+            activity: Arc::new(super::Activity::new()),
             controller: PeerController::default(),
         }
     }
@@ -268,8 +291,14 @@ impl PeerState {
         Some(path.into())
     }
 
+    #[cfg(test)]
     pub(super) fn touch(&self, now: Instant) {
-        self.last_used.set(now);
+        // Fixtures also use this to backdate a live session.
+        self.activity
+            .last_used
+            .millis
+            .store(LastUsed::NEVER, Ordering::Relaxed);
+        self.activity.last_used.set(now);
     }
 
     pub(super) fn contains_active(&self, socket: &Arc<RdmaSocket>) -> bool {
@@ -325,15 +354,17 @@ impl PeerState {
     }
 
     pub(super) fn needs_connections(&self) -> bool {
-        self.fill_state() != FillState::Idle
+        !self.activity.retired() && self.fill_state() != FillState::Idle
     }
 
     pub(super) fn is_desired(&self, now: Instant, idle_ttl: Duration) -> bool {
         let (view, fill) = self.snapshot();
-        !view.active.is_empty()
+        !self.activity.idle()
+            || !view.active.is_empty()
             || view.draining.is_some()
             || fill == FillState::Recovering
             || self
+                .activity
                 .last_used
                 .get()
                 .is_some_and(|last_used| now.saturating_duration_since(last_used) < idle_ttl)
@@ -349,13 +380,14 @@ impl PeerState {
             .filter(|stripe| stripe.socket.state.is_ok())
             .map(|stripe| stripe.socket.path.remote.device.clone())
             .collect();
+        let target = config.active_target(remote_names.len());
         if next_connection_action(
             remote_names,
             &healthy_remotes,
             &HashSet::new(),
             config.connections_per_remote_nic as usize,
             config.connections_per_peer as usize,
-            config.active_target(remote_names.len()),
+            self.slots.target(target, view.active.len()),
         )
         .is_some()
         {
@@ -543,7 +575,7 @@ mod tests {
         let connection = RdmaConnection::establish().await;
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let connect = peer.controller.pass.lock().await;
 
         let idle_ttl = RdmaSocketPool::DESIRED_PEER_IDLE_TTL;
@@ -576,7 +608,7 @@ mod tests {
         let connection = RdmaConnection::establish().await;
         let state = &connection.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let connect = peer.controller.pass.lock().await;
         let idle_ttl = RdmaSocketPool::DESIRED_PEER_IDLE_TTL;
         peer.touch(Instant::now() - idle_ttl - Duration::from_secs(1));

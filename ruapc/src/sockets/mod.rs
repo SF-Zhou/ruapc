@@ -23,11 +23,11 @@ pub use endpoint::{Endpoint, ListenMode, Transport};
 
 /// Socket pool configuration.
 mod config;
-pub use config::SocketPoolConfig;
+pub use config::{RdmaQos, SocketPoolConfig};
 
 /// Socket pool management.
 mod socket_pool;
-pub(crate) use socket_pool::AcquireOptions;
+pub(crate) use socket_pool::{AcquireOptions, Acquired};
 pub use socket_pool::{RawStream, SocketPool};
 
 /// HTTP transport implementation.

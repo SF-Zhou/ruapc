@@ -18,13 +18,13 @@ needs a separate design decision before implementation.
 
 ## Path ownership
 
-The [peer publishes one session](rdma-connection.md#acquisition-repair-and-backoff).
+The pool [publishes a session per endpoint and QoS pair](rdma-connection.md#acquisition-repair-and-backoff).
 Keep the request path independent of placement locks and check these
 boundaries when changing activation, replacement or shutdown.
 
 | Scope | Responsibility to preserve |
 |---|---|
-| Peer | Publish one session for the [complete endpoint group](endpoints.md#identity-and-caller-obligations). |
+| Peer | Share connection slots across QoS pairs for the [complete endpoint group](endpoints.md#identity-and-caller-obligations). |
 | `PeerController` | Coordinate discovery, placement, shared attempts and retries across generations. |
 | `RdmaSession` | Own membership, slots and routes for one generation and bind calls to it. |
 | `RdmaSocket` | Gate submissions and handle controls on one physical path. |

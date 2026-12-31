@@ -54,6 +54,169 @@ fn word(ctx: &Context, n: u64) -> Buffer {
     buffer
 }
 
+#[tokio::test]
+async fn managed_callback_keeps_its_qos_session_after_parent_reply() {
+    let mut network = config();
+    network.rdma.as_mut().unwrap().peers.preconnect_max_per_peer = 1;
+    let daemon = Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &network).await;
+    let (save, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let mut router = Router::default();
+    router.add_method::<(), ()>(
+        "Test/parent",
+        Box::new(move |ctx, _| {
+            save.send(ctx).unwrap();
+            Ok(())
+        }),
+    );
+    let server = Server::create(router, &network).unwrap();
+    let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let (hold, mut callbacks) = tokio::sync::mpsc::unbounded_channel();
+    let mut router = Router::default();
+    router.add_method::<String, ()>(
+        "Test/callback",
+        Box::new(move |ctx, _| {
+            hold.send(ctx).unwrap();
+            Ok(())
+        }),
+    );
+    let ctx = Context::create_with_router(router, &daemon.client_config())
+        .unwrap()
+        .with_endpoint(Endpoint::rdma(Transport::TCP, [addr]).unwrap());
+    let rpc = Client {
+        max_retries: 0,
+        ..client()
+    };
+    let other = rpc.with_rdma_qos(RdmaQos {
+        service_level: 1,
+        traffic_class: 0,
+    });
+    for size in [1, 80 << 10] {
+        let base = ctx.clone();
+        let original = tokio::spawn(async move {
+            client()
+                .ruapc_raw_call::<_, (), Error>(&base, &(), None, "Test/parent")
+                .await
+        });
+        let mut parent = tokio::time::timeout(Duration::from_secs(10), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let retained = parent.clone();
+        let reverse = tokio::spawn(async move {
+            client()
+                .ruapc_raw_call::<_, (), Error>(&retained, &"x".repeat(size), None, "Test/callback")
+                .await
+        });
+        let mut callback = tokio::time::timeout(Duration::from_secs(10), callbacks.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        parent.send_rsp(Ok::<_, Error>(())).await;
+        original.await.unwrap().unwrap();
+        // The daemon has removed the parent's waiter. The forwarded
+        // callback still needs a reply route of its own.
+        assert_eq!(
+            fetch_openapi(&other, &ctx).await.unwrap_err().kind,
+            ErrorKind::Overloaded
+        );
+        callback.send_rsp(Ok::<_, Error>(())).await;
+        reverse.await.unwrap().unwrap();
+    }
+    fetch_openapi(&other, &ctx).await.unwrap();
+    drop(ctx);
+    server.stop();
+    server.join().await;
+}
+
+#[tokio::test]
+async fn managed_qos_selects_the_same_session_across_sdks_and_submission_paths() {
+    let mut network = config();
+    network.rdma_manager_lanes = 1;
+    // No SDK request should inherit the daemon's local settings.
+    network.default_rdma_qos = RdmaQos {
+        service_level: 7,
+        traffic_class: 64,
+    };
+    let daemon = Daemon::start(env!("CARGO_BIN_EXE_ruapcd"), &network).await;
+    let mut router = Router::default();
+    let method = "Route/session";
+    // Exceed the template limit to force an ordinary named Call.
+    let long = format!("Route/{}", "s".repeat(256));
+    for name in [method, &long] {
+        router.add_method::<String, Result<u64>>(
+            name.to_owned(),
+            Box::new(|mut ctx, _| {
+                let id = managed::test_utils::session_id(&ctx);
+                tokio::spawn(async move { ctx.send_rsp(Ok::<_, Error>(id)).await });
+                Ok(())
+            }),
+        );
+    }
+    let server = Server::create(router, &network).unwrap();
+    let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let local = |default_rdma_qos| {
+        Context::create(&SocketPoolConfig {
+            default_rdma_qos,
+            ..daemon.client_config()
+        })
+        .unwrap()
+        .with_endpoint(Endpoint::rdma(Transport::TCP, [addr]).unwrap())
+    };
+    let custom = RdmaQos {
+        service_level: 3,
+        traffic_class: 104,
+    };
+    let plain = RdmaQos::default();
+    let (one, two) = (local(custom), local(plain));
+    let rpc = client();
+    let body = String::new();
+    let session = async |ctx: &Context| {
+        rpc.ruapc_raw_call::<_, u64, Error>(ctx, &body, None, method)
+            .await
+            .unwrap()
+    };
+    let (a, b) = tokio::join!(session(&one), session(&two));
+    assert_ne!(a, b);
+    let paths = server.state().rdma_path_report().await.unwrap().paths;
+    assert_eq!(paths.len(), 2);
+    for (id, qos) in [(a, custom), (b, plain)] {
+        assert!(paths.iter().any(|p| p.session_id == id && p.qos == qos));
+    }
+
+    // Alternate QoS on one template, including inline, shared and large bodies.
+    for size in [1, 8 << 10, 80 << 10] {
+        let body = "x".repeat(size);
+        join_all((0..12).map(async |i| {
+            let (qos, id) = if i % 2 == 0 { (custom, a) } else { (plain, b) };
+            let got = rpc
+                .with_rdma_qos(qos)
+                .ruapc_raw_call::<_, u64, Error>(&one, &body, None, method)
+                .await
+                .unwrap();
+            assert_eq!(got, id);
+        }))
+        .await;
+    }
+    let tuned = Client {
+        rdma_qos: Some(custom),
+        ..client()
+    };
+    let got = tuned
+        .ruapc_raw_call::<_, u64, Error>(&two, &body, None, long)
+        .await
+        .unwrap();
+    assert_eq!(got, a);
+    drop(one);
+    assert_eq!(session(&two).await, b);
+    assert_eq!(
+        server.state().rdma_path_report().await.unwrap().paths.len(),
+        2
+    );
+    drop(two);
+    server.stop();
+    server.join().await;
+}
+
 #[service]
 trait MetadataRoute {
     async fn hops(&self, ctx: &Context, req: &(u8, String)) -> Result<Vec<String>>;

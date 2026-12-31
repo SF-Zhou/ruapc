@@ -58,7 +58,8 @@ on the same router that handles reverse memory and RDMA RPCs.
 The [service macro](ruapc-macro/src/lib.rs) generates registration and
 implements the declared trait for `Client`, `ClientRequest` and
 `ClientWithBuffers`. A request borrows the client and holds initial
-metadata. Only the buffer wrapper tracks write destination checkout.
+metadata and an optional [RDMA QoS override](docs/rdma-connection.md#request-level-rdma-qos).
+Only the buffer wrapper tracks write destination checkout.
 The response type selects decoding and buffer recovery. Handlers and
 clients share the same signature, including aliases.
 
@@ -82,7 +83,7 @@ the frame is released. Unknown names stay local to the message.
 `Context::with_endpoint` shares `State` and preserves the deadline. It clears
 visible incoming fields and extensions, retaining a metadata snapshot for
 [explicit propagation](docs/middleware.md#nested-and-reverse-calls).
-Pools key connections by the
+Pools identify peers by the
 [complete endpoint](docs/endpoints.md#identity-and-caller-obligations).
 
 - **Streams.** `sockets/connect.rs` caches a stream and address history or
@@ -90,7 +91,9 @@ Pools key connections by the
   history, dials without holding a cache lock and wakes subscribers.
 - **RDMA.** An incoming application context holds its [session](docs/rdma-connection.md#logical-sessions)
   and an ingress queue pair (QP) hint. Control calls bind to a specific QP.
-  The group controller owns setup and repair across session generations.
+  Each endpoint and QoS pair has a controller for setup and repair across
+  session generations. `rdma/rdma_socket_pool/qos.rs` tracks use and
+  [retires idle sessions](docs/rdma-connection.md#idle-session-retirement).
   Requests select from published paths.
 - **Managed RDMA.** Linux clients submit through [shared rings](docs/rdma-manager.md#virtual-queues).
   Under `managed/daemon/`, `handshake.rs` sets up lanes and arena service,
@@ -100,9 +103,10 @@ Pools key connections by the
 ## Request lifecycle
 
 1. **Prepare.** Generated calls enter `client/call.rs`. The executor in
-   `client/request.rs` checks the parent deadline and attachment limits before
-   acquiring a connection. Direct and forwarded calls supply different
-   request bodies through `client/request/body.rs`. A ready [managed
+   `client/request.rs` checks the parent deadline and attachment limits and
+   resolves outbound RDMA QoS before IPC or acquisition. Direct and
+   forwarded calls supply different request bodies through
+   `client/request/body.rs`. A ready [managed
    template](docs/rdma-manager.md#request-submission) can submit a batch
    synchronously and pass unaccepted work to the same attempt cycle.
 2. **Acquire.** `client/attempt.rs` divides the connection budget among

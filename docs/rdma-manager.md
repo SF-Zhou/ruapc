@@ -7,7 +7,7 @@ a daemon.
 
 ```text
 client A ── shared rings + data arenas ──┐
-                                         ruapcd ── RDMA session ── server
+                                         ruapcd ── RDMA sessions ── server
 client B ── shared rings + data arenas ──┘
 ```
 
@@ -22,7 +22,7 @@ addresses on the selected device.
 |---|---|---|
 | Publish a descriptor | SDK lane | A cursor update makes bytes visible. Draining those bytes only releases ring space. |
 | Schedule a request | Daemon | The [admission budgets](#capacity) bound retained work and let competing processes share device capacity. |
-| Select a path | Endpoint session | [Traffic classes](rdma-connection.md#managed-traffic-classes) can separate ordinary RPCs, reads and writes while reusing one session. |
+| Select a path | Session for the endpoint and QoS pair | [Traffic classes](rdma-connection.md#managed-traffic-classes) can separate ordinary RPCs, reads and writes within that session. |
 | Accept a SEND | Transport | Posting or queue acceptance ends the retry window. One SEND may carry several RPCs. |
 | Complete a logical call | Daemon and SDK | A matching response or failure resolves one request slot. Replies may arrive out of order. |
 | Return a shared buffer | Allocating pool | A sealed grant must have no live claim. The last SDK view returns its RX buffer or block group. Posted memory stays held through [DMA settlement](safe-boundaries.md#managed-client-ownership). |
@@ -38,7 +38,7 @@ Build the server and daemon with `--features rdma` and the
 [RDMA prerequisites](../ruapc-rdma/README.md#requirements-and-discovery). The Linux SDK
 needs only the ordinary `ruapc` dependency, with no device or libibverbs.
 Upgrade the SDK and daemon together. The daemon checks the local protocol
-(`RUAIPC20`) before passing file descriptors or allocating shared buffers.
+(`RUAIPC21`) before passing file descriptors or allocating shared buffers.
 [Application callbacks](#reverse-calls) require a server that sends
 `MsgMeta.parent_msgid` so the daemon can route them to the originating SDK.
 
@@ -92,6 +92,14 @@ for all transports. It skips local device discovery and ignores its own
 `http_base_path` on the daemon to match the server. Plain TCP, WebSocket
 and HTTP use the SDK's sockets and settings. Leave `rdma_manager_sock`
 unset on servers and direct clients.
+
+Set [RDMA QoS](rdma-connection.md#request-level-rdma-qos) on the SDK
+using the top-level `default_rdma_qos` field, a client setting or a request
+override. The SDK sends the resulting service level and traffic class with
+each outbound call. SDKs sharing a daemon can reuse a session when their
+complete endpoints and QoS pairs match. Configure the shared
+[connection budget and idle timeout](rdma-connection.md#connection-targets)
+on the daemon.
 
 ### Application memory
 
@@ -236,8 +244,8 @@ In a Tokio runtime, use the same socket path with
   as `used/limit` for local READ work requests (`READ_WR`), outgoing
   writes (`REMOTE_WRITE`) and reads by peers (`PEER_READ`, `off` by
   default). It also reports the rate limit in bytes/s and sampled
-  throughput in Gbit/s. `connections` lists paths, including
-  [current and cumulative QP stalls](rdma-connection.md#fast-stall-detection)
+  throughput in Gbit/s. `connections` lists paths, their requested QoS
+  (`SL` and `TC`) and [current and cumulative QP stalls](rdma-connection.md#fast-stall-detection)
   (`STALLED` and `STALLS`).
 - `metrics` shows [counters and wait summaries](metrics.md#linux-rdma-manager).
   A daemon built without `metrics` reports live resources but no metric
@@ -252,7 +260,7 @@ In a Tokio runtime, use the same socket path with
 ### Tuning small RPCs
 
 The [throughput example](../ruapc-demo/ruapcd-throughput.json) targets a
-single NIC and a busy application. It uses four QPs per endpoint, four CQ
+single NIC and a busy application. It targets four QPs per session, four CQ
 pollers per device, 16 dispatch tasks, eight receives per QP and twelve IPC
 lanes per SDK. With 16 Tokio threads the daemon selects eight data workers.
 Edit the device filter for the host. The per-NIC minimum in this example
@@ -297,10 +305,10 @@ at the cost of more CPU time between bursts. Compare tail latency,
 throughput and CPU use under your workload.
 
 Before endpoint discovery the daemon sizes its lanes and workers for one
-eligible remote NIC. It uses the larger of the [per-NIC target and the total
-minimum](rdma-connection.md#path-policy-and-maintenance), subject to the
-configured cap. Additional NICs increase the number of paths at runtime
-without changing this startup estimate.
+QoS session and one eligible remote NIC. It uses the larger of the
+[per-NIC target and the session minimum](rdma-connection.md#connection-targets),
+subject to the configured cap. Additional NICs or QoS pairs can increase
+the number of paths at runtime without changing this startup estimate.
 
 The daemon chooses the number of lanes per client. Set `rdma_manager_lanes`
 to 1–16 to override it. With zero or an omitted field, one QP uses one lane.
@@ -314,8 +322,8 @@ group sizes, admission outcomes and drain times.
 
 ### Tuning mixed traffic
 
-The [mixed traffic example](../ruapc-demo/ruapcd-mixed.json) keeps one
-session per endpoint group and targets eight QPs on one NIC. It uses eight
+The [mixed traffic example](../ruapc-demo/ruapcd-mixed.json) targets eight
+QPs per session on one NIC. It uses eight
 pollers, 32 receive slots per QP and twelve IPC lanes. With 16 Tokio threads
 the daemon selects twelve data workers. Change the device filter on each
 host. For a multi-NIC host, review the per-NIC target before starting.
@@ -332,9 +340,20 @@ connections to many endpoints.
 
 Set `rdma_manager_workers` on the daemon to choose 1–64 data workers for
 the entire process. With zero or an omitted field, the daemon uses the
-smallest of twice the per-peer QP target, lanes per SDK and Tokio thread
+smallest of twice the startup QP estimate, lanes per SDK and Tokio thread
 count, with a minimum of one. The count stays fixed for the daemon's lifetime.
 A data worker is a Tokio task. It can move between runtime threads.
+
+When comparing a single session with several QoS pairs, hold the number
+of workers and lanes constant as well as the total number of active QPs.
+For example, with 12 lanes and 16 Tokio threads, one session targeting
+four QPs selects eight workers. Two sessions targeting two QPs each
+select only four workers. Set `rdma_manager_workers` to 8 and
+`rdma_manager_lanes` to 12 for both runs. Confirm path counts with
+`ruapc admin connections` and check
+[`ruapc.managed.submission.frames`](metrics.md#linux-rdma-manager).
+Alternating QoS pairs on one lane can shorten the batches even when
+the total number of QPs stays constant.
 
 | Setting | Scope | Work |
 |---|---|---|
@@ -360,7 +379,7 @@ Each SDK's lanes run on successive workers in rotation. Lane zero also
 rotates between SDKs to spread light traffic. For example, with twelve
 lanes and four workers, a single worker drives lanes 0, 4 and 8 of the
 first SDK and lanes 3, 7 and 11 of the next one. Any lane can submit on
-any healthy QP selected for its endpoint.
+any healthy QP selected for its endpoint and QoS pair.
 
 A worker keeps a wake-driven ready queue. A parked reader retains its
 socket and partial frame. Only a readiness notification, cancellation or
@@ -489,7 +508,7 @@ response timeout, retry count and payload codec. The first submission follows
 the definition on the same FIFO. Each lane has 256 template positions. A
 collision, more than 16 addresses, a method longer than 256 bytes or a reverse
 call uses a full named MessagePack control. Both forms carry the request
-size information, deadlines, optional memory descriptors and
+size information, deadlines, QoS pair, optional memory descriptors and
 [application metadata](middleware.md#metadata-and-extensions). Each
 submission owns its fields. The template never caches their values.
 The descriptor decoder checks the read and write counts independently against
@@ -504,7 +523,7 @@ use the named `Control::Failed` message.
 
 | Local operation | Header bytes | Contents |
 |---|---:|---|
-| Submit | 32 | Template index, ID, inline length and monotonic connection and parent deadlines |
+| Submit | 32 | Template index, service level, traffic class, ID, inline length and monotonic connection and parent deadlines |
 | Shared request grant on Submit | +32 | Arena, offset, length and grant generation |
 | Memory extension | +16 plus 32 per region | Region counts and charge in bytes, followed by read, write and body regions |
 | Application metadata | +2 plus map size when present | After all regions, a big-endian byte count and the MessagePack map |
@@ -515,6 +534,11 @@ use the named `Control::Failed` message.
 | Reused request buffer | 32 | ID, `ReplyHeader`, grant generation and payload length |
 | RX reply | 32 | ID, `ReplyHeader`, publication generation, offset and payload length |
 | Cancel | 16 | ID |
+
+Submit encodes the service level in the high four option bits, followed
+by one byte each for the traffic class and template index. One template
+can serve multiple QoS pairs. In a full MessagePack call, an omitted QoS
+field means zero. [Callbacks](#reverse-calls) keep their original binding.
 
 When a submission includes a shared grant and memory regions, the grant
 sits between the send charge and the region lists. The optional metadata
@@ -631,7 +655,7 @@ or ring body credit. If the SDK cannot reserve a ticket for a shared callback
 reply, it immediately reports overload so the daemon can release the callback.
 
 With a ready session, the daemon can group up to 16 adjacent requests
-using the same template and storage mode. Each frame carries its own
+using the same template, QoS pair and storage mode. Each frame carries its own
 application metadata, even within a group. Calls with memory extensions
 go through a worker. Calls with a parent deadline go alone. Setting
 `rdma.connection.msg_aggregation` to false disables grouping. No request
@@ -654,8 +678,8 @@ waits for a batch to fill.
 The daemon reserves each request ID and completion route before SEND or
 queue acceptance. A full SEND queue or a
 [stalled QP](rdma-connection.md#fast-stall-detection) can move an
-unaccepted submission to a worker. It keeps the admission permit and
-response deadline and can reuse an existing connection even after the
+unaccepted submission to a worker. It keeps the QoS pair, admission permit
+and response deadline and can reuse an existing connection even after the
 connection budget expires. A fresh submission needs time left in that budget.
 
 If staging allocation fails, the SDK continues encoding into ordinary ring
@@ -754,7 +778,7 @@ for cancellation, publication races and DMA settlement.
 
 | Resource | Scope |
 |---|---|
-| RDMA sessions, paths and connection establishment | One shared daemon state, keyed by the [complete endpoint](endpoints.md). Each call carries its SDK client's timeout and retry settings. |
+| RDMA sessions, paths and connection establishment | One shared daemon state. Each [complete endpoint](endpoints.md) has a session per admitted QoS pair. Each call carries its SDK client's timeout and retry settings. |
 | READ concurrency and throughput | All clients share the daemon's [NIC limits](rdma-capacity.md#nic-limits) for READs issued by the daemon |
 | CQ capacity and path selection | The daemon's [RDMA settings](rdma-capacity.md) across all clients |
 | Application buffers | One [application pool](#application-memory) per SDK state sized by the client's `buffer_pool_memory`. The application's cgroup controls container memory. |

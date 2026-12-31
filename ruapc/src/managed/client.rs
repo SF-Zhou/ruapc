@@ -466,6 +466,9 @@ impl Manager {
         if let ContextEndpoint::ManagedCallback(route) = endpoint {
             return &self.links[route.lane];
         }
+        if self.links.len() == 1 {
+            return &self.links[0];
+        }
         let occupied = MAX_CALLS - self.slots.available();
         &self.links[self.rotation.next(occupied, read)]
     }
@@ -519,7 +522,7 @@ impl Manager {
             link.tx.body_budget(),
             end,
         )?;
-        let _slot = self.slots.acquire(request_slots(len))?;
+        let _slot = self.slots.acquire_borrowed(request_slots(len))?;
         if read.len() > crate::MAX_REGIONS || write.len() > crate::MAX_REGIONS {
             return Err(ErrorKind::InvalidCopyOp.into());
         }
@@ -532,9 +535,14 @@ impl Manager {
                 charge,
             })
         });
+        // New peer calls carry the SDK's resolved pair. Callbacks already
+        // have a session and send neither field in the named control.
+        let qos = client.rdma_qos.unwrap_or_default();
         let mut request = Submission {
             metadata,
             id,
+            service_level: qos.service_level,
+            traffic_class: qos.traffic_class,
             shared: None,
             memory,
             connect_by: start.deadline(connect).0,
@@ -634,7 +642,7 @@ impl Manager {
         let target = WriteTargetOwner::new(WriteTarget::new(work.local));
         let transfer = async {
             let link = &self.links[callback.lane];
-            let _slot = self.slots.acquire(1)?;
+            let _slot = self.slots.acquire_borrowed(1)?;
             let ticket = link.reserve()?;
             let id = ticket.id();
             let route = RecoveryRoute {
@@ -1032,6 +1040,8 @@ mod tests {
                 Op(Descriptor::Submit {
                     template: 0,
                     request: Submission {
+                        service_level: 0,
+                        traffic_class: 0,
                         metadata: Default::default(),
                         id,
                         shared: None,

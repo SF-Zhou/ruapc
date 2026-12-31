@@ -123,6 +123,11 @@ impl Drop for Daemon {
     }
 }
 
+/// Server-local session ID for a handler invoked by a managed RDMA client.
+pub fn session_id(ctx: &crate::Context) -> u64 {
+    ctx.conn_id().expect("expected a network request")
+}
+
 /// Reverse requests received through an acquired shared RX vector.
 pub fn shared_callbacks(ctx: &crate::Context) -> u64 {
     ctx.state

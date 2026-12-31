@@ -145,6 +145,7 @@ impl Peer {
         }
         let client = Client {
             middleware: (),
+            rdma_qos: plan.rdma_qos,
             connect_timeout: Deadline(connect_by).remaining(),
             timeout,
             max_retries,
@@ -694,6 +695,11 @@ mod tests {
         }
     }
 
+    const REROUTED_QOS: crate::RdmaQos = crate::RdmaQos {
+        service_level: 3,
+        traffic_class: 104,
+    };
+
     fn rerouted_member(
         id: u64,
         endpoint: Endpoint,
@@ -702,6 +708,8 @@ mod tests {
         max_retries: u32,
     ) -> PendingRequest {
         let request = Submission {
+            service_level: REROUTED_QOS.service_level,
+            traffic_class: REROUTED_QOS.traffic_class,
             metadata: Default::default(),
             id,
             connect_by: Deadline::new(connect_by).0,
@@ -765,12 +773,21 @@ mod tests {
         let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let base = Context::create(&config).unwrap();
         let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        // The retry can only use this pre-existing, non-default session.
         let Socket::RDMA(path) = base
             .state
             .socket_pool
-            .acquire(&endpoint, &base.state)
+            .acquire_with_options(
+                &endpoint,
+                crate::sockets::AcquireOptions {
+                    rdma_qos: Some(REROUTED_QOS),
+                    ..Default::default()
+                },
+                &base.state,
+            )
             .await
             .unwrap()
+            .socket
         else {
             panic!("expected RDMA");
         };
@@ -826,7 +843,7 @@ mod tests {
             .get_or_init(Completions::default)
             .prepare(parent, connection.socket.session.conn_id, deadline, &peer)
             .unwrap()
-            .commit(peer.slots.acquire(1).unwrap());
+            .commit(peer.slots.acquire(1).unwrap(), Default::default());
 
         let confirmed = deadline - Duration::from_secs(5);
         for (timeout_ms, read_deadline) in [

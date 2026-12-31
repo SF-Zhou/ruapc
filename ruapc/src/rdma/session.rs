@@ -246,6 +246,8 @@ enum Generation {
 }
 
 pub(crate) struct RdmaSession {
+    pub(super) qos: crate::RdmaQos,
+    activity: Option<Arc<super::rdma_socket_pool::Activity>>,
     /// Server-issued join token, never accepted from a data-plane frame.
     pub(crate) token: [u64; 2],
     /// Local identity, in the same namespace as physical connection IDs.
@@ -279,16 +281,59 @@ impl fmt::Debug for RdmaSession {
 }
 
 impl RdmaSession {
+    pub(crate) fn try_use(&self) -> Option<super::SessionUse> {
+        match &self.activity {
+            Some(a) => a.try_use(),
+            None => Some(Default::default()),
+        }
+    }
+
+    /// Only the initiator can evict this session. A reverse request may
+    /// outlive the original waiter. Physical probes and their validation
+    /// calls must never extend the idle timeout.
+    pub(crate) fn callback_use(&self, meta: &MsgMeta) -> Result<Option<super::SessionUse>> {
+        let Some(activity) = &self.activity else {
+            return Ok(None);
+        };
+        if !meta.is_req()
+            || meta.rdma_binding() != RdmaBinding::Session
+            // Physical control RPCs are already excluded by their binding.
+            // The remaining protocol methods share prefixes with user RPCs.
+            || matches!(
+                meta.method.as_str(),
+                "RdmaService/discover"
+                    | "RdmaService/prepare_connection"
+                    | "RdmaService/cancel_connection"
+                    | "RdmaService/drain_path"
+                    | "RdmaService/check_path"
+                    | "MemoryService/read_inline"
+                    | "MemoryService/validate_read_source"
+                    | crate::remote_memory::READ_INTO_TARGET
+            )
+        {
+            return Ok(None);
+        }
+        activity
+            .try_use()
+            .map(Some)
+            .ok_or_else(|| ErrorKind::ConnectionClosed.into())
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(token: [u64; 2], waiter: Weak<Waiter>) -> Arc<Self> {
-        Self::with_index(token, waiter, Weak::new())
+        Self::with_index(token, waiter, Weak::new(), Default::default(), None)
     }
 
     pub(super) fn with_index(
         token: [u64; 2],
         waiter: Weak<Waiter>,
         inbound: Weak<InboundSessions>,
+        qos: crate::RdmaQos,
+        activity: Option<Arc<super::rdma_socket_pool::Activity>>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            qos,
+            activity,
             token,
             inbound,
             conn_id: next_conn_id(),

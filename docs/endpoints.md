@@ -82,10 +82,14 @@ either backend the call returns `InvalidArgument`.
 
 ## Identity and caller obligations
 
-The pool keys connections by **scheme and complete normalized address group**.
+The pool identifies a peer by **scheme and complete normalized address group**.
 For example, `[a, b]` and `[b, a, a]` share an entry. The groups `[a]` and
 `[a, b, c]` each have their own entry. Changing `tcp+rdma` to `http+rdma`
 also selects a distinct entry.
+
+Within an RDMA peer the pool selects a session by
+[service level and traffic class](rdma-connection.md#request-level-rdma-qos).
+QoS leaves the endpoint URI, equality and bootstrap address group unchanged.
 
 Callers must ensure every address reaches the same server `State`, including
 the same opening batches and leases for [RDMA bootstrap](rdma-connection.md).
@@ -110,7 +114,7 @@ waiters receive the same error and a new call can try immediately. After a
 cancelled dial or a failed round with a timeout, another waiter can take
 over within its own budget.
 
-**RDMA.** The group's [logical session](rdma-connection.md#logical-sessions)
+**RDMA.** The selected [logical session](rdma-connection.md#logical-sessions)
 can use several queue pairs (QPs). Setup starts in parallel. The first
 verified path can serve requests while the pool continues filling its
 [configured targets](rdma-connection.md#connection-targets).

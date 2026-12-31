@@ -215,8 +215,9 @@ impl RdmaSocketPool {
                 .min(info.device_attr.max_qp_wr as u32),
             max_msg_size: self.config.connection.max_msg_size,
             max_body_bytes: self.config.connection.max_body_bytes,
-            traffic_class: self.config.connection.traffic_class,
-            service_level: self.config.connection.service_level,
+            // Discovery only exports limits. QoS is supplied by the opening request.
+            traffic_class: 0,
+            service_level: 0,
         }
     }
 
@@ -526,10 +527,12 @@ impl RdmaSocketPool {
                     let Some(state) = weak_state.upgrade() else { return };
                     let Some(pool) = state.socket_pool.rdma_pool() else { return };
                     let peer = peer.and_then(|peer| peer.upgrade());
-                    if let Some(peer) = &peer
-                        && peer.needs_connections()
-                    {
-                        pool.schedule_reconcile(peer, &state);
+                    if let Some(peer) = &peer {
+                        if peer.activity.retired() {
+                            pool.forget_drained(peer);
+                        } else if peer.needs_connections() {
+                            pool.schedule_reconcile(peer, &state);
+                        }
                     }
                     if notify_peer {
                         let client = pool.bootstrap_client.clone();

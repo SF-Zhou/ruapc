@@ -15,7 +15,8 @@ Bootstrap cannot verify this. See [endpoint identity](endpoints.md#identity-and-
 
 ## Logical sessions
 
-One logical connection (a session) groups the physical QP pairs for a peer.
+A logical connection (a session) groups physical QP pairs for one endpoint
+and one [RDMA QoS setting](#request-level-rdma-qos).
 By default the client targets one QP per compatible remote NIC and spreads
 these QPs across its local NICs. It starts up to eight handshakes concurrently.
 The first verified path can serve requests while the others finish. See
@@ -27,6 +28,9 @@ has its own `attempt_id`.
 The acceptor coalesces the batch in its pool and issues a distinct nonzero
 128-bit random session token. The initiator binds the batch to one local
 session and requires every successful prepare to return the same token.
+The first prepare fixes the session's service level and traffic class.
+A later `OpenBatch` or `Join` with a different pair returns `InvalidArgument`
+and leaves the existing session intact.
 
 As soon as the initiator has bound the session, newly launched prepares
 use `Join(token)`, even during the initial fill. A join requires
@@ -57,6 +61,63 @@ The hint retains the original registration domain and port for later READs.
 The context supplies the binding for reverse calls and replies. Waiters use
 the local identity associated with that binding. See
 [route binding](safe-boundaries.md#routes-belong-to-the-requests-connection).
+
+### Request-level RDMA QoS
+
+An outbound RDMA call selects a complete `RdmaQos` pair before acquiring
+a connection. The first setting present wins.
+
+1. `client.with_rdma_qos(qos)` applies to calls through that request.
+2. `Client::rdma_qos` applies to calls through that client. It defaults to `None`.
+3. `SocketPoolConfig::default_rdma_qos` supplies the pool default, initially
+   `{ service_level: 0, traffic_class: 0 }`.
+
+Configure the pool default in the application, including when using
+[`ruapcd`](rdma-manager.md#start-and-configure). The SDK exposes all three
+settings without the `rdma` feature. Each override replaces both fields.
+An explicit `RdmaQos::default()` selects zeros even over a nonzero default.
+The SDK rejects `service_level` above 15 with `InvalidArgument` before
+acquiring an RDMA connection or submitting to the daemon.
+
+For example, this SDK configuration sends the same pair through a local
+manager for every new RDMA call unless the client or request overrides it.
+
+```json
+{
+  "rdma_manager_sock": "/run/ruapc/manager.sock",
+  "default_rdma_qos": { "service_level": 3, "traffic_class": 104 }
+}
+```
+
+A client with `rdma_qos: Some(RdmaQos::default())` selects zeros for its
+own calls. A request can still select a different pair on that client.
+
+```rust
+use ruapc::{Client, Context, RdmaQos, Result};
+
+#[ruapc::service]
+trait Store {
+    async fn get(&self, ctx: &Context, key: &u64) -> Result<String>;
+}
+
+async fn query(client: &Client, ctx: &Context) -> Result<String> {
+    let qos = RdmaQos { service_level: 1, traffic_class: 32 };
+    client.with_rdma_qos(qos).get(ctx, &7).await
+}
+```
+
+Pass the configured request to [JSON calls](../ruapc/README.md#call-a-method-by-name)
+or combine it with buffer attachments on typed calls. QoS guides connection selection.
+It adds no application metadata or service arguments. Stream calls ignore
+it. A nested call to a new endpoint selects its own pair.
+
+The pool reuses a session when the complete endpoint and **both** values
+match, including when one caller inherits the pair and another sets it
+explicitly. Different pairs open separate sessions on demand. A retry
+keeps the selected pair even if another session is healthy. Responses,
+callbacks and remote-memory transfers follow the original session or its
+bound physical path. See [QP configuration](#parameter-negotiation-and-validation)
+and [connection targets](#connection-targets).
 
 ### Routing within a session
 
@@ -108,6 +169,7 @@ credits until settlement.
 
 ### Managed traffic classes
 
+These classes schedule work within the selected QoS session.
 After the pool selects a path, the Linux [RDMA manager](rdma-manager.md)
 can choose a sibling with the same local and remote NICs, ports, GIDs and
 remote registration domain. It partitions matching QPs in registration
@@ -239,8 +301,9 @@ Paths are relative to the repository root.
 | `ruapc/src/rdma/rdma_socket_pool/reconcile.rs` | Parallel placement, coverage and target counts. |
 | `ruapc/src/rdma/rdma_socket_pool/retry.rs` | Group, remote NIC and local resource backoff. |
 | `ruapc/src/rdma/rdma_socket_pool/controller.rs` | Shared acquisitions, placement passes and maintenance scheduling. |
-| `ruapc/src/rdma/rdma_socket_pool/peer.rs` | Endpoint identity, session publication and recovery intent. |
-| `ruapc/src/rdma/rdma_socket_pool/maintenance.rs` | Local port health checks, idle-peer eviction, rebalancing and drain deadlines. |
+| `ruapc/src/rdma/rdma_socket_pool/peer.rs` | Session publication and recovery intent for an endpoint and QoS pair. |
+| `ruapc/src/rdma/rdma_socket_pool/qos.rs` | Shared connection targets, QoS admission, activity tracking and idle retirement. |
+| `ruapc/src/rdma/rdma_socket_pool/maintenance.rs` | Local port health checks, idle sweeps, rebalancing and drain deadlines. |
 | `ruapc-rdma/src/verbs/qp_connection.rs`, `ruapc-rdma/src/verbs/queue_pair.rs` | Verbs parameter validation and RESET → INIT → RTR → RTS transitions. |
 | `ruapc/src/rdma/poller/conn.rs` | Receive authorization during setup, completion handling and failure detection. |
 
@@ -303,7 +366,7 @@ sequenceDiagram
     participant C as Client controller
     participant S as Server bootstrap
     participant R as Server RDMA
-    W->>C: Acquire for the endpoint group
+    W->>C: Acquire for the endpoint and QoS pair
     C->>S: discover()
     S-->>C: Version, devices, ports, GIDs, loads and limits
     C->>C: Reserve candidate paths A and B
@@ -347,22 +410,37 @@ requests. See [replacement and drain](#replacement-and-drain).
 
 ### Connection targets
 
-Configure the initiating pool through `SocketPoolConfig.rdma`.
+Configure the initiating pool through `SocketPoolConfig.rdma`. For
+managed clients, set these resource limits on `ruapcd`.
 
 | Setting | Default | Purpose |
 |---|---:|---|
-| `peers.connections_per_remote_nic` | 1 | Desired number of active connections per compatible remote NIC. Zero disables the per-NIC target. |
-| `peers.connections_per_peer` | 1 | Additional floor on the group's total active count. Must be positive. |
-| `peers.preconnect_max_per_peer` | `u32::MAX` | Active connection cap for the group. Must cover the total floor. |
-| `maintenance.interval_ms` | 5000 | Base interval for periodic upkeep and rebalancing. Zero disables both. |
+| `peers.connections_per_remote_nic` | 1 | Desired active connections per compatible remote NIC in each session. Zero disables the per-NIC target. |
+| `peers.connections_per_peer` | 1 | Minimum target per session before applying the shared cap. Must be positive. |
+| `peers.preconnect_max_per_peer` | `u32::MAX` | Total connection slots across all QoS pairs for the complete endpoint. Must cover `connections_per_peer`. |
+| `peers.qos_idle_timeout_ms` | 3600000 | Idle time before [session retirement](#idle-session-retirement). Zero disables timeout-based retirement of live sessions. |
+| `maintenance.interval_ms` | 5000 | Base interval for periodic upkeep and rebalancing. Zero disables both but leaves QoS expiry enabled. |
 | `maintenance.rebalance_threshold` | 2 | Minimum device load improvement for an optional migration outside a session-balancing sequence. |
 | `maintenance.drain_timeout_ms` | 10000 | Maximum local drain duration, including notice delivery, retries and outstanding work. |
 
-For `N` compatible remote NICs, the desired count when all are reachable is
+For `N` compatible remote NICs and one QoS pair, the desired count is
 
 ```text
 min(preconnect_max_per_peer, max(connections_per_peer, N * connections_per_remote_nic))
 ```
+
+Applications choose how many QoS pairs to use. Each additional pair
+needs at least one free connection slot. Its controller can
+reserve more up to the same target as capacity allows. Opening and
+recovering paths hold their reservations. When discovery finds fewer
+compatible remote NICs, the controller returns any slots above the new
+target that active paths no longer need.
+
+For example, with two compatible remote NICs, the default targets and
+two QoS pairs, the pool normally
+opens four QPs. A shared cap of three leaves only one slot for the second
+pair if the first already holds two. Size the cap for all pairs that
+need their full coverage at the same time.
 
 The controller fills the least-covered remote NICs first, then adds paths
 as needed to meet the total floor. A remote NIC that cannot be reached can
@@ -447,10 +525,11 @@ Only the physical round trip establishes reachability.
 
 ### Acquisition, repair and backoff
 
-Each peer publishes one session for its complete endpoint group. Its
-controller serializes acquisition, replenishment and migration. Each pass
-has exclusive access to retry timers. Handshakes can still update the
-discovery cache and path penalties concurrently.
+Each endpoint and QoS pair has a controller and one published session.
+The controller serializes acquisition, replenishment and migration. Each pass
+has exclusive access to retry timers. All pairs for one endpoint share
+the device advertisement cache. Each pair keeps its own path penalties
+and retry timers.
 
 The session owns membership and outbound slots. Requests and replies
 rotate independently over a lock-free snapshot of active paths. Prepared
@@ -465,7 +544,7 @@ can reuse a healthy path while other handshakes are pending. Each caller
 can leave at its own deadline.
 
 Each outbound path has a slot identified by its remote device and a
-zero-based ordinal within the group. An addition reserves one vacant slot
+zero-based ordinal within the session. An addition reserves one vacant slot
 and one NIC pair. The controller matches completions by `attempt_id` even
 when several slots use the same ports and GIDs. It rechecks the session
 and slot before publication. A migration on the same remote device keeps
@@ -496,15 +575,15 @@ never sends a second copy of the application request.
 
 | Fill state | Transition |
 |---|---|
-| `Idle` | No fill is pending. Reaching all placement targets returns the group here. |
-| `Filling` | An initial or incomplete fill retries while the group remains desired. |
-| `Recovering` | Losing an active path keeps the group desired until it meets all targets. Further fills preserve recovery. |
+| `Idle` | No fill is pending. Reaching all placement targets returns the controller here. |
+| `Filling` | An initial or incomplete fill retries while the pair remains desired. |
+| `Recovering` | Losing an active path keeps the pair desired until it meets all targets or retires. Further fills preserve recovery. |
 
 A hard failure closes the QP to new work and interrupts any pending
 replacement so repairs can start immediately. If the last member closes
 while prepares are pending, the controller cancels those attempts and
 opens a new generation without waiting for their deadlines.
-An unfinished drain also keeps the group eligible for repair. Completing
+An unfinished replacement drain also keeps the pair eligible for repair. Completing
 a planned drain does not start recovery.
 
 The acceptor can revoke the last lease while another prepare is in flight.
@@ -523,7 +602,7 @@ the cache. Retry scope depends on the failure.
 | Acceptor returns `Overloaded` during prepare | Defer every route to that remote NIC until its retry timer expires. Other NICs may still have capacity. |
 | Local QP connection failure, or an `activate_path` timeout or transport error when adding a QP | Exclude the pair for this round and penalize it for 30 seconds. Later rounds can fall back to it. |
 | Connection attempts exhaust the routes to a remote NIC | Back off that NIC. Continue filling targets on other NICs. |
-| Discovery failure or exhaustion of remote routes with no surviving path | Back off the group. Existing paths remain available during discovery backoff. |
+| Discovery failure or exhaustion of remote routes with no surviving path | Back off this endpoint and QoS pair. Existing paths remain available during discovery backoff. |
 
 Backoff starts at 100 ms and doubles to 25.6 s, with up to 50% additional
 jitter. The first exhaustion of a NIC starts its timer immediately.
@@ -539,21 +618,48 @@ discarding the replacement preserves the target's retry history.
 
 If the last verified path fails while every compatible NIC is in backoff
 from earlier fills, recovery can try the NIC with the earliest retry time
-immediately. Group backoff still applies if recovery fails. When a cold
-retry reaches the end of group backoff before any NIC timer expires,
+immediately. Controller backoff still applies if recovery fails. When a cold
+retry reaches the end of controller backoff before any NIC timer expires,
 the controller also tries the earliest NIC.
 
 Periodic maintenance starts on use with 0.5–1.5× interval jitter. An
 independent task refreshes device properties every 15 seconds. Maintenance
-fails connections on unusable local ports and skips busy groups for
+fails connections on unusable local ports and skips busy controllers for
 replenishment and migration. It queues work for each idle controller,
-so a slow handshake cannot delay the next port check. It considers peers
+so a slow handshake cannot delay the next port check. It considers pairs
 with active or draining connections, use within the last 60 seconds, or
-pending recovery from verified path loss. An incomplete initial fill alone
-allows idle eviction.
+pending recovery from verified path loss. After 60 seconds of inactivity,
+the pool can discard an empty session with no pending recovery. This
+cleanup never closes a healthy connection.
+
 Initial connection attempts, repairs and the independent
 [health probes](#periodic-connection-probes) can run with periodic
 maintenance disabled.
+
+### Idle session retirement
+
+The initiating pool tracks use separately for each endpoint and QoS pair,
+including the default pair. Acquiring a path, waiting for admission and
+waiting for a response count as use. A reverse application call can
+keep the session busy beyond the initiating RPC, up to the callback's
+deadline. The idle interval starts when the last active call ends.
+Probes, background repairs and requests on other pairs do not refresh it.
+Keeping a `ClientRequest` for reuse holds no session.
+
+- A session becomes eligible for retirement after `peers.qos_idle_timeout_ms`
+  of inactivity (one hour by default), even with healthy QPs or pending
+  recovery. A periodic sweep retires eligible sessions and skips busy
+  controllers until a later sweep. A nonzero timeout enables sweeps even
+  with `maintenance.interval_ms = 0`.
+- When all `peers.preconnect_max_per_peer` slots are reserved, a new pair
+  can claim a slot by retiring the least recently used idle pair before
+  the timeout. This also applies with `qos_idle_timeout_ms = 0`. If no
+  pair can yield a slot, the call returns `Overloaded`.
+
+Retirement stops new acquisitions and repairs for that generation, returns
+its logical slots and [drains its QPs](#replacement-and-drain). A later
+request for the same pair opens a fresh session. Draining QPs still
+consume physical CQ and memory capacity until teardown.
 
 ### Replacement and drain
 
@@ -565,9 +671,9 @@ against the paths that would remain. A low cap can leave some NICs uncovered.
 
 If a local CQ is full or the acceptor refuses a prepare for lack of capacity,
 the controller tries other feasible coverage targets in the same pass.
-Only a successful replacement starts a drain.
+Only a successful replacement starts a migration drain.
 
-Each maintenance pass considers one group for rebalancing. Optional
+Each maintenance pass considers one controller for rebalancing. Optional
 migration skips penalized pairs and preserves remote coverage. A remote
 NIC can keep its only connection while changing the local NIC used to
 reach it. A local count difference of at least two justifies migration
@@ -611,17 +717,18 @@ ownership.
 
 Use `state.rdma_path_report().await?` on the state that owns the RDMA pool.
 Servers obtain it through `Server::state()`. For placement, count healthy
-`Active` outbound entries in `paths` by endpoint group, local device and
+`Active` outbound entries in `paths` by endpoint group, QoS pair, local device and
 remote device. Outbound QPs appear after publication. The report also
 includes prepared inbound QPs and draining paths.
 
 | Field | Interpretation |
 |---|---|
 | `session_id`, `qp_num` | Local logical session and physical QP number. |
+| `qos` | Requested service level and traffic class for this session. Omitted when both are zero. |
 | `slot` | Outbound slot on a remote NIC. A draining path and its active replacement can share one. |
 | `healthy`, `suspect` | A healthy QP has no transport error. It must also be active for session routing. A timeout or progress stall can lower its preference. |
 | `stalled`, `stall_count` | A stall includes recovery verification. The count covers distinct episodes over the QP's lifetime, including the current one. |
-| `pending_fill_peers` | Groups filling targets or waiting for a retry, including during the first batch. |
+| `pending_fill_peers` | Endpoints filling targets or waiting for a retry, including during the first batch. An endpoint can appear once per QoS pair. |
 | `recovering_peers` | The subset of `pending_fill_peers` recovering from active path loss. |
 
 See [capacity introspection](rdma-capacity.md#introspection-and-implementation)
@@ -829,11 +936,11 @@ these negotiated values, the initiator rolls back setup.
 | `service_level` | Native InfiniBand SL, 0–15. The initiator selects the value for both ends. |
 | `attempt_id`, `accepted_connection_id` | Both IDs must be nonzero and the reply must match the attempt. Together they identify an accepted connection. |
 
-Set `rdma.connection.service_level` on the initiator to select a native
-InfiniBand service level. The default is 0. For managed clients set it on
-`ruapcd`. During the transition to RTR, both peers program the requested SL
-in the QP address vector. RoCE paths use `traffic_class` and ignore SL.
-Native InfiniBand paths ignore `traffic_class`.
+During the transition to RTR, both peers program the
+[selected QoS](#request-level-rdma-qos) in the QP address vector. Native
+InfiniBand uses `service_level` (0–15). RoCE uses `traffic_class`, the full
+DSCP/ECN byte (0–255). Each path ignores the other field. Priority and
+bandwidth depend on NIC and switch configuration.
 
 Bootstrap v11 requires support for [source read credits](rdma-capacity.md#nic-limits)
 and `service_level` in every prepare request. Upgrade the RDMA server and

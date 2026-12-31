@@ -281,7 +281,7 @@ impl RdmaSocketPool {
 
     async fn probe_round(&self, state: &Arc<State>, failures: &mut HashMap<u64, u32>) {
         let mut targets = Vec::new();
-        let peers: Vec<_> = self.peers.iter().map(|peer| peer.value().clone()).collect();
+        let peers: Vec<_> = self.peer_snapshot();
         for peer in peers {
             for stripe in peer.active_snapshot() {
                 if !stripe.socket.state.is_ok() {
@@ -774,8 +774,8 @@ mod tests {
         fn connected_client(&self, qp: u32) -> Context {
             let pool = self.context.state.socket_pool.rdma_pool().unwrap();
             let socket = pool
-                .peers
-                .iter()
+                .peer_snapshot()
+                .into_iter()
                 .flat_map(|peer| peer.all_sockets())
                 .find(|socket| socket.qp_num() == qp)
                 .expect("initial client QP exists");
@@ -843,8 +843,8 @@ mod tests {
             .socket_pool
             .rdma_pool()
             .unwrap()
-            .peers
-            .iter()
+            .peer_snapshot()
+            .into_iter()
             .flat_map(|peer| peer.all_sockets())
             .collect();
         let inbound: Vec<_> = fixture
@@ -892,7 +892,7 @@ mod tests {
     async fn quiet_request_checks_membership_without_penalizing_a_slow_handler() {
         let fixture = Fixture::new(60_000, 0, 500).await;
         let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let session = peer.live_session().unwrap();
         let (send, mut calls) = tokio::sync::mpsc::unbounded_channel();
         let (gate, mut checks) = tokio::sync::mpsc::unbounded_channel();
@@ -965,7 +965,7 @@ mod tests {
         let fixture = Fixture::new(60_000, 0, 500).await;
         let state = &fixture.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let old = peer.all_sockets();
         let path = &old[0];
         let acceptor = fixture.server.state().socket_pool.rdma_pool().unwrap();
@@ -1033,7 +1033,7 @@ mod tests {
     async fn a_full_window_can_discover_a_silently_lost_generation() {
         let fixture = Fixture::new(60_000, 0, 500).await;
         let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let old = peer.all_sockets();
         let blocked = &old[0];
         wait_until(|| blocked.state.window_pressure() == 0).await;
@@ -1060,7 +1060,7 @@ mod tests {
     async fn a_missing_member_replaces_only_the_stalled_path() {
         let fixture = Fixture::new(60_000, 0, 500).await;
         let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let old = peer.all_sockets();
         let lost = &old[0];
         let acceptor = fixture.server.state().socket_pool.rdma_pool().unwrap();
@@ -1082,7 +1082,7 @@ mod tests {
         let fixture = Fixture::new(0, 0, 500).await;
         let state = &fixture.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let path = peer.all_sockets().pop().unwrap();
         let slots = &state.rdma_devices[path.device_index()].recovery_probes;
         let (gate, mut checks) = tokio::sync::mpsc::unbounded_channel();
@@ -1240,7 +1240,7 @@ mod tests {
         let fixture = Fixture::new(0, 0, 500).await;
         let state = &fixture.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let stripes = peer.active_snapshot();
         let target = *fixture.inbound.first().unwrap();
         fixture.server_observer.arm(target, Fault::DropProbe);
@@ -1420,7 +1420,7 @@ mod tests {
         let fixture = Fixture::new(0, 0, 500).await;
         let state = &fixture.context.state;
         let pool = state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let connecting = peer.controller.pass.lock().await;
         let stripes = peer.active_snapshot();
         assert_eq!(stripes.len(), 2);
@@ -1428,14 +1428,7 @@ mod tests {
         assert!(stripes[0].socket.is_active());
         stripes[0].socket.set_error();
         peer.observe_losses();
-        assert!(
-            peer.controller
-                .discovery
-                .lock()
-                .unwrap()
-                .blacklist
-                .is_empty()
-        );
+        assert!(peer.controller.blacklist.lock().unwrap().is_empty());
 
         // Abandoning a prepared candidate does not establish that its
         // route failed. It must never displace the surviving member.
@@ -1450,14 +1443,7 @@ mod tests {
         drop(prepared);
         assert!(!path.state.is_ok());
         peer.observe_losses();
-        assert!(
-            peer.controller
-                .discovery
-                .lock()
-                .unwrap()
-                .blacklist
-                .is_empty()
-        );
+        assert!(peer.controller.blacklist.lock().unwrap().is_empty());
         assert_eq!(peer.healthy_count(), 1);
         assert!(peer.contains_active(&stripes[1].socket));
         drop(connecting);
@@ -1468,12 +1454,12 @@ mod tests {
     async fn maintenance_retains_an_idle_empty_peer_until_probe_reconnects_it() {
         let fixture = Fixture::new(60_000, 0, 500).await;
         let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         // The session records active losses immediately. Eviction must
         // respect them even before the controller can resume.
         let mut connecting = peer.controller.pass.lock().await;
-        peer.last_used
-            .set(Instant::now() - Duration::from_secs(120));
+        let backdated = Instant::now() - Duration::from_secs(120);
+        peer.touch(backdated);
         for stripe in peer.active_snapshot() {
             stripe.socket.set_error();
         }
@@ -1482,8 +1468,6 @@ mod tests {
         assert!(peer.is_desired(Instant::now(), super::RdmaSocketPool::DESIRED_PEER_IDLE_TTL));
         let endpoint = peer.endpoint.clone();
         let original = Arc::downgrade(&peer);
-        peer.last_used
-            .set(Instant::now() - Duration::from_secs(120));
         {
             connecting.group = Some(super::super::retry::RetryBackoff {
                 failures: 1,
@@ -1493,6 +1477,8 @@ mod tests {
         drop(connecting);
         pool.schedule_reconcile(&peer, &fixture.context.state);
         wait_until(|| peer.active_snapshot().is_empty() && peer.needs_connections()).await;
+        assert!(peer.activity.idle());
+        assert!(peer.activity.last_used.get().unwrap() <= backdated);
         drop(peer);
         pool.run_maintenance(&fixture.context.state);
         let retained = pool
@@ -1532,7 +1518,7 @@ mod tests {
     async fn active_failure_keeps_recovery_pending_until_healthy_targets_are_restored() {
         let fixture = Fixture::new(0, 0, 100).await;
         let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let initial = peer.active_snapshot();
         let failed = initial[0].socket.clone();
         let survivor = initial[1].socket.clone();
@@ -1570,7 +1556,7 @@ mod tests {
     async fn late_probe_failure_does_not_close_a_draining_connection() {
         let fixture = Fixture::new(0, 0, 100).await;
         let pool = fixture.context.state.socket_pool.rdma_pool().unwrap();
-        let peer = pool.peers.iter().next().unwrap().value().clone();
+        let peer = pool.peer_snapshot().pop().unwrap();
         let socket = {
             let socket = peer.active_snapshot().pop().unwrap().socket;
             socket.mark_draining();

@@ -520,6 +520,8 @@ mod tests {
 
     fn submission() -> Submission {
         Submission {
+            service_level: 0,
+            traffic_class: 0,
             metadata: Default::default(),
             id: 1,
             connect_by: 0,

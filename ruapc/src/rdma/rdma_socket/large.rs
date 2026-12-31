@@ -480,6 +480,12 @@ impl RdmaSocket {
             drop(receivers);
             return self.reject_delivery(&delivery, state, PayloadReject::Overloaded);
         }
+        // Reserve a reverse request's session before the receive task can
+        // be delayed. Dispatch takes its own use before we return.
+        let Ok(activity) = self.session.callback_use(&delivery.meta) else {
+            drop(receivers);
+            return self.reject_delivery(&delivery, state, PayloadReject::Overloaded);
+        };
         receivers
             .active
             .insert(delivery.delivery_id, ReceivePhase::Reading);
@@ -498,7 +504,9 @@ impl RdmaSocket {
                 let mut guard = guard;
                 let result = tokio::time::timeout(
                     transfer_timeout,
-                    guard.socket.receive_delivery(delivery, &state, began),
+                    guard
+                        .socket
+                        .receive_delivery(delivery, &state, began, activity),
                 )
                 .await;
                 match result {
@@ -554,9 +562,47 @@ impl RdmaSocket {
         delivery: DeliveryRequest,
         state: &Arc<State>,
         began: Instant,
+        mut activity: Option<crate::rdma::SessionUse>,
     ) -> Result<()> {
         let delivery_id = delivery.delivery_id;
-        if let Some(delivery) = self.read_confirmed(delivery, state, began).await? {
+        let deadline = if delivery.meta.is_req() {
+            crate::Context::received_deadline(&delivery.meta, began)
+        } else if let Some(by) = state.waiter.deadline_on_connection(
+            delivery.meta.msgid,
+            self.rpc_id(delivery.meta.rdma_binding()),
+        ) {
+            by
+        } else {
+            return self.reject_delivery(&delivery, state, PayloadReject::Expired);
+        };
+        #[cfg(target_os = "linux")]
+        let deadline = if activity.is_some()
+            && let Some(parent) = delivery.meta.parent_msgid
+            && !state.router.has_method(&delivery.meta.method)
+            && let Some((_, parent_by)) = state
+                .waiter
+                .managed_route(parent.get(), self.session.conn_id)
+        {
+            deadline.min(parent_by)
+        } else {
+            deadline
+        };
+        let mut read = std::pin::pin!(self.read_confirmed(delivery, state, deadline));
+        let confirmed = if activity.is_some() {
+            match tokio::time::timeout_at(deadline.into(), &mut read).await {
+                Ok(result) => result,
+                Err(_) => {
+                    // Expiry releases only the callback's QoS reservation.
+                    // Keep polling the same READ and validation through the
+                    // receipt or the independent physical transfer timeout.
+                    drop(activity.take());
+                    read.await
+                }
+            }
+        } else {
+            read.await
+        };
+        if let Some(delivery) = confirmed? {
             delivery.dispatch(self, state)?;
             self.queue_delivery_terminal(&DeliveryRpc::Delivered { delivery_id })?;
         }
@@ -567,19 +613,8 @@ impl RdmaSocket {
         self: &Arc<Self>,
         mut delivery: DeliveryRequest,
         state: &Arc<State>,
-        began: Instant,
+        deadline: Instant,
     ) -> Result<Option<ConfirmedDelivery>> {
-        let deadline = if delivery.meta.is_req() {
-            crate::Context::received_deadline(&delivery.meta, began)
-        } else if let Some(by) = state.waiter.deadline_on_connection(
-            delivery.meta.msgid,
-            self.rpc_id(delivery.meta.rdma_binding()),
-        ) {
-            by
-        } else {
-            self.reject_delivery(&delivery, state, PayloadReject::Expired)?;
-            return Ok(None);
-        };
         let allocation = tokio::select! {
             result = self.prepare_payload_read(&delivery, state, deadline) => result,
             () = self.read_credits().closed() => return Err(ErrorKind::ConnectionClosed.into()),
@@ -1432,6 +1467,95 @@ mod lifecycle_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expired_callback_releases_qos_while_delivery_still_needs_confirmation() {
+        let mut config = small_rdma_config();
+        config.rdma.as_mut().unwrap().peers.preconnect_max_per_peer = 1;
+        let service = || {
+            let (paths, received) = tokio::sync::mpsc::unbounded_channel();
+            let mut router = Router::default();
+            BodyService::ruapc_export(Arc::new(CapturePath(paths)), &mut router);
+            (router, received)
+        };
+        let (router, mut requests) = service();
+        let server = Server::create(router, &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        let (router, mut callbacks) = service();
+        let ctx = Context::create_with_router(router, &config)
+            .unwrap()
+            .with_endpoint(endpoint.clone());
+        let Socket::RDMA(reader) = ctx
+            .state
+            .socket_pool
+            .acquire(&endpoint, &ctx.state)
+            .await
+            .unwrap()
+        else {
+            panic!("expected RDMA");
+        };
+        let client = Client::default();
+        let ping = EchoBody("ping".into());
+        assert_eq!(client.echo(&ctx, &ping).await.unwrap(), ping.0);
+        let source = requests.recv().await.unwrap();
+        let parent = Context::server_ctx(
+            server.state(),
+            Socket::RDMA(source.clone()),
+            MsgMeta::default().with_timeout_ms(30_000),
+        );
+        let send_budget = source.large().send_bytes.available_permits();
+        let recv_budget = reader.large().recv_bytes.available_permits();
+        let (gate, held) = oneshot::channel();
+        *reader.large().hold_validation.lock().unwrap() = Some(gate);
+        let body = EchoBody("x".repeat(64 << 10));
+        let callback = client.echo(&parent, &body);
+        tokio::pin!(callback);
+        let (validation, valid) = tokio::select! {
+            result = &mut callback => panic!("callback finished before validation: {result:?}"),
+            gate = tokio::time::timeout(Duration::from_secs(5), held) => gate.unwrap().unwrap(),
+        };
+        assert!(valid);
+        let qos = crate::RdmaQos {
+            service_level: 1,
+            traffic_class: 0,
+        };
+        let other = client.with_rdma_qos(qos);
+        let switch = || other.echo(&ctx, &ping);
+        assert_eq!(switch().await.unwrap_err().kind, ErrorKind::Overloaded);
+        assert_eq!(callback.await.unwrap_err().kind, ErrorKind::Timeout);
+
+        // The relative wire timeout starts on arrival. Wait for the
+        // receiver's deadline too, without releasing the validation reply.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Err(error) = switch().await {
+                assert_eq!(error.kind, ErrorKind::Overloaded);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("expired callback still occupies the only QoS slot");
+        assert_eq!(requests.try_recv().unwrap().session.qos, qos);
+        assert!(!reader.is_active());
+        assert!(source.large().send_bytes.available_permits() < send_budget);
+        assert!(reader.large().recv_bytes.available_permits() < recv_budget);
+        validation.send(valid).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while source.large().send_bytes.available_permits() != send_budget
+                || reader.large().recv_bytes.available_permits() != recv_budget
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Discarded must settle both budgets on the draining path");
+        assert!(source.state.is_ok() && reader.state.is_ok());
+        assert!(callbacks.try_recv().is_err());
+        drop((source, reader));
+        ctx.state.socket_pool.stop();
+        server.stop();
+        tokio::join!(ctx.state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn full_application_slots_and_rejected_bodies_leave_the_path_usable() {
         let mut config = small_rdma_config();
         config.max_inflight_requests = 1;
@@ -2193,16 +2317,13 @@ mod lifecycle_tests {
         let blocked = path.read_credits().hold_device_capacity();
         let budget = path.large().recv_bytes.available_permits();
         assert!(path.read_timeout.is_none());
-        let mut reading = Box::pin(path.read_confirmed(delivery, &state, Instant::now()));
+        let mut reading = Box::pin(path.receive_delivery(delivery, &state, Instant::now(), None));
         assert!(futures_util::poll!(&mut reading).is_pending());
         assert!(path.large().recv_bytes.available_permits() < budget);
-        assert!(
-            tokio::time::timeout(Duration::from_secs(3), reading)
-                .await
-                .unwrap()
-                .unwrap()
-                .is_none()
-        );
+        tokio::time::timeout(Duration::from_secs(3), reading)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(waiting.recv().await.unwrap_err().kind, ErrorKind::Timeout);
         assert_eq!(path.large().recv_bytes.available_permits(), budget);
         assert!(path.state.is_ok());

@@ -4,7 +4,7 @@ use serde::Serialize;
 use tokio_util::sync::DropGuard;
 
 #[cfg(feature = "rdma")]
-use crate::rdma::{RdmaSession, RdmaSocket};
+use crate::rdma::{RdmaSession, RdmaSocket, SessionUse};
 #[cfg(feature = "rdma")]
 use ruapc_wire::RdmaBinding;
 
@@ -27,6 +27,39 @@ pub(crate) struct RdmaIngress {
     pub(crate) path: std::sync::Weak<RdmaSocket>,
     pub(crate) remote_domain: u64,
     pub(crate) remote_port: u8,
+}
+
+/// An incoming callback can outlive the initiating RPC. Release its use
+/// when a reply is submitted, the last context goes away, or the reply
+/// deadline passes. An expired handler may continue running.
+#[cfg(feature = "rdma")]
+struct CallbackActivity {
+    active: std::sync::Mutex<Option<(SessionUse, tokio::sync::oneshot::Sender<()>)>>,
+}
+
+#[cfg(feature = "rdma")]
+impl CallbackActivity {
+    fn start(activity: SessionUse, deadline: std::time::Instant) -> Arc<Self> {
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let activity = Arc::new(Self {
+            active: std::sync::Mutex::new(Some((activity, done))),
+        });
+        let weak = Arc::downgrade(&activity);
+        tokio::spawn(async move {
+            if tokio::time::timeout_at(deadline.into(), finished)
+                .await
+                .is_err()
+                && let Some(activity) = weak.upgrade()
+            {
+                activity.finish();
+            }
+        });
+        activity
+    }
+
+    fn finish(&self) {
+        self.active.lock().unwrap().take();
+    }
 }
 
 /// An established connection or one logical endpoint for an RPC.
@@ -86,6 +119,8 @@ impl ContextEndpoint {
 #[derive(Clone)]
 pub struct Context {
     drop_guard: Option<Arc<DropGuard>>,
+    #[cfg(feature = "rdma")]
+    callback: Option<Arc<CallbackActivity>>,
     /// Shared state containing router and socket pool.
     pub state: Arc<State>,
     pub(crate) endpoint: ContextEndpoint,
@@ -119,6 +154,8 @@ impl Context {
             state,
             endpoint: ContextEndpoint::Invalid,
             drop_guard: Some(Arc::new(drop_guard)),
+            #[cfg(feature = "rdma")]
+            callback: None,
             msg_meta: MsgMeta::default(),
             extensions: Extensions::new(),
             parent_metadata: Metadata::new(),
@@ -133,6 +170,7 @@ impl Context {
             state: state.clone(),
             endpoint: ContextEndpoint::Endpoint(endpoint),
             drop_guard: None,
+            callback: None,
             msg_meta: MsgMeta::default(),
             extensions: Extensions::new(),
             parent_metadata: Metadata::new(),
@@ -153,6 +191,8 @@ impl Context {
             state: self.state.clone(),
             endpoint: ContextEndpoint::Endpoint(endpoint),
             drop_guard: self.drop_guard.clone(),
+            #[cfg(feature = "rdma")]
+            callback: None,
             msg_meta: MsgMeta::default(),
             extensions: Extensions::new(),
             parent_metadata: self.propagation_source().clone(),
@@ -301,6 +341,7 @@ impl Context {
     ) -> Self {
         let deadline = Self::received_deadline(&msg_meta, std::time::Instant::now());
         Self::server_ctx_until(state, socket.borrow(), msg_meta, deadline)
+            .expect("test request on a retired RDMA session")
     }
 
     pub(crate) fn received_deadline(
@@ -315,9 +356,26 @@ impl Context {
         socket: &Socket,
         msg_meta: MsgMeta,
         deadline: std::time::Instant,
-    ) -> Self {
+    ) -> Option<Self> {
         let endpoint = ContextEndpoint::received(socket, &msg_meta);
-        Self::on_connection(state.clone(), endpoint, msg_meta, Some(deadline))
+        let ctx = Self::on_connection(state.clone(), endpoint, msg_meta, Some(deadline));
+        #[cfg(feature = "rdma")]
+        if let ContextEndpoint::RdmaSession(ingress) = &ctx.endpoint
+            && let Some(activity) = ingress.session.callback_use(&ctx.msg_meta).ok()?
+        {
+            return Some(Self {
+                callback: Some(CallbackActivity::start(activity, deadline)),
+                ..ctx
+            });
+        }
+        Some(ctx)
+    }
+
+    #[cfg(feature = "rdma")]
+    pub(crate) fn finish_callback(&self) {
+        if let Some(callback) = &self.callback {
+            callback.finish();
+        }
     }
 
     pub(crate) fn on_connection(
@@ -334,6 +392,8 @@ impl Context {
             parent_metadata: Metadata::new(),
             deadline,
             drop_guard: None,
+            #[cfg(feature = "rdma")]
+            callback: None,
         }
     }
 
@@ -382,6 +442,8 @@ impl Context {
             drop(rsp);
             Box::pin(self.send_err_rsp(error.for_failed_reply())).await;
         }
+        #[cfg(feature = "rdma")]
+        self.finish_callback();
         #[cfg(feature = "metrics")]
         {
             result.map_or_else(|error| CallStatus::from(&error.kind), |()| status)
@@ -496,6 +558,8 @@ impl Context {
         let _ = self
             .send_rsp_inner(&Err::<(), _>(err), ReplyKind::FrameworkError)
             .await;
+        #[cfg(feature = "rdma")]
+        self.finish_callback();
     }
 
     /// Sends a framework error and reports its dispatch outcome.
@@ -506,6 +570,8 @@ impl Context {
         let result = self
             .send_rsp_inner(&Err::<(), _>(err), ReplyKind::FrameworkError)
             .await;
+        #[cfg(feature = "rdma")]
+        self.finish_callback();
         #[cfg(feature = "metrics")]
         {
             result.map_or_else(|error| CallStatus::from(&error.kind), |()| status)
@@ -519,6 +585,124 @@ impl Context {
 mod tests {
     use super::*;
     use crate::{ErrorKind, Message, PayloadFormat, msg::frame::FrameDecoder, tcp::TcpSocket};
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn late_rdma_callback_prevents_qos_eviction_only_until_its_reply() {
+        use crate::{
+            Client, RawCall, RdmaQos, Server, Transport, rdma::test_utils::small_rdma_config,
+        };
+        use std::time::Duration;
+
+        let mut config = small_rdma_config();
+        let peers = &mut config.rdma.as_mut().unwrap().peers;
+        peers.preconnect_max_per_peer = 1;
+        peers.qos_idle_timeout_ms = 0;
+        let (save, mut parents) = tokio::sync::mpsc::unbounded_channel();
+        let mut router = Router::default();
+        router.add_method::<(), ()>(
+            "Test/retain",
+            Box::new(move |mut ctx, _| {
+                save.send(ctx.clone()).unwrap();
+                tokio::spawn(async move { ctx.send_rsp(Ok::<_, Error>(())).await });
+                Ok(())
+            }),
+        );
+        let server = Server::create(router, &config).unwrap();
+        let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+
+        let (hold, mut callbacks) = tokio::sync::mpsc::unbounded_channel();
+        let mut router = Router::default();
+        router.add_method::<String, ()>(
+            "RdmaService/late_callback",
+            Box::new(move |ctx, _| {
+                hold.send(ctx).unwrap();
+                Ok(())
+            }),
+        );
+        let ctx = Context::create_with_router(router, &config)
+            .unwrap()
+            .with_endpoint(Endpoint::rdma(Transport::TCP, [address]).unwrap());
+        let client = Client {
+            max_retries: 0,
+            timeout: Duration::from_secs(10),
+            ..Client::default()
+        };
+        client
+            .ruapc_raw_call::<_, (), Error>(&ctx, &(), None, "Test/retain")
+            .await
+            .unwrap();
+        assert_eq!(ctx.state.waiter.pending_count(), 0);
+        let parent = parents.recv().await.unwrap();
+        let other = client.with_rdma_qos(RdmaQos {
+            service_level: 1,
+            traffic_class: 0,
+        });
+        // Both inline and confirmed READ requests can arrive after the
+        // original caller has received its reply.
+        let mut retained = Vec::new();
+        for size in [1, 80 << 10] {
+            let body = "x".repeat(size);
+            let call = client.ruapc_raw_call::<_, (), Error>(
+                &parent,
+                &body,
+                None,
+                "RdmaService/late_callback",
+            );
+            let answer = async {
+                let mut callback = callbacks.recv().await.unwrap();
+                retained.push(callback.clone());
+                let error = other
+                    .ruapc_raw_call::<_, (), Error>(&ctx, &(), None, "Test/retain")
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind, ErrorKind::Overloaded);
+                callback.send_rsp(Ok::<_, Error>(())).await;
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(call, answer).0.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+        let path = retained[0].rdma_ingress().unwrap();
+        for (method, binding) in [
+            ("RdmaService/probe", RdmaBinding::Path),
+            ("MemoryService/validate_read_source", RdmaBinding::Path),
+            ("MemoryService/validate_read_source", RdmaBinding::Session),
+        ] {
+            let mut meta = MsgMeta::request(method.into(), 11, PayloadFormat::MessagePack);
+            meta.set_rdma_binding(binding);
+            assert!(path.session.callback_use(&meta).unwrap().is_none());
+        }
+        other
+            .ruapc_raw_call::<_, (), Error>(&ctx, &(), None, "Test/retain")
+            .await
+            .unwrap();
+        assert!(path.session.callback_use(retained[0].msg_meta()).is_err());
+        drop(retained);
+        server.stop();
+        server.join().await;
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn retained_callback_releases_its_use_even_when_the_handler_never_replies() {
+        use std::time::{Duration, Instant};
+
+        let callback = CallbackActivity::start(
+            SessionUse::default(),
+            Instant::now() + Duration::from_millis(10),
+        );
+        assert!(callback.active.lock().unwrap().is_some());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while callback.active.lock().unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn failed_response_encoding_sends_one_framework_error() {

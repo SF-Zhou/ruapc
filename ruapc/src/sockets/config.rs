@@ -6,6 +6,43 @@ use serde::{Deserialize, Serialize};
 use crate::rdma::RdmaSocketPoolConfig;
 use crate::{DEFAULT_BUFFER_POOL_MEMORY, Error, ErrorKind, ListenMode, Result};
 
+/// Network QoS for an outbound RDMA session.
+///
+/// The initiator selects both values for the session. Native InfiniBand uses
+/// the service level and RoCE uses the traffic class. Both values default to
+/// zero. Linux applications using `ruapcd` can set them without the `rdma`
+/// feature.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, schemars::JsonSchema,
+)]
+#[serde(default, deny_unknown_fields)]
+pub struct RdmaQos {
+    /// Native InfiniBand service level (0..=15).
+    pub service_level: u8,
+    /// RoCE GRH traffic class, including DSCP and ECN bits.
+    pub traffic_class: u8,
+}
+
+impl RdmaQos {
+    /// Checks that the InfiniBand service level fits in four bits.
+    pub fn validate(&self) -> Result<()> {
+        if self.service_level > 15 {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!(
+                    "RDMA service_level must be in 0..=15, got {}",
+                    self.service_level
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Socket pool configuration.
 ///
 /// Configures listener behavior and transport resources.
@@ -37,6 +74,11 @@ pub struct SocketPoolConfig {
     /// extra zeroing. The kernel decides whether to use huge pages.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub buffer_pool_thp: bool,
+    /// Default for new outbound RDMA calls, direct or through `ruapcd`.
+    /// A [client setting](crate::Client::rdma_qos) or a
+    /// [request override](crate::Client::with_rdma_qos) replaces the pair.
+    #[serde(default, skip_serializing_if = "RdmaQos::is_default")]
+    pub default_rdma_qos: RdmaQos,
     /// With [`Self::rdma_manager_sock`], allocate and register the entire
     /// application pool during context creation. The size must be a multiple
     /// of 1 MiB. Staging and replies still grow on demand. Defaults to false.
@@ -50,13 +92,14 @@ pub struct SocketPoolConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdma_manager_sock: Option<std::path::PathBuf>,
     /// Number of independent submission/completion ring pairs that ruapcd
-    /// offers to each SDK. Zero chooses 1–10 based on the peer pool and
-    /// Tokio thread count. Set 1–16 to override this on the daemon.
+    /// offers to each SDK. Zero chooses 1–10 based on the QP target for
+    /// one QoS session on one remote NIC and the Tokio thread count.
+    /// Set 1–16 to override this on the daemon.
     #[cfg(target_os = "linux")]
     pub rdma_manager_lanes: usize,
     /// Number of ruapcd data workers shared by all clients. Zero uses the
-    /// smallest of twice the per-peer QP target, the lane count and the
-    /// number of Tokio runtime threads.
+    /// smallest of twice the startup QP estimate for one QoS session,
+    /// the lane count and the number of Tokio runtime threads.
     /// Set 1–64 on the daemon to override the automatic count.
     #[cfg(target_os = "linux")]
     pub rdma_manager_workers: usize,
@@ -123,6 +166,7 @@ impl SocketPoolConfig {
             listen_mode: ListenMode::TCP,
             buffer_pool_memory: DEFAULT_BUFFER_POOL_MEMORY,
             buffer_pool_thp: false,
+            default_rdma_qos: RdmaQos::default(),
             #[cfg(target_os = "linux")]
             buffer_pool_preallocate: false,
             #[cfg(target_os = "linux")]
@@ -146,6 +190,7 @@ impl SocketPoolConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
+        self.default_rdma_qos.validate()?;
         if self.listen_mode.is_empty() || !ListenMode::UNIFIED.contains(self.listen_mode) {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
@@ -213,6 +258,39 @@ mod tests {
         assert!(config.http_base_path.is_empty());
         #[cfg(feature = "rdma")]
         assert_eq!(config.rdma, Some(RdmaSocketPoolConfig::default()));
+    }
+
+    #[test]
+    fn rdma_qos_defaults_and_validation_do_not_require_local_devices() {
+        let config = SocketPoolConfig::stream_only();
+        assert_eq!(config.default_rdma_qos, RdmaQos::default());
+        assert!(
+            serde_json::to_value(&config)
+                .unwrap()
+                .get("default_rdma_qos")
+                .is_none()
+        );
+        let mut config: SocketPoolConfig = serde_json::from_str(
+            r#"{"default_rdma_qos":{"service_level":15,"traffic_class":255}}"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            config.default_rdma_qos,
+            RdmaQos {
+                service_level: 15,
+                traffic_class: 255
+            }
+        );
+        assert_eq!(
+            serde_json::from_value::<SocketPoolConfig>(serde_json::to_value(&config).unwrap())
+                .unwrap(),
+            config,
+        );
+        config.default_rdma_qos.service_level = 16;
+        let err = config.validate().unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidArgument);
+        assert!(err.msg.contains("service_level"));
     }
 
     #[test]
