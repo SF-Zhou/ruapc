@@ -154,11 +154,8 @@ impl Network {
             http_base_path: base_path.into(),
             ..SocketPoolConfig::stream_only()
         };
-        if self.pool_mem_mb != 0 {
-            config.buffer_pool_memory = self
-                .pool_mem_mb
-                .checked_mul(1 << 20)
-                .ok_or("--pool-mem-mb exceeds addressable memory")?;
+        if self.pool_mem_bytes != 0 {
+            config.buffer_pool_memory = self.pool_mem_bytes;
         }
         if !rdma {
             self.check_stream_options()?;
@@ -342,24 +339,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pool_limits_use_mib_and_streams_never_open_devices() {
-        let mut network = Network {
-            timeout_ms: 1000.try_into().unwrap(),
-            ruapcd: None,
-            rdma_config: None,
-            pool_mem_mb: 0,
-            service_level: None,
-            traffic_class: None,
-        };
+    async fn network_options_require_units_and_check_limits() {
+        use clap::Parser as _;
+
+        let base = ["ruapc", "tcp://localhost:8000"];
+        let network = crate::Cli::try_parse_from(base).unwrap().network;
+        assert_eq!(network.timeout_ms.get(), 30_000);
         assert_eq!(
             network.pool_config(false, "").await.unwrap(),
             SocketPoolConfig::stream_only()
         );
-        network.pool_mem_mb = 2048;
-        let config = network.pool_config(false, "").await.unwrap();
-        assert_eq!(config.buffer_pool_memory, 2048 << 20);
-        network.pool_mem_mb = usize::MAX;
-        assert!(network.pool_config(false, "").await.is_err());
+        let flags = ["--timeout=2s", "--pool-mem=1GiB"];
+        let cli = crate::Cli::try_parse_from(base.into_iter().chain(flags)).unwrap();
+        assert_eq!(cli.network.timeout_ms.get(), 2000);
+        let config = cli.network.pool_config(false, "").await.unwrap();
+        assert_eq!(config.buffer_pool_memory, 1 << 30);
+        for flag in [
+            "--timeout=0s",
+            "--timeout=1us",
+            "--timeout=4294967296ms",
+            "--timeout=2000",
+            "--pool-mem=1024",
+            "--pool-mem=18446744073709551616B",
+        ] {
+            assert!(crate::Cli::try_parse_from(base.into_iter().chain([flag])).is_err());
+        }
     }
 
     #[tokio::test]
@@ -410,7 +414,14 @@ mod tests {
 
         let path =
             std::env::temp_dir().join(format!("ruapc-sl-{}.json", getrandom::u64().unwrap()));
-        std::fs::write(&path, r#"{"connection":{"recv_queue_len":16}}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{
+                "connection":{"recv_queue_len":16,"max_msg_size":"32KiB"},
+                "polling":{"poll_spin":"150us"}
+            }"#,
+        )
+        .unwrap();
         let cli = crate::Cli::try_parse_from([
             "ruapc",
             "tcp+rdma://localhost:8000",
@@ -422,7 +433,10 @@ mod tests {
         let pool = cli.network.pool_config(true, "").await;
         std::fs::remove_file(path).unwrap();
         let pool = pool.unwrap();
-        assert_eq!(pool.rdma.unwrap().connection.recv_queue_len, 16);
+        let rdma = pool.rdma.unwrap();
+        assert_eq!(rdma.connection.recv_queue_len, 16);
+        assert_eq!(rdma.connection.max_msg_size, 32 << 10);
+        assert_eq!(rdma.polling.poll_spin_us, 150);
         assert_eq!(
             pool.default_rdma_qos,
             RdmaQos {

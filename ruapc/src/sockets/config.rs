@@ -46,6 +46,8 @@ impl RdmaQos {
 /// Socket pool configuration.
 ///
 /// Configures listener behavior and transport resources.
+/// Use sizes such as `"256MiB"` and durations
+/// such as `"30s"`. Time keys omit the Rust field's `_ms` or `_us` suffix.
 ///
 /// # Examples
 ///
@@ -67,6 +69,7 @@ pub struct SocketPoolConfig {
     /// Buffer pool capacity in bytes. Ordinary pools grow in whole 64 MiB
     /// blocks. Each managed client sizes its own application pool. On the
     /// daemon this sizes transport, staging and RX.
+    #[serde(with = "crate::units::size")]
     pub buffer_pool_memory: usize,
     /// Request transparent huge pages on 64-bit Linux (default false).
     /// Enabling this eagerly zeroes each new ordinary block. The SDK and
@@ -117,6 +120,7 @@ pub struct SocketPoolConfig {
     /// make live clients exit with status 70. Defaults to 30 s. Set zero
     /// on the daemon to disable probing and the extra SDK watchdog thread.
     #[cfg(target_os = "linux")]
+    #[serde(rename = "rdma_manager_watchdog", with = "crate::units::millis")]
     pub rdma_manager_watchdog_ms: u32,
     /// Concurrent handler limit shared by generated services and built-in
     /// RPCs. Zero disables the cap. Excess calls are rejected with
@@ -398,7 +402,7 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&json).unwrap()["buffer_pool_memory"],
-            DEFAULT_BUFFER_POOL_MEMORY
+            "256MiB"
         );
         let recovered: SocketPoolConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(recovered, config);
@@ -414,5 +418,36 @@ mod tests {
             ..Default::default()
         };
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn pool_sizes_preserve_exact_limits() {
+        let config: SocketPoolConfig =
+            serde_json::from_str(r#"{"buffer_pool_memory":"1.5 MiB"}"#).unwrap();
+        assert_eq!(config.buffer_pool_memory, 1_572_864);
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["buffer_pool_memory"],
+            "1536KiB"
+        );
+        for bad in ["1.5B", "1ms", "18446744073709551616B", "16EiB"] {
+            let json = serde_json::json!({"buffer_pool_memory":bad});
+            assert!(serde_json::from_value::<SocketPoolConfig>(json).is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn manager_watchdog_uses_whole_milliseconds_with_or_without_local_rdma() {
+        let config: SocketPoolConfig =
+            serde_json::from_str(r#"{"rdma_manager_watchdog":"1.5s"}"#).unwrap();
+        assert_eq!(config.rdma_manager_watchdog_ms, 1500);
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["rdma_manager_watchdog"],
+            "1s 500ms"
+        );
+        for bad in ["500us", "4294967296ms", "1MiB"] {
+            let json = serde_json::json!({"rdma_manager_watchdog":bad});
+            assert!(serde_json::from_value::<SocketPoolConfig>(json).is_err());
+        }
     }
 }

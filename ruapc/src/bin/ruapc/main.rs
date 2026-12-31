@@ -106,7 +106,7 @@ Omit the request to send null."#
         after_help = r#"Examples
   ruapc tcp://localhost:8000/Users/get bench -d '{"id":42}' -c 16 -n 1000 --metadata tenant=demo
   ruapc tcp://localhost:8000/EchoService/echo bench -d '"0123456789abcdef"' -c 256
-  ruapc tcp+rdma://192.0.2.10:8000/Users/get bench --file request.json --warmup 2 --duration 10
+  ruapc tcp+rdma://192.0.2.10:8000/Users/get bench --file request.json --warmup 2s --duration 10s
 
 Use -d null for a method with no input.
 Warmup also executes real calls."#
@@ -122,12 +122,18 @@ Warmup also executes real calls."#
 #[derive(Args)]
 #[command(next_help_heading = "Connection")]
 struct Network {
-    /// Timeout in milliseconds for each of setup, connection acquisition and response.
-    #[arg(long, global = true, value_name = "MS", default_value = "30000")]
+    /// Timeout for each of setup, connection acquisition and response, e.g. 500ms.
+    #[arg(
+        long = "timeout", global = true, value_name = "DURATION",
+        default_value = "30s", value_parser = parse_timeout
+    )]
     timeout_ms: NonZeroU32,
-    /// Client buffer pool limit in MiB. Zero uses the SDK default.
-    #[arg(long, global = true, value_name = "MIB", default_value = "0")]
-    pool_mem_mb: usize,
+    /// Client buffer pool limit, e.g. 1GiB. Use 0B for the SDK default.
+    #[arg(
+        long = "pool-mem", global = true, value_name = "SIZE",
+        default_value = "0B", value_parser = ruapc::units::bytes::<usize>
+    )]
+    pool_mem_bytes: usize,
     /// Tune direct +rdma with a JSON file (requires --features rdma).
     #[arg(long, global = true, value_name = "PATH")]
     rdma_config: Option<String>,
@@ -140,6 +146,11 @@ struct Network {
     /// RoCE GRH traffic class for +rdma (DSCP/ECN byte, default 0).
     #[arg(long, global = true, value_name = "TC")]
     traffic_class: Option<u8>,
+}
+
+fn parse_timeout(value: &str) -> std::result::Result<NonZeroU32, String> {
+    NonZeroU32::new(ruapc::units::milliseconds(value)?)
+        .ok_or_else(|| "timeout must be positive".into())
 }
 
 const METHOD_REQUIRED: &str =

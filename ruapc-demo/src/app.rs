@@ -1,10 +1,10 @@
 //! Shared process and transport setup for the demo binaries.
 
-use ruapc::SocketPoolConfig;
 #[cfg(feature = "metrics")]
 use ruapc::metrics_export;
 #[cfg(feature = "rdma")]
 use ruapc::rdma::{RdmaSocketPoolConfig, RdmaSubnetDomains, RdmaSubnetPolicy};
+use ruapc::{SocketPoolConfig, units};
 
 fn init_tracing() {
     tracing_subscriber::fmt()
@@ -87,8 +87,11 @@ impl RuntimeOptions {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct PoolOptions {
-    /// Buffer pool memory limit in MiB (0 = library default).
-    #[arg(long = "pool-mem-mb", default_value = "0", value_parser = parse_memory_limit)]
+    /// Buffer pool limit (e.g. 1GiB). Use 0B for the library default.
+    #[arg(
+        long = "pool-mem", value_name = "SIZE",
+        default_value = "0B", value_parser = units::bytes::<usize>
+    )]
     memory_limit: usize,
 
     /// Request transparent huge pages for local and shared buffers on 64-bit Linux.
@@ -127,14 +130,6 @@ impl PoolOptions {
     }
 }
 
-fn parse_memory_limit(value: &str) -> Result<usize, String> {
-    value
-        .parse::<usize>()
-        .map_err(|error| error.to_string())?
-        .checked_mul(1024 * 1024)
-        .ok_or_else(|| "buffer pool limit exceeds addressable memory".to_owned())
-}
-
 #[cfg(feature = "rdma")]
 #[derive(clap::Args, Debug, Clone)]
 struct RdmaOptions {
@@ -158,12 +153,18 @@ struct RdmaOptions {
     #[arg(long)]
     rdma_subnets: Option<RdmaSubnetDomains>,
 
-    /// RDMA: poll-thread busy-poll window in microseconds.
-    #[arg(long, default_value = "50")]
+    /// RDMA poll-thread busy-poll window.
+    #[arg(
+        long = "poll-spin", value_name = "DURATION",
+        default_value = "50us", value_parser = units::microseconds::<u64>
+    )]
     poll_spin_us: u64,
 
-    /// RDMA: dispatch polling window in microseconds. Workers yield between bursts.
-    #[arg(long, default_value = "50")]
+    /// RDMA dispatch polling window. Workers yield between bursts.
+    #[arg(
+        long = "dispatch-spin", value_name = "DURATION",
+        default_value = "50us", value_parser = units::microseconds::<u64>
+    )]
     dispatch_spin_us: u64,
 
     /// RDMA: dispatch worker tasks shared by all poll threads.

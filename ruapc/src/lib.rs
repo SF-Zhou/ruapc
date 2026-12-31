@@ -135,6 +135,8 @@ pub use task::{TaskSupervisor, TaskSupervisorHandle, Waiter, WaiterCleaner};
 mod sockets;
 pub use sockets::*;
 
+pub mod units;
+
 pub use ruapc_bufpool::Buffer;
 pub use ruapc_bufpool::BufferPool;
 pub use ruapc_bufpool::DEFAULT_BUFFER_POOL_MEMORY;

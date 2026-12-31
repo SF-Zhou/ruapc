@@ -15,6 +15,8 @@ import subprocess
 import tempfile
 import time
 
+from bench_units import microseconds, seconds
+
 
 KIB = 1024
 MIB = KIB * KIB
@@ -91,7 +93,7 @@ def record_environment(args):
     )
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2, default=str))
     daemon = {
-        "buffer_pool_memory": 4 * 256 * MIB,
+        "buffer_pool_memory": "1GiB",
         "rdma": {
             "path": {"device_filter": [args.device]},
             "peers": {
@@ -99,8 +101,8 @@ def record_environment(args):
                 "connections_per_peer": args.conns_per_peer,
             },
             "polling": {
-                "poll_spin_us": args.poll_spin_us,
-                "dispatch_spin_us": args.dispatch_spin_us,
+                "poll_spin": f"{args.poll_spin_us}us",
+                "dispatch_spin": f"{args.dispatch_spin_us}us",
                 "poll_threads_per_device": getattr(
                     args, "poll_threads", DEFAULT_POLL_THREADS
                 ),
@@ -234,8 +236,8 @@ def trial(args, number, case, managed):
             f"--rdma-devices={args.device}",
             f"--conns-per-remote-nic={args.conns_per_remote_nic}",
             f"--conns-per-peer={args.conns_per_peer}",
-            f"--poll-spin-us={args.poll_spin_us}",
-            f"--dispatch-spin-us={args.dispatch_spin_us}",
+            f"--poll-spin={args.poll_spin_us}us",
+            f"--dispatch-spin={args.dispatch_spin_us}us",
             f"--poll-threads={args.poll_threads}",
             f"--dispatch-workers={args.dispatch_workers}",
             f"--recv-queue-len={args.recv_queue_len}",
@@ -278,10 +280,10 @@ def trial(args, number, case, managed):
                 "--bench",
                 "--use-msgpack",
                 f"--rpc={rpc}",
-                f"{size_flag}={size}",
+                f"{size_flag}={size}B",
                 f"--coroutines={workers}",
-                f"--warmup-secs={args.warmup}",
-                f"--secs={args.warmup + args.seconds}",
+                f"--warmup={args.warmup}s",
+                f"--duration={args.warmup + args.seconds}s",
                 *([f"--offered-rps={args.offered_rps}"] if args.offered_rps else []),
                 label=f"client-{i}",
             )
@@ -370,8 +372,15 @@ def main():
     parser.add_argument(
         "--daemon-workers", type=int, help="override ruapcd Tokio thread count"
     )
-    parser.add_argument("--poll-spin-us", type=int, default=50)
-    parser.add_argument("--dispatch-spin-us", type=int, default=50)
+    for name in ("poll", "dispatch"):
+        parser.add_argument(
+            f"--{name}-spin",
+            dest=f"{name}_spin_us",
+            type=microseconds,
+            default="50us",
+            metavar="TIME",
+            help="spin window in whole microseconds (default 50us)",
+        )
     parser.add_argument("--poll-threads", type=int, default=DEFAULT_POLL_THREADS)
     parser.add_argument(
         "--dispatch-workers", type=int, default=DEFAULT_DISPATCH_WORKERS
@@ -379,8 +388,17 @@ def main():
     parser.add_argument("--recv-queue-len", type=int, default=DEFAULT_RECV_QUEUE_LEN)
     parser.add_argument("--case", choices=CASES, action="append")
     parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--warmup", type=int, default=1)
-    parser.add_argument("--seconds", type=int, default=2)
+    parser.add_argument(
+        "--warmup", type=seconds, default="1s", help="warmup time (default 1s)"
+    )
+    parser.add_argument(
+        "--duration",
+        dest="seconds",
+        type=seconds,
+        default="2s",
+        metavar="TIME",
+        help="measurement time after warmup, in whole seconds (default 2s)",
+    )
     parser.add_argument(
         "--offered-rps", type=int, help="scheduled requests per second per client"
     )
@@ -396,8 +414,6 @@ def main():
         parser.error("connections per remote NIC must fit in a u32")
     if not 1 <= args.conns_per_peer < 2**32:
         parser.error("connections per peer must be a positive u32")
-    if min(args.poll_spin_us, args.dispatch_spin_us) < 0:
-        parser.error("poll and dispatch spin durations must be nonnegative")
     if min(args.cores_per_process, args.poll_threads, args.dispatch_workers) < 1:
         parser.error(
             "cores per process, poll threads and dispatch workers must be positive"

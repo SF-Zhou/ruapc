@@ -20,6 +20,13 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 const PATHS: usize = 4;
 const LIMIT: Duration = Duration::from_secs(30);
 
+fn parse_rtr_block(value: &str) -> std::result::Result<u64, String> {
+    match ruapc::units::milliseconds(value)? {
+        ms @ 1..=4000 => Ok(ms),
+        _ => Err("RTR block duration must be between 1ms and 4s".into()),
+    }
+}
+
 #[derive(Parser)]
 enum Role {
     Server {
@@ -31,7 +38,11 @@ enum Role {
         /// Also advertise this UP device but reject its inbound QPs at RTR.
         #[arg(long)]
         rtr_fail_device: Option<String>,
-        #[arg(long, requires = "rtr_fail_device", value_parser = clap::value_parser!(u64).range(1..=4000))]
+        /// Hold a failing RTR transition for 1ms to 4s.
+        #[arg(
+            long = "rtr-block", value_name = "DURATION",
+            requires = "rtr_fail_device", value_parser = parse_rtr_block
+        )]
         rtr_block_ms: Option<u64>,
         #[arg(long, requires = "rtr_block_ms", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=2))]
         rtr_block_count: u32,

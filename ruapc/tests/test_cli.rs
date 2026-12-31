@@ -613,8 +613,8 @@ async fn framed_calls_preserve_json_errors_and_budgets_on_each_transport() {
             &[
                 &format!("{url}/Lookup/budget"),
                 "call",
-                "--timeout-ms",
-                "5500",
+                "--timeout",
+                "5s500ms",
             ],
             b"",
             0,
@@ -719,7 +719,7 @@ async fn bench_divides_the_request_count_across_workers_on_each_transport() {
             "-n",
             "17",
             "--threads=2",
-            "--warmup=0",
+            "--warmup=0s",
             "--json",
         ];
         let raw = run(&args, b"", 0).await;
@@ -803,7 +803,7 @@ async fn bench_progress_keeps_stdout_for_the_complete_json_report() {
         ]
     };
     // Concurrent calls span a full sampling interval and a partial one.
-    let output = execute(&args("28", "--warmup=0"), b"", 0, "", None).await;
+    let output = execute(&args("28", "--warmup=0s"), b"", 0, "", None).await;
     let progress = std::str::from_utf8(&output.stderr).unwrap();
     assert!(
         progress.lines().any(|line| {
@@ -821,8 +821,9 @@ async fn bench_progress_keeps_stdout_for_the_complete_json_report() {
     assert_eq!(report["failed"], 0);
 
     // Neither warmup nor a short measured run should write progress to stderr.
-    let raw = run(&args("1", "--warmup=1"), b"", 0).await;
+    let raw = run(&args("1", "--warmup=1s"), b"", 0).await;
     let report: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(report["warmup_secs"], 1);
     assert_eq!(report["requests"], 1);
     assert!(service.echoes.load(Ordering::Relaxed) > 1);
     server.stop();
@@ -841,7 +842,7 @@ async fn bench_prints_progress_while_waiting_for_the_first_reply() {
             "bench",
             "-d",
             "1",
-            "--duration=1",
+            "--duration=1s",
             "--progress",
             "--json",
         ])
@@ -886,7 +887,7 @@ async fn bench_keeps_the_report_on_stdout_when_all_calls_fail() {
         "--requests",
         "3",
         "--worker-threads=1",
-        "--warmup-secs=0",
+        "--warmup=0s",
         "--json",
     ];
     let output = execute(&args, b"", 1, "", None).await;
@@ -913,7 +914,7 @@ async fn bench_reports_timeouts_for_stalled_rpc_connections() {
             "1",
             "-n",
             "1",
-            "--timeout-ms=250",
+            "--timeout=250ms",
             "--json",
         ];
         let output = execute(&args, b"", 1, &url, None).await;
@@ -954,7 +955,7 @@ async fn call_and_bench_validate_inputs_before_sending() {
     }
     for action in ["call", "bench"] {
         run(&[url, action, "Lookup/get", "-d", "1"], b"", 2).await;
-        run(&[target, action, "--payload-size=16"], b"", 2).await;
+        run(&[target, action, "--payload-size=16B"], b"", 2).await;
         run(&[target, action, "--file=-", "-d", "1"], b"", 2).await;
     }
     for args in [
@@ -963,7 +964,10 @@ async fn call_and_bench_validate_inputs_before_sending() {
         &[target, "bench", "-f", "id=1"],
         &[target, "call", "--file=-", "-t", "hello"],
         &[target, "call", "--file=-", "-f", "id=1"],
-        &[target, "bench", "-d", "1", "-n", "1", "--duration=1"],
+        &[target, "bench", "-d", "1", "-n", "1", "--duration=1s"],
+        &[target, "bench", "-d", "1", "--duration=0s"],
+        &[target, "bench", "-d", "1", "--duration=1"],
+        &[target, "bench", "-d", "1", "--warmup=500ms"],
     ] {
         run(args, b"", 2).await;
     }
@@ -976,10 +980,8 @@ async fn call_and_bench_validate_inputs_before_sending() {
         let message = run(&[target, "bench", "-d", data], b"", 1).await;
         assert!(String::from_utf8_lossy(&message).contains(hint));
     }
-    for duration in ["--duration=1", "--secs=1"] {
-        let invalid = run(&[target, "bench", duration, "-d", "{"], b"", 1).await;
-        assert!(String::from_utf8_lossy(&invalid).contains("invalid JSON"));
-    }
+    let invalid = run(&[target, "bench", "--duration=1m", "-d", "{"], b"", 1).await;
+    assert!(String::from_utf8_lossy(&invalid).contains("invalid JSON"));
 }
 
 #[tokio::test]
@@ -995,9 +997,9 @@ async fn malformed_or_missing_method_paths_fail_before_connecting() {
         "Lookup/echo#fragment",
     ] {
         let target = format!("{url}/{path}");
-        run(&[&target, "call", "--timeout-ms=100"], b"", 1).await;
+        run(&[&target, "call", "--timeout=100ms"], b"", 1).await;
     }
-    run(&[&url, "--example", "--timeout-ms=100"], b"", 1).await;
+    run(&[&url, "--example", "--timeout=100ms"], b"", 1).await;
     let method = format!("{url}/Lookup/echo");
     for args in [
         &["list", &url][..],
@@ -1016,7 +1018,7 @@ async fn malformed_or_missing_method_paths_fail_before_connecting() {
         run(args, b"", 2).await;
     }
     for command in ["call", "bench"] {
-        let message = run(&[&url, command, "-d", "null", "--timeout-ms=100"], b"", 1).await;
+        let message = run(&[&url, command, "-d", "null", "--timeout=100ms"], b"", 1).await;
         assert!(String::from_utf8_lossy(&message).contains("Service/method"));
     }
     assert_eq!(
@@ -1082,7 +1084,7 @@ async fn stalled_rdma_config_read_respects_the_setup_timeout() {
             "tcp+rdma://127.0.0.1:1",
             "--rdma-config",
             "/dev/stdin",
-            "--timeout-ms=200",
+            "--timeout=200ms",
         ])
         .env("RUAPC_RUAPCD", "unused.sock")
         .stdin(Stdio::piped())
@@ -1114,7 +1116,7 @@ async fn stalled_ruapcd_handshake_respects_the_setup_timeout() {
         "call",
         "--ruapcd",
         sock.to_str().unwrap(),
-        "--timeout-ms=200",
+        "--timeout=200ms",
     ];
     let result = timeout(Duration::from_secs(2), run(&args, b"", 1)).await;
     fs::remove_file(sock).unwrap();
@@ -1160,9 +1162,9 @@ async fn discovery_respects_the_network_timeout() {
     let ws = format!("ws://{addr}/Lookup/get");
     let http = format!("http://{addr}");
     for args in [
-        &[tcp.as_str(), "--timeout-ms", "100"][..],
-        &[&ws, "--timeout-ms", "100"],
-        &[&http, "--schema", "--timeout-ms", "100"],
+        &[tcp.as_str(), "--timeout", "100ms"][..],
+        &[&ws, "--timeout", "100ms"],
+        &[&http, "--schema", "--timeout", "100ms"],
     ] {
         let stderr = run(args, b"", 1).await;
         let error = String::from_utf8_lossy(&stderr);
@@ -1191,7 +1193,7 @@ async fn call_gets_a_fresh_response_budget_after_a_slow_connection() {
         let mut upstream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     });
-    let reply = run(&[&url, "call", "--text", "ok", "--timeout-ms=1000"], b"", 0).await;
+    let reply = run(&[&url, "call", "--text", "ok", "--timeout=1s"], b"", 0).await;
     assert_eq!(reply, b"{\"Ok\":\"ok\"}\n");
     forward.abort();
     server.stop();
@@ -1215,7 +1217,7 @@ async fn native_timeout_does_not_reconnect_or_fall_back_to_http() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("tcp://{}/Lookup/get", listener.local_addr().unwrap());
-    run(&[&url, "call", "--timeout-ms", "500"], b"", 1).await;
+    run(&[&url, "call", "--timeout", "500ms"], b"", 1).await;
     listener.accept().unwrap();
     assert_eq!(
         listener.accept().unwrap_err().kind(),
@@ -1233,14 +1235,14 @@ async fn input_http_and_timeout_errors_leave_stdout_empty() {
     run(&[&format!("{target}#frag"), "call"], b"", 1).await;
     let invalid = run(&[&target, "call", "-d", "{"], b"", 1).await;
     assert!(String::from_utf8_lossy(&invalid).contains("invalid JSON"));
-    run(&[&target, "call", "--timeout-ms", "0"], b"", 2).await;
+    run(&[&target, "call", "--timeout", "0ms"], b"", 2).await;
     server.stop();
     server.join().await;
 
     // A TCP handshake can complete, but this listener never sends a reply.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let stalled = format!("http://{}/Lookup/get", listener.local_addr().unwrap());
-    let timeout = run(&[&stalled, "call", "--timeout-ms", "50"], b"", 1).await;
+    let timeout = run(&[&stalled, "call", "--timeout", "50ms"], b"", 1).await;
     assert!(String::from_utf8_lossy(&timeout).contains("timed out"));
 }
 

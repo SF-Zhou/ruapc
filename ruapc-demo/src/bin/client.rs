@@ -1,6 +1,6 @@
 use clap::Parser;
 use hdrhistogram::Histogram;
-use ruapc::{Buffer, Client, Context, Endpoint, Error, ErrorKind, Middleware, Result};
+use ruapc::{Buffer, Client, Context, Endpoint, Error, ErrorKind, Middleware, Result, units};
 use ruapc_demo::{
     EchoService, GreetService, MemBenchService, ReadCrcReq, Request, WriteCrcReq,
     app::{PoolOptions, RuntimeOptions},
@@ -9,7 +9,7 @@ use ruapc_demo::{
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::{
-    num::NonZeroUsize,
+    num::{NonZeroU64, NonZeroUsize},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -71,9 +71,13 @@ struct Args {
     #[arg(long, value_enum, requires_all = ["bench", "use_msgpack"])]
     echo_middleware: Option<EchoMiddleware>,
 
-    /// Seconds to issue calls, including warmup. In-flight calls may finish later.
-    #[arg(long, default_value = "60", value_parser = clap::value_parser!(u64).range(1..))]
-    secs: u64,
+    /// Time to issue calls including warmup (e.g. 2m). Use whole seconds.
+    /// In-flight calls may finish later.
+    #[arg(
+        long = "duration", value_name = "DURATION",
+        default_value = "1m", value_parser = parse_duration
+    )]
+    secs: NonZeroU64,
 
     /// Number of concurrent load workers.
     #[arg(long, default_value = "32")]
@@ -83,8 +87,11 @@ struct Args {
     #[arg(long, requires = "bench", value_parser = clap::value_parser!(u64).range(1..=1_000_000_000))]
     offered_rps: Option<u64>,
 
-    /// Echo payload sizes in bytes, cycled in order per benchmark worker.
-    #[arg(long, value_delimiter = ',', default_value = "1024")]
+    /// Echo payload sizes (e.g. 16B,4KiB), cycled per benchmark worker.
+    #[arg(
+        long, value_name = "SIZE", value_delimiter = ',',
+        default_value = "1KiB", value_parser = units::bytes::<usize>
+    )]
     payload_size: Vec<usize>,
 
     /// RPC to exercise; read/write verify CRC32C on every call.
@@ -92,11 +99,14 @@ struct Args {
     rpc: Rpc,
 
     /// Read/write buffer length per worker, from 0 to 64 MiB.
-    #[arg(long, default_value = "1048576")]
+    #[arg(long, value_name = "SIZE", default_value = "1MiB", value_parser = units::bytes::<usize>)]
     buffer_size: usize,
 
-    /// Initial seconds excluded from benchmark measurements.
-    #[arg(long, default_value = "3")]
+    /// Initial time excluded from benchmark measurements. Use whole seconds.
+    #[arg(
+        long = "warmup", value_name = "DURATION",
+        default_value = "3s", value_parser = units::seconds::<u64>
+    )]
     warmup_secs: u64,
 
     #[command(flatten)]
@@ -104,6 +114,10 @@ struct Args {
 
     #[command(flatten)]
     pool: PoolOptions,
+}
+
+fn parse_duration(value: &str) -> std::result::Result<NonZeroU64, String> {
+    NonZeroU64::new(units::seconds(value)?).ok_or_else(|| "duration must be positive".into())
 }
 
 impl Args {
@@ -115,11 +129,11 @@ impl Args {
                 "--echo-middleware requires --rpc echo".into(),
             ));
         }
-        let message = if self.bench && self.secs <= self.warmup_secs {
-            "--secs must be larger than --warmup-secs in bench mode"
+        let message = if self.bench && self.secs.get() <= self.warmup_secs {
+            "--duration must be larger than --warmup in bench mode"
         } else if self
             .offered_rps
-            .is_some_and(|r| self.secs.checked_mul(r).is_none())
+            .is_some_and(|r| self.secs.get().checked_mul(r).is_none())
         {
             "offered request count exceeds u64"
         } else if self.buffer_size > 64 * 1024 * 1024 {
@@ -421,7 +435,7 @@ async fn load_test<M: Middleware + Clone + 'static>(
     let ready = Arc::new(tokio::sync::Barrier::new(args.coroutines.get()));
     let start = Arc::new(OnceLock::new());
     let warmup = Duration::from_secs(if args.bench { args.warmup_secs } else { 0 });
-    let duration = Duration::from_secs(args.secs);
+    let duration = Duration::from_secs(args.secs.get());
     let mut tasks = tokio::task::JoinSet::new();
     let mut finished = Instant::now();
     for seed in 0..args.coroutines.get() {
@@ -644,8 +658,8 @@ mod tests {
 
     #[test]
     fn echo_workers_cycle_prepared_inputs_independently() {
-        let args =
-            Args::try_parse_from(["client", "--bench", "--payload-size", "0,64,16,64"]).unwrap();
+        let args = Args::try_parse_from(["client", "--bench", "--payload-size", "0B,64B,16B,64B"])
+            .unwrap();
         let mut first = EchoInputs::new(&args, 0);
         let mut second = EchoInputs::new(&args, 5);
         let sequence =
@@ -656,7 +670,29 @@ mod tests {
         assert_eq!(sequence(&mut EchoInputs::new(&single, 3)), [1024; 5]);
         let stress = Args::try_parse_from(["client", "--stress", "--value", "abc"]).unwrap();
         assert_eq!(EchoInputs::new(&stress, 9).next().0, "abc");
-        assert!(Args::try_parse_from(["client", "--payload-size", "16,,64"]).is_err());
+        assert!(Args::try_parse_from(["client", "--payload-size", "16B,,64B"]).is_err());
+    }
+
+    #[test]
+    fn load_options_require_units_and_exact_values() {
+        let args = Args::try_parse_from([
+            "client",
+            "--duration=2m",
+            "--warmup=1000ms",
+            "--pool-mem=1GiB",
+            "--payload-size=0B,16B,4KiB",
+            "--buffer-size=2MiB",
+        ])
+        .unwrap();
+        assert_eq!(args.secs.get(), 120);
+        assert_eq!(args.warmup_secs, 1);
+        assert_eq!(args.payload_size, [0, 16, 4096]);
+        assert_eq!(args.buffer_size, 2 << 20);
+        assert_eq!(args.pool.config(false).buffer_pool_memory, 1 << 30);
+        assert!(Args::try_parse_from(["client", "--pool-mem=1024"]).is_err());
+        assert!(Args::try_parse_from(["client", "--duration=5"]).is_err());
+        assert!(Args::try_parse_from(["client", "--duration=1500ms"]).is_err());
+        assert!(Args::try_parse_from(["client", "--payload-size=4KiB,2ms"]).is_err());
     }
 
     #[cfg(feature = "rdma")]
@@ -668,7 +704,7 @@ mod tests {
         };
         let defaults = polling(&["client"]);
         assert_eq!(defaults, ruapc::rdma::RdmaPollingConfig::default());
-        let tuned = polling(&["client", "--poll-spin-us=100", "--dispatch-spin-us=0"]);
+        let tuned = polling(&["client", "--poll-spin=100us", "--dispatch-spin=0us"]);
         assert_eq!(tuned.poll_spin_us, 100);
         assert_eq!(tuned.dispatch_spin_us, 0);
     }

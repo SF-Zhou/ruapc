@@ -1,5 +1,5 @@
 {
-  "buffer_pool_memory": 1073741824,
+  "buffer_pool_memory": "1GiB",
   "rdma": {
     "path": {
       "device_filter": [
@@ -13,7 +13,7 @@
       "recv_queue_len": 8
     },
     "polling": {
-      "poll_spin_us": 50,
+      "poll_spin": "50us",
       "poll_threads_per_device": 4,
       "dispatch_workers": 16
     }

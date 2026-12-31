@@ -22,6 +22,7 @@ schemars.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+bytesize.workspace = true
 # Installed as the process allocator by every benchmark harness.
 tikv-jemallocator.workspace = true
 tokio.workspace = true

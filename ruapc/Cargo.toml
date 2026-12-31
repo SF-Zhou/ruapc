@@ -57,6 +57,7 @@ ruapc-wire.workspace = true
 arc-swap = { workspace = true, optional = true }
 bitflags.workspace = true
 bytes.workspace = true
+bytesize.workspace = true
 clap.workspace = true
 crossbeam-utils.workspace = true
 dashmap.workspace = true
@@ -64,7 +65,7 @@ foldhash.workspace = true
 getrandom = { workspace = true, optional = true }
 hdrhistogram.workspace = true
 http-body-util.workspace = true
-humantime-serde.workspace = true
+humantime.workspace = true
 hyper.workspace = true
 hyper-tungstenite.workspace = true
 hyper-util.workspace = true

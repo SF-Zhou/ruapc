@@ -33,6 +33,19 @@ async fn rejects(args: &[&str], message: &str) {
     assert!(stderr.contains(message), "{args:?}: {stderr}");
 }
 
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+#[test]
+fn daemon_presets_parse_with_the_expected_memory_and_spin_window() {
+    for json in [
+        include_str!("../ruapcd-mixed.json"),
+        include_str!("../ruapcd-throughput.json"),
+    ] {
+        let config: ruapc::SocketPoolConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.buffer_pool_memory, 1 << 30);
+        assert_eq!(config.rdma.unwrap().polling.poll_spin_us, 50);
+    }
+}
+
 #[tokio::test]
 async fn binaries_report_demo_and_linked_core_features_separately() {
     for binary in [env!("CARGO_BIN_EXE_client"), env!("CARGO_BIN_EXE_server")] {
@@ -90,10 +103,10 @@ async fn echo_modes_require_msgpack_and_a_matching_metadata_verifier() {
             "--bench",
             "--use-msgpack",
             "--coroutines=1",
-            "--secs=1",
-            "--warmup-secs=0",
+            "--duration=1s",
+            "--warmup=0s",
             "--offered-rps=4",
-            "--payload-size=16",
+            "--payload-size=16B",
         ]
     }
     let server = TestServer::start(env!("CARGO_BIN_EXE_server"), "").await;
@@ -265,7 +278,7 @@ async fn client_runs_individual_calls_and_load_modes() {
     let server = TestServer::start(env!("CARGO_BIN_EXE_server"), "").await;
     let endpoint = format!("tcp://{}", server.addr);
     for rpc in ["echo", "read", "write", "write-lent"] {
-        let output = client(&[&endpoint, "--rpc", rpc, "--buffer-size", "4097"]).await;
+        let output = client(&[&endpoint, "--rpc", rpc, "--buffer-size", "4097B"]).await;
         assert!(
             output.status.success(),
             "{}",
@@ -278,14 +291,14 @@ async fn client_runs_individual_calls_and_load_modes() {
             "--rpc",
             rpc,
             mode,
-            "--secs",
-            "1",
-            "--warmup-secs",
-            "0",
+            "--duration",
+            "1s",
+            "--warmup",
+            "0s",
             "--coroutines",
             "2",
             "--buffer-size",
-            "4097",
+            "4KiB",
         ])
         .await;
         assert!(
@@ -305,10 +318,10 @@ async fn paced_client_accounts_for_all_measured_arrivals() {
             &format!("tcp://{}", server.addr),
             "--bench",
             "--coroutines=4",
-            "--secs=2",
-            "--warmup-secs=1",
+            "--duration=2s",
+            "--warmup=1s",
             "--offered-rps=1000",
-            "--payload-size=0,16,32,64,128",
+            "--payload-size=0B,16B,32B,64B,128B",
         ],
         "info",
     )
@@ -348,7 +361,7 @@ async fn client_accepts_one_address_group_and_rejects_multiple_schemes() {
             "--rpc",
             "read",
             "--buffer-size",
-            "4097",
+            "4097B",
         ])
         .await;
         assert!(
@@ -370,7 +383,7 @@ async fn client_accepts_one_address_group_and_rejects_multiple_schemes() {
 #[tokio::test]
 async fn client_reports_argument_connection_and_preparation_errors() {
     for (flags, message) in [
-        (vec!["--secs", "0"], "--secs"),
+        (vec!["--duration", "0s"], "--duration"),
         (vec!["--max-retries", "4294967296"], "--max-retries"),
         (vec!["--coroutines", "0"], "--coroutines"),
         (vec!["--offered-rps", "1"], "--bench"),
@@ -380,14 +393,15 @@ async fn client_reports_argument_connection_and_preparation_errors() {
                 "--bench",
                 "--offered-rps",
                 "2",
-                "--secs",
-                "18446744073709551615",
+                "--duration",
+                "18446744073709551615s",
             ],
             "offered request count",
         ),
         (vec!["--bench", "--stress"], "cannot be used"),
-        (vec!["--bench", "--secs", "3"], "--secs must"),
-        (vec!["--buffer-size", "67108865"], "--buffer-size"),
+        (vec!["--bench", "--duration", "3s"], "--duration must"),
+        (vec!["--buffer-size", "65MiB"], "--buffer-size"),
+        (vec!["--buffer-size", "67108865B"], "--buffer-size"),
     ] {
         rejects(&flags, message).await;
     }
@@ -401,10 +415,10 @@ async fn client_reports_argument_connection_and_preparation_errors() {
             "--bench",
             "--rpc",
             "read",
-            "--pool-mem-mb",
-            "64",
+            "--pool-mem",
+            "64MiB",
             "--buffer-size",
-            "67108864",
+            "64MiB",
             "--coroutines",
             "2",
         ],
@@ -482,12 +496,12 @@ async fn client_rejects_incorrect_echo_and_crc() {
                 "--rpc",
                 rpc,
                 "--stress",
-                "--secs",
-                "1",
+                "--duration",
+                "1s",
                 "--coroutines",
                 "1",
                 "--buffer-size",
-                "0",
+                "0B",
             ],
             message,
         )

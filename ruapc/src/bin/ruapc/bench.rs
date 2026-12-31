@@ -34,15 +34,13 @@ pub(super) struct Options {
     /// Total measured calls instead of a timed run.
     #[arg(short = 'n', long, value_name = "N", conflicts_with = "duration")]
     requests: Option<NonZeroU64>,
-    /// Measure for this many seconds unless --requests is set.
-    #[arg(long, alias = "secs", value_name = "SECONDS", default_value = "5")]
+    /// Measurement duration in whole seconds, e.g. 1m. Omit with --requests.
+    #[arg(long, value_name = "DURATION", default_value = "5s", value_parser = parse_duration)]
     duration: NonZeroU32,
-    /// Extra seconds of traffic before measurement.
+    /// Warmup traffic before measurement in whole seconds, e.g. 2s.
     #[arg(
-        long = "warmup",
-        alias = "warmup-secs",
-        value_name = "SECONDS",
-        default_value = "0"
+        long = "warmup", value_name = "DURATION", default_value = "0s",
+        value_parser = ruapc::units::seconds::<u32>
     )]
     warmup_secs: u32,
     /// Client runtime threads.
@@ -54,6 +52,10 @@ pub(super) struct Options {
     /// Print the final benchmark report as JSON.
     #[arg(long, help_heading = "Output")]
     json: bool,
+}
+
+fn parse_duration(value: &str) -> std::result::Result<NonZeroU32, String> {
+    NonZeroU32::new(ruapc::units::seconds(value)?).ok_or_else(|| "duration must be positive".into())
 }
 
 struct Run {
