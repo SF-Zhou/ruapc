@@ -29,7 +29,7 @@ enum Command {
     bin_name = "ruapc admin",
     about = "Inspect a local ruapcd through its control socket"
 )]
-#[command(after_help = "Try ruapc admin clients --ruapcd /run/ruapc/manager.sock --sample-ms 1000")]
+#[command(after_help = "Try ruapc admin clients --ruapcd /run/ruapc/manager.sock --sample 1s")]
 pub(super) struct Args {
     /// Control socket of a local ruapcd. Defaults to RUAPC_RUAPCD.
     #[arg(long, value_name = "PATH")]
@@ -39,8 +39,11 @@ pub(super) struct Args {
     /// Print JSON with daemon-local IDs. The stats view returns the complete snapshot.
     #[arg(long)]
     json: bool,
-    /// Sample twice to display rates in the text stats, clients and devices views.
-    #[arg(long, default_value_t = 0, conflicts_with = "json")]
+    /// Time between rate samples in text stats, clients and devices. Use 0s for a single snapshot.
+    #[arg(
+        long = "sample", conflicts_with = "json", value_name = "DURATION",
+        default_value = "0s", value_parser = ruapc::units::milliseconds::<u64>
+    )]
     sample_ms: u64,
 }
 
@@ -52,7 +55,7 @@ impl Args {
                 Command::Stats | Command::Clients | Command::Devices
             )
         {
-            return Err("--sample-ms applies to stats, devices and clients".into());
+            return Err("--sample applies to stats, devices and clients".into());
         }
         let path = self
             .ruapcd
@@ -281,4 +284,14 @@ impl Report<'_> {
 
 fn show(value: Option<impl ToString>) -> String {
     value.map(|v| v.to_string()).unwrap_or_else(|| "-".into())
+}
+
+#[test]
+fn sample_interval_requires_units_and_text_output() {
+    use clap::Parser as _;
+
+    let args = Args::try_parse_from(["admin", "--sample=1s"]).unwrap();
+    assert_eq!(args.sample_ms, 1000);
+    assert!(Args::try_parse_from(["admin", "--sample=1s", "--json"]).is_err());
+    assert!(Args::try_parse_from(["admin", "--sample=1000"]).is_err());
 }

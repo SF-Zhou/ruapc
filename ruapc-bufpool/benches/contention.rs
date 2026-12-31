@@ -10,8 +10,10 @@
 //! On Linux, set `RUAPC_BENCH_CPU_BASE` to pin worker i to CPU base+i and
 //! the coordinator to CPU base+16. Select 17 available physical cores on the
 //! intended NUMA node; a process-wide CPU mask alone permits worker migration.
-//! Set `RUAPC_BENCH_SIZE` (bytes) and `RUAPC_BENCH_THREADS` to run one case in
+//! Set `RUAPC_BENCH_SIZE` (64KiB or 1MiB) and `RUAPC_BENCH_THREADS` to run one case in
 //! a fresh process, avoiding allocation history from earlier scenarios.
+
+mod support;
 
 use std::hint::black_box;
 use std::sync::{Arc, Barrier};
@@ -139,11 +141,11 @@ fn pin_current_thread(cpu: Option<usize>) {
 
 fn main() {
     let cpu_base = env_usize("RUAPC_BENCH_CPU_BASE");
-    let selected_size = env_usize("RUAPC_BENCH_SIZE");
+    let selected_size = support::selected_size();
     let selected_threads = env_usize("RUAPC_BENCH_THREADS");
     assert!(
         selected_size.is_none_or(|size| [MIB, 64 * 1024].contains(&size)),
-        "RUAPC_BENCH_SIZE must be 1048576 or 65536 bytes"
+        "RUAPC_BENCH_SIZE must be 1MiB or 64KiB"
     );
     assert!(
         selected_threads.is_none_or(|threads| [1, 2, 4, 8, 16].contains(&threads)),

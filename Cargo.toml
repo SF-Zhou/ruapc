@@ -20,6 +20,7 @@ arcstr = { version = "1.2", default-features = false, features = ["serde"] }
 bindgen = "0.73"
 bitflags = "2.13"
 bytes = "1.12"
+bytesize = "2.9"
 cc = "1.15"
 clap = { version = "4.6", features = ["derive"] }
 crc-fast = "1.10"
@@ -31,7 +32,7 @@ futures-util = "0.3"
 getrandom = "0.4"
 hdrhistogram = { version = "7.6", default-features = false }
 http-body-util = "0.1"
-humantime-serde = "1.1"
+humantime = "2.4"
 hyper = { version = "1.13", features = ["client", "server", "http1", "http2"] }
 hyper-tungstenite = "0.30"
 hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto"] }

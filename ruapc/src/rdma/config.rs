@@ -52,15 +52,18 @@ pub struct RdmaConnectionTuningConfig {
     pub send_signal_interval: u32,
     /// Maximum complete inline RPC frame size, including metadata and framing.
     /// Must be at least 16 KiB and less than 64 MiB.
+    #[serde(with = "crate::units::size")]
     pub max_msg_size: u32,
     /// Inclusive limit on encoded payload bytes, excluding metadata and framing.
     /// Zero selects inline-only transfer. Positive limits must cover
     /// `max_msg_size` and may reach 4 GiB.
+    #[serde(with = "crate::units::size")]
     pub max_body_bytes: u64,
     /// Per-connection byte budget for large messages, applied independently
     /// to outgoing sources and incoming destinations. Must be nonzero and
     /// cover `max_body_bytes`. Sources and destinations reserve their rounded
     /// buffer capacities from this local limit as they allocate storage.
+    #[serde(with = "crate::units::size")]
     pub max_inflight_large_bytes: u64,
     /// Combine queued RPC frames into one RDMA SEND when they fit, without
     /// waiting for more frames. Also enables request batching in `ruapcd`.
@@ -184,6 +187,7 @@ pub struct RdmaPollingConfig {
     /// Admission uses the actual capacity returned by the provider.
     pub device_cq_len: u32,
     /// Busy-poll duration after the latest completion. Zero disables spinning.
+    #[serde(rename = "poll_spin", with = "crate::units::micros")]
     pub poll_spin_us: u64,
     /// Maximum CQ shards (one poll thread each) per device. Shards start
     /// lazily and receive connections according to available CQ credits.
@@ -194,6 +198,7 @@ pub struct RdmaPollingConfig {
     /// wake a sleeping runtime thread for the next batch, which dominates
     /// serial round-trip latency; spinning costs some throughput under
     /// moderate concurrency. Zero parks immediately.
+    #[serde(rename = "dispatch_spin", with = "crate::units::micros")]
     pub dispatch_spin_us: u64,
 }
 
@@ -271,9 +276,11 @@ pub struct RdmaPeerPoolConfig {
     pub preconnect_max_per_peer: u32,
     /// Idle time in milliseconds before a QoS session can retire. Defaults to one hour.
     /// Zero disables the timer. Idle sessions can still yield to new pairs.
+    #[serde(rename = "qos_idle_timeout", with = "crate::units::millis")]
     pub qos_idle_timeout_ms: u64,
     /// Acceptor budget from preparation to explicit activation. Initiators
     /// abandon setup that has used half of it. At least 15,000 milliseconds.
+    #[serde(rename = "connect_lease", with = "crate::units::millis")]
     pub connect_lease_ms: u64,
 }
 
@@ -312,7 +319,7 @@ impl RdmaPeerPoolConfig {
         }
         if self.connect_lease_ms < 15_000 {
             return Err(invalid_config(
-                "rdma.peers.connect_lease_ms must be at least 15000",
+                "rdma.peers.connect_lease must be at least 15s",
             ));
         }
         Ok(())
@@ -326,11 +333,13 @@ pub struct RdmaMaintenanceConfig {
     /// Periodic maintenance interval in milliseconds. Zero disables periodic
     /// retries and rebalancing. First-use preconnection and independently
     /// configured health probes and recovery still run.
+    #[serde(rename = "interval", with = "crate::units::millis")]
     pub interval_ms: u64,
     /// Minimum device load improvement for a migration that leaves the
     /// session's local NIC balance unchanged.
     pub rebalance_threshold: u32,
     /// Maximum duration of a planned drain, including notice delivery, in milliseconds.
+    #[serde(rename = "drain_timeout", with = "crate::units::millis")]
     pub drain_timeout_ms: u64,
 }
 
@@ -362,14 +371,17 @@ pub struct RdmaProbeConfig {
     /// Minimum time without transport progress before avoiding a path.
     /// Zero disables fast detection independently of the periodic probe.
     /// Only posted work counts. Large READs get additional link time.
+    #[serde(rename = "stall_timeout", with = "crate::units::millis")]
     pub stall_timeout_ms: u32,
     /// Base delay in milliseconds before the first health-check round and
     /// after each completed round, randomized to 0.5–1.5 times this value.
     /// Zero disables periodic and on-demand RPC probes. Passive detection
     /// still follows `stall_timeout_ms`.
+    #[serde(rename = "interval", with = "crate::units::millis")]
     pub interval_ms: u64,
     /// Total budget in milliseconds for one probe's RPC and remote READ checks.
     /// Must be nonzero when probing is enabled.
+    #[serde(rename = "timeout", with = "crate::units::millis")]
     pub timeout_ms: u64,
     /// Consecutive timed-out probes before closing and replacing a connection.
     /// Success or a non-timeout error resets the count. Must be nonzero when enabled.
@@ -394,7 +406,7 @@ impl RdmaProbeConfig {
         }
         if self.timeout_ms == 0 {
             return Err(invalid_config(
-                "rdma.probe.timeout_ms must be nonzero when probing is enabled",
+                "rdma.probe.timeout must be nonzero when probing is enabled",
             ));
         }
         if self.max_consecutive_timeouts == 0 {
@@ -412,6 +424,7 @@ impl RdmaProbeConfig {
 pub struct RdmaRemoteMemoryConfig {
     /// READ admission and completion budget in milliseconds. Zero disables
     /// this budget; the request deadline still applies.
+    #[serde(rename = "read_timeout", with = "crate::units::millis")]
     pub read_timeout_ms: u64,
     /// Shared in-flight READ work requests per local NIC across all ports
     /// and QPs. Defaults to 32. Every WR in a chain consumes one credit.
@@ -434,8 +447,10 @@ pub struct RdmaRemoteMemoryConfig {
     pub bandwidth_limit_ratio: f64,
     /// Burst tolerance in milliseconds. The default of zero uses the 1 ms
     /// minimum. A burst always allows at least one complete reservation.
+    #[serde(rename = "bandwidth_limit_burst", with = "crate::units::millis")]
     pub bandwidth_limit_burst_ms: u64,
     /// Maximum bandwidth-budget wait. Zero rejects immediately.
+    #[serde(rename = "bandwidth_limit_max_wait", with = "crate::units::millis")]
     pub bandwidth_limit_max_wait_ms: u64,
 }
 
@@ -586,6 +601,8 @@ pub struct RdmaQueuePairConfig {
     /// aggregates and gather lists) that fit the provider-granted capacity
     /// are copied into the WQE, saving the NIC a DMA read of the payload.
     /// Zero disables inline SENDs.
+    #[serde(with = "crate::units::size")]
+    #[schemars(with = "String")]
     pub max_inline_data: u32,
 }
 
@@ -651,6 +668,66 @@ mod tests {
         assert_eq!(config.qos_idle_timeout_ms, 3_600_000);
         config.qos_idle_timeout_ms = 0;
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn configuration_converts_units_once_and_roundtrips() {
+        let config: RdmaSocketPoolConfig = serde_json::from_value(serde_json::json!({
+            "connection": {
+                "max_msg_size": "64KiB", "max_body_bytes": "1MiB",
+                "max_inflight_large_bytes": "2MiB", "qp": {"max_inline_data": "128B"}
+            },
+            "polling": {"poll_spin": "0.1ms", "dispatch_spin": "25us"},
+            "peers": {"qos_idle_timeout": "1h 30m", "connect_lease": "45s"},
+            "maintenance": {"interval": "2s", "drain_timeout": "1m"},
+            "probe": {"stall_timeout": "5ms", "interval": "2m", "timeout": "500ms"},
+            "remote_memory": {
+                "read_timeout": "3s", "bandwidth_limit_burst": "10ms",
+                "bandwidth_limit_max_wait": "0s"
+            }
+        }))
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.connection.max_msg_size, 64 << 10);
+        assert_eq!(config.connection.max_body_bytes, 1 << 20);
+        assert_eq!(config.connection.max_inflight_large_bytes, 2 << 20);
+        assert_eq!(config.connection.qp.max_inline_data, 128);
+        assert_eq!(config.polling.poll_spin_us, 100);
+        assert_eq!(config.polling.dispatch_spin_us, 25);
+        assert_eq!(config.peers.qos_idle_timeout_ms, 5_400_000);
+        assert_eq!(config.peers.connect_lease_ms, 45_000);
+        assert_eq!(config.maintenance.interval_ms, 2_000);
+        assert_eq!(config.maintenance.drain_timeout_ms, 60_000);
+        assert_eq!(config.probe.stall_timeout_ms, 5);
+        assert_eq!(config.probe.interval_ms, 120_000);
+        assert_eq!(config.probe.timeout_ms, 500);
+        assert_eq!(config.remote_memory.read_timeout_ms, 3_000);
+        assert_eq!(config.remote_memory.bandwidth_limit_burst_ms, 10);
+        assert_eq!(config.remote_memory.bandwidth_limit_max_wait_ms, 0);
+        let text = serde_json::to_value(&config).unwrap();
+        assert_eq!(text["peers"]["qos_idle_timeout"], "1h 30m");
+        assert_eq!(text["connection"]["max_msg_size"], "64KiB");
+        assert_eq!(
+            serde_json::from_value::<RdmaSocketPoolConfig>(text).unwrap(),
+            config
+        );
+    }
+
+    #[test]
+    fn rejects_unitless_overflowing_and_non_integral_settings() {
+        for input in [
+            r#"{"peers":{"qos_idle_timeout":3600000}}"#,
+            r#"{"polling":{"poll_spin":"1ns"}}"#,
+            r#"{"probe":{"timeout":"0.5ms"}}"#,
+            r#"{"connection":{"max_msg_size":"4GiB"}}"#,
+            r#"{"connection":{"ack_timeout":"1s"}}"#,
+            r#"{"connection":{"recv_queue_len":"1KiB"}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<RdmaSocketPoolConfig>(input).is_err(),
+                "{input}"
+            );
+        }
     }
 
     #[test]
@@ -781,7 +858,7 @@ mod tests {
         );
 
         let config: SocketPoolConfig = serde_json::from_value(serde_json::json!({
-            "rdma": { "probe": { "interval_ms": 250, "timeout_ms": 50 } }
+            "rdma": { "probe": { "interval": "250ms", "timeout": "50ms" } }
         }))
         .unwrap();
         assert_eq!(
@@ -796,9 +873,9 @@ mod tests {
         assert_eq!(
             encoded["rdma"]["probe"],
             serde_json::json!({
-                "stall_timeout_ms": 3,
-                "interval_ms": 250,
-                "timeout_ms": 50,
+                "stall_timeout": "3ms",
+                "interval": "250ms",
+                "timeout": "50ms",
                 "max_consecutive_timeouts": 3
             })
         );
@@ -808,7 +885,7 @@ mod tests {
         );
         assert!(
             serde_json::from_value::<SocketPoolConfig>(serde_json::json!({
-                "rdma": { "probe": { "timeout": 50 } }
+                "rdma": { "probe": { "timeout_s": 50 } }
             }))
             .is_err()
         );
@@ -852,7 +929,7 @@ mod tests {
         for json in [
             r#"{}"#,
             r#"{"remote_memory":{}}"#,
-            r#"{"remote_memory":{"read_timeout_ms":10}}"#,
+            r#"{"remote_memory":{"read_timeout":"10ms"}}"#,
         ] {
             let config: RdmaSocketPoolConfig = serde_json::from_str(json).unwrap();
             assert_eq!(config.remote_memory.max_inflight_read_wrs, 32);

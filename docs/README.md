@@ -11,6 +11,7 @@ Add `--features rdma` to include direct RDMA APIs.
 
 | Task | Guide |
 |---|---|
+| Set timeouts and memory limits with explicit units | [Time and size units](configuration.md) |
 | Check requests, share local extensions and propagate metadata | [RPC middleware](middleware.md) |
 | Send application metadata with a unary JSON POST | [Unary HTTP request metadata](builtin-services.md#unary-http-request-metadata) |
 | Address one server through multiple equivalent addresses | [Server endpoints](endpoints.md) |

@@ -411,17 +411,18 @@ requests. See [replacement and drain](#replacement-and-drain).
 ### Connection targets
 
 Configure the initiating pool through `SocketPoolConfig.rdma`. For
-managed clients, set these resource limits on `ruapcd`.
+managed clients, set these resource limits on `ruapcd`. Tables show
+[JSON settings and units](configuration.md).
 
 | Setting | Default | Purpose |
 |---|---:|---|
 | `peers.connections_per_remote_nic` | 1 | Desired active connections per compatible remote NIC in each session. Zero disables the per-NIC target. |
 | `peers.connections_per_peer` | 1 | Minimum target per session before applying the shared cap. Must be positive. |
 | `peers.preconnect_max_per_peer` | `u32::MAX` | Total connection slots across all QoS pairs for the complete endpoint. Must cover `connections_per_peer`. |
-| `peers.qos_idle_timeout_ms` | 3600000 | Idle time before [session retirement](#idle-session-retirement). Zero disables timeout-based retirement of live sessions. |
-| `maintenance.interval_ms` | 5000 | Base interval for periodic upkeep and rebalancing. Zero disables both but leaves QoS expiry enabled. |
+| `peers.qos_idle_timeout` | `1h` | Idle time before [session retirement](#idle-session-retirement). Zero disables timeout-based retirement of live sessions. |
+| `maintenance.interval` | `5s` | Base interval for periodic upkeep and rebalancing. Zero disables both but leaves QoS expiry enabled. |
 | `maintenance.rebalance_threshold` | 2 | Minimum device load improvement for an optional migration outside a session-balancing sequence. |
-| `maintenance.drain_timeout_ms` | 10000 | Maximum local drain duration, including notice delivery, retries and outstanding work. |
+| `maintenance.drain_timeout` | `10s` | Maximum local drain duration, including notice delivery, retries and outstanding work. |
 
 For `N` compatible remote NICs and one QoS pair, the desired count is
 
@@ -646,14 +647,14 @@ deadline. The idle interval starts when the last active call ends.
 Probes, background repairs and requests on other pairs do not refresh it.
 Keeping a `ClientRequest` for reuse holds no session.
 
-- A session becomes eligible for retirement after `peers.qos_idle_timeout_ms`
+- A session becomes eligible for retirement after `peers.qos_idle_timeout`
   of inactivity (one hour by default), even with healthy QPs or pending
   recovery. A periodic sweep retires eligible sessions and skips busy
   controllers until a later sweep. A nonzero timeout enables sweeps even
-  with `maintenance.interval_ms = 0`.
+  with `maintenance.interval = "0s"`.
 - When all `peers.preconnect_max_per_peer` slots are reserved, a new pair
   can claim a slot by retiring the least recently used idle pair before
-  the timeout. This also applies with `qos_idle_timeout_ms = 0`. If no
+  the timeout. This also applies with `qos_idle_timeout = "0s"`. If no
   pair can yield a slot, the call returns `Overloaded`.
 
 Retirement stops new acquisitions and repairs for that generation, returns
@@ -859,9 +860,9 @@ Each peer sets its own schedule and thresholds in `SocketPoolConfig.rdma.probe`.
 
 | Setting | Default | Purpose |
 |---|---:|---|
-| `stall_timeout_ms` | 3 | Base interval without progress for [fast detection](#fast-stall-detection). Zero disables fast detection and recovery checks. |
-| `interval_ms` | 60000 | Base delay before the first round and after each completed round, with 0.5–1.5× jitter. Zero disables periodic and recovery RPC probes. Passive monitoring can still run. |
-| `timeout_ms` | 1000 | Total budget for one probe's RPC and remote READ checks. Must be positive when enabled. |
+| `stall_timeout` | `3ms` | Base interval without progress for [fast detection](#fast-stall-detection). Zero disables fast detection and recovery checks. |
+| `interval` | `1m` | Base delay before the first round and after each completed round, with 0.5–1.5× jitter. Zero disables periodic and recovery RPC probes. Passive monitoring can still run. |
+| `timeout` | `1s` | Total budget for one probe's RPC and remote READ checks. Must be positive when enabled. |
 | `max_consecutive_timeouts` | 3 | Consecutive timed-out probes before closing the connection. Must be positive when enabled. |
 
 Rounds run sequentially, with a fresh jittered delay before each one.
@@ -892,7 +893,7 @@ confirm a loss, detection may depend on periodic probes.
 Timeouts accumulate across scheduled rounds, not three immediate attempts.
 With defaults, persistent probe timeouts normally close a connection after
 roughly three minutes. Existing verbs failures and the independent
-`remote_memory.read_timeout_ms` can close it sooner. Probe failure never
+`remote_memory.read_timeout` can close it sooner. Probe failure never
 replays an application RPC already accepted by the transport.
 
 The probe timer retains only a weak `State` reference while sleeping. Pool
@@ -967,7 +968,7 @@ Lease IDs identify lifecycle operations. Bootstrap assumes a trusted control pla
 
 ## Lease states and deadlines
 
-`peers.connect_lease_ms` defaults to 30000 ms and must be at least 15000 ms.
+`peers.connect_lease` defaults to `30s` and must be at least `15s`.
 The acceptor starts a separate lease for each prepared connection. The first
 successful receive permits physical sends and keeps the lease in place.
 The acceptor retires the lease only when `activate_path` succeeds. Expiry
@@ -984,7 +985,7 @@ duration from the start of the opening batch. Further prepares cannot
 extend this window. Expiry of the batch record leaves existing QPs and
 their individual leases intact. Later joins use the server-issued token.
 
-A sweeper runs every `clamp(connect_lease_ms / 4, 100ms, 1s)` to reclaim
+A sweeper runs every `clamp(connect_lease / 4, 100ms, 1s)` to reclaim
 expired leases and expired or unused batch records. The acceptor also checks
 expiry when processing prepares, receives and activations. A prepared QP
 whose lease has expired cannot authorize a join even before the next sweep.

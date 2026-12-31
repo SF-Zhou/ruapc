@@ -12,7 +12,7 @@
 //! the timed region. It indicates handoff overhead, not a subtractable cost.
 //!
 //! Optional controls: `RUAPC_BENCH_ITERS` (measured batches, default 2000),
-//! `RUAPC_BENCH_SIZE` (16384/65536/1048576), `RUAPC_BENCH_GATHER` (1/4/16),
+//! `RUAPC_BENCH_SIZE` (16KiB/64KiB/1MiB), `RUAPC_BENCH_GATHER` (1/4/16),
 //! `RUAPC_BENCH_THREAD_CACHE` (0/1), and `RUAPC_BENCH_MODE`
 //! (same_thread/cross_thread/reuse). Unset filters run every case.
 //! On Linux, `RUAPC_BENCH_CPU_BASE=N` pins the producer to N and consumer to
@@ -20,6 +20,8 @@
 //! Thread setup, initial allocation, warmup and final destruction are untimed.
 //! Reported ns/buffer is elapsed time divided by total processed buffers,
 //! not a latency distribution or a per-thread latency.
+
+mod support;
 
 use std::hint::black_box;
 use std::sync::{Arc, mpsc};
@@ -71,7 +73,7 @@ impl Options {
     fn from_env() -> Self {
         let options = Self {
             iters: env_usize("RUAPC_BENCH_ITERS").unwrap_or(2_000),
-            size: env_usize("RUAPC_BENCH_SIZE"),
+            size: support::selected_size(),
             gather: env_usize("RUAPC_BENCH_GATHER"),
             thread_cache: env_usize("RUAPC_BENCH_THREAD_CACHE"),
             mode: optional_env("RUAPC_BENCH_MODE"),
@@ -80,7 +82,7 @@ impl Options {
         assert!(options.iters > 0, "RUAPC_BENCH_ITERS must be positive");
         assert!(
             options.size.is_none_or(|value| SIZES.contains(&value)),
-            "RUAPC_BENCH_SIZE must be 16384, 65536, or 1048576"
+            "RUAPC_BENCH_SIZE must be 16KiB, 64KiB, or 1MiB"
         );
         assert!(
             options.gather.is_none_or(|value| GATHERS.contains(&value)),

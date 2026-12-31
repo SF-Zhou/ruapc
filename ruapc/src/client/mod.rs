@@ -56,11 +56,11 @@ pub struct Client<M = ()> {
     /// The expiry sweep wakes calls that are still waiting for a reply.
     /// The Linux SDK bounds the IPC exchange by `connect_timeout + timeout`,
     /// capped at the parent deadline.
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "crate::units::client_duration")]
     pub timeout: Duration,
     /// Connection budget across all addresses and attempts. Defaults to 5 seconds.
     /// Nested calls cap both budgets at the parent context's remaining deadline.
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "crate::units::client_duration")]
     pub connect_timeout: Duration,
     /// Whether to use MessagePack serialization. Default is true.
     /// When false, JSON serialization is used.
@@ -339,6 +339,18 @@ mod tests {
         let json = serde_json::to_string(&client).unwrap();
         let recovered: Client = serde_json::from_str(&json).unwrap();
         assert_eq!(recovered, client);
+    }
+
+    #[test]
+    fn client_timeouts_retain_sub_millisecond_precision() {
+        let client: Client =
+            serde_json::from_str(r#"{"timeout":"1s500us","connect_timeout":"250ns"}"#).unwrap();
+        assert_eq!(client.timeout, Duration::from_micros(1_000_500));
+        assert_eq!(client.connect_timeout, Duration::from_nanos(250));
+        assert!(
+            serde_json::from_str::<Client>(r#"{"timeout":"18446744073709551615s 1000ms"}"#)
+                .is_err()
+        );
     }
 
     #[test]

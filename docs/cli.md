@@ -41,7 +41,7 @@ ruapc tcp://localhost:8000/EchoService/echo
 #   Request   string
 #   Response  { Ok: string } | { Err: Error }
 
-ruapc tcp://localhost:8000/EchoService/echo call --text hello
+ruapc tcp://localhost:8000/EchoService/echo call --text hello --timeout 2s
 # {"Ok":"hello"}
 
 ruapc tcp://localhost:8000/EchoService/echo bench -d '"hello"' -n 100
@@ -113,13 +113,16 @@ The CLI resolves a single hostname with a port.
 It also accepts [groups of equivalent numeric addresses](endpoints.md#string-format)
 such as `tcp://192.0.2.10:8000,192.0.2.11:8000`.
 
-Discovery, `call` and `bench` use `--timeout-ms` (default 30,000 ms) separately
+Discovery, `call` and `bench` apply `--timeout` (default `30s`) separately
 for setup, connection acquisition and response. Setup includes reading
 `--rdma-config`, DNS resolution, RDMA device discovery and any local
 `ruapcd` handshake. For each RPC, the SDK applies `Client::connect_timeout`
 to connection acquisition and `Client::timeout` to the response, including
 send queue admission. A call that needs a new connection can take longer
-than `--timeout-ms` in total. A timeout can leave the handler running.
+than `--timeout` in total. A timeout can leave the handler running.
+
+Specify [time and size units](configuration.md) for all durations and
+memory limits, for example `--timeout 500ms --pool-mem 1GiB`.
 
 For any `+rdma` URL, the client selects [QoS for both ends](rdma-connection.md#request-level-rdma-qos).
 Use `--service-level 3` for native InfiniBand (0–15) and `--traffic-class 104`
@@ -148,13 +151,14 @@ select a local device and poll its completion queue for 50 µs after the
 latest completion.
 
 ```bash
-printf '%s\n' '{"path":{"device_filter":["mlx5_0"]},"polling":{"poll_spin_us":50}}' > rdma.json
+printf '%s\n' '{"path":{"device_filter":["mlx5_0"]},"polling":{"poll_spin":"50us"}}' > rdma.json
 ruapc tcp+rdma://192.0.2.10:8000 --rdma-config rdma.json
 ```
 
-Use `--pool-mem-mb N` to set the client buffer pool limit in MiB. Zero
-keeps the SDK default. Size both peers for the [receive rings and concurrent
-traffic](rdma-capacity.md). This flag leaves the daemon's pool unchanged.
+Use `--pool-mem` to set the client buffer pool limit. The default `0B`
+keeps the SDK limit. Size both peers for the
+[receive rings and concurrent traffic](rdma-capacity.md). This flag leaves
+the daemon's pool unchanged.
 
 ### Call through ruapcd
 
@@ -292,7 +296,7 @@ warmup. Choose a method that is safe to repeat. Check the response with
 ```bash
 # Benchmark the example search service for ten seconds after warmup.
 ruapc tcp://localhost:8000/Users/search bench \
-  -d '{"name":"alice","limit":10}' -c 4 --warmup 1 --duration 10 --progress
+  -d '{"name":"alice","limit":10}' -c 4 --warmup 1s --duration 10s --progress
 
 # Send a 16-byte string through ruapcd.
 ruapc tcp+rdma://192.0.2.10:8000/EchoService/echo bench \
@@ -304,10 +308,10 @@ ruapc tcp+rdma://192.0.2.10:8000/EchoService/echo bench \
 |---|---|---|
 | `-c`, `--concurrency` | 1–4096 tasks, each waiting for one reply before sending again | 1 |
 | `-n`, `--requests` | Total measured attempts across tasks, mutually exclusive with `--duration` | Timed run |
-| `--duration` | Seconds to issue measured calls | 5 |
-| `--warmup` | Extra seconds of traffic before measurement | 0 |
+| `--duration` | Time to issue measured calls, in whole seconds | `5s` |
+| `--warmup` | Extra traffic before measurement, in whole seconds | `0s` |
 | `--threads` | 1–256 Tokio threads in the CLI process | 4 |
-| `--timeout-ms` | Separate budgets for setup, connection acquisition and response | 30000 |
+| `--timeout` | Separate budgets for setup, connection acquisition and response | `30s` |
 | `--progress` | Print per-second statistics to stderr after warmup | Off |
 | `--json` | Print a single machine-readable final report | Off |
 
@@ -346,14 +350,16 @@ by default. Use the same control socket path as for managed calls.
 ```bash
 ruapc admin health --ruapcd /run/ruapc/manager.sock
 export RUAPC_RUAPCD=/run/ruapc/manager.sock
-ruapc admin clients --sample-ms 1000
+ruapc admin clients --sample 1s
 ruapc admin connections
 ruapc admin stats --json
 ```
 
 `admin` calls `RuapcdService/snapshot` locally and displays the
 requested view. An explicit `--ruapcd` overrides `RUAPC_RUAPCD`.
-`RUAPC_URL` has no effect on this command.
+`RUAPC_URL` has no effect on this command. Set `--sample` to the interval
+between snapshots for rates in the text `stats`, `clients` and `devices`
+views. The default `0s` takes one snapshot.
 
 The `connections` view groups paths by session. The `SL` and `TC` columns
 show each session's requested service level and traffic class. In JSON, a

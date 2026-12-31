@@ -44,6 +44,7 @@ READ deadlines and connection failure policy.
 | `rdma_report` | Serializable device and path snapshots shared by the RDMA runtime and Linux diagnostics client |
 | `rdma` | Device and path discovery, bootstrap, connection maintenance, READ execution and CQ polling |
 | `task` | Background-task supervision and response waiters |
+| `units` | Parse [time and size settings](docs/configuration.md) into integers or durations for Serde, Rust callers and the bundled CLIs |
 | `metrics`, `metrics_export` | Cached handles and request accounting in the library, collector setup for the bundled binaries |
 
 The [`ruapc` CLI](docs/cli.md) in `ruapc/src/bin/ruapc` uses `fetch_openapi`

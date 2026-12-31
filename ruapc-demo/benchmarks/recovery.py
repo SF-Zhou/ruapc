@@ -10,6 +10,9 @@ import signal
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench_units import byte_count, milliseconds, seconds  # noqa: E402
+
 # A single-slot acquisition can try another remote after 250 ms. Leave
 # another 250 ms for that handshake, the echo and a control round trip.
 SERIAL_BLOCK_MIN_MS = 500
@@ -45,8 +48,8 @@ def run(args, mode, rtr=None, cycle=1):
     block_args = []
     if args.rtr_block_ms:
         block_args = [
-            "--rtr-block-ms",
-            str(args.rtr_block_ms),
+            "--rtr-block",
+            f"{args.rtr_block_ms}ms",
             "--rtr-block-count",
             str(args.rtr_block_count),
         ]
@@ -86,7 +89,9 @@ def run(args, mode, rtr=None, cycle=1):
     if rtr:
         client_cmd.extend(["--rtr", rtr])
     client_cmd.extend(block_args)
-    for option in ("bytes", "workers", "cycles", "faults"):
+    if args.bytes is not None:
+        client_cmd.append(f"--bytes={args.bytes}B")
+    for option in ("workers", "cycles", "faults"):
         if rtr and option == "cycles":
             continue
         value = getattr(args, option)
@@ -191,9 +196,10 @@ def main():
     parser.add_argument("--server-device", required=True, metavar="NIC")
     parser.add_argument("--client-device", required=True, metavar="NIC")
     parser.add_argument(
-        "--rtr-block-ms",
-        type=int,
-        metavar="MS",
+        "--rtr-block",
+        dest="rtr_block_ms",
+        type=milliseconds,
+        metavar="TIME",
         help=(
             "Block failing server RTRs for 1–4000 ms. At "
             f"{SERIAL_BLOCK_MIN_MS} ms or longer the serial primary must also "
@@ -209,12 +215,12 @@ def main():
     parser.add_argument(
         "--server-workers",
         type=int,
-        help="Tokio server worker count for --rtr-block-ms (default 8)",
+        help="Tokio server worker count for --rtr-block (default 8)",
     )
     parser.add_argument(
         "--server-dispatch-workers",
         type=int,
-        help="RDMA receive dispatch tasks for --rtr-block-ms (default 8)",
+        help="RDMA receive dispatch tasks for --rtr-block (default 8)",
     )
     parser.add_argument(
         "--rtr-fail-device",
@@ -245,11 +251,13 @@ def main():
     parser.add_argument("--mode", choices=("direct", "managed", "both"), default="both")
     parser.add_argument(
         "--timeout",
-        type=int,
-        default=300,
-        help="seconds per run, reset for each RTR cycle and strategy",
+        type=seconds,
+        default="5m",
+        help="timeout in whole seconds per run (default 5m), reset for each RTR cycle and strategy",
     )
-    parser.add_argument("--bytes", type=int)
+    parser.add_argument(
+        "--bytes", type=byte_count, metavar="SIZE", help="payload size (e.g. 1MiB)"
+    )
     parser.add_argument("--workers", type=int)
     parser.add_argument("--cycles", type=int)
     parser.add_argument(
@@ -268,11 +276,9 @@ def main():
         if args.rtr_block_count is None:
             args.rtr_block_count = 1
         if not args.rtr_fail_device or not 1 <= args.rtr_block_ms <= 4000:
-            parser.error("--rtr-block-ms requires --rtr-fail-device and 1–4000 ms")
+            parser.error("--rtr-block requires --rtr-fail-device and 1ms to 4s")
         if args.bytes is not None or args.workers is not None:
-            parser.error(
-                "--rtr-block-ms uses cold clients with fixed-size echo requests"
-            )
+            parser.error("--rtr-block uses cold clients with fixed-size echo requests")
         if args.server_workers is None:
             args.server_workers = 8
         if args.server_dispatch_workers is None:
@@ -283,9 +289,9 @@ def main():
         ):
             parser.error("server worker counts must be in 1–256")
     elif args.rtr_block_count is not None:
-        parser.error("--rtr-block-count requires --rtr-block-ms")
+        parser.error("--rtr-block-count requires --rtr-block")
     elif args.server_workers is not None or args.server_dispatch_workers is not None:
-        parser.error("server worker counts require --rtr-block-ms")
+        parser.error("server worker counts require --rtr-block")
     if args.rtr_fail_device is not None:
         if not args.rtr_fail_device or args.rtr_fail_device == args.server_device:
             parser.error("--rtr-fail-device must name a second server NIC")

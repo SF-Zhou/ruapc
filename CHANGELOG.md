@@ -20,7 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   using `ruapcd` select the InfiniBand service level and RoCE traffic class.
   Path reports show the pair requested for each session.
 - [Drain idle QoS sessions](docs/rdma-connection.md#idle-session-retirement)
-  after `rdma.peers.qos_idle_timeout_ms` (default one hour). At the
+  after `rdma.peers.qos_idle_timeout` (default one hour). At the
   endpoint's connection limit, a new pair can reclaim a slot from the least
   recently used idle session even with the timeout disabled.
 - [RPC middleware](docs/middleware.md) for generated services, typed clients
@@ -55,6 +55,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- **Breaking** Pool configuration, `ruapcd`, the CLI and demo tools require
+  [explicit time and size units](docs/configuration.md). Replace
+  `"qos_idle_timeout_ms": 3600000` with `"qos_idle_timeout": "1h"` and
+  `--pool-mem-mb 1024` with `--pool-mem 1GiB`. Rust settings retain their
+  field names and integer types. Use `ruapc::units` for checked conversion.
 - Update exhaustive `RdmaRemoteMemoryConfig` literals with
   `max_inflight_remote_writes` and `max_inflight_peer_reads`. `RdmaDeviceLoad`
   adds `remote_write_limit`, `remote_writes_in_use`, `peer_read_limit` and

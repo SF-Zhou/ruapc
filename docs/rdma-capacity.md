@@ -259,7 +259,7 @@ A timed-out receive's worker keeps its job slot and the byte reservation
 with its buffers until it exits.
 
 Each peer sets a cleanup deadline for a delivery and its READ/validation task.
-It allows the longer of the configured `rdma.remote_memory.read_timeout_ms`
+It allows the longer of the configured `rdma.remote_memory.read_timeout`
 and the body's transmission time at the local physical link speed, plus
 30 seconds for control traffic. A disabled READ watchdog or unknown link speed
 contributes zero to the estimate. The cleanup deadline also applies after the
@@ -438,10 +438,10 @@ ports and ports with unknown speed reject new reservations. A ratio of
 zero disables shaping and allows active links with unknown speed. All
 configured concurrency limits still apply.
 
-Reservations allow a burst of `bandwidth_limit_burst_ms` (default 0, clamped
+Reservations allow a burst of `bandwidth_limit_burst` (default `0s`, clamped
 to at least 1 ms) or one complete transfer plan, whichever is larger.
 Short measurements may exceed the sustained rate. A reservation requiring
-more than `bandwidth_limit_max_wait_ms` (default 1000) fails with `RdmaRateLimited`
+more than `bandwidth_limit_max_wait` (default `1s`) fails with `RdmaRateLimited`
 unless a tighter deadline applies. A zero wait limit allows immediate
 reservations only.
 
@@ -453,7 +453,7 @@ cannot stall the port. Longer waits use a timer alone.
 
 ### Deadlines and settlement
 
-`rdma.remote_memory.read_timeout_ms` defaults to 10000. Its budget starts
+`rdma.remote_memory.read_timeout` defaults to `10s`. Its budget starts
 before attachment path selection and covers QP activation, remote key refresh
 (including sender-port admission), source credits, local RECV bandwidth,
 SQ/NIC permit waits and completion. A QP that closes or drains before the provider accepts the

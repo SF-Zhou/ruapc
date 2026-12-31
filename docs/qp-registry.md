@@ -77,7 +77,7 @@ syscall.
 
 Window-blocked sends wait for a completion, wake or housekeeping pass
 and do not force spinning.
-After `rdma.polling.poll_spin_us` (default 50 microseconds), the poller arms CQ
+After `rdma.polling.poll_spin` (default 50 microseconds), the poller arms CQ
 notifications, re-polls to close the event race, and sleeps on the completion
 channel and wake pipe. Zero disables spinning.
 
@@ -144,7 +144,7 @@ drops the batch.
 
 A worker flushes ready managed replies after each batch and yields to
 Tokio after eight consecutive batches. Once the queue empties, it checks
-for more work until `rdma.polling.dispatch_spin_us` (default 50 microseconds)
+for more work until `rdma.polling.dispatch_spin` (default 50 microseconds)
 has elapsed since the last batch. It yields first so newly woken callers
 and handlers can run, then makes up to 64 spin iterations between yields.
 This trades CPU time for fewer wakeups. Zero parks the worker immediately

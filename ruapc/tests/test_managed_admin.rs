@@ -553,7 +553,7 @@ async fn disabled_watchdog_is_visible_and_does_not_block_queries() {
     let report = inspect(&daemon.sock, "health").await;
     assert_eq!(report["watchdog_ms"], 0);
     assert!(report["last_worker_probe_age_ms"].is_null());
-    let sampled = run_cli(&daemon.sock, &["stats", "--sample-ms", "10"]).await;
+    let sampled = run_cli(&daemon.sock, &["stats", "--sample", "10ms"]).await;
     assert!(sampled.contains("clients=1"));
     drop(ctx);
 }

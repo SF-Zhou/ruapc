@@ -41,8 +41,11 @@ pub(super) struct Options {
     /// Cold start with a second server NIC that cannot enter RTR.
     #[arg(long, conflicts_with_all = ["isolation", "faults", "cycles"])]
     rtr: Option<rtr::Mode>,
-    /// Measure independent cold clients while server RTR transitions block.
-    #[arg(long, requires = "rtr", conflicts_with_all = ["workers", "bytes"], value_parser = clap::value_parser!(u64).range(1..=4000))]
+    /// Measure independent cold clients during a 1ms to 4s RTR block.
+    #[arg(
+        long = "rtr-block", value_name = "DURATION",
+        requires = "rtr", conflicts_with_all = ["workers", "bytes"], value_parser = super::parse_rtr_block
+    )]
     rtr_block_ms: Option<u64>,
     #[arg(long, requires = "rtr_block_ms", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=2))]
     rtr_block_count: u32,
@@ -58,7 +61,8 @@ pub(super) struct Options {
     ruapcd_bin: Option<String>,
     #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(4..=256))]
     workers: u16,
-    #[arg(long, default_value_t = 1 << 20)]
+    /// Payload length per worker.
+    #[arg(long, value_name = "SIZE", default_value = "1MiB", value_parser = ruapc::units::bytes::<usize>)]
     bytes: usize,
     #[arg(long, value_delimiter = ',', default_value = "one,all,restart,pause")]
     faults: Vec<Fault>,
@@ -685,6 +689,34 @@ fn finish(mode: &str, attempts: Attempts, isolation: bool) -> Result<serde_json:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_cli_parses_transfer_sizes_and_bounds_the_rtr_hold() {
+        use crate::Role;
+        use clap::Parser;
+
+        let client = |args: &[&str]| {
+            Role::try_parse_from(
+                ["recovery", "client", "--device=dev"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .map(|role| match role {
+                Role::Client(opts) => opts,
+                _ => unreachable!(),
+            })
+        };
+        assert_eq!(client(&["--bytes=64KiB"]).unwrap().bytes, 65536);
+        assert_eq!(
+            client(&["--rtr=serial", "--rtr-block=4s"])
+                .unwrap()
+                .rtr_block_ms,
+            Some(4000)
+        );
+        for block in ["--rtr-block=0ms", "--rtr-block=4001ms", "--rtr-block=4000"] {
+            assert!(client(&["--rtr=serial", block]).is_err());
+        }
+    }
 
     #[test]
     fn only_allow_transport_failures_consistent_with_the_injection() {

@@ -15,6 +15,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bench_rdma import cpu_seconds, process, ready, results, usage  # noqa: E402
+from bench_units import seconds  # noqa: E402
 
 
 def snapshot(args, sock):
@@ -57,9 +58,19 @@ def main():
     parser.add_argument("--device", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/release"))
-    parser.add_argument("--seconds", type=int, default=300)
     parser.add_argument(
-        "--interval", type=int, default=10, help="seconds between SIGKILLs"
+        "--duration",
+        dest="seconds",
+        type=seconds,
+        default="5m",
+        metavar="TIME",
+        help="run time in whole seconds (default 5m)",
+    )
+    parser.add_argument(
+        "--interval",
+        type=seconds,
+        default="10s",
+        help="time between SIGKILLs (default 10s)",
     )
     parser.add_argument("--cpu-base", type=int, default=0)
     parser.add_argument("--numa-node", type=int, default=0)
@@ -73,7 +84,7 @@ def main():
     out = args.output
     out.mkdir(parents=True)
     config = {
-        "buffer_pool_memory": 1 << 30,
+        "buffer_pool_memory": "1GiB",
         "rdma_manager_lanes": 4,
         "rdma": {
             "path": {"device_filter": [args.device]},
@@ -98,7 +109,7 @@ def main():
             "127.0.0.1:0",
             f"--rdma-devices={args.device}",
             "--conns-per-remote-nic=2",
-            "--pool-mem-mb=1024",
+            "--pool-mem=1GiB",
             "--poll-threads=1",
             "--dispatch-workers=4",
             f"--worker-threads={args.worker_threads}",
@@ -126,11 +137,11 @@ def main():
                 "--bench",
                 "--use-msgpack",
                 f"--rpc={rpc}",
-                "--payload-size=16",
-                "--buffer-size=1048576",
+                "--payload-size=16B",
+                "--buffer-size=1MiB",
                 "--coroutines=16" if rpc == "echo" else "--coroutines=4",
-                "--warmup-secs=0",
-                f"--secs={secs}",
+                "--warmup=0s",
+                f"--duration={secs}s",
             ]
 
         workload = ["echo", "read", "write", "write-lent"]

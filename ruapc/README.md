@@ -140,6 +140,11 @@ let config = SocketPoolConfig {
 };
 ```
 
+For JSON settings and command-line flags, specify
+[time and size units](https://github.com/SF-Zhou/ruapc/blob/main/docs/configuration.md)
+such as `500ms` and `256MiB`. Rust callers can use `ruapc::units` to parse
+these values when building a configuration.
+
 Parse a string with `"http://127.0.0.1:8000".parse::<Endpoint>()?` to select HTTP.
 RuaPC's typed HTTP client uses a persistent HTTP/2 stream with reverse RPC
 support. With HTTP enabled on the quick start server, send a unary JSON
