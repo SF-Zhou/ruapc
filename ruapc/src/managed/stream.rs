@@ -162,23 +162,27 @@ impl Link {
         data: &[u8],
         deadline: Option<Instant>,
     ) -> Result<Option<Bytes>> {
-        if let Op(item) = control {
-            // Room for a small map alongside a grant or memory descriptor.
-            // This stack space is independent of FIFO credit and frame limits.
-            let mut scratch = [0; 256];
-            let len = item.header_len()?;
-            if len > scratch.len() {
+        let Op(item) = &control else {
+            let head = ipc::header(&control, data.len())?;
+            return Ok((!self.try_send(&head, data, deadline)?).then_some(head));
+        };
+        // encode checks the header length. Only a descriptor that outgrows
+        // the common grant and metadata scratch space needs a second pass.
+        let mut scratch = [0; 256];
+        match item.encode(data.len(), &mut scratch) {
+            Ok(head) => {
+                Ok((!self.try_send(head, data, deadline)?).then(|| Bytes::copy_from_slice(head)))
+            }
+            Err(err) => {
+                let len = item.header_len()?;
+                if len <= scratch.len() {
+                    return Err(err.into());
+                }
                 let mut bytes = vec![0; len];
                 item.encode(data.len(), &mut bytes)?;
-                return Ok((!self.try_send(&bytes, data, deadline)?).then(|| Bytes::from(bytes)));
+                Ok((!self.try_send(&bytes, data, deadline)?).then(|| Bytes::from(bytes)))
             }
-            let head = item.encode(data.len(), &mut scratch)?;
-            return Ok(
-                (!self.try_send(head, data, deadline)?).then(|| Bytes::copy_from_slice(head))
-            );
         }
-        let head = ipc::header(&control, data.len())?;
-        Ok((!self.try_send(&head, data, deadline)?).then_some(head))
     }
 
     // The socket now carries wakeups and EOF only. One byte can signal
@@ -1260,6 +1264,44 @@ mod tests {
             matches!(control, Control::Failed { id: 3, error } if error.kind == ErrorKind::Overloaded)
         );
         assert!(buf.is_empty() && data.is_empty());
+    }
+
+    #[tokio::test]
+    async fn extended_header_keeps_qos_and_invalid_submissions_publish_nothing() {
+        let (tx, _stream, _socket, mut reader) = test_sender();
+        let mut metadata = crate::Metadata::new();
+        metadata.insert("trace", [42; 512]).unwrap();
+        let submit = |service_level| Descriptor::Submit {
+            template: 255,
+            request: ruapc_wire::ipc::Submission {
+                id: 41,
+                service_level,
+                traffic_class: 104,
+                metadata: metadata.clone(),
+                memory: None,
+                connect_by: 3,
+                parent_deadline: None,
+                shared: None,
+            },
+        };
+        let body = Bytes::from_static(b"abc");
+        let err = tx
+            .send(Op(submit(16)), body.clone(), deadline())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidArgument);
+        let valid = submit(3);
+        let len = valid.header_len().unwrap();
+        assert!(len > 256);
+        tx.send(Op(valid.clone()), body.clone(), deadline())
+            .await
+            .unwrap();
+        let mut buf = BytesMut::new();
+        assert_eq!(reader.read(&mut buf, CAPACITY).unwrap().0, len + body.len());
+        let (control, data) = ipc::decode_frame::<Control>(&mut buf).unwrap().unwrap();
+        assert!(matches!(control, Op(actual) if actual == valid));
+        assert_eq!(data, body);
+        assert!(buf.is_empty());
     }
 
     #[tokio::test]

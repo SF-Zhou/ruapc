@@ -189,6 +189,14 @@ impl Drop for Account {
     }
 }
 
+/// An SDK request keeps its manager borrowed until the exchange ends.
+pub(super) struct BorrowedPermit<'a> {
+    budget: &'a Admission,
+    cost: usize,
+}
+
+/// The daemon can transfer an accepted call to the completion table.
+#[cfg(any(feature = "rdma", test))]
 pub(crate) struct Permit {
     budget: Admission,
     cost: usize,
@@ -237,6 +245,14 @@ impl Admission {
         self.account.left.load(Ordering::Relaxed)
     }
 
+    pub(super) fn acquire_borrowed(&self, count: u32) -> Result<BorrowedPermit<'_>> {
+        Ok(BorrowedPermit {
+            budget: self,
+            cost: self.charge(count, false)?,
+        })
+    }
+
+    #[cfg(any(feature = "rdma", test))]
     pub(super) fn acquire(&self, count: u32) -> Result<Permit> {
         self.reserve(count, false)
     }
@@ -248,7 +264,18 @@ impl Admission {
         self.reserve(count, true)
     }
 
-    fn reserve(&self, count: u32, _progress: bool) -> Result<Permit> {
+    #[cfg(any(feature = "rdma", test))]
+    fn reserve(&self, count: u32, progress: bool) -> Result<Permit> {
+        let cost = self.charge(count, progress)?;
+        Ok(Permit {
+            budget: self.clone(),
+            #[cfg(feature = "rdma")]
+            dispatch: None,
+            cost,
+        })
+    }
+
+    fn charge(&self, count: u32, _progress: bool) -> Result<usize> {
         let cost = count as usize;
         debug_assert!(cost > 0);
         // Only the successful subtractions grant capacity. The active
@@ -266,7 +293,7 @@ impl Admission {
                 shared.active.fetch_add(1, Ordering::Relaxed);
             }
             if !shared.charge(self.id(), cost, MAX_CALLS - _before, _progress) {
-                self.release(cost);
+                self.release_account(cost);
                 return Err(ErrorKind::Overloaded.into());
             }
         }
@@ -274,15 +301,10 @@ impl Admission {
         if let Some(used) = &self.observed {
             used.fetch_add(cost, Ordering::Relaxed);
         }
-        Ok(Permit {
-            budget: self.clone(),
-            #[cfg(feature = "rdma")]
-            dispatch: None,
-            cost,
-        })
+        Ok(cost)
     }
 
-    fn release(&self, cost: usize) {
+    fn release_account(&self, cost: usize) {
         let left = self.account.left.fetch_add(cost, Ordering::Relaxed) + cost;
         debug_assert!(left <= MAX_CALLS);
         #[cfg(feature = "rdma")]
@@ -292,26 +314,73 @@ impl Admission {
             shared.active.fetch_sub(1, Ordering::Relaxed);
         }
     }
+
+    fn refund(&self, cost: usize) {
+        #[cfg(feature = "rdma")]
+        if let Some(shared) = &self.account.shared {
+            let old = shared.left.fetch_add(cost, Ordering::Relaxed);
+            debug_assert!(old + cost <= MAX_CALLS);
+        }
+        #[cfg(feature = "rdma")]
+        if let Some(used) = &self.observed {
+            used.fetch_sub(cost, Ordering::Relaxed);
+        }
+        self.release_account(cost);
+    }
 }
 
+impl Drop for BorrowedPermit<'_> {
+    fn drop(&mut self) {
+        self.budget.refund(self.cost);
+    }
+}
+
+#[cfg(any(feature = "rdma", test))]
 impl Drop for Permit {
     fn drop(&mut self) {
-        #[cfg(feature = "rdma")]
-        if let Some(shared) = &self.budget.account.shared {
-            let old = shared.left.fetch_add(self.cost, Ordering::Relaxed);
-            debug_assert!(old + self.cost <= MAX_CALLS);
-        }
-        #[cfg(feature = "rdma")]
-        if let Some(used) = &self.budget.observed {
-            used.fetch_sub(self.cost, Ordering::Relaxed);
-        }
-        self.budget.release(self.cost);
+        self.budget.refund(self.cost);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_permits_share_the_limit_without_cloning_the_account() {
+        let pool = Admission::default();
+        let borrowed = pool.acquire_borrowed(3).unwrap();
+        assert_eq!(Arc::strong_count(&pool.account), 1);
+        let owned = pool.acquire(MAX_CALLS as u32 - 3).unwrap();
+        assert!(pool.acquire_borrowed(1).is_err());
+        assert_eq!(pool.available(), 0);
+        drop(borrowed);
+        assert_eq!(pool.available(), 3);
+        drop(owned);
+        assert_eq!(pool.available(), MAX_CALLS);
+    }
+
+    #[cfg(feature = "rdma")]
+    #[test]
+    fn denied_borrowed_permit_refunds_only_the_local_charge() {
+        let shared = Shared::new(0);
+        let held = shared.client().acquire(MAX_CALLS as u32).unwrap();
+        let mut client = shared.client();
+        let used = client.observe();
+        assert!(client.acquire_borrowed(1).is_err());
+        assert_eq!(client.available(), MAX_CALLS);
+        assert_eq!(shared.left.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.active.load(Ordering::Relaxed), 1);
+        assert_eq!(used.load(Ordering::Relaxed), 0);
+        drop(held);
+        let borrowed = client.acquire_borrowed(2).unwrap();
+        assert_eq!(used.load(Ordering::Relaxed), 2);
+        drop(borrowed);
+        assert_eq!(used.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.left.load(Ordering::Relaxed), MAX_CALLS);
+        assert_eq!(shared.active.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn all_lanes_share_one_weighted_limit() {
         let pool = Admission::default();
