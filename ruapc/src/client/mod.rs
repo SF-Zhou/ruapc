@@ -9,7 +9,7 @@ mod with_buffers;
 pub use configured::ClientRequest;
 pub use with_buffers::ClientWithBuffers;
 
-use crate::{Buffer, Middleware};
+use crate::{Buffer, Middleware, RdmaQos};
 use serde::{Deserialize, Serialize};
 use std::{fmt, time::Duration};
 
@@ -72,6 +72,12 @@ pub struct Client<M = ()> {
     /// the same logical endpoint. Timeouts and connection failures while waiting
     /// for a response are never retried: the request may have executed.
     pub max_retries: u32,
+    /// QoS for new outbound RDMA calls. `None` inherits
+    /// [the pool default](crate::SocketPoolConfig::default_rdma_qos).
+    /// An explicit zero pair selects zero even if the pool sets other values.
+    /// Streams and calls on an established session keep their existing route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdma_qos: Option<RdmaQos>,
 }
 
 impl<M> fmt::Debug for Client<M> {
@@ -81,6 +87,7 @@ impl<M> fmt::Debug for Client<M> {
             .field("connect_timeout", &self.connect_timeout)
             .field("use_msgpack", &self.use_msgpack)
             .field("max_retries", &self.max_retries)
+            .field("rdma_qos", &self.rdma_qos)
             .finish()
     }
 }
@@ -93,6 +100,7 @@ impl Default for Client {
             connect_timeout: Duration::from_secs(5),
             use_msgpack: true,
             max_retries: 2,
+            rdma_qos: None,
         }
     }
 }
@@ -120,7 +128,30 @@ impl<M: Middleware> Client<M> {
             connect_timeout: self.connect_timeout,
             use_msgpack: self.use_msgpack,
             max_retries: self.max_retries,
+            rdma_qos: self.rdma_qos,
         }
+    }
+
+    /// Select a service level and traffic class together for outbound RDMA.
+    ///
+    /// The returned request borrows this client. It overrides [`Self::rdma_qos`]
+    /// for each call made through it, including JSON calls and requests with
+    /// buffers. A call checks the pair before acquiring a session or sending
+    /// to `ruapcd`. Responses and callbacks stay on the original session.
+    ///
+    /// ```no_run
+    /// # use ruapc::{Client, Context, RdmaQos, Result};
+    /// # #[ruapc::service]
+    /// # trait Store { async fn get(&self, ctx: &Context, req: &u64) -> Result<String>; }
+    /// # async fn example(client: &Client, ctx: &Context) -> Result<()> {
+    /// let qos = RdmaQos { service_level: 3, traffic_class: 104 };
+    /// let value = client.with_rdma_qos(qos).get(ctx, &7).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_rdma_qos(&self, qos: RdmaQos) -> ClientRequest<'_, M> {
+        ClientRequest::from(self).with_rdma_qos(qos)
     }
 
     /// Borrow this client with initial metadata for a request.
@@ -142,20 +173,18 @@ impl<M: Middleware> Client<M> {
     /// ```
     #[must_use]
     pub fn with_metadata(&self, metadata: crate::Metadata) -> ClientRequest<'_, M> {
-        ClientRequest {
-            client: self,
-            metadata,
-        }
+        ClientRequest::from(self).with_metadata(metadata)
     }
 
     // Keep the transport executor independent of the application's layer types.
-    fn settings(&self) -> Client {
+    fn settings(&self, rdma_qos: Option<RdmaQos>) -> Client {
         Client {
             middleware: (),
             timeout: self.timeout,
             connect_timeout: self.connect_timeout,
             use_msgpack: self.use_msgpack,
             max_retries: self.max_retries,
+            rdma_qos: rdma_qos.or(self.rdma_qos),
         }
     }
 
@@ -288,6 +317,13 @@ mod tests {
         assert_eq!(client.connect_timeout, Duration::from_secs(5));
         assert!(client.use_msgpack);
         assert_eq!(client.max_retries, 2);
+        assert_eq!(client.rdma_qos, None);
+        assert!(
+            serde_json::to_value(&client)
+                .unwrap()
+                .get("rdma_qos")
+                .is_none()
+        );
     }
 
     #[test]
@@ -298,6 +334,7 @@ mod tests {
             connect_timeout: Duration::from_secs(2),
             use_msgpack: false,
             max_retries: 4,
+            rdma_qos: Some(RdmaQos::default()),
         };
         let json = serde_json::to_string(&client).unwrap();
         let recovered: Client = serde_json::from_str(&json).unwrap();
@@ -311,6 +348,7 @@ mod tests {
         assert_eq!(client.timeout, Duration::from_secs(1));
         assert_eq!(client.connect_timeout, Duration::from_secs(5));
         assert!(client.use_msgpack);
+        assert_eq!(client.rdma_qos, None);
     }
 
     #[test]
@@ -323,7 +361,7 @@ mod tests {
         let settings = format!("{client:?}");
         assert_eq!(
             settings,
-            "Client { timeout: 1s, connect_timeout: 5s, use_msgpack: true, max_retries: 2 }"
+            "Client { timeout: 1s, connect_timeout: 5s, use_msgpack: true, max_retries: 2, rdma_qos: None }"
         );
         let stateful = client.with_middleware(crate::Propagate::new(["private-key"]));
         assert_eq!(format!("{stateful:?}"), settings);
@@ -331,6 +369,45 @@ mod tests {
         let layered = stateful.with_middleware(check);
         assert_eq!(format!("{layered:?}"), settings);
         assert_eq!(format!("{layered:#?}"), format!("{:#?}", Client::default()));
+    }
+
+    #[tokio::test]
+    async fn rdma_qos_is_checked_before_acquisition_for_all_call_styles() {
+        use crate::{ErrorKind, Metadata, SocketPoolConfig};
+
+        let ctx = Context::create(&SocketPoolConfig::stream_only())
+            .unwrap()
+            .with_endpoint("tcp+rdma://127.0.0.1:8000".parse().unwrap());
+        let client = Client::default().with_middleware(crate::Propagate::new(["tenant"]));
+        let invalid = RdmaQos {
+            service_level: 16,
+            traffic_class: 104,
+        };
+        let request = client.with_rdma_qos(invalid).with_metadata(Metadata::new());
+        let destination = ctx.state.buffer_pool.allocate(16).unwrap();
+        let buffered = client
+            .with_metadata(Metadata::new())
+            .with_rdma_qos(RdmaQos::default())
+            .with_write_buffers(vec![destination])
+            .with_rdma_qos(invalid);
+        for err in [
+            request.test_call(&ctx, &()).await.unwrap_err(),
+            call_json(&request, &ctx, "TestService/test_call", &())
+                .await
+                .unwrap_err(),
+            buffered.test_call(&ctx, &()).await.unwrap_err(),
+        ] {
+            assert_eq!(err.kind, ErrorKind::InvalidArgument);
+            assert!(err.msg.contains("service_level"), "{err}");
+        }
+        assert_eq!(
+            buffered
+                .take_write_buffers()
+                .into_available()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]

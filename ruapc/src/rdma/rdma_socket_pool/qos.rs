@@ -344,7 +344,10 @@ impl RdmaSocketPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Context, Router, Server, Transport, rdma::test_utils::small_rdma_config};
+    use crate::{
+        Client, Context, Error, RawCall, Router, Server, Transport,
+        rdma::test_utils::small_rdma_config,
+    };
 
     fn pair(traffic_class: u8) -> RdmaQos {
         RdmaQos {
@@ -537,6 +540,89 @@ mod tests {
         assert!(peer.activity.retired());
         assert!(peer.all_sockets().is_empty());
         assert!(!peer.needs_connections());
+        state.socket_pool.stop();
+        server.stop();
+        tokio::join!(state.socket_pool.join(), server.join());
+    }
+
+    #[tokio::test]
+    async fn idle_retirement_spares_busy_calls_and_fences_old_sessions() {
+        let mut config = small_rdma_config();
+        config.default_rdma_qos = pair(16);
+        let rdma = config.rdma.as_mut().unwrap();
+        rdma.peers.preconnect_max_per_peer = 2;
+        rdma.maintenance.drain_timeout_ms = 100;
+        let mut router = Router::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        router.add_method::<(), Result<()>>(
+            "Test/hold".to_owned(),
+            Box::new(move |ctx, _| {
+                tx.send(ctx).unwrap();
+                Ok(())
+            }),
+        );
+        let server = Server::create(router, &config).unwrap();
+        let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
+        let ctx = Context::create(&config)
+            .unwrap()
+            .with_endpoint(endpoint.clone());
+        let state = &ctx.state;
+        let pool = state.socket_pool.rdma_pool().unwrap();
+        let call = |qos| {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                Client {
+                    rdma_qos: qos,
+                    timeout: Duration::from_secs(10),
+                    ..Default::default()
+                }
+                .ruapc_raw_call::<_, (), Error>(&ctx, &(), None, "Test/hold")
+                .await
+            })
+        };
+        let next = async |rx: &mut tokio::sync::mpsc::UnboundedReceiver<Context>| {
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let busy = call(None);
+        let mut held = next(&mut rx).await;
+        assert_eq!(held.rdma_session().unwrap().qos, pair(16));
+        let plain = RdmaQos::default();
+        let short = call(Some(plain));
+        let mut first = next(&mut rx).await;
+        let session = first.rdma_session().unwrap().clone();
+        assert_eq!(session.qos, plain);
+        first.send_rsp::<(), Error>(Ok(())).await;
+        short.await.unwrap().unwrap();
+        let idle = pool.existing_peer(&endpoint).unwrap();
+        drop(idle.controller.pass.lock().await);
+        let expired = Instant::now() + Duration::from_secs(301);
+        pool.reap_idle(state, expired);
+        assert!(idle.activity.retired());
+        assert!(!idle.needs_connections());
+        assert_eq!(pool.peer_snapshot().len(), 1);
+        let replacement = call(Some(plain));
+        let mut second = next(&mut rx).await;
+        let second_id = second.rdma_session().unwrap().conn_id;
+        assert_ne!(second_id, session.conn_id);
+        second.send_rsp::<(), Error>(Ok(())).await;
+        replacement.await.unwrap().unwrap();
+
+        // Losing the entire replacement must not borrow the healthy pair.
+        let peer = pool.existing_peer(&endpoint).unwrap();
+        peer.active_snapshot()[0].socket.set_error();
+        let recovered = call(Some(plain));
+        let mut third = next(&mut rx).await;
+        assert_ne!(third.rdma_session().unwrap().conn_id, second_id);
+        assert_eq!(third.rdma_session().unwrap().qos, plain);
+        third.send_rsp::<(), Error>(Ok(())).await;
+        recovered.await.unwrap().unwrap();
+        held.send_rsp::<(), Error>(Ok(())).await;
+        busy.await.unwrap().unwrap();
+        assert_eq!(pool.peer_snapshot().len(), 2);
         state.socket_pool.stop();
         server.stop();
         tokio::join!(state.socket_pool.join(), server.join());

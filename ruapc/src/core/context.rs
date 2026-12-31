@@ -588,6 +588,105 @@ mod tests {
 
     #[cfg(feature = "rdma")]
     #[tokio::test]
+    async fn late_rdma_callback_prevents_qos_eviction_only_until_its_reply() {
+        use crate::{
+            Client, RawCall, RdmaQos, Server, Transport, rdma::test_utils::small_rdma_config,
+        };
+        use std::time::Duration;
+
+        let mut config = small_rdma_config();
+        let peers = &mut config.rdma.as_mut().unwrap().peers;
+        peers.preconnect_max_per_peer = 1;
+        peers.qos_idle_timeout_ms = 0;
+        let (save, mut parents) = tokio::sync::mpsc::unbounded_channel();
+        let mut router = Router::default();
+        router.add_method::<(), ()>(
+            "Test/retain",
+            Box::new(move |mut ctx, _| {
+                save.send(ctx.clone()).unwrap();
+                tokio::spawn(async move { ctx.send_rsp(Ok::<_, Error>(())).await });
+                Ok(())
+            }),
+        );
+        let server = Server::create(router, &config).unwrap();
+        let address = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+
+        let (hold, mut callbacks) = tokio::sync::mpsc::unbounded_channel();
+        let mut router = Router::default();
+        router.add_method::<String, ()>(
+            "RdmaService/late_callback",
+            Box::new(move |ctx, _| {
+                hold.send(ctx).unwrap();
+                Ok(())
+            }),
+        );
+        let ctx = Context::create_with_router(router, &config)
+            .unwrap()
+            .with_endpoint(Endpoint::rdma(Transport::TCP, [address]).unwrap());
+        let client = Client {
+            max_retries: 0,
+            timeout: Duration::from_secs(10),
+            ..Client::default()
+        };
+        client
+            .ruapc_raw_call::<_, (), Error>(&ctx, &(), None, "Test/retain")
+            .await
+            .unwrap();
+        assert_eq!(ctx.state.waiter.pending_count(), 0);
+        let parent = parents.recv().await.unwrap();
+        let other = client.with_rdma_qos(RdmaQos {
+            service_level: 1,
+            traffic_class: 0,
+        });
+        // Both inline and confirmed READ requests can arrive after the
+        // original caller has received its reply.
+        let mut retained = Vec::new();
+        for size in [1, 80 << 10] {
+            let body = "x".repeat(size);
+            let call = client.ruapc_raw_call::<_, (), Error>(
+                &parent,
+                &body,
+                None,
+                "RdmaService/late_callback",
+            );
+            let answer = async {
+                let mut callback = callbacks.recv().await.unwrap();
+                retained.push(callback.clone());
+                let error = other
+                    .ruapc_raw_call::<_, (), Error>(&ctx, &(), None, "Test/retain")
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind, ErrorKind::Overloaded);
+                callback.send_rsp(Ok::<_, Error>(())).await;
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(call, answer).0.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+        let path = retained[0].rdma_ingress().unwrap();
+        for (method, binding) in [
+            ("RdmaService/probe", RdmaBinding::Path),
+            ("MemoryService/validate_read_source", RdmaBinding::Path),
+            ("MemoryService/validate_read_source", RdmaBinding::Session),
+        ] {
+            let mut meta = MsgMeta::request(method.into(), 11, PayloadFormat::MessagePack);
+            meta.set_rdma_binding(binding);
+            assert!(path.session.callback_use(&meta).unwrap().is_none());
+        }
+        other
+            .ruapc_raw_call::<_, (), Error>(&ctx, &(), None, "Test/retain")
+            .await
+            .unwrap();
+        assert!(path.session.callback_use(retained[0].msg_meta()).is_err());
+        drop(retained);
+        server.stop();
+        server.join().await;
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
     async fn retained_callback_releases_its_use_even_when_the_handler_never_replies() {
         use std::time::{Duration, Instant};
 

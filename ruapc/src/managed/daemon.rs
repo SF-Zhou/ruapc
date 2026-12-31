@@ -380,6 +380,14 @@ impl Peer {
                     matches!(call.route, Route::Callback(_)),
                 )?;
                 let id = call.request.id;
+                // Unlike the packed four-bit field, a named control can
+                // contain an out-of-range SL. Reject just this RPC.
+                if let Some(qos) = plan.rdma_qos
+                    && let Err(error) = qos.validate()
+                {
+                    self.respond(id, Err(error));
+                    return Ok(());
+                }
                 if let Some(slot) = self.admit(id, plan.len, plan.progress) {
                     self.forward(
                         base,
@@ -769,6 +777,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_service_level_rejects_only_the_named_call() {
+        let base = Context::create(&SocketPoolConfig::stream_only()).unwrap();
+        let (tx, _stream, _socket, mut reader) = test_sender();
+        let peer = test_peer(tx);
+        let endpoint: crate::Endpoint = "tcp+rdma://127.0.0.1:1".parse().unwrap();
+        let by = Deadline::new(Instant::now() + Duration::from_secs(10));
+        let call = |id, service_level| {
+            Control::Call(Call {
+                request: Submission {
+                    id,
+                    service_level,
+                    traffic_class: 0,
+                    metadata: Default::default(),
+                    shared: None,
+                    memory: None,
+                    connect_by: by.0,
+                    parent_deadline: None,
+                },
+                route: Route::Peer(endpoint.clone()),
+                method: "Test/run".into(),
+                timeout: Duration::from_secs(1),
+                max_retries: 0,
+                use_msgpack: true,
+            })
+        };
+        peer.receive(&base, call(1, 16), Bytes::new()).unwrap();
+        assert!(peer.calls.is_empty());
+        let mut buf = bytes::BytesMut::new();
+        reader.read(&mut buf, ring::CAPACITY).unwrap();
+        assert!(matches!(
+            ruapc_wire::ipc::decode_frame::<Control>(&mut buf).unwrap(),
+            Some((Control::Failed { id: 1, error }, _)) if error.kind == ErrorKind::InvalidArgument
+        ));
+        // A new call on the same lane can still reach the worker.
+        peer.receive(&base, call(2, 15), Bytes::new()).unwrap();
+        assert!(peer.calls.contains_key(&2));
+        peer.stop.cancel();
+    }
+
+    #[tokio::test]
     async fn cancellation_precedes_first_poll_and_survives_a_suspended_send() {
         // No reply: the original ID must become directly cancellable on
         // the network waiter, even after cold connection establishment.
@@ -793,6 +841,8 @@ mod tests {
         let submit = |id| {
             let call = Call {
                 request: Submission {
+                    service_level: 0,
+                    traffic_class: 0,
                     metadata: Default::default(),
                     id,
                     shared: None,

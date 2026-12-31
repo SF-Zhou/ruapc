@@ -309,7 +309,7 @@ mod tests {
     async fn old_ipc_is_rejected_before_sending_the_growth_descriptor() {
         let ctx = Context::create(&SocketPoolConfig::stream_only()).unwrap();
         let (mut client, daemon) = UnixStream::pair().unwrap();
-        client.write_all(b"RUAIPC19").unwrap();
+        client.write_all(b"RUAIPC20").unwrap();
         client.shutdown(Shutdown::Write).unwrap();
 
         daemon.set_nonblocking(true).unwrap();

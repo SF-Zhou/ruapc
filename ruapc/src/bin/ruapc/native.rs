@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use ruapc::{Client, Context, Endpoint, SocketPoolConfig, Transport};
+use ruapc::{Client, Context, Endpoint, RdmaQos, SocketPoolConfig, Transport};
 use tokio::net::lookup_host;
 
 use super::{Network, PreparedRequest, Result};
@@ -134,15 +134,17 @@ impl<'a> Address<'a> {
 
 impl Network {
     fn check_stream_options(&self) -> Result<()> {
-        if self.rdma_config.is_some() || self.ruapcd.is_some() {
-            let flag = if self.rdma_config.is_some() {
-                "--rdma-config"
-            } else {
-                "--ruapcd"
-            };
-            return Err(
-                format!("{flag} requires a +rdma URL, e.g. tcp+rdma://localhost:8000").into(),
-            );
+        for (set, flag) in [
+            (self.rdma_config.is_some(), "--rdma-config"),
+            (self.ruapcd.is_some(), "--ruapcd"),
+            (self.service_level.is_some(), "--service-level"),
+            (self.traffic_class.is_some(), "--traffic-class"),
+        ] {
+            if set {
+                return Err(
+                    format!("{flag} requires a +rdma URL, e.g. tcp+rdma://localhost:8000").into(),
+                );
+            }
         }
         Ok(())
     }
@@ -162,6 +164,10 @@ impl Network {
             self.check_stream_options()?;
             return Ok(config);
         }
+        config.default_rdma_qos = RdmaQos {
+            service_level: self.service_level.unwrap_or_default(),
+            traffic_class: self.traffic_class.unwrap_or_default(),
+        };
 
         // An explicit direct configuration takes precedence over an ambient
         // manager. Never try the other backend when the selected one fails.
@@ -342,6 +348,8 @@ mod tests {
             ruapcd: None,
             rdma_config: None,
             pool_mem_mb: 0,
+            service_level: None,
+            traffic_class: None,
         };
         assert_eq!(
             network.pool_config(false, "").await.unwrap(),
@@ -354,24 +362,74 @@ mod tests {
         assert!(network.pool_config(false, "").await.is_err());
     }
 
+    #[tokio::test]
+    async fn qos_flags_require_rdma_and_respect_field_widths() {
+        use clap::Parser as _;
+
+        for flag in ["--service-level=0", "--traffic-class=0"] {
+            let cli = crate::Cli::try_parse_from(["ruapc", "tcp://localhost:8000", flag]).unwrap();
+            let error = cli.network.pool_config(false, "").await.unwrap_err();
+            assert!(error.to_string().contains("requires a +rdma URL"));
+        }
+        for flag in ["--service-level=16", "--traffic-class=256"] {
+            assert!(
+                crate::Cli::try_parse_from(["ruapc", "tcp+rdma://localhost:8000", flag]).is_err()
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn managed_client_sets_both_qos_values_without_direct_rdma() {
+        use clap::Parser as _;
+
+        let cli = crate::Cli::try_parse_from([
+            "ruapc",
+            "tcp+rdma://localhost:8000/Store/get",
+            "--service-level=15",
+            "call",
+            "--ruapcd=demo.sock",
+            "--traffic-class=255",
+        ])
+        .unwrap();
+        let config = cli.network.pool_config(true, "").await.unwrap();
+        assert_eq!(config.rdma_manager_sock, Some("demo.sock".into()));
+        assert_eq!(
+            config.default_rdma_qos,
+            RdmaQos {
+                service_level: 15,
+                traffic_class: 255
+            }
+        );
+    }
+
     #[cfg(feature = "rdma")]
     #[tokio::test]
-    async fn rdma_config_preserves_infiniband_service_level() {
+    async fn qos_flags_work_with_direct_rdma_config() {
         use clap::Parser as _;
 
         let path =
             std::env::temp_dir().join(format!("ruapc-sl-{}.json", getrandom::u64().unwrap()));
-        std::fs::write(&path, r#"{"connection":{"service_level":3}}"#).unwrap();
+        std::fs::write(&path, r#"{"connection":{"recv_queue_len":16}}"#).unwrap();
         let cli = crate::Cli::try_parse_from([
             "ruapc",
             "tcp+rdma://localhost:8000",
             "--rdma-config",
             path.to_str().unwrap(),
+            "--service-level=3",
         ])
         .unwrap();
         let pool = cli.network.pool_config(true, "").await;
         std::fs::remove_file(path).unwrap();
-        assert_eq!(pool.unwrap().rdma.unwrap().connection.service_level, 3);
+        let pool = pool.unwrap();
+        assert_eq!(pool.rdma.unwrap().connection.recv_queue_len, 16);
+        assert_eq!(
+            pool.default_rdma_qos,
+            RdmaQos {
+                service_level: 3,
+                traffic_class: 0
+            }
+        );
     }
 
     #[test]

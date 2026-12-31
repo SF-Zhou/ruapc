@@ -12,7 +12,7 @@ pub(super) use ruapc_wire::ipc::{Descriptor, Submission};
 use ruapc_wire::{MethodName, PayloadFormat, ReplyHeader, ReplyKind};
 use serde::{Deserialize, Serialize};
 
-pub(super) const HELLO: &[u8; 8] = b"RUAIPC20";
+pub(super) const HELLO: &[u8; 8] = b"RUAIPC21";
 /// A successful callback READ has an empty inline response. Failures use Control::Failed.
 pub(super) const READ_ACK: ReplyHeader =
     ReplyHeader::new(PayloadFormat::MessagePack, ReplyKind::Application);
@@ -167,7 +167,9 @@ impl Deadline {
 
 // Only complete, immutable peer routes can be installed. Bound both the
 // number and size of definitions independently of the IPC frame limit.
-pub(super) const TEMPLATES: usize = 256;
+// The low byte of the Submit operation data selects a template. The high
+// byte carries the traffic class for that particular call.
+pub(super) const TEMPLATES: usize = u8::MAX as usize + 1;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Template {

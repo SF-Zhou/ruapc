@@ -912,6 +912,8 @@ mod tests {
             let control = Op(Descriptor::Submit {
                 template: 1,
                 request: ruapc_wire::ipc::Submission {
+                    service_level: 0,
+                    traffic_class: 0,
                     metadata: Default::default(),
                     id: id as u64 + 1,
                     shared: None,
@@ -1266,6 +1268,8 @@ mod tests {
         let request = Descriptor::Submit {
             template: 2,
             request: ruapc_wire::ipc::Submission {
+                service_level: 0,
+                traffic_class: 0,
                 metadata: Default::default(),
                 memory: None,
                 id: 41,

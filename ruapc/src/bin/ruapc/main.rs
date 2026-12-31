@@ -134,6 +134,12 @@ struct Network {
     /// Use the ruapcd control socket for +rdma. Defaults to RUAPC_RUAPCD.
     #[arg(long, global = true, value_name = "PATH")]
     ruapcd: Option<PathBuf>,
+    /// Native InfiniBand service level for +rdma (0–15, default 0).
+    #[arg(long, global = true, value_name = "SL", value_parser = clap::value_parser!(u8).range(0..=15))]
+    service_level: Option<u8>,
+    /// RoCE GRH traffic class for +rdma (DSCP/ECN byte, default 0).
+    #[arg(long, global = true, value_name = "TC")]
+    traffic_class: Option<u8>,
 }
 
 const METHOD_REQUIRED: &str =

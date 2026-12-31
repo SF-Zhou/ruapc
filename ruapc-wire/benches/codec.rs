@@ -239,6 +239,8 @@ fn benchmark_submit(config: &Config, name: &str, fields: &AppMetadata) -> usize 
         request: Submission {
             id: 42,
             connect_by: 1_500_000,
+            service_level: 0,
+            traffic_class: 0,
             parent_deadline: None,
             shared: None,
             memory: None,

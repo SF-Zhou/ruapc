@@ -179,6 +179,14 @@ impl<'a, M: Middleware> ClientWithBuffers<'a, M> {
         self
     }
 
+    /// Replace both QoS values without changing any attachments.
+    /// See [`crate::Client::with_rdma_qos`].
+    #[must_use]
+    pub fn with_rdma_qos(mut self, qos: crate::RdmaQos) -> Self {
+        self.request = self.request.with_rdma_qos(qos);
+        self
+    }
+
     /// Replaces the request's read space with one borrowed buffer.
     #[must_use]
     pub fn with_read_buffer(self, buffer: &'a Buffer) -> Self {

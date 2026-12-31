@@ -183,6 +183,7 @@ impl RdmaSocketPool {
         start_device_refresher(devices.clone(), &task_supervisor);
         Ok(Self {
             bootstrap_client: Client {
+                rdma_qos: None,
                 middleware: (),
                 timeout: std::time::Duration::from_secs(5),
                 connect_timeout: std::time::Duration::from_secs(5),

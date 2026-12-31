@@ -95,6 +95,14 @@ pub struct PoolOptions {
     #[arg(long)]
     pool_thp: bool,
 
+    /// RoCE GRH traffic class (DSCP/ECN byte) for outbound RDMA calls.
+    #[arg(long, default_value = "0")]
+    traffic_class: u8,
+
+    /// Native InfiniBand service level (0–15) for outbound RDMA calls.
+    #[arg(long, default_value = "0", value_parser = clap::value_parser!(u8).range(0..=15))]
+    service_level: u8,
+
     #[cfg(feature = "rdma")]
     #[command(flatten)]
     rdma: RdmaOptions,
@@ -104,6 +112,10 @@ impl PoolOptions {
     pub fn config(&self, _enable_rdma: bool) -> SocketPoolConfig {
         let mut config = SocketPoolConfig {
             buffer_pool_thp: self.pool_thp,
+            default_rdma_qos: ruapc::RdmaQos {
+                service_level: self.service_level,
+                traffic_class: self.traffic_class,
+            },
             #[cfg(feature = "rdma")]
             rdma: _enable_rdma.then(|| self.rdma.config()),
             ..SocketPoolConfig::stream_only()
@@ -162,15 +174,6 @@ struct RdmaOptions {
     /// the negotiated depth, rounded down.
     #[arg(long, default_value = "8")]
     recv_queue_len: u32,
-
-    /// RDMA: GRH traffic class (RoCE DSCP/ECN byte) for outbound connections.
-    #[arg(long, default_value = "0")]
-    traffic_class: u8,
-
-    /// InfiniBand service level (0–15) for outbound connections.
-    /// The acceptor follows the initiator. For managed clients, set it on ruapcd.
-    #[arg(long, default_value = "0", value_parser = clap::value_parser!(u8).range(0..=15))]
-    service_level: u8,
 }
 
 #[cfg(feature = "rdma")]
@@ -189,8 +192,6 @@ impl RdmaOptions {
             config.path.subnet_policy = RdmaSubnetPolicy::Require;
         }
         config.connection.recv_queue_len = self.recv_queue_len;
-        config.connection.traffic_class = self.traffic_class;
-        config.connection.service_level = self.service_level;
         config
     }
 }

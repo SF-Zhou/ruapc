@@ -167,7 +167,11 @@ impl JsonReply {
 }
 
 async fn exchange(
-    ClientRequest { client, metadata }: ClientRequest<'_, impl Middleware>,
+    ClientRequest {
+        client,
+        metadata,
+        rdma_qos,
+    }: ClientRequest<'_, impl Middleware>,
     ctx: &Context,
     method: &MethodName,
     request: &(impl Serialize + JsonSchema + Sync),
@@ -176,7 +180,7 @@ async fn exchange(
     run_client(&client.middleware, &mut call, |metadata| async move {
         let client = Client {
             use_msgpack: false,
-            ..client.settings()
+            ..client.settings(rdma_qos)
         };
         match &ctx.endpoint {
             ContextEndpoint::Endpoint(_) => {}

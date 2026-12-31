@@ -66,11 +66,6 @@ pub struct RdmaConnectionTuningConfig {
     /// waiting for more frames. Also enables request batching in `ruapcd`.
     /// Enabled by default.
     pub msg_aggregation: bool,
-    /// RoCE GRH traffic class selected by the connection initiator.
-    pub traffic_class: u8,
-    /// Native InfiniBand service level (0..=15). Both ends use the
-    /// initiator's value. Managed clients configure this on `ruapcd`.
-    pub service_level: u8,
     /// Local QP ACK timeout exponent (0..=31). Zero requests an infinite
     /// timeout. Otherwise the nominal ACK timeout is `4.096 µs × 2^ack_timeout`.
     /// This setting and `retry_count` do not bound the time until the provider
@@ -99,8 +94,6 @@ impl Default for RdmaConnectionTuningConfig {
             max_body_bytes,
             max_inflight_large_bytes: max_body_bytes + (64 << 20),
             msg_aggregation: true,
-            traffic_class: 0,
-            service_level: 0,
             ack_timeout: ruapc_rdma::QpConnectionConfig::DEFAULT_ACK_TIMEOUT,
             retry_count: ruapc_rdma::QpConnectionConfig::DEFAULT_RETRY_COUNT,
         }
@@ -141,7 +134,6 @@ impl RdmaConnectionTuningConfig {
                 "rdma.connection.qp scatter/gather limits must be nonzero",
             ));
         }
-        Self::validate_service_level(self.service_level)?;
         if self.ack_timeout > 31 || self.retry_count > 7 {
             return Err(invalid_config(
                 "rdma.connection.ack_timeout must be at most 31 and retry_count at most 7",
@@ -166,15 +158,6 @@ impl RdmaConnectionTuningConfig {
             return Err(invalid_config(
                 "rdma.connection.max_inflight_large_bytes must be nonzero, cover max_body_bytes and fit the local semaphore",
             ));
-        }
-        Ok(())
-    }
-
-    pub(super) fn validate_service_level(service_level: u8) -> Result<()> {
-        if service_level > 15 {
-            return Err(invalid_config(format!(
-                "rdma.connection.service_level must be in 0..=15, got {service_level}"
-            )));
         }
         Ok(())
     }
@@ -660,23 +643,6 @@ mod tests {
                 ..Default::default()
             }
         );
-    }
-
-    #[test]
-    fn service_level_defaults_to_zero_and_fits_four_bits() {
-        let defaults: RdmaConnectionTuningConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(defaults.service_level, 0);
-        let mut config: RdmaSocketPoolConfig =
-            serde_json::from_str(r#"{"connection":{"service_level":15}}"#).unwrap();
-        config.validate().unwrap();
-        assert_eq!(
-            serde_json::to_value(&config).unwrap()["connection"]["service_level"],
-            15
-        );
-        config.connection.service_level = 16;
-        let err = config.validate().unwrap_err();
-        assert_eq!(err.kind, ErrorKind::InvalidArgument);
-        assert!(err.msg.contains("service_level"));
     }
 
     #[test]

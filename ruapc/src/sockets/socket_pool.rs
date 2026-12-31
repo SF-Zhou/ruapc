@@ -70,7 +70,6 @@ impl AcquireOptions<'_> {
 /// [`Endpoint::transport`](crate::Endpoint::transport); `listen_mode` only
 /// controls how accepted streams are decoded.
 pub struct SocketPool {
-    #[cfg(feature = "rdma")]
     pub(crate) default_rdma_qos: crate::RdmaQos,
     tcp: TcpSocketPool,
     ws: WebSocketPool,
@@ -125,13 +124,7 @@ impl SocketPool {
         });
 
         Ok(Self {
-            #[cfg(feature = "rdma")]
-            default_rdma_qos: config.rdma.as_ref().map_or_else(Default::default, |pool| {
-                crate::RdmaQos {
-                    service_level: pool.connection.service_level,
-                    traffic_class: pool.connection.traffic_class,
-                }
-            }),
+            default_rdma_qos: config.default_rdma_qos,
             tcp,
             ws,
             http,

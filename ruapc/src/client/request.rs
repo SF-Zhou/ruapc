@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 use std::{pin::pin, sync::Arc};
 
-#[cfg(any(feature = "rdma", target_os = "linux"))]
 use crate::core::ContextEndpoint;
 use crate::{
     Buffer, Call, Context, Message, MethodName, Middleware, Receiver,
@@ -85,8 +84,12 @@ impl<M: Middleware> ClientRequest<'_, M> {
                 .start_at(ctx.metric_transport(), start)
         };
         // Keep only the borrowed client or request until the first poll.
-        let Self { client, metadata } = source.into();
-        let settings = &client.settings();
+        let Self {
+            client,
+            metadata,
+            rdma_qos,
+        } = source.into();
+        let settings = client.settings(rdma_qos);
         let method = &method_name;
         let send = move |metadata| {
             settings
@@ -117,6 +120,20 @@ impl<M: Middleware> ClientRequest<'_, M> {
 }
 
 impl Client {
+    // Only a new outbound RDMA call can choose a session. Responses, reverse
+    // calls and physical controls already have their route.
+    fn outbound_qos(&self, ctx: &Context) -> crate::Result<Option<crate::RdmaQos>> {
+        if matches!(&ctx.endpoint, ContextEndpoint::Endpoint(ep) if ep.transport() == crate::Transport::RDMA)
+        {
+            let qos = self
+                .rdma_qos
+                .unwrap_or(ctx.state.socket_pool.default_rdma_qos);
+            qos.validate()?;
+            return Ok(Some(qos));
+        }
+        Ok(None)
+    }
+
     /// When a response awaited from now on is due: this client's timeout,
     /// capped by the remaining budget of the request that `ctx` handles.
     pub(crate) fn response_deadline(&self, ctx: &Context) -> std::time::Instant {
@@ -124,7 +141,7 @@ impl Client {
     }
 
     async fn request_response<Req>(
-        &self,
+        mut self,
         ctx: &Context,
         req: &Req,
         read_attachment: ReadAttachment<'_>,
@@ -154,14 +171,16 @@ impl Client {
             _ => None,
         };
 
+        // Freeze the complete pair before IPC, acquisition or any retry.
+        self.rdma_qos = self.outbound_qos(ctx)?;
         #[cfg(target_os = "linux")]
         if let Some(manager) = &ctx.state.manager
-            && (matches!(&ctx.endpoint, ContextEndpoint::Endpoint(ep) if ep.transport() == crate::Transport::RDMA)
+            && (self.rdma_qos.is_some()
                 || matches!(ctx.endpoint, ContextEndpoint::ManagedCallback(_)))
         {
             return manager
                 .call(
-                    self,
+                    &self,
                     ctx,
                     req,
                     read_attachment,
@@ -372,7 +391,7 @@ impl Client {
             #[cfg(feature = "rdma")]
             read_bytes,
             #[cfg(feature = "rdma")]
-            None,
+            self.rdma_qos,
         )
         .await?;
         // Route before exporting regions or reserving bandwidth. On a
@@ -592,6 +611,41 @@ mod tests {
         task::{Context as TaskContext, Waker},
         time::Duration,
     };
+
+    #[tokio::test]
+    async fn outbound_rdma_qos_uses_request_then_client_then_pool() {
+        use crate::RdmaQos;
+
+        let pool = RdmaQos {
+            service_level: 3,
+            traffic_class: 104,
+        };
+        let ctx = Context::create(&SocketPoolConfig {
+            default_rdma_qos: pool,
+            ..SocketPoolConfig::stream_only()
+        })
+        .unwrap();
+        let endpoint = ctx.with_endpoint("tcp+rdma://127.0.0.1:8000".parse().unwrap());
+        let mut client = Client::default();
+        assert_eq!(client.outbound_qos(&endpoint).unwrap(), Some(pool));
+        let custom = RdmaQos {
+            service_level: 5,
+            traffic_class: 0,
+        };
+        client.rdma_qos = Some(custom);
+        let client = client.with_middleware(crate::Propagate::new(["tenant"]));
+        let inherited = client.settings(None);
+        assert_eq!(inherited.outbound_qos(&endpoint).unwrap(), Some(custom));
+        let request = client.with_rdma_qos(RdmaQos::default());
+        let settings = client.settings(request.rdma_qos);
+        assert_eq!(
+            settings.outbound_qos(&endpoint).unwrap(),
+            Some(RdmaQos::default())
+        );
+        assert_eq!(client.rdma_qos, Some(custom));
+        let stream = ctx.with_endpoint("tcp://127.0.0.1:8000".parse().unwrap());
+        assert_eq!(settings.outbound_qos(&stream).unwrap(), None);
+    }
 
     fn framework_reply(format: PayloadFormat, result: crate::Result<u32>) -> Message {
         let meta = MsgMeta::response(1, format, crate::ReplyKind::FrameworkError);

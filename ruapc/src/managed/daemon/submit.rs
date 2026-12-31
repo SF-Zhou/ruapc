@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Instant, vec::Drain};
 
 use super::{Completions, Peer};
 use crate::{
-    Buffer, Context, CopyOp, ErrorKind, MsgMeta, PayloadFormat, Result, Socket,
+    Buffer, Context, CopyOp, ErrorKind, MsgMeta, PayloadFormat, RdmaQos, Result, Socket,
     client::{AttemptFailure, wire_timeout_ms},
     managed::{
         Permit,
@@ -73,6 +73,7 @@ pub(super) struct RequestPlan {
     pub progress: bool,
     mode: Mode,
     pub traffic: ManagedTraffic,
+    pub rdma_qos: Option<RdmaQos>,
 }
 
 impl RequestPlan {
@@ -109,6 +110,10 @@ impl RequestPlan {
         };
         Ok(Self {
             traffic,
+            rdma_qos: (!callback).then_some(RdmaQos {
+                service_level: request.service_level,
+                traffic_class: request.traffic_class,
+            }),
             len,
             parent,
             progress: callback || parent.is_some(),
@@ -203,10 +208,13 @@ impl Prepared {
             && let Some(Ok(crate::sockets::Acquired {
                 socket: Socket::RDMA(path),
                 activity,
-            })) = base
-                .state
-                .socket_pool
-                .try_acquire(&self.spec.endpoint, AcquireOptions::default())
+            })) = base.state.socket_pool.try_acquire(
+                &self.spec.endpoint,
+                AcquireOptions {
+                    rdma_qos: plan.rdma_qos,
+                    ..Default::default()
+                },
+            )
             && self.submit_ready(base, peer, ids, pending, (&path, activity), plan)?
         {
             return Ok(());
@@ -229,9 +237,10 @@ impl Prepared {
         first: RequestPlan,
     ) -> Result<bool> {
         const MAX_FRAMES: usize = 16;
-        let Op(Descriptor::Submit { template, .. }) = pending.as_slice()[0].0 else {
+        let Op(Descriptor::Submit { template, request }) = &pending.as_slice()[0].0 else {
             unreachable!()
         };
+        let key = (*template, request.service_level, request.traffic_class);
         let preferred = path.session.managed_path(path, first.traffic);
         // Each template is reused, including after mixed traffic stops.
         self.meta.set_prefer_rdma_ingress(
@@ -285,25 +294,23 @@ impl Prepared {
         // tagged calls, clone its shared method name just once for all of them.
         let mut tagged = None;
         for (control, data) in pending.as_slice().iter().take(max) {
-            let Op(Descriptor::Submit {
-                template: key,
-                request,
-            }) = control
-            else {
+            let Op(Descriptor::Submit { template, request }) = control else {
                 break;
             };
-            if *key != template {
-                break;
-            }
             let plan = if count == 0 {
                 first
             } else {
-                RequestPlan::new(request, data.len(), false)?
+                // Let the next prefix compute its own request plan once.
+                if (*template, request.service_level, request.traffic_class) != key {
+                    break;
+                }
+                let plan = RequestPlan::new(request, data.len(), false)?;
+                if plan.mode != first.mode || plan.progress {
+                    break;
+                }
+                plan
             };
-            if plan.mode != first.mode
-                || (count > 0 && plan.progress)
-                || Deadline(request.connect_by).remaining().is_zero()
-            {
+            if Deadline(request.connect_by).remaining().is_zero() {
                 break;
             }
             let id = request.id;
@@ -498,6 +505,8 @@ mod tests {
     #[test]
     fn plans_classify_wire_storage_separately_from_process_and_device_admission() {
         let mut request = Submission {
+            service_level: 3,
+            traffic_class: 104,
             metadata: Default::default(),
             id: 42,
             connect_by: Deadline::new(Instant::now() + Duration::from_secs(10)).0,
@@ -507,6 +516,13 @@ mod tests {
         };
         let plan = |req: &Submission, n| RequestPlan::new(req, n, false).unwrap();
         let small = plan(&request, SHARE_AT - 1);
+        assert_eq!(
+            small.rdma_qos,
+            Some(RdmaQos {
+                service_level: 3,
+                traffic_class: 104
+            })
+        );
         assert_eq!(small.mode, Mode::Packed);
         assert!(!small.progress);
         assert!(small.demand(0, None, 0).is_none());
@@ -519,6 +535,7 @@ mod tests {
         assert_eq!(large.mode, Mode::Worker);
         assert_eq!(large.demand(0, None, 0), Some((SLOT_BYTES as u64 + 1, 0)));
         let callback = RequestPlan::new(&request, SLOT_BYTES + 1, true).unwrap();
+        assert_eq!(callback.rdma_qos, None);
         assert!(callback.progress && callback.demand(0, None, 0).is_none());
         let region = Region {
             arena: 1,
@@ -586,7 +603,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ready_prefix_rolls_back_on_replay_and_stops_at_a_control() {
+    async fn ready_prefix_rolls_back_on_replay_and_stops_at_control_or_qos_changes() {
         let config = crate::rdma::test_utils::small_rdma_config();
         let server = crate::Server::create(crate::Router::default(), &config).unwrap();
         let addr = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -613,6 +630,8 @@ mod tests {
                 Op(Descriptor::Submit {
                     template: 0,
                     request: Submission {
+                        service_level: 0,
+                        traffic_class: 0,
                         metadata: Default::default(),
                         id: start + n,
                         shared: None,
@@ -638,15 +657,24 @@ mod tests {
             Op(Descriptor::Cancel { id: start + 2 }),
             crate::Payload::empty(),
         );
-        let mut good = vec![frame(2), frame(3), cancel, frame(4)];
+        let mut other = frame(5);
+        let Op(Descriptor::Submit { request, .. }) = &mut other.0 else {
+            unreachable!()
+        };
+        request.traffic_class = 104;
+        let mut good = vec![frame(2), frame(3), cancel, frame(4), other];
         let mut pending = good.drain(..);
         spec.submit(&base, &peer, &mut ids, &mut pending).unwrap();
         assert!(matches!(
             pending.next(),
             Some((Op(Descriptor::Cancel { .. }), _))
         ));
+        // The adjacent calls have identical template IDs and payloads.
+        // Leave the second for a separate acquisition on its own session.
+        assert_eq!(pending.len(), 2);
+        spec.submit(&base, &peer, &mut ids, &mut pending).unwrap();
         assert_eq!(pending.len(), 1);
-        ids.accept(start + 4).unwrap();
+        ids.accept(start + 5).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while peer.slots.available() != MAX_CALLS {
                 tokio::task::yield_now().await;
@@ -688,6 +716,8 @@ mod tests {
             let deadline = nested.then_some(by);
             let id = start + u64::from(nested) * 3;
             let request = |id, memory| Submission {
+                service_level: 0,
+                traffic_class: 0,
                 metadata: Default::default(),
                 id,
                 memory,
@@ -806,6 +836,8 @@ mod tests {
                 Op(Descriptor::Submit {
                     template: 0,
                     request: Submission {
+                        service_level: 0,
+                        traffic_class: 0,
                         metadata: if region == second {
                             tagged.clone()
                         } else {

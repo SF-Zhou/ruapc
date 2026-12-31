@@ -152,6 +152,8 @@ mod tests {
                         Op(Descriptor::Submit {
                             template,
                             request: Submission {
+                                service_level: 0,
+                                traffic_class: 0,
                                 metadata: Default::default(),
                                 memory: None,
                                 id,
@@ -233,9 +235,13 @@ mod tests {
                 None
             );
         }
-        // connect_by is carried on each Submit and is not part of the definition.
+        // The connect budget and QoS travel with each Submit.
         let settings = Client {
             connect_timeout: Duration::from_millis(10),
+            rdma_qos: Some(crate::RdmaQos {
+                service_level: 3,
+                traffic_class: 104,
+            }),
             ..client
         };
         assert_eq!(
