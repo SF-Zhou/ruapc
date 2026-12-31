@@ -48,7 +48,9 @@ READ deadlines and connection failure policy.
 | `metrics`, `metrics_export` | Cached handles and request accounting in the library, collector setup for the bundled binaries |
 
 The [`ruapc` CLI](docs/cli.md) in `ruapc/src/bin/ruapc` uses `fetch_openapi`
-and `call_json` for TCP, WebSocket, HTTP/2, direct RDMA and managed RDMA.
+for discovery and `JsonMethod::call` for calls and benchmarks. Both receive
+the supplied [request metadata](docs/cli.md#request-metadata) through
+`ClientRequest` on TCP, WebSocket, HTTP/2, direct RDMA and managed RDMA.
 All `bench` tasks share one SDK context. The Linux `admin` command calls
 [`RuapcdService/snapshot`](docs/rdma-manager.md#read-only-diagnostics)
 over the daemon's Unix control socket. The daemon registers this service

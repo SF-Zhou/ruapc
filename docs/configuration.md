@@ -27,9 +27,12 @@ For a [direct CLI client](cli.md), pass just the inner `rdma` object to
 pool and call budgets. The [demo](../ruapc-demo/README.md) also accepts
 lists such as `--payload-size 16B,4KiB,1MiB`.
 
+In the CLI and demo, `--pool-mem 0B` selects the library default. In JSON,
+omit `buffer_pool_memory` for the default. An explicit limit must be positive.
+
 ## Choosing units
 
-- Durations accept `us`, `ms`, `s`, `m`, `h` and combinations such as
+- Durations accept `ns`, `us`, `ms`, `s`, `m`, `h` and combinations such as
   `1h 30m`. The result must fit the setting's precision. A millisecond
   setting accepts `1.5s` and rejects `500us`. This avoids disabling a
   timeout by rounding it down to zero.

@@ -201,7 +201,9 @@ must share the acceptor's `State`, opening batches and lease records. See
 | `RdmaService/drain_path` | `{ session_token, accepted_id, grace_ms }` | `()` | Stop new session sends on the named path and schedule closure. Zero grace also rolls back a candidate after a lost activation reply. |
 
 The advertisement includes device load, directional limits, ports and GIDs.
-The initiator uses one batch ID for concurrent prepares of a new session.
+Concurrent prepares for paths intended to share a new session use one
+batch ID. [Attempts competing for a single slot](rdma-connection.md#acquisition-repair-and-backoff)
+use separate batch IDs.
 Each [lease](../ruapc/src/rdma/endpoint.rs) contains `attempt_id` and
 `accepted_connection_id`. The controller sends `drain_path` over the
 bootstrap stream. The handler also accepts unary HTTP. It matches the

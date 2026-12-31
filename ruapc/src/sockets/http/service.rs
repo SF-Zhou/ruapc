@@ -163,8 +163,8 @@ impl HttpService {
             }
         }
 
-        // Unary HTTP uses the same method registry as framed RPC. Handlers
-        // enforce any transport or request-metadata requirements themselves.
+        // Unary HTTP uses the same method registry and middleware as framed
+        // RPC. Validate and import configured headers before reading the body.
         if req.method() != hyper::Method::POST {
             return Ok(Self::not_found());
         }

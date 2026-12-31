@@ -26,13 +26,14 @@ pub enum ErrorKind {
     /// A `CopyOp` batch failed validation: out of bounds, arithmetic
     /// overflow, overlapping destination ranges, or too many ops/regions.
     InvalidCopyOp,
-    /// An RDMA READ exceeded `rdma.remote_memory.read_timeout_ms`.
-    /// Expired posted READs move the QP to ERR; admission expiry alone does
-    /// not. Posted memory remains held until all completions arrive or QP
+    /// An RDMA READ could not meet the `rdma.remote_memory.read_timeout` budget.
+    /// If posted work is outstanding when the watchdog expires, the poller
+    /// requests a QP transition to ERR. Admission expiry alone leaves the QP
+    /// open. Posted memory stays held until all completions arrive or QP
     /// destruction succeeds.
     RdmaReadTimeout,
-    /// The local NIC bandwidth limiter could not admit an RDMA transfer
-    /// within `rdma.remote_memory.bandwidth_limit_max_wait_ms`.
+    /// The port's bandwidth limiter could not admit an RDMA transfer
+    /// within `rdma.remote_memory.bandwidth_limit_max_wait`.
     RdmaRateLimited,
     /// Failed to serialize data.
     SerializeFailed,
@@ -75,7 +76,7 @@ pub enum ErrorKind {
     /// server or manager could not enqueue its reply. This error alone does not
     /// authorize replay.
     Overloaded,
-    /// The service handler panicked while processing the request.
+    /// Server middleware, request decoding or the service handler panicked.
     HandlerPanic,
     /// Failed to send message over RDMA.
     RdmaSendFailed,

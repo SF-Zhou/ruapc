@@ -12,8 +12,8 @@ impl RdmaSocketPool {
         self.ring_bytes.load(Ordering::Acquire)
     }
 
-    /// Collect published outbound paths and live inbound paths. Device
-    /// counts and READ budgets are sampled separately.
+    /// Collect active and draining outbound paths and live inbound paths.
+    /// Sample device admission and CQ counters separately.
     pub(crate) async fn path_report(&self) -> RdmaPathReport {
         let devices = self
             .devices

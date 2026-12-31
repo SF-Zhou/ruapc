@@ -6,7 +6,7 @@ libibverbs or RDMA device.
 
 ## Choosing a path
 
-Pass `choose_path` a slice of compatible NIC pairs for one peer and two
+Pass `choose_path` a slice of compatible NIC pairs for one session and two
 random draws. It returns the selected index in the original slice, or
 `None` if no candidate meets the required NIC and subnet constraints.
 Reusing the inputs, including candidate order and draws, reproduces the
@@ -52,8 +52,10 @@ submission. See [routing within a session](https://github.com/SF-Zhou/ruapc/blob
 ## Planning concurrent connections
 
 Use `assignment::plan_additions` to choose several paths in launch order.
-Compute `coverage::connection_target` from all compatible remote NICs
-and use it as `max` for additions and replacements. Exclude NICs in backoff
+Compute `coverage::connection_target` from all compatible remote NICs.
+In RuaPC, [QoS sessions share the endpoint's connection slots](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-connection.md#connection-targets).
+Cap the target at the slots available to this session and use the result
+as `max` for additions and replacements. Exclude NICs in backoff
 from the candidates, but include every active or reserved connection in
 the session counts and
 `AdditionPlan::existing_remotes`. Supply one remote name per connection,

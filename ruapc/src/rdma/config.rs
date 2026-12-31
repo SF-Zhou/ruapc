@@ -266,7 +266,7 @@ pub struct RdmaPeerPoolConfig {
     /// Desired active QPs per compatible remote NIC in each QoS session.
     /// Defaults to one. Zero requests only the session minimum.
     pub connections_per_remote_nic: u32,
-    /// Additional target for the total in each QoS session.
+    /// Minimum total target per QoS session before applying the shared cap.
     /// Defaults to one, so per-NIC targets normally determine the count.
     pub connections_per_peer: u32,
     /// Maximum connection slots across all QoS pairs of one endpoint.
@@ -331,8 +331,8 @@ impl RdmaPeerPoolConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct RdmaMaintenanceConfig {
     /// Periodic maintenance interval in milliseconds. Zero disables periodic
-    /// retries and rebalancing. First-use preconnection and independently
-    /// configured health probes and recovery still run.
+    /// retries and rebalancing. Initial connections, health probes, recovery
+    /// and idle session retirement can still run independently.
     #[serde(rename = "interval", with = "crate::units::millis")]
     pub interval_ms: u64,
     /// Minimum device load improvement for a migration that leaves the
@@ -430,8 +430,9 @@ pub struct RdmaRemoteMemoryConfig {
     /// and QPs. Defaults to 32. Every WR in a chain consumes one credit.
     pub max_inflight_read_wrs: u32,
     /// Concurrent nonempty `remote_write` calls per source NIC, shared by
-    /// all its ports and QPs. Each call holds one slot until the reverse
-    /// RPC finishes or is dropped. Independent of local READ work requests.
+    /// all its ports and QPs. Each call holds one slot on each NIC that
+    /// exported its keys until the reverse RPC finishes or is dropped.
+    /// Independent of local READ work requests.
     /// Must be nonzero. Defaults to 32.
     pub max_inflight_remote_writes: u32,
     /// Concurrent `remote_read` calls by peers reading this NIC's request

@@ -141,8 +141,9 @@ Linux `ipc::BodyDecoder` accepts extended bodies above that limit and up to
 4 GiB, and `ipc::decode_frame` also recognizes binary
 [ring descriptors](https://github.com/SF-Zhou/ruapc/blob/main/docs/rdma-manager.md#data-flow-and-resource-sizing).
 The payload retains its original encoding. Named calls and template submissions
-both carry application metadata on the individual `Submission`. Reusing a
-template never reuses a previous call's metadata.
+carry application metadata and RDMA QoS on each `Submission`. A template
+can serve calls with different fields and QoS pairs. Its index in
+`Descriptor::Submit` must fit in one byte.
 
 Use `request.make_reply_header(kind)` to answer a callback. To forward a
 reply, `reply.reply_header()` preserves its original header byte. Requests

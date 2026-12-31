@@ -44,7 +44,8 @@ impl SchemaService for () {
 
 /// Fetches the peer's OpenAPI document as JSON through `SchemaService/openapi`.
 ///
-/// This is a typed RPC using the client's codec, deadlines and retry policy.
+/// This typed RPC uses the client's middleware, codec, deadlines and retry
+/// policy. Pass a [`ClientRequest`] to set request metadata or RDMA QoS.
 /// It works on a TCP-only listener. Older peers without the built-in method
 /// return [`ErrorKind::InvalidArgument`].
 ///
@@ -82,8 +83,8 @@ pub async fn fetch_openapi<'a, M: Middleware + 'a>(
 /// All registered methods appear in [`method_names`](Self::method_names),
 /// [`method_schemas`](Self::method_schemas) and the generated OpenAPI document.
 /// By default an RPC peer can retrieve the complete document with [`fetch_openapi`].
-/// Unary HTTP matches names without percent-decoding the path. Handlers
-/// enforce their own transport and context requirements.
+/// Unary HTTP matches names without percent-decoding the path. Middleware
+/// and handlers enforce service-specific transport and context requirements.
 ///
 /// ```compile_fail
 /// use ruapc::{Context, Payload, Router};

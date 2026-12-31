@@ -22,7 +22,8 @@ use crate::{
 /// Diagnostics provided by every `ruapcd`, including on reverse RPCs.
 #[crate::service]
 pub trait RuapcdService {
-    /// Read one consistent set of daemon counters and connection reports.
+    /// Read daemon counters and connection reports. The daemon samples
+    /// these independently while traffic continues.
     async fn snapshot(&self, ctx: &Context, request: &()) -> Result<Snapshot>;
 }
 

@@ -115,9 +115,11 @@ cancelled dial or a failed round with a timeout, another waiter can take
 over within its own budget.
 
 **RDMA.** The selected [logical session](rdma-connection.md#logical-sessions)
-can use several queue pairs (QPs). Setup starts in parallel. The first
-verified path can serve requests while the pool continues filling its
-[configured targets](rdma-connection.md#connection-targets).
+can use several queue pairs (QPs). The pool can open multiple paths in
+parallel and use the first verified path while it fills the remaining
+[configured targets](rdma-connection.md#connection-targets). With one
+slot, the pool starts one attempt and can [try a second remote NIC](rdma-connection.md#acquisition-repair-and-backoff)
+if setup stalls.
 
 Only transient failures before transport acceptance can trigger a client
 retry. A missing reply after acceptance never triggers automatic replay.

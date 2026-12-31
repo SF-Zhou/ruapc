@@ -133,15 +133,15 @@ impl PoolOptions {
 #[cfg(feature = "rdma")]
 #[derive(clap::Args, Debug, Clone)]
 struct RdmaOptions {
-    /// RDMA: number of CQ and poll-thread shards per device.
+    /// Maximum CQ shards per RDMA device, each with one poll thread.
     #[arg(long, default_value = "1")]
     poll_threads: u32,
 
-    /// Target connections to each eligible remote RDMA NIC (0 disables this target).
+    /// Target connections per eligible remote NIC in each RDMA QoS session (0 disables this target).
     #[arg(long, default_value = "1")]
     conns_per_remote_nic: u32,
 
-    /// Minimum total RDMA connections across all NICs for a peer.
+    /// Minimum connection target across all NICs in each RDMA QoS session.
     #[arg(long, default_value = "1")]
     conns_per_peer: u32,
 

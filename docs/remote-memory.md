@@ -83,8 +83,9 @@ By default, RDMA reserves SEND bandwidth for the advertised attachment
 length once per source port, including across pre-acceptance retries.
 With [peer read limits](rdma-capacity.md#nic-limits) enabled, the client
 reserves bandwidth only for the ranges requested by each `remote_read`.
-A `remote_write` always reserves a separate source slot and charges the
-sum of the copy lengths, including repeated ranges.
+Each nonempty RDMA `remote_write` reserves a separate source slot per
+source NIC and charges the sum of the copy lengths, including repeated
+ranges, once per source port.
 
 ## Stream transports: data frames
 
