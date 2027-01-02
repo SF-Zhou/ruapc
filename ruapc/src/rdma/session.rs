@@ -14,6 +14,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
+use crossbeam_utils::CachePadded;
 use ruapc_rdma_policy::route::RouteRank;
 use ruapc_wire::RdmaBinding;
 use tokio::sync::{Notify, mpsc::Sender};
@@ -267,7 +268,9 @@ pub(crate) struct RdmaSession {
     /// Until the peer acknowledges retirement it may still send replies
     /// over a failed QP. Concurrent losses each require their own ACK.
     unconfirmed_retirements: AtomicUsize,
-    cursor: AtomicUsize,
+    // Route scans rotate this counter across workers. Keep its writes off
+    // the cache lines read on every ingress (activity and connection ID).
+    cursor: CachePadded<AtomicUsize>,
     changed: Notify,
     // Bound detached queue storage even across repeated replacement failures.
     recovery: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
@@ -346,7 +349,7 @@ impl RdmaSession {
             generation: Mutex::new(Generation::Opening),
             multiple: AtomicBool::new(false),
             unconfirmed_retirements: AtomicUsize::new(0),
-            cursor: AtomicUsize::new(0),
+            cursor: CachePadded::new(AtomicUsize::new(0)),
             changed: Notify::new(),
             recovery: Default::default(),
         })
