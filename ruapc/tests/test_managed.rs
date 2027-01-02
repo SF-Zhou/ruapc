@@ -21,7 +21,7 @@ struct Body {
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 struct Nested {
-    parent: u64,
+    session: u64,
     value: u64,
 }
 
@@ -37,7 +37,7 @@ trait Origin {
 #[service]
 trait Reverse {
     async fn identify(&self, ctx: &Context, req: &Nested) -> Result<u64>;
-    async fn revise(&self, ctx: &Context, parent: &u64) -> Result<()>;
+    async fn revise(&self, ctx: &Context, expected: &u64) -> Result<()>;
 }
 
 fn client() -> Client {
@@ -90,6 +90,16 @@ async fn managed_callback_keeps_its_qos_session_after_parent_reply() {
         service_level: 1,
         traffic_class: 0,
     });
+    // Routing must leave the entire application map available to the callback.
+    let mut full = Metadata::new();
+    for i in 0..Metadata::MAX_ENTRIES - 2 {
+        full.insert(&i.to_string(), []).unwrap();
+    }
+    full.insert("a", [0xff; Metadata::MAX_VALUE_LEN]).unwrap();
+    // The final key and bin16 header take five bytes.
+    let remaining = Metadata::MAX_ENCODED_LEN - full.encoded_len() - 5;
+    full.insert("b", vec![0; remaining]).unwrap();
+    assert_eq!(full.encoded_len(), Metadata::MAX_ENCODED_LEN);
     for size in [1, 80 << 10] {
         let base = ctx.clone();
         let original = tokio::spawn(async move {
@@ -101,9 +111,16 @@ async fn managed_callback_keeps_its_qos_session_after_parent_reply() {
             .await
             .unwrap()
             .unwrap();
+        if size == 1 {
+            // The first SDK owns the lease starting at zero. Its first
+            // request must still be routable as the parent of a callback.
+            assert_eq!(parent.msg_meta().msgid, 0);
+        }
         let retained = parent.clone();
+        let metadata = full.clone();
         let reverse = tokio::spawn(async move {
             client()
+                .with_metadata(metadata)
                 .ruapc_raw_call::<_, (), Error>(&retained, &"x".repeat(size), None, "Test/callback")
                 .await
         });
@@ -111,6 +128,8 @@ async fn managed_callback_keeps_its_qos_session_after_parent_reply() {
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(callback.msg_meta().parent_msgid(), None);
+        assert_eq!(callback.metadata(), &full);
         parent.send_rsp(Ok::<_, Error>(())).await;
         original.await.unwrap().unwrap();
         // The daemon has removed the parent's waiter. The forwarded
@@ -240,6 +259,7 @@ async fn tag_hop(call: &mut Call<'_>) -> Result<()> {
 
 impl MetadataRoute for () {
     async fn hops(&self, ctx: &Context, (remaining, body): &(u8, String)) -> Result<Vec<String>> {
+        assert_eq!(ctx.msg_meta().parent_msgid(), None);
         if let Some(label) = ctx.metadata().get_str("label")? {
             assert_eq!(ctx.metadata().len(), 1);
             return Ok(vec![label.to_owned()]);
@@ -313,6 +333,15 @@ async fn metadata_stays_with_each_managed_request_and_callback() {
         assert_eq!(plain.hops(&ctx, &empty).await.unwrap(), [""]);
     }
     drop(ctx);
+    // A direct session routes the reverse RPC without a daemon or a parent ID.
+    let direct = Context::create_with_router(router(), &config)
+        .unwrap()
+        .with_endpoint(Endpoint::rdma(Transport::TCP, [addr]).unwrap());
+    assert_eq!(
+        tagged.hops(&direct, &(2, String::new())).await.unwrap(),
+        ["request", "callback", "nested"]
+    );
+    drop(direct);
     server.stop();
     server.join().await;
 }
@@ -405,17 +434,17 @@ impl Origin for OriginService {
         Ok(())
     }
     async fn roundtrip(&self, ctx: &Context, req: &u64) -> Result<u64> {
-        assert_eq!(ctx.msg_meta().parent_msgid, None);
-        assert_ne!(ctx.msg_meta().msgid, 0);
+        assert_eq!(ctx.msg_meta().parent_msgid(), None);
         let cloned = ctx.clone();
         let nested = Nested {
-            parent: ctx.msg_meta().msgid,
+            session: managed::test_utils::session_id(ctx),
             value: *req,
         };
         client().identify(&cloned, &nested).await
     }
     async fn finish(&self, ctx: &Context, req: &Nested) -> Result<u64> {
-        assert_eq!(ctx.msg_meta().parent_msgid.unwrap().get(), req.parent);
+        assert_eq!(ctx.msg_meta().parent_msgid(), None);
+        assert_eq!(managed::test_utils::session_id(ctx), req.session);
         Ok(req.value + 1)
     }
     async fn echo(&self, _ctx: &Context, req: &Body) -> Result<Body> {
@@ -437,7 +466,7 @@ impl Origin for OriginService {
                 .with_write_buffers_mut(&mut target)
                 .with_metadata(metadata)
         };
-        request.revise(ctx, &ctx.msg_meta().msgid).await?;
+        request.revise(ctx, req).await?;
         drop(request);
         assert_eq!(target[0].as_slice(), target[1].as_slice());
         Ok(u64::from_le_bytes(target[0].as_slice().try_into().unwrap()))
@@ -447,18 +476,17 @@ impl Origin for OriginService {
 struct Local(u64);
 impl Reverse for Local {
     async fn identify(&self, ctx: &Context, req: &Nested) -> Result<u64> {
-        assert_eq!(ctx.msg_meta().parent_msgid.unwrap().get(), req.parent);
-        assert_ne!(ctx.msg_meta().msgid, 0);
+        assert_eq!(ctx.msg_meta().parent_msgid(), None);
         assert!(ctx.deadline().is_some());
         let nested = Nested {
-            parent: ctx.msg_meta().msgid,
+            session: req.session,
             value: req.value + self.0,
         };
         client().finish(ctx, &nested).await
     }
-    async fn revise(&self, ctx: &Context, parent: &u64) -> Result<()> {
+    async fn revise(&self, ctx: &Context, expected: &u64) -> Result<()> {
         let meta = ctx.msg_meta();
-        assert_eq!(meta.parent_msgid.unwrap().get(), *parent);
+        assert_eq!(meta.parent_msgid(), None);
         assert_eq!(meta.write_len, 16);
         assert_eq!(meta.read_regions.len(), 1);
         let region = &meta.read_regions[0];
@@ -468,6 +496,7 @@ impl Reverse for Local {
         let mut bytes = ctx.remote_read_all().await?;
         assert_eq!(ctx.metadata().get("word"), Some(bytes[0].as_slice()));
         let n = u64::from_le_bytes(bytes[0].as_slice().try_into().unwrap());
+        assert_eq!(n, *expected);
         bytes[0].copy_from_slice(&(n + self.0).to_le_bytes());
         // The clone and original must write to the same callback target.
         let cloned = ctx.clone();
@@ -752,7 +781,7 @@ async fn callbacks_route_to_the_parent_across_clients_and_nested_calls() {
     rpc.retain(&one, &()).await.unwrap();
     let stale = retained.recv().await.unwrap();
     let stale_call = Nested {
-        parent: stale.msg_meta().msgid,
+        session: managed::test_utils::session_id(&stale),
         value: 0,
     };
     // Daemon methods stay available on the same session without an SDK route.
@@ -903,7 +932,9 @@ async fn concurrent_callbacks_borrow_one_managed_source() {
         let release = async {
             let (a, first) = reads.recv().await.unwrap();
             let (b, second) = reads.recv().await.unwrap();
-            assert_ne!(a.parent_msgid.unwrap(), b.parent_msgid.unwrap());
+            assert_eq!(a.parent_msgid(), None);
+            assert_eq!(b.parent_msgid(), None);
+            assert_ne!(a.msgid, b.msgid);
             assert_eq!(a.read_regions.len(), 1);
             assert_eq!(a.read_regions, b.read_regions);
             second()?;

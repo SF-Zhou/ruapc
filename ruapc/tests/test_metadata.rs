@@ -58,7 +58,7 @@ async fn authenticate(call: &mut Call<'_>) -> Result<()> {
     assert!(call.extensions().is_empty());
     assert!(call.outgoing_metadata_mut().is_none());
     let meta = call.msg_meta().unwrap();
-    assert_ne!(meta.msgid, 0);
+    assert!(meta.is_req());
     assert_eq!(meta.method.as_str(), call.method());
     assert_eq!(&meta.metadata, call.metadata());
     let account = call

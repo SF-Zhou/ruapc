@@ -139,7 +139,7 @@ the first attempt. Retries reuse the frozen snapshot. Inserting an existing
 key replaces its value. Use `get` for bytes and `get_str` for checked UTF-8.
 Responses carry no application metadata.
 
-A request can carry up to 32 keys. Each key is a 1–64 byte
+A request can carry up to 32 application keys. Each key is a 1–64 byte
 [HTTP token](https://www.rfc-editor.org/rfc/rfc9110#section-5.6.2)
 using lowercase ASCII letters, digits and the punctuation
 ``!#$%&'*+-.^_`|~``. The prefix `ruapc-` is reserved.
@@ -149,6 +149,8 @@ Each value can contain up to 4,096 bytes. The complete
 [encoded map](../ruapc-wire/README.md#metadata-and-payloads) is limited to
 8,192 bytes including MessagePack headers. `metadata.encoded_len()` reports
 this size, or zero when empty. Invalid insertions leave the map unchanged.
+Internal [callback routing metadata](rdma-manager.md#reverse-calls) is hidden
+from middleware and does not count toward these limits.
 [Unary HTTP](builtin-services.md#unary-http-request-metadata) maps
 `Authorization` to `authorization` by default. A single authentication
 layer can read `call.metadata().get("authorization")` for both HTTP

@@ -95,7 +95,6 @@ fn take_payload(input: &mut BytesMut, head: usize, payload: usize) -> Bytes {
 mod tests {
     use super::*;
     use crate::{MsgMeta, PayloadFormat};
-    use std::num::NonZeroU64;
 
     #[test]
     fn named_inline_body_limit_is_inclusive_and_checked_before_buffering() {
@@ -118,7 +117,7 @@ mod tests {
     #[test]
     fn nested_unknown_fields_respect_the_shared_depth_limit() {
         let mut frame = BytesMut::zeroed(PREFIX);
-        frame.extend_from_slice(&[0x81, 0xa1, b'x']); // map(1) with an unknown key
+        frame.extend_from_slice(b"\x83\xa5flags\x02\xa5msgid\x00\xa1x");
         frame.extend_from_slice(&[0x91; MAX_DECODE_DEPTH]); // nested single-element arrays
         frame.extend_from_slice(&[0xc0]);
         let len = (frame.len() - PREFIX) as u32;
@@ -132,9 +131,9 @@ mod tests {
     }
 
     #[test]
-    fn fragmented_and_concatenated_forwarded_calls_preserve_parent_id() {
+    fn fragmented_and_concatenated_frames_preserve_wire_metadata() {
         let mut meta = MsgMeta::request("Callback/run".into(), 1, PayloadFormat::MessagePack);
-        meta.parent_msgid = Some(NonZeroU64::MAX);
+        meta.set_parent_msgid(u64::MAX);
         meta.metadata.insert("opaque", [0, 0xff]).unwrap();
         let bytes = [header(&meta, 4).unwrap().as_ref(), b"body"].concat();
         for split in 0..bytes.len() {

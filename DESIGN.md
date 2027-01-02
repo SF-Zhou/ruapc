@@ -178,12 +178,28 @@ omit empty or default values where appropriate. `MsgMeta::payload_format()`
 selects the payload codec. Typed clients default to MessagePack and can opt
 into JSON. The wire crate owns [application metadata](ruapc-wire/src/app_metadata.rs)
 and enforces its limits on insertion and decoding. The core re-exports
-`AppMetadata` as `ruapc::Metadata`. An empty map leaves the plain header
-encoding unchanged. The [packed representation](ruapc-wire/src/app_metadata/packed.rs)
+`AppMetadata` as `ruapc::Metadata`.
+The [packed representation](ruapc-wire/src/app_metadata/packed.rs)
 keeps sorted key offsets beside the MessagePack bytes. The SDK, daemon and
 ordinary request encoder can copy the map without serializing each field
 again. The [manager protocol](docs/rdma-manager.md#virtual-queues) uses
 its encoded length to locate the payload in shared storage.
+
+Every request and response must include `msgid`, an unsigned 64-bit integer.
+Each `State` starts allocating IDs at zero. A response echoes its request's
+ID, including zero. The outer
+[RDMA delivery RPCs](ruapc-wire/README.md#rdma-remote-bodies) use a separate
+per-QP sequence of nonzero IDs.
+
+The optional `metadata` field is a MessagePack map with unique string keys
+and binary values. Writers sort entries by key and omit an empty map.
+All [reverse requests on managed sessions](docs/rdma-manager.md#reverse-calls)
+include the reserved key `ruapc-parent`. Its binary value contains exactly
+eight bytes encoding the original request's `msgid` in big-endian order.
+Eight zero bytes identify request zero. Only an absent key means no parent.
+`AppMetadata::insert` and SDK submissions reject this key.
+The [application limits](docs/middleware.md#metadata-and-extensions)
+apply to the map with this entry removed.
 
 For `ReplyKind::Application`, the typed client decodes the declared result,
 including handler errors. A `ReplyKind::FrameworkError` reply must carry

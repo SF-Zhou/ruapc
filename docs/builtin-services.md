@@ -187,7 +187,7 @@ a local RDMA pool.
 
 The connection pool uses these methods over the RDMA endpoint's declared
 bootstrap transport (`tcp`, `ws` or `http`).
-Peers must advertise bootstrap protocol version **11**.
+Peers must advertise bootstrap protocol version **12**.
 Bootstrap RPCs use the endpoint's full equivalent-address group. Every address
 must share the acceptor's `State`, opening batches and lease records. See
 [group identity](endpoints.md#identity-and-caller-obligations).
@@ -202,7 +202,9 @@ must share the acceptor's `State`, opening batches and lease records. See
 
 The advertisement includes device load, directional limits, ports and GIDs.
 Concurrent prepares for paths intended to share a new session use one
-batch ID. [Attempts competing for a single slot](rdma-connection.md#acquisition-repair-and-backoff)
+batch ID. All paths in a [session](rdma-connection.md#logical-sessions)
+must agree on QoS and `managed`.
+[Attempts competing for a single slot](rdma-connection.md#acquisition-repair-and-backoff)
 use separate batch IDs.
 Each [lease](../ruapc/src/rdma/endpoint.rs) contains `attempt_id` and
 `accepted_connection_id`. The controller sends `drain_path` over the

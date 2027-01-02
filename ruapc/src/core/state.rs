@@ -314,9 +314,9 @@ impl State {
         }
         #[cfg(all(feature = "rdma", target_os = "linux"))]
         if method.is_none()
-            && let Some(parent) = msg.meta.parent_msgid
+            && let Some(parent) = msg.meta.parent_msgid()
             && let Some(conn_id) = socket.received_rpc_id(&msg.meta)
-            && let Some((route, parent_deadline)) = self.waiter.managed_route(parent.get(), conn_id)
+            && let Some((route, parent_deadline)) = self.waiter.managed_route(parent, conn_id)
         {
             // Cap both the callback and its session use before starting
             // the timer. The relative wire budget starts at arrival.
@@ -532,6 +532,30 @@ mod tests {
         drop(body);
         assert!(!MethodName::ptr_eq(&names[0], &names[2]));
         assert!(names.iter().all(|method| method == name));
+    }
+
+    #[tokio::test]
+    async fn a_response_without_msgid_cannot_complete_request_zero() {
+        use ruapc_wire::frame::{HEADER_LEN, encode};
+
+        let (state, _guard) =
+            State::create(Router::default(), &SocketPoolConfig::stream_only()).unwrap();
+        let connection = Socket::TCP(TcpSocket::new(tokio::sync::mpsc::channel(1).0));
+        let (id, pending) = state.waiter.alloc(Duration::from_secs(5));
+        assert_eq!(id, 0);
+        state
+            .waiter
+            .bind_connection(id, connection.conn_id().unwrap());
+
+        let missing = Bytes::from_static(b"\0\0\0\x08\x81\xa5flags\x02null");
+        let err = state.handle_frame(&connection, missing).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::DeserializeFailed);
+        assert!(state.waiter.contains_message_id(id));
+
+        let reply = MsgMeta::response(id, PayloadFormat::Json, ReplyKind::Application);
+        let body = encode(&reply, &()).unwrap().slice(HEADER_LEN..);
+        state.handle_frame(&connection, body).unwrap();
+        assert_eq!(pending.recv().await.unwrap().meta, reply);
     }
 
     #[tokio::test]

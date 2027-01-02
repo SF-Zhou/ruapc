@@ -1,5 +1,5 @@
-//! Named-field MessagePack encoding of the common metadata without a parent
-//! or memory attachments. Noncanonical inputs use the normal Serde decoder.
+//! Named-field MessagePack encoding for messages without memory attachments.
+//! Reserved keys and noncanonical inputs use the normal Serde decoder.
 
 use super::Metadata;
 use crate::{AppMetadata, CodecError, CodecErrorKind, CodecResult, app_metadata::FIELD};
@@ -15,8 +15,9 @@ const TIMEOUT: &[u8] = b"\xaatimeout_ms";
 const MAX_SUFFIX: usize = 1 + FLAGS.len() + 2 + ID.len() + 9 + TIMEOUT.len() + 5;
 // Frame sizing accounts for the method bytes and application field separately.
 pub(crate) const MAX_PLAIN_OVERHEAD: usize = MAX_SUFFIX + METHOD.len() + 5;
-// Append the optional field name to the numeric suffix in the same write.
-const SCRATCH: usize = MAX_SUFFIX + FIELD.len();
+// A fixstr method fits in the same write as the numeric fields.
+const MAX_FIXSTR: usize = 31;
+const SCRATCH: usize = MAX_PLAIN_OVERHEAD + MAX_FIXSTR + FIELD.len();
 
 #[inline]
 fn map_header(method: bool, timeout: bool, metadata: bool) -> u8 {
@@ -37,19 +38,25 @@ pub(super) fn encode(
     let header = map_header(named, timed, !metadata.is_empty());
     let io_error = |e: io::Error| CodecError::new(CodecErrorKind::SerializeFailed, e.to_string());
 
-    // Emit each dynamic field directly from its source; the numeric suffix
-    // is bounded regardless of the method name or integer widths.
+    // Long names and the metadata map are written directly from their source.
     let mut buf = [0; SCRATCH];
     let mut remaining = &mut buf[..];
     remaining.write_all(&[header]).map_err(io_error)?;
     if named {
         remaining.write_all(METHOD).map_err(io_error)?;
-        encode::write_str_len(&mut remaining, u32::try_from(method.len())?)
-            .map_err(rmp_serde::encode::Error::from)?;
-        let n = SCRATCH - remaining.len();
-        out.write_all(&buf[..n]).map_err(io_error)?;
-        out.write_all(method.as_bytes()).map_err(io_error)?;
-        remaining = &mut buf;
+        if method.len() <= MAX_FIXSTR {
+            remaining
+                .write_all(&[0xa0 | method.len() as u8])
+                .map_err(io_error)?;
+            remaining.write_all(method.as_bytes()).map_err(io_error)?;
+        } else {
+            encode::write_str_len(&mut remaining, u32::try_from(method.len())?)
+                .map_err(rmp_serde::encode::Error::from)?;
+            let n = SCRATCH - remaining.len();
+            out.write_all(&buf[..n]).map_err(io_error)?;
+            out.write_all(method.as_bytes()).map_err(io_error)?;
+            remaining = &mut buf;
+        }
     }
     remaining.write_all(FLAGS).map_err(io_error)?;
     encode::write_uint8(&mut remaining, flags).map_err(rmp_serde::encode::Error::from)?;
@@ -118,7 +125,6 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Metadata<&str>> {
 mod tests {
     use super::*;
     use crate::MsgMeta;
-    use std::num::NonZeroU64;
 
     fn assert_native(owned: &MsgMeta, field_size: usize) {
         let expected = rmp_serde::to_vec_named(owned).unwrap();
@@ -143,6 +149,7 @@ mod tests {
         let field_size = FIELD.len() + rmp_serde::to_vec_named(&app).unwrap().len();
         for name in [
             "".to_owned(),
+            "s".repeat(31),
             "méthode".repeat(4),
             "t".repeat(32),
             "u".repeat(256),
@@ -223,7 +230,7 @@ mod tests {
         let mut meta = MsgMeta::default();
         meta.metadata.insert("trace", [255, 0]).unwrap();
         let mut parent = meta.clone();
-        parent.parent_msgid = NonZeroU64::new(1);
+        parent.set_parent_msgid(1);
         let mut read = meta.clone();
         read.read_regions.push(Default::default());
         meta.write_len = 16;
@@ -242,16 +249,16 @@ mod tests {
         let mut extended = MsgMeta {
             flags: 5,
             msgid: 1024,
-            parent_msgid: NonZeroU64::new(1),
             ..Default::default()
         };
+        extended.set_parent_msgid(1);
         extended.write_len = 20;
         let encoded = rmp_serde::to_vec_named(&extended).unwrap();
         let canonical = b"\x82\xa5flags\x05\xa5msgid\xcd\x04\x00";
         let reordered = b"\x82\xa5msgid\xcd\x04\x00\xa5flags\x05";
         let overrange = b"\x82\xa5flags\xcd\x01\x00\xa5msgid\x00";
-        let duplicate = b"\x82\xa5flags\x05\xa5flags\x05";
-        let unknown = b"\x82\xa5flags\x05\xa3new\x83\x01\x90\x02\x90\x03\x90";
+        let duplicate = b"\x83\xa5flags\x05\xa5flags\x05\xa5msgid\x01";
+        let unknown = b"\x83\xa5flags\x05\xa5msgid\x01\xa3new\x83\x01\x90\x02\x90\x03\x90";
         for bytes in [&encoded[..], reordered, overrange, duplicate, unknown] {
             assert!(decode(bytes).is_none());
             assert_eq!(

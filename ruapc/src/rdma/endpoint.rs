@@ -256,6 +256,10 @@ pub enum SessionRequest {
 pub struct PrepareConnectionRequest {
     /// Open a new session or attach this QP to an existing one.
     pub session: SessionRequest,
+    /// The initiator routes reverse calls to SDKs by parent request ID.
+    /// Every path in the session must advertise the same value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
     /// Random initiator token used to correlate this bootstrap attempt.
     /// It is not an authentication credential.
     pub attempt_id: u64,
@@ -424,6 +428,7 @@ mod tests {
     fn prepared_connection() -> (PrepareConnectionRequest, PrepareConnectionResponse) {
         let request = PrepareConnectionRequest {
             session: SessionRequest::OpenBatch([7, 11]),
+            managed: false,
             attempt_id: 11,
             endpoint: valid_endpoint(),
             source_device: "initiator_0".into(),
@@ -462,6 +467,19 @@ mod tests {
             },
         };
         (request, response)
+    }
+
+    #[test]
+    fn prepare_advertises_managed_callbacks_only_when_enabled() {
+        let (mut request, _) = prepared_connection();
+        for managed in [false, true] {
+            request.managed = managed;
+            let wire = rmp_serde::to_vec_named(&request).unwrap();
+            let fields: serde_json::Value = rmp_serde::from_slice(&wire).unwrap();
+            assert_eq!(fields.get("managed").is_some(), managed);
+            let decoded: PrepareConnectionRequest = rmp_serde::from_slice(&wire).unwrap();
+            assert_eq!(decoded.managed, managed);
+        }
     }
 
     #[test]

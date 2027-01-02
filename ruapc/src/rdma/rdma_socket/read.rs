@@ -1477,9 +1477,16 @@ mod borrowed_source_tests {
         router.wrap_method("MemoryService/validate_read_source", move |original| {
             Box::new(move |ctx, payload| {
                 let request: ValidateSourceRequest = payload.deserialize(ctx.msg_meta())?;
-                let parent = ctx.msg_meta().parent_msgid.unwrap().get();
+                assert_eq!(ctx.msg_meta().parent_msgid(), None);
                 assert!(request.credit_id.is_none());
-                validated.send((parent, request.request_id)).unwrap();
+                let session = ctx.rdma_session().unwrap().conn_id;
+                assert!(
+                    ctx.state
+                        .waiter
+                        .read_source(request.request_id, session)
+                        .is_some()
+                );
+                validated.send(request.request_id).unwrap();
                 original(ctx, payload)
             })
         });
@@ -1501,7 +1508,7 @@ mod borrowed_source_tests {
         assert!(requests.try_recv().is_err());
         let probes = [probes.try_recv().unwrap(), probes.try_recv().unwrap()];
         for id in [first.request_id, second.request_id] {
-            assert!(probes.contains(&(id, id)));
+            assert!(probes.contains(&id));
         }
         server.stop();
         server.join().await;

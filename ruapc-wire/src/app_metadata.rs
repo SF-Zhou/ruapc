@@ -16,15 +16,19 @@ use crate::{CodecError, CodecErrorKind, CodecResult};
 
 pub(crate) const FIELD: &[u8] = b"\xa8metadata";
 
+const PARENT: &str = "ruapc-parent";
+
 /// Application metadata for a single RPC.
 ///
 /// Keys are 1–64 bytes long and accept lowercase ASCII letters, digits and
 /// [HTTP token punctuation](https://www.rfc-editor.org/rfc/rfc9110#section-5.6.2).
 /// The prefix `ruapc-` is reserved. Values can contain arbitrary bytes.
-/// The size limit counts the canonical MessagePack map, including its
-/// string and binary headers.
+/// Limits count only the application map and its MessagePack headers.
+/// A [wire header](crate::MsgMeta) can share this storage with a reserved
+/// callback route. Equality includes that route, but application lookups,
+/// iteration and standalone serialization exclude it.
 ///
-/// An empty map takes one pointer and allocates nothing. Cloning shares an
+/// A new map takes one pointer and allocates nothing. Cloning shares an
 /// immutable snapshot until a mutation. Debug output hides all values.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct AppMetadata(Option<Arc<Entries>>);
@@ -51,28 +55,75 @@ impl AppMetadata {
         validate_key(key).is_ok()
     }
 
-    /// Number of key/value pairs.
+    /// Number of application key/value pairs.
     #[must_use]
+    #[inline]
     pub fn len(&self) -> usize {
-        self.0.as_deref().map_or(0, Entries::len)
+        self.0.as_deref().map_or(0, Entries::app_len)
     }
 
-    /// Returns whether this map contains no entries.
+    /// Returns whether this map contains no application entries.
     #[must_use]
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.0.is_none()
+        self.len() == 0
     }
 
-    /// The size of the canonical MessagePack map, or zero if omitted.
+    pub(crate) fn parent_msgid(&self) -> Option<u64> {
+        self.0
+            .as_ref()
+            .filter(|entries| entries.has_parent)?
+            .get(PARENT)
+            .map(|bytes| u64::from_be_bytes(bytes.try_into().expect("validated parent ID")))
+    }
+
+    pub(crate) fn set_parent_msgid(&mut self, id: u64) {
+        let bytes = id.to_be_bytes();
+        let Some(entries) = &mut self.0 else {
+            self.0 = Some(Entries::single(PARENT, &bytes));
+            return;
+        };
+        let (index, old) = match entries.find(PARENT) {
+            Ok(i) => (i, entries.size(i)),
+            Err(i) => (i, 0),
+        };
+        Arc::make_mut(entries).insert(index, old, PARENT, &bytes);
+    }
+
+    #[inline]
+    pub(crate) fn clear_parent_msgid(&mut self) {
+        if let Some(entries) = &self.0
+            && entries.has_parent
+            && let Ok(i) = entries.find(PARENT)
+        {
+            self.remove_at(i);
+        }
+    }
+
+    /// The size of the canonical application map, or zero if omitted.
     #[must_use]
     #[inline]
     pub fn encoded_len(&self) -> usize {
-        self.encoded().len()
+        let Some(entries) = &self.0 else { return 0 };
+        if entries.has_parent {
+            return Self::routed_len(entries);
+        }
+        entries.encoded().len()
     }
 
+    #[cold]
+    fn routed_len(entries: &Entries) -> usize {
+        let count = entries.app_len();
+        if count == 0 {
+            0
+        } else {
+            map_header_size(count) + entries.app_body_len()
+        }
+    }
+
+    // The complete RPC map, including internal fields.
     #[inline]
-    pub(crate) fn encoded(&self) -> &[u8] {
+    pub(crate) fn header_bytes(&self) -> &[u8] {
         self.0.as_deref().map_or(&[], Entries::encoded)
     }
 
@@ -82,7 +133,8 @@ impl AppMetadata {
 
     #[inline]
     pub(crate) fn field_size(&self, prefix: usize) -> usize {
-        self.0.as_ref().map_or(0, |e| prefix + e.encoded().len())
+        let len = self.header_bytes().len();
+        if len == 0 { 0 } else { prefix + len }
     }
 
     /// Whether `key` is present, including an empty value.
@@ -93,8 +145,13 @@ impl AppMetadata {
 
     /// Borrows the value for `key`.
     #[must_use]
+    #[inline]
     pub fn get(&self, key: &str) -> Option<&[u8]> {
-        self.0.as_ref()?.get(key)
+        let entries = self.0.as_ref()?;
+        if entries.has_parent && key == PARENT {
+            return None;
+        }
+        entries.get(key)
     }
 
     /// Borrows a UTF-8 value. Invalid UTF-8 returns [`CodecErrorKind::InvalidArgument`].
@@ -107,7 +164,22 @@ impl AppMetadata {
 
     /// Iterates over borrowed entries in ascending key order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &[u8])> {
-        (0..self.len()).map(|i| self.0.as_ref().unwrap().entry(i))
+        self.entries(false)
+    }
+
+    fn entries(&self, rpc: bool) -> impl ExactSizeIterator<Item = (&str, &[u8])> {
+        let entries = self.0.as_deref();
+        let mut count = entries.map_or(0, Entries::len);
+        let mut skip = count;
+        if !rpc
+            && let Some(entries) = entries
+            && entries.has_parent
+            && let Ok(index) = entries.find(PARENT)
+        {
+            skip = index;
+            count -= 1;
+        }
+        (0..count).map(move |i| entries.unwrap().entry(i + usize::from(i >= skip)))
     }
 
     /// Inserts or replaces one value.
@@ -123,13 +195,14 @@ impl AppMetadata {
             self.0 = Some(Entries::single(key, value));
             return Ok(());
         };
+        let count = entries.app_len();
         let (index, old) = match entries.find(key) {
             Ok(i) => (i, entries.size(i)),
-            Err(i) if entries.len() < Self::MAX_ENTRIES => (i, 0),
+            Err(i) if count < Self::MAX_ENTRIES => (i, 0),
             Err(_) => return Err(invalid("too many metadata entries")),
         };
-        let count = entries.len() + usize::from(old == 0);
-        if map_header_size(count) + entries.body_len() - old + entry_size(key, value)
+        let count = count + usize::from(old == 0);
+        if map_header_size(count) + entries.app_body_len() - old + entry_size(key, value)
             > Self::MAX_ENCODED_LEN
         {
             return Err(invalid("metadata exceeds encoded size limit"));
@@ -140,15 +213,23 @@ impl AppMetadata {
 
     /// Removes and returns a value, or returns `None` if the key is absent.
     pub fn remove(&mut self, key: &str) -> Option<Bytes> {
-        let entries = self.0.as_mut()?;
+        if key == PARENT {
+            return None;
+        }
+        let entries = self.0.as_ref()?;
         let index = entries.find(key).ok()?;
         let value = Bytes::copy_from_slice(entries.value(index));
+        self.remove_at(index);
+        Some(value)
+    }
+
+    fn remove_at(&mut self, index: usize) {
+        let entries = self.0.as_mut().unwrap();
         if entries.len() == 1 {
             self.0 = None;
         } else {
             Arc::make_mut(entries).remove(index);
         }
-        Some(value)
     }
 }
 
@@ -208,7 +289,7 @@ fn validate_value(value: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn entry_size(key: &str, value: &[u8]) -> usize {
+const fn entry_size(key: &str, value: &[u8]) -> usize {
     let key_header = if key.len() < 32 { 1 } else { 2 };
     let value_header = if value.len() < 256 { 2 } else { 3 };
     key_header + key.len() + value_header + value.len()
@@ -222,13 +303,20 @@ impl Serialize for Binary<'_> {
     }
 }
 
-impl Serialize for AppMetadata {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.len()))?;
-        for (key, value) in self.iter() {
+impl AppMetadata {
+    fn serialize_map<S: Serializer>(&self, serializer: S, rpc: bool) -> Result<S::Ok, S::Error> {
+        let entries = self.entries(rpc);
+        let mut map = serializer.serialize_map(Some(entries.len()))?;
+        for (key, value) in entries {
             map.serialize_entry(key, &Binary(value))?;
         }
         map.end()
+    }
+}
+
+impl Serialize for AppMetadata {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_map(serializer, false)
     }
 }
 
@@ -245,7 +333,6 @@ impl<'de> Deserialize<'de> for Key<'de> {
                 f.write_str("a metadata key")
             }
             fn visit_borrowed_str<E: de::Error>(self, key: &'de str) -> Result<Self::Value, E> {
-                validate_key(key).map_err(E::custom)?;
                 Ok(Key(key))
             }
         }
@@ -265,7 +352,6 @@ impl<'de> Deserialize<'de> for Binary<'de> {
                 self,
                 bytes: &'de [u8],
             ) -> Result<Self::Value, E> {
-                validate_value(bytes).map_err(E::custom)?;
                 Ok(Binary(bytes))
             }
             fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
@@ -278,51 +364,91 @@ impl<'de> Deserialize<'de> for Binary<'de> {
 
 impl<'de> Deserialize<'de> for AppMetadata {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Map;
-        impl<'de> Visitor<'de> for Map {
-            type Value = AppMetadata;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an application metadata map")
-            }
+        deserializer.deserialize_map(Map { rpc: false })
+    }
+}
 
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<AppMetadata, A::Error> {
-                if map
-                    .size_hint()
-                    .is_some_and(|n| n > AppMetadata::MAX_ENTRIES)
-                {
+// Only the RPC envelope may carry routing metadata. In particular, named IPC
+// submissions and their binary counterparts both reject reserved keys.
+pub(crate) mod header {
+    use super::*;
+
+    pub(crate) fn is_empty(fields: &AppMetadata) -> bool {
+        fields.0.is_none()
+    }
+
+    pub(crate) fn serialize<S: Serializer>(
+        fields: &AppMetadata,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        fields.serialize_map(serializer, true)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<AppMetadata, D::Error> {
+        deserializer.deserialize_map(Map { rpc: true })
+    }
+}
+
+struct Map {
+    rpc: bool,
+}
+
+impl<'de> Visitor<'de> for Map {
+    type Value = AppMetadata;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an application metadata map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<AppMetadata, A::Error> {
+        if map
+            .size_hint()
+            .is_some_and(|n| n > AppMetadata::MAX_ENTRIES + usize::from(self.rpc))
+        {
+            return Err(de::Error::custom("too many metadata entries"));
+        }
+        let mut entries = [("", &[][..]); AppMetadata::MAX_ENTRIES + 1];
+        let mut len = 0;
+        let mut app_count = 0;
+        let mut size = 0;
+        while let Some(Key(key)) = map.next_key()? {
+            let internal = self.rpc && key == PARENT;
+            if !internal {
+                validate_key(key).map_err(de::Error::custom)?;
+                app_count += 1;
+                if app_count > AppMetadata::MAX_ENTRIES {
                     return Err(de::Error::custom("too many metadata entries"));
                 }
-                let mut entries = [("", &[][..]); AppMetadata::MAX_ENTRIES];
-                let mut len = 0;
-                let mut size = 0;
-                while let Some(Key(key)) = map.next_key()? {
-                    if len == entries.len() {
-                        return Err(de::Error::custom("too many metadata entries"));
-                    }
-                    let index = match entries[..len].binary_search_by_key(&key, |e| e.0) {
-                        Ok(_) => return Err(de::Error::custom("duplicate metadata key")),
-                        Err(i) => i,
-                    };
-                    let Binary(value) = map.next_value()?;
-                    size += entry_size(key, value);
-                    if map_header_size(len + 1) + size > AppMetadata::MAX_ENCODED_LEN {
-                        return Err(de::Error::custom("metadata exceeds encoded size limit"));
-                    }
-                    entries.copy_within(index..len, index + 1);
-                    entries[index] = (key, value);
-                    len += 1;
-                }
-                if len == 0 {
-                    return Ok(AppMetadata::new());
-                }
-                let mut packed = Entries::default();
-                for (index, &(key, value)) in entries[..len].iter().enumerate() {
-                    packed.insert(index, 0, key, value);
-                }
-                Ok(AppMetadata(Some(Arc::new(packed))))
             }
+            let index = match entries[..len].binary_search_by_key(&key, |e| e.0) {
+                Ok(_) => return Err(de::Error::custom("duplicate metadata key")),
+                Err(i) => i,
+            };
+            let Binary(value) = map.next_value()?;
+            if internal {
+                if value.len() != size_of::<u64>() {
+                    return Err(de::Error::custom("invalid parent ID length"));
+                }
+            } else {
+                validate_value(value).map_err(de::Error::custom)?;
+                size += entry_size(key, value);
+                if map_header_size(app_count) + size > AppMetadata::MAX_ENCODED_LEN {
+                    return Err(de::Error::custom("metadata exceeds encoded size limit"));
+                }
+            }
+            entries.copy_within(index..len, index + 1);
+            entries[index] = (key, value);
+            len += 1;
         }
-        deserializer.deserialize_map(Map)
+        if len == 0 {
+            return Ok(AppMetadata::new());
+        }
+        let mut packed = Entries::default();
+        for (index, &(key, value)) in entries[..len].iter().enumerate() {
+            packed.insert(index, 0, key, value);
+        }
+        Ok(AppMetadata(Some(Arc::new(packed))))
     }
 }
 
@@ -330,6 +456,131 @@ impl<'de> Deserialize<'de> for AppMetadata {
 mod tests {
     use super::*;
     use crate::{MsgMeta, PayloadFormat, ReplyKind, frame, parse_body, parse_body_segments_with};
+
+    const HEADER_PREFIX: &[u8] = b"\x83\xa5flags\x05\xa5msgid\x00\xa8metadata";
+
+    #[test]
+    fn callback_parent_is_a_header_only_entry_and_survives_application_edits() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<MsgMeta>(), 48);
+        let mut meta = MsgMeta::request("S/m".into(), 5, PayloadFormat::MessagePack);
+        let original = meta.clone();
+        let parent = 0x0102_0304_0506_0708;
+        meta.set_parent_msgid(parent);
+        assert!(meta.metadata.is_empty());
+        assert_eq!(meta.metadata.encoded_len(), 0);
+        assert_eq!(meta.metadata.field_size(2), 26);
+        assert!(meta.metadata.insert(PARENT, [1; 8]).is_err());
+        assert_eq!(meta.metadata.remove(PARENT), None);
+        let mut encoded = Vec::new();
+        meta.encode_to(&mut encoded).unwrap();
+        let map = b"\x81\xacruapc-parent\xc4\x08\x01\x02\x03\x04\x05\x06\x07\x08";
+        let prefix = b"\x84\xa6method\xa3S/m\xa5flags\x05\xa5msgid\x05\xa8metadata";
+        assert_eq!(encoded, [prefix.as_slice(), map].concat());
+        assert_eq!(meta.metadata.header_bytes(), map);
+        assert_eq!(MsgMeta::decode(&encoded).unwrap(), meta);
+        assert_eq!(rmp_serde::to_vec_named(&meta.metadata).unwrap(), b"\x80");
+        assert!(rmp_serde::from_slice::<AppMetadata>(map).is_err());
+        assert!(AppMetadata::decode_canonical(map).is_none());
+
+        let snapshot = meta.clone();
+        meta.set_parent_msgid(0);
+        assert_eq!(meta.parent_msgid(), Some(0));
+        meta.set_parent_msgid(parent);
+        assert_eq!(meta.metadata.header_bytes(), map);
+        meta.metadata.insert("z", "x").unwrap();
+        meta.metadata.insert("a", []).unwrap();
+        assert_eq!(meta.metadata.len(), 2);
+        let mixed = b"\x83\xa1a\xc4\x00\xacruapc-parent\xc4\x08\x01\x02\x03\x04\x05\x06\x07\x08\xa1z\xc4\x01x";
+        assert_eq!(
+            rmp_serde::to_vec_named(&meta).unwrap(),
+            [prefix.as_slice(), mixed].concat()
+        );
+        assert_eq!(meta.metadata.header_bytes(), mixed);
+        assert_eq!(meta.parent_msgid(), Some(parent));
+        assert!(meta.metadata.get(PARENT).is_none());
+        assert!(
+            meta.response_to(ReplyKind::Application)
+                .parent_msgid()
+                .is_none()
+        );
+        meta.metadata.remove("a");
+        meta.metadata.remove("z");
+        assert_eq!(meta, snapshot);
+        meta.clear_parent_msgid();
+        assert_eq!(meta, original);
+        assert_eq!(snapshot.parent_msgid(), Some(parent));
+    }
+
+    #[test]
+    fn callback_parent_does_not_consume_application_entries_or_bytes() {
+        // At 15 entries the reserved pair also widens the wire map header.
+        for count in [15, AppMetadata::MAX_ENTRIES] {
+            let mut meta = MsgMeta::request("S/m".into(), 5, PayloadFormat::MessagePack);
+            for i in 0..count - 2 {
+                meta.metadata.insert(&i.to_string(), []).unwrap();
+            }
+            meta.metadata.insert("a", [1; 4096]).unwrap();
+            let room = AppMetadata::MAX_ENCODED_LEN - meta.metadata.encoded_len() - 5;
+            meta.metadata.insert("z", vec![2; room]).unwrap();
+            let app = meta.metadata.clone();
+            meta.set_parent_msgid(u64::MAX);
+            assert!(meta.metadata.insert("more", []).is_err());
+            assert_eq!(meta.metadata.len(), count);
+            assert_eq!(meta.metadata.encoded_len(), AppMetadata::MAX_ENCODED_LEN);
+            let bytes = frame::encode(&meta, &()).unwrap();
+            let (mut decoded, _) = parse_body(&bytes[frame::HEADER_LEN..]).unwrap();
+            assert_eq!(decoded, meta);
+            decoded.clear_parent_msgid();
+            assert_eq!(decoded.metadata, app);
+        }
+    }
+
+    #[test]
+    fn application_sizes_follow_edits_with_a_parent_present() {
+        let mut meta = MsgMeta::default();
+        meta.set_parent_msgid(0);
+        let mut app = AppMetadata::new();
+        for i in 0..AppMetadata::MAX_ENTRIES {
+            let key = format!("k{i}");
+            app.insert(&key, [0]).unwrap();
+            meta.metadata.insert(&key, [0]).unwrap();
+            assert_eq!(meta.metadata.len(), app.len());
+            assert_eq!(meta.metadata.encoded_len(), app.header_bytes().len());
+        }
+        assert!(meta.metadata.insert("extra", []).is_err());
+        let mut snapshot = meta.clone();
+        meta.clear_parent_msgid();
+        assert_eq!(meta.metadata, app);
+        assert_eq!(snapshot.parent_msgid(), Some(0));
+        snapshot.metadata.remove("k0");
+        snapshot.metadata.insert("z", [1; 256]).unwrap();
+        snapshot.set_parent_msgid(42);
+        assert_eq!(snapshot.metadata.len(), AppMetadata::MAX_ENTRIES);
+        assert_eq!(
+            snapshot.metadata.encoded_len(),
+            rmp_serde::to_vec_named(&snapshot.metadata).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn packed_search_matches_sorted_keys_for_hits_and_gaps() {
+        let mut meta = MsgMeta::default();
+        meta.set_parent_msgid(0);
+        let mut keys = vec![PARENT.to_owned()];
+        for i in 0..AppMetadata::MAX_ENTRIES {
+            let key = format!("{}{:02}", if i % 2 == 0 { "a" } else { "z" }, i);
+            meta.metadata.insert(&key, []).unwrap();
+            keys.push(key);
+            keys.sort();
+            let entries = meta.metadata.0.as_ref().unwrap();
+            for (i, key) in keys.iter().enumerate() {
+                assert_eq!(entries.find(key), Ok(i));
+                assert_eq!(entries.find(&format!("{key}.")), Err(i + 1));
+            }
+            assert_eq!(entries.find(""), Err(0));
+        }
+    }
 
     #[test]
     fn packed_edits_match_an_independently_serialized_sorted_map() {
@@ -344,7 +595,7 @@ mod tests {
                 let id = (i * 13 + pass * 7) % 32;
                 let key = format!("{id:0width$}", width = [2, 31, 32, 64][id % 4]);
                 let original = actual.clone();
-                let before = actual.encoded().to_vec();
+                let before = actual.header_bytes().to_vec();
                 if pass == 3 {
                     assert_eq!(actual.remove(&key), expected.remove(&key).map(Bytes::from));
                 } else {
@@ -353,7 +604,7 @@ mod tests {
                     actual.insert(&key, &value).unwrap();
                     expected.insert(key, value);
                 }
-                assert_eq!(original.encoded(), before);
+                assert_eq!(original.header_bytes(), before);
                 assert_eq!(actual.len(), expected.len());
                 if expected.is_empty() {
                     assert_eq!(actual.encoded_len(), 0);
@@ -364,7 +615,7 @@ mod tests {
                     .map(|(k, v)| (k, Binary(v)))
                     .collect::<BTreeMap<_, _>>();
                 let encoded = rmp_serde::to_vec_named(&map).unwrap();
-                assert_eq!(actual.encoded(), encoded);
+                assert_eq!(actual.header_bytes(), encoded);
                 assert_eq!(AppMetadata::decode_canonical(&encoded).unwrap(), actual);
                 for (k, v) in &expected {
                     assert_eq!(actual.get(k), Some(v.as_slice()));
@@ -382,7 +633,10 @@ mod tests {
                 let mut map = AppMetadata::new();
                 map.insert(&key, &value).unwrap();
                 let bytes = rmp_serde::to_vec_named(&map).unwrap();
-                assert_eq!(map.encoded(), bytes);
+                assert_eq!(map.header_bytes(), bytes);
+                assert_eq!(map.get(&key), Some(value.as_slice()));
+                assert_eq!(map.get(&key[..n - 1]), None);
+                assert_eq!(map.get(&"y".repeat(n)), None);
                 assert_eq!(AppMetadata::decode_canonical(&bytes).unwrap(), map);
                 let copy = map.clone();
                 map.insert("a", []).unwrap();
@@ -428,9 +682,12 @@ mod tests {
         let key = "abcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~";
         let mut map = AppMetadata::new();
         map.insert(key, [0, 255]).unwrap();
-        assert_eq!(AppMetadata::decode_canonical(map.encoded()).unwrap(), map);
         assert_eq!(
-            rmp_serde::from_slice::<AppMetadata>(map.encoded()).unwrap(),
+            AppMetadata::decode_canonical(map.header_bytes()).unwrap(),
+            map
+        );
+        assert_eq!(
+            rmp_serde::from_slice::<AppMetadata>(map.header_bytes()).unwrap(),
             map
         );
         for byte in 0..=u8::MAX {
@@ -490,6 +747,9 @@ mod tests {
         encoded[2] += 1;
         encoded.extend_from_slice(b"\xa5extra\xc4\x00");
         assert!(rmp_serde::from_slice::<AppMetadata>(&encoded).is_err());
+        // Only the reserved entry can occupy the 33rd slot in an RPC header.
+        let header = [HEADER_PREFIX, &encoded].concat();
+        assert!(MsgMeta::decode(&header).is_err());
         map.remove(&long);
         map.insert("extra", []).unwrap();
         assert_eq!(map.len(), 32);
@@ -522,6 +782,13 @@ mod tests {
         let too_large = rmp_serde::to_vec_named(&over).unwrap();
         assert_eq!(too_large.len(), 8193);
         assert!(rmp_serde::from_slice::<AppMetadata>(&too_large).is_err());
+        let header = [
+            HEADER_PREFIX,
+            b"\x83\xacruapc-parent\xc4\x08\0\0\0\0\0\0\0\x01",
+            &too_large[1..],
+        ]
+        .concat();
+        assert!(MsgMeta::decode(&header).is_err());
     }
 
     #[test]
@@ -576,7 +843,7 @@ mod tests {
             b"\x90",
             &oversized,
         ] {
-            let encoded = [b"\x81\xa8metadata".as_slice(), raw].concat();
+            let encoded = [HEADER_PREFIX, raw].concat();
             assert_eq!(
                 MsgMeta::decode(&encoded).unwrap_err().kind,
                 CodecErrorKind::DeserializeFailed

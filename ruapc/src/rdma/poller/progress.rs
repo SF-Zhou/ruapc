@@ -46,13 +46,13 @@ impl Activity {
     /// accepted request is enough to check for a lost generation.
     pub(crate) fn submitted_request(&self, id: u64) {
         if self.checks_membership() {
-            self.latest_request.store(id, Ordering::Relaxed);
+            // Zero means no hint. The local waiter never issues u64::MAX.
+            self.latest_request.store(id + 1, Ordering::Relaxed);
         }
     }
 
     pub(crate) fn take_quiet_request(&self) -> Option<u64> {
-        let id = self.quiet_request.swap(0, Ordering::Relaxed);
-        (id != 0).then_some(id)
+        self.quiet_request.swap(0, Ordering::Relaxed).checked_sub(1)
     }
 
     /// Start a burst with a known completion. Other direct SENDs can
@@ -377,14 +377,19 @@ mod tests {
             RdmaProbeConfig::default(),
         ] {
             let activity = Activity::new(&config);
-            for id in 1..=3 {
+            for id in 1..=2 {
                 activity.submitted_request(id);
                 assert!(!monitor.sample_request(&activity));
             }
             let enabled = config.interval_ms != 0 && config.stall_timeout_ms != 0;
-            assert_eq!(monitor.sample_request(&activity), enabled);
-            assert_eq!(activity.take_quiet_request(), enabled.then_some(3));
-            assert!(!monitor.sample_request(&activity));
+            for id in [3, 0, u64::MAX - 1] {
+                activity.submitted_request(id);
+                assert!(!monitor.sample_request(&activity));
+                assert_eq!(monitor.sample_request(&activity), enabled);
+                assert_eq!(activity.take_quiet_request(), enabled.then_some(id));
+                assert_eq!(activity.take_quiet_request(), None);
+                assert!(!monitor.sample_request(&activity));
+            }
             assert!(!activity.armed());
         }
     }

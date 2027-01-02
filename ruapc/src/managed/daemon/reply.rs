@@ -212,10 +212,10 @@ impl Destination {
             meta.msgid
         } else if len > ruapc_wire::BODY_CHUNK_SIZE
             && meta.is_req()
-            && let Some(parent) = meta.parent_msgid
+            && let Some(parent) = meta.parent_msgid()
             && !state.router.has_method(&meta.method)
         {
-            parent.get()
+            parent
         } else {
             return None;
         };
@@ -233,7 +233,7 @@ impl Destination {
         conn: u64,
         deadline: Instant,
     ) -> Option<Instant> {
-        let (owner, by) = state.waiter.managed_route(meta.parent_msgid?.get(), conn)?;
+        let (owner, by) = state.waiter.managed_route(meta.parent_msgid()?, conn)?;
         Arc::ptr_eq(&owner, &self.0).then_some(deadline.min(by))
     }
 

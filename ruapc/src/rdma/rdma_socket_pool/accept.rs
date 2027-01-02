@@ -73,6 +73,7 @@ impl RdmaSocketPool {
         state: &Arc<State>,
         batch_id: [u64; 2],
         qos: crate::RdmaQos,
+        peer_managed: bool,
     ) -> Result<Arc<RdmaSession>> {
         let random = || {
             getrandom::u64().map_err(|err| {
@@ -90,6 +91,7 @@ impl RdmaSocketPool {
                     Arc::downgrade(&state.waiter),
                     Arc::downgrade(&self.inbound),
                     qos,
+                    peer_managed,
                     None,
                 ));
             }
@@ -105,20 +107,27 @@ impl RdmaSocketPool {
         request: SessionRequest,
         state: &Arc<State>,
     ) -> Result<Arc<RdmaSession>> {
-        self.session_for_qos(request, state, Default::default())
+        self.session_for_prepare(request, state, Default::default(), false)
     }
 
-    fn session_for_qos(
+    fn session_for_prepare(
         &self,
         request: SessionRequest,
         state: &Arc<State>,
         qos: crate::RdmaQos,
+        peer_managed: bool,
     ) -> Result<Arc<RdmaSession>> {
-        let session = self.find_or_open_session(request, state, qos)?;
+        let session = self.find_or_open_session(request, state, qos, peer_managed)?;
         if session.qos != qos {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
                 "RDMA QoS does not match the existing session".into(),
+            ));
+        }
+        if session.peer_managed != peer_managed {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "RDMA managed callback routing does not match the existing session".into(),
             ));
         }
         Ok(session)
@@ -129,6 +138,7 @@ impl RdmaSocketPool {
         request: SessionRequest,
         state: &Arc<State>,
         qos: crate::RdmaQos,
+        peer_managed: bool,
     ) -> Result<Arc<RdmaSession>> {
         match request {
             SessionRequest::OpenBatch(id) => {
@@ -150,7 +160,7 @@ impl RdmaSocketPool {
                     }
                     return Ok(session);
                 }
-                let session = self.new_session(state, id, qos)?;
+                let session = self.new_session(state, id, qos, peer_managed)?;
                 entry.insert(OpenBatch {
                     session: Arc::downgrade(&session),
                     expires_at: Instant::now() + self.accept_lease_duration(),
@@ -369,7 +379,8 @@ impl RdmaSocketPool {
             expired.expire(request.attempt_id);
         }
 
-        let session = self.session_for_qos(request.session, state, request.qos())?;
+        let session =
+            self.session_for_prepare(request.session, state, request.qos(), request.managed)?;
         let (device_index, device) = self.find_device_by_name(&request.target)?;
         let config = self
             .resolve_connection_config(
@@ -782,6 +793,7 @@ mod tests {
         let prepare = async |session| {
             let request = PrepareConnectionRequest {
                 session,
+                managed: false,
                 attempt_id: super::super::next_attempt_id(),
                 endpoint: source.endpoint,
                 source_device: pair.path.local.device.clone(),
@@ -951,9 +963,13 @@ mod tests {
             );
         }
 
+        let managed = SessionRequest::OpenBatch([333, 444]);
         let other = pool
-            .accept_session(SessionRequest::OpenBatch([333, 444]), &ctx.state)
+            .session_for_prepare(managed, &ctx.state, Default::default(), true)
             .unwrap();
+        assert!(other.peer_managed);
+        let err = pool.accept_session(managed, &ctx.state).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidArgument);
         assert_ne!(first.token, other.token);
         drop(other);
         pool.sweep_accept_leases(Instant::now());
@@ -984,6 +1000,7 @@ mod tests {
         let endpoint = Endpoint::rdma(Transport::TCP, [addr]).unwrap();
         let client = Context::create(&config).unwrap();
         let pool = client.state.socket_pool.rdma_pool().unwrap();
+        pool.enable_managed_callbacks();
         let acceptor = server.state().socket_pool.rdma_pool().unwrap();
         let avoid = std::collections::HashSet::new();
         let mut acquire =
@@ -1008,6 +1025,20 @@ mod tests {
         };
         assert!(outbound.is_active());
         assert_eq!(outbound.session.token, path.session.token);
+        assert!(!outbound.session.peer_managed);
+        assert!(path.session.peer_managed);
+        let join = SessionRequest::Join(path.session.token);
+        assert_eq!(
+            acceptor
+                .accept_session(join, server.state())
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidArgument
+        );
+        let joined = acceptor
+            .session_for_prepare(join, server.state(), path.session.qos, true)
+            .unwrap();
+        assert!(Arc::ptr_eq(&path.session, &joined));
         drop((activate, path, outbound));
         client.state.socket_pool.stop();
         server.stop();
@@ -1023,14 +1054,21 @@ mod tests {
         let initiator = client.socket_pool.rdma_pool().unwrap();
         let request = SessionRequest::Join(connection.socket.session.token);
         let session = acceptor.accept_session(request, server).unwrap();
+        assert!(!session.peer_managed);
         let batch = opening_for(acceptor, &session);
         for join in [request, batch] {
+            let error = acceptor
+                .session_for_prepare(join, server, session.qos, true)
+                .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidArgument);
             for (service_level, traffic_class) in [(1, 0), (0, 8)] {
                 let qos = crate::RdmaQos {
                     service_level,
                     traffic_class,
                 };
-                let error = acceptor.session_for_qos(join, server, qos).unwrap_err();
+                let error = acceptor
+                    .session_for_prepare(join, server, qos, false)
+                    .unwrap_err();
                 assert_eq!(error.kind, ErrorKind::InvalidArgument);
             }
             assert!(Arc::ptr_eq(

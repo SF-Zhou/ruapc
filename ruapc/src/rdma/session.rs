@@ -14,6 +14,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
+use crossbeam_utils::CachePadded;
 use ruapc_rdma_policy::route::RouteRank;
 use ruapc_wire::RdmaBinding;
 use tokio::sync::{Notify, mpsc::Sender};
@@ -247,6 +248,8 @@ enum Generation {
 
 pub(crate) struct RdmaSession {
     pub(super) qos: crate::RdmaQos,
+    /// The remote initiator requires a parent ID to route callbacks to an SDK.
+    pub(crate) peer_managed: bool,
     activity: Option<Arc<super::rdma_socket_pool::Activity>>,
     /// Server-issued join token, never accepted from a data-plane frame.
     pub(crate) token: [u64; 2],
@@ -265,7 +268,9 @@ pub(crate) struct RdmaSession {
     /// Until the peer acknowledges retirement it may still send replies
     /// over a failed QP. Concurrent losses each require their own ACK.
     unconfirmed_retirements: AtomicUsize,
-    cursor: AtomicUsize,
+    // Route scans rotate this counter across workers. Keep its writes off
+    // the cache lines read on every ingress (activity and connection ID).
+    cursor: CachePadded<AtomicUsize>,
     changed: Notify,
     // Bound detached queue storage even across repeated replacement failures.
     recovery: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
@@ -321,7 +326,7 @@ impl RdmaSession {
 
     #[cfg(test)]
     pub(crate) fn new(token: [u64; 2], waiter: Weak<Waiter>) -> Arc<Self> {
-        Self::with_index(token, waiter, Weak::new(), Default::default(), None)
+        Self::with_index(token, waiter, Weak::new(), Default::default(), false, None)
     }
 
     pub(super) fn with_index(
@@ -329,10 +334,12 @@ impl RdmaSession {
         waiter: Weak<Waiter>,
         inbound: Weak<InboundSessions>,
         qos: crate::RdmaQos,
+        peer_managed: bool,
         activity: Option<Arc<super::rdma_socket_pool::Activity>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             qos,
+            peer_managed,
             activity,
             token,
             inbound,
@@ -342,7 +349,7 @@ impl RdmaSession {
             generation: Mutex::new(Generation::Opening),
             multiple: AtomicBool::new(false),
             unconfirmed_retirements: AtomicUsize::new(0),
-            cursor: AtomicUsize::new(0),
+            cursor: CachePadded::new(AtomicUsize::new(0)),
             changed: Notify::new(),
             recovery: Default::default(),
         })

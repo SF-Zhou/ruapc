@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// Version of the RDMA bootstrap protocol.
-pub(crate) const RDMA_BOOTSTRAP_PROTOCOL_VERSION: u32 = 11;
+pub(crate) const RDMA_BOOTSTRAP_PROTOCOL_VERSION: u32 = 12;
 
 fn port_is_connectable(port: &Port) -> bool {
     port.is_usable() && (!port.port_attr.link_layer.is_ethernet() || !port.gids.is_empty())
@@ -584,6 +584,7 @@ mod tests {
         };
         let request = rdma::PrepareConnectionRequest {
             session: rdma::endpoint::SessionRequest::OpenBatch([1, 2]),
+            managed: false,
             attempt_id: 1,
             endpoint,
             source_device: "test".into(),

@@ -8,8 +8,6 @@ use body::{Direct, Prepared, RequestBody, SendPath};
 use futures_util::FutureExt as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "rdma")]
-use std::num::NonZeroU64;
 use std::{pin::pin, sync::Arc};
 
 use crate::core::ContextEndpoint;
@@ -342,6 +340,34 @@ impl Client {
         }
     }
 
+    // Each attempt starts with the same application fields and a fresh wire ID.
+    #[inline]
+    fn request_meta(
+        &self,
+        _ctx: &Context,
+        method_name: &MethodName,
+        msgid: u64,
+        metadata: &crate::Metadata,
+    ) -> MsgMeta {
+        let mut meta = MsgMeta::request(
+            method_name.clone(),
+            msgid,
+            PayloadFormat::from_use_msgpack(self.use_msgpack),
+        );
+        meta.metadata = metadata.clone();
+        // Every reverse request on a managed session carries this hop's ID.
+        // Never inherit a route from supplied metadata or a previous hop.
+        #[cfg(feature = "rdma")]
+        if let ContextEndpoint::RdmaSession(ingress) = &_ctx.endpoint
+            && ingress.session.peer_managed
+        {
+            meta.set_parent_msgid(_ctx.msg_meta().msgid);
+            return meta;
+        }
+        meta.clear_parent_msgid();
+        meta
+    }
+
     /// One acquisition and submission attempt. Only transient failures
     /// before transport acceptance are eligible for retry.
     ///
@@ -504,18 +530,7 @@ impl Client {
             },
         );
         // SendRequest::bind writes the remaining budget from the registered deadline.
-        let mut meta = MsgMeta::request(
-            method_name.clone(),
-            msgid,
-            PayloadFormat::from_use_msgpack(self.use_msgpack),
-        );
-        // Each attempt gets a new wire identity and the same application metadata.
-        meta.metadata = body.metadata().clone();
-        meta.parent_msgid = match &ctx.endpoint {
-            #[cfg(feature = "rdma")]
-            ContextEndpoint::RdmaSession(_) => NonZeroU64::new(ctx.msg_meta().msgid),
-            _ => None,
-        };
+        let mut meta = self.request_meta(ctx, method_name, msgid, body.metadata());
         meta.read_regions = read_regions;
         meta.write_len = write_target.map_or(0, |target| target.write_len());
         #[cfg(feature = "rdma")]
@@ -602,7 +617,7 @@ mod tests {
     use super::*;
     #[cfg(feature = "metrics")]
     use crate::test_utils::{DebugValue, TestRecorder};
-    use crate::{Socket, SocketPoolConfig, task::waiter::FIRST_MSGID, tcp::TcpSocket};
+    use crate::{Socket, SocketPoolConfig, tcp::TcpSocket};
     use ruapc_bufpool::BufferPool;
     use ruapc_memory::RangeCursor;
     use std::{
@@ -780,7 +795,7 @@ mod tests {
             let (route, _) = ctx
                 .state
                 .waiter
-                .read_source(FIRST_MSGID, ctx.conn_id().unwrap())
+                .read_source(0, ctx.conn_id().unwrap())
                 .unwrap();
             std::mem::forget(request);
             route
@@ -788,7 +803,7 @@ mod tests {
         // The forgotten future leaves its waiter and mailbox alive, but no
         // borrow prevents reuse and no background task may access these bytes.
         buffer.copy_from_slice(b"next");
-        assert!(ctx.state.waiter.contains_message_id(FIRST_MSGID));
+        assert!(ctx.state.waiter.contains_message_id(0));
         assert!(!route.is_closed());
         assert_eq!(
             route
@@ -843,7 +858,7 @@ mod tests {
             let (route, deadline) = ctx
                 .state
                 .waiter
-                .read_source(FIRST_MSGID, ctx.conn_id().unwrap())
+                .read_source(0, ctx.conn_id().unwrap())
                 .unwrap();
             let ranges = RangeCursor::new(vec![(1, 2)], route.source_len()).unwrap();
             let mut copying = Box::pin(route.gather(ranges, bytes::BytesMut::new(), deadline));
@@ -873,7 +888,42 @@ mod tests {
 
     fn send_attempts(ctx: &Context) -> u64 {
         let (next_id, _receiver) = ctx.state.waiter.alloc(Duration::from_secs(1));
-        next_id - FIRST_MSGID
+        next_id
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn all_managed_reverse_requests_send_the_current_parent_id() {
+        use crate::{Router, core::RdmaIngress, rdma::RdmaSession};
+
+        let client = Client::default();
+        let base = Context::create(&SocketPoolConfig::stream_only()).unwrap();
+        let mut supplied = MsgMeta::default();
+        supplied.set_parent_msgid(99);
+        let transport = Router::transport_only(());
+        for managed in [false, true] {
+            let mut session = RdmaSession::isolated();
+            Arc::get_mut(&mut session).unwrap().peer_managed = managed;
+            let ctx = Context::on_connection(
+                base.state.clone(),
+                ContextEndpoint::RdmaSession(Arc::new(RdmaIngress {
+                    session,
+                    path: Default::default(),
+                    remote_domain: 0,
+                    remote_port: 1,
+                })),
+                MsgMeta::request("Test/parent".into(), 0, PayloadFormat::MessagePack),
+                None,
+            );
+            for name in transport.method_names().chain([
+                "RuapcdService/snapshot",
+                "Example/run",
+                "SchemaService/openapi",
+            ]) {
+                let meta = client.request_meta(&ctx, &name.into(), 42, &supplied.metadata);
+                assert_eq!(meta.parent_msgid(), managed.then_some(0), "{name}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -930,7 +980,8 @@ mod tests {
 
             async fn send(&self, _: SendPath<'_>, meta: &mut MsgMeta) -> SubmitResult<()> {
                 let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
-                assert_eq!(meta.msgid, FIRST_MSGID + attempt as u64);
+                assert_eq!(meta.msgid, attempt as u64);
+                assert_eq!(meta.parent_msgid(), None);
                 assert_eq!(meta.metadata.get("tag"), Some(b"original".as_slice()));
                 meta.metadata.insert("tag", "local change").unwrap();
                 Err(SubmitError::closed())
@@ -1070,7 +1121,7 @@ mod tests {
             let deadline = ctx
                 .state
                 .waiter
-                .deadline_on_connection(FIRST_MSGID, socket.conn_id())
+                .deadline_on_connection(0, socket.conn_id())
                 .expect("serialization runs with a bound response waiter");
             socket.mark_closed();
             std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));

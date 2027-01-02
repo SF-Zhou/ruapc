@@ -136,6 +136,13 @@ fn get_region(src: &mut &[u8]) -> Region {
     }
 }
 
+// Only an RPC snapshot containing a reserved route needs re-encoding.
+#[cold]
+fn write_application_fields(dst: &mut &mut [u8], metadata: &AppMetadata) -> CodecResult<()> {
+    rmp_serde::encode::write_named(dst, metadata)?;
+    Ok(())
+}
+
 impl Descriptor {
     /// Number of bytes required for this header, excluding inline payload.
     #[inline]
@@ -155,9 +162,11 @@ impl Descriptor {
                 if *service_level > 15 || *template > u16::from(u8::MAX) {
                     return Err(CodecErrorKind::InvalidArgument.into());
                 }
-                let fixed = 32
-                    + usize::from(shared.is_some()) * REGION_BYTES
-                    + metadata.field_size(size_of::<u16>());
+                let mut fixed = 32 + usize::from(shared.is_some()) * REGION_BYTES;
+                let len = metadata.encoded_len();
+                if len != 0 {
+                    fixed += size_of::<u16>() + len;
+                }
                 match memory {
                     None => fixed,
                     Some(m) => fixed + extension(m.read.len(), m.write.len(), m.body.len())?,
@@ -223,11 +232,17 @@ impl Descriptor {
                         put_region(&mut dst, region);
                     }
                 }
-                if !metadata.is_empty() {
+                // Metadata is the last field in the pre-sized descriptor.
+                if !dst.is_empty() {
                     options |= METADATA;
-                    let bytes = metadata.encoded();
-                    dst.put_u16(bytes.len() as u16);
-                    dst.put_slice(bytes);
+                    let len = dst.len() - size_of::<u16>();
+                    dst.put_u16(len as u16);
+                    let bytes = metadata.header_bytes();
+                    if bytes.len() == len {
+                        dst.put_slice(bytes);
+                    } else {
+                        write_application_fields(&mut dst, metadata)?;
+                    }
                 }
                 (SUBMIT, options, u16::from(traffic_class) << 8 | template)
             }
@@ -601,6 +616,33 @@ mod tests {
         assert_eq!(body, b"two"[..]);
         assert!(bytes.is_empty());
         roundtrip(tagged, 34 + map.len(), b"one");
+    }
+
+    #[test]
+    fn submission_from_a_wire_snapshot_only_encodes_application_fields() {
+        for count in [0, 1, 15, AppMetadata::MAX_ENTRIES] {
+            let mut meta = crate::MsgMeta::default();
+            for i in 0..count {
+                meta.metadata.insert(&format!("k{i}"), [i as u8]).unwrap();
+            }
+            let mut plain = submit(None);
+            let Descriptor::Submit { request, .. } = &mut plain else {
+                unreachable!()
+            };
+            request.metadata = meta.metadata.clone();
+            meta.set_parent_msgid(0);
+            let mut routed = submit(None);
+            let Descriptor::Submit { request, .. } = &mut routed else {
+                unreachable!()
+            };
+            request.metadata = meta.metadata;
+            let len = plain.header_len().unwrap();
+            assert_eq!(routed.header_len().unwrap(), len);
+            assert_eq!(
+                routed.encode(3, &mut vec![0; len]).unwrap(),
+                plain.encode(3, &mut vec![0; len]).unwrap()
+            );
+        }
     }
 
     #[test]

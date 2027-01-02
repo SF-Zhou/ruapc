@@ -135,33 +135,20 @@ struct WaiterEntry {
     pending: Pending<Message>,
 }
 
-// Every allocated request ID must be usable as a nonzero reverse RPC parent.
-pub(crate) const FIRST_MSGID: u64 = 1;
-
 /// Response waiter for correlating RPC requests with responses.
 ///
-/// Assigns message IDs and stores one completion route per pending request.
+/// Assigns message IDs starting at zero and stores one completion route per pending request.
 ///
 /// The entry stores the read-source mailbox and write target alongside
 /// the response route. Reverse RPCs can look them up only while the request
 /// is pending and bound to the matching connection.
+#[derive(Default)]
 pub struct Waiter {
     // Submissions advance this counter while completions read the map metadata.
     next_msgid: CachePadded<AtomicU64>,
     id_map: dashmap::DashMap<u64, WaiterEntry, RandomState>,
     #[cfg(all(feature = "rdma", target_os = "linux"))]
     pub(crate) completions: std::sync::OnceLock<Completions>,
-}
-
-impl Default for Waiter {
-    fn default() -> Self {
-        Self {
-            next_msgid: CachePadded::new(AtomicU64::new(FIRST_MSGID)),
-            id_map: Default::default(),
-            #[cfg(all(feature = "rdma", target_os = "linux"))]
-            completions: Default::default(),
-        }
-    }
 }
 
 /// RAII guard for automatic cleanup of waiter entries.
@@ -787,7 +774,7 @@ mod tests {
         let msg_waiter = Arc::new(Waiter::default());
 
         let (msgid, rx) = msg_waiter.alloc(std::time::Duration::from_secs(30));
-        assert_eq!(msgid, 1);
+        assert_eq!(msgid, 0);
 
         let handle = {
             let msg_waiter = Arc::clone(&msg_waiter);

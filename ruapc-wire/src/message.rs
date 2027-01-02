@@ -114,7 +114,6 @@ mod tests {
     use bytes::BytesMut;
     use ruapc_bufpool::BufferPoolBuilder;
     use serde::Serialize;
-    use std::num::NonZeroU64;
 
     /// Serialize `meta` + `payload` into a `BytesMut` and return the bytes.
     fn serialize_to_bytes<P: serde::Serialize>(meta: &MsgMeta, payload: &P) -> BytesMut {
@@ -154,7 +153,7 @@ mod tests {
             PayloadFormat::MessagePack,
         )
         .with_timeout_ms(1500);
-        meta.parent_msgid = Some(NonZeroU64::MIN);
+        meta.set_parent_msgid(0);
         meta.read_regions = [region, region].into();
         meta.write_len = 1 << 41;
         for kind in [ReplyKind::Application, ReplyKind::FrameworkError] {
@@ -204,12 +203,16 @@ mod tests {
     #[test]
     fn resolver_skips_empty_names_and_invalid_metadata() {
         let parse = |body: &[u8]| parse_body_with(body, |_| panic!("unexpected lookup"));
-        for body in [&b"\0\0\0\x01\x80"[..], &b"\0\0\0\x09\x81\xa6method\xa0"[..]] {
+        for body in [
+            &b"\0\0\0\x08\x81\xa5msgid\x00"[..],
+            b"\0\0\0\x10\x82\xa5msgid\x00\xa6method\xa0",
+        ] {
             assert_eq!(parse(body).unwrap(), (MsgMeta::default(), body.len()));
         }
         for body in [
-            &b"\0\0\0\x0a\x81\xa6method\xa1\xff"[..], // Invalid UTF-8.
-            &b"\0\0\0\x0a\x82\xa6method\xa1x"[..],    // Missing second field.
+            &b"\0\0\0\x11\x82\xa5msgid\x00\xa6method\xa1\xff"[..], // Invalid UTF-8.
+            b"\0\0\0\x11\x83\xa5msgid\x00\xa6method\xa1x",         // Missing third field.
+            b"\0\0\0\x0a\x81\xa6method\xa1x",                      // Missing msgid.
         ] {
             assert_eq!(
                 parse(body).unwrap_err().kind,
@@ -253,16 +256,32 @@ mod tests {
     }
 
     #[test]
-    fn explicit_zero_parent_is_invalid_for_owned_and_borrowed_metadata() {
-        let bytes = rmp_serde::to_vec_named(&serde_json::json!({"parent_msgid": 0})).unwrap();
-        assert_eq!(
-            MsgMeta::decode(&bytes).unwrap_err().kind,
-            CodecErrorKind::DeserializeFailed
-        );
-        assert_eq!(
-            Metadata::<&str>::decode(&bytes).unwrap_err().kind,
-            CodecErrorKind::DeserializeFailed
-        );
+    fn malformed_callback_parents_fail_owned_and_borrowed_decoding() {
+        let valid = b"\xacruapc-parent\xc4\x08\0\0\0\0\0\0\0\x01";
+        let duplicate = [b"\x82".as_slice(), valid, valid].concat();
+        for map in [
+            b"\x81\xacruapc-parent\xc4\x07\0\0\0\0\0\0\x01".as_slice(),
+            b"\x81\xacruapc-parent\xc4\x09\0\0\0\0\0\0\0\0\x01",
+            b"\x81\xacruapc-parent\xa8abcdefgh",
+            b"\x81\xacruapc-parent\x01",
+            b"\x81\xacruapc-parent\xc0",
+            b"\x81\xabruapc-other\xc4\x00",
+            &duplicate,
+        ] {
+            let bytes = [
+                b"\x83\xa5flags\x05\xa5msgid\x01\xa8metadata".as_slice(),
+                map,
+            ]
+            .concat();
+            assert_eq!(
+                MsgMeta::decode(&bytes).unwrap_err().kind,
+                CodecErrorKind::DeserializeFailed
+            );
+            assert_eq!(
+                Metadata::<&str>::decode_borrowed(&bytes).unwrap_err().kind,
+                CodecErrorKind::DeserializeFailed
+            );
+        }
     }
 
     #[test]
@@ -349,13 +368,27 @@ mod tests {
     }
 
     #[test]
-    fn test_msgmeta_default() {
-        let meta = MsgMeta::default();
-        assert_eq!(MsgMeta::decode(&[0x80]).unwrap(), meta); // Empty MessagePack map.
-        assert!(meta.method.is_empty());
-        assert_eq!(meta.payload_format(), PayloadFormat::Json);
-        assert_eq!(meta.msgid, 0);
-        assert_eq!(meta.timeout_ms, 0);
+    fn msgid_is_required_even_when_zero() {
+        for missing in [
+            b"\x80".as_slice(),
+            b"\x82\xa6method\xa3S/m\xa5flags\x05",
+            b"\x81\xa5flags\x02",
+        ] {
+            assert_eq!(
+                MsgMeta::decode(missing).unwrap_err().kind,
+                CodecErrorKind::DeserializeFailed
+            );
+            assert_eq!(
+                Metadata::<&str>::decode_borrowed(missing).unwrap_err().kind,
+                CodecErrorKind::DeserializeFailed
+            );
+        }
+        let zero = b"\x81\xa5msgid\x00";
+        assert_eq!(MsgMeta::decode(zero).unwrap(), MsgMeta::default());
+        assert_eq!(
+            Metadata::<&str>::decode_borrowed(zero).unwrap(),
+            Metadata::default()
+        );
     }
 
     #[test]
@@ -462,7 +495,7 @@ mod tests {
     fn metadata_decode_rejects_nesting_beyond_the_shared_limit() {
         // Unknown fields are ignored but still walked, so a deeply nested value
         // must hit the shared decode limit instead of recursing without bound.
-        let mut metadata = vec![0x81, 0xa1, b'x']; // map(1) { "x": ... }
+        let mut metadata = b"\x83\xa5flags\x02\xa5msgid\x00\xa1x".to_vec();
         metadata.extend_from_slice(&[0x91u8; crate::MAX_DECODE_DEPTH + 8]); // array(1) * n
         metadata.push(0x01);
         let mut body = u32::try_from(metadata.len())

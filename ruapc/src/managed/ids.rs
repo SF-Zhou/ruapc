@@ -11,10 +11,10 @@ pub(super) fn slot(id: u64) -> usize {
     (id % ID_ALIGN) as usize
 }
 
-// Zero denotes an absent parent. Keeping the exclusive end representable
-// and aligned lets each slot advance its last ID by one stride without wrapping.
+// A lease can start at zero. Keeping the exclusive end representable and
+// aligned lets each slot advance its last ID by one stride without wrapping.
 pub(super) fn validate_start(start: u64) -> Result<()> {
-    if start == 0 || !start.is_multiple_of(ID_ALIGN) || start.checked_add(ID_COUNT).is_none() {
+    if !start.is_multiple_of(ID_ALIGN) || start.checked_add(ID_COUNT).is_none() {
         return Err(invalid("invalid request ID lease"));
     }
     Ok(())
@@ -108,12 +108,13 @@ mod tests {
 
     #[test]
     fn an_unconsumed_batch_suffix_remains_admissible_exactly_once() {
-        let mut ids = Issued::new(ID_ALIGN);
+        let mut ids = Issued::new(0);
         {
-            let _check = ids.validate(ID_ALIGN).unwrap();
+            let _check = ids.validate(0).unwrap();
         }
+        ids.accept(0).unwrap();
+        assert!(ids.validate(0).is_err());
         ids.accept(ID_ALIGN).unwrap();
-        assert!(ids.validate(ID_ALIGN).is_err());
     }
 
     #[test]
@@ -136,7 +137,7 @@ mod tests {
 
     #[test]
     fn gaps_are_rejected_but_unpublished_tickets_survive_multiple_renewals() {
-        let first = ID_ALIGN;
+        let first = 0;
         let mut issued = Issued::new(first);
         let second = first + 2 * ID_COUNT;
         let third = second + ID_COUNT;

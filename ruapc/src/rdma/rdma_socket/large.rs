@@ -577,11 +577,9 @@ impl RdmaSocket {
         };
         #[cfg(target_os = "linux")]
         let deadline = if activity.is_some()
-            && let Some(parent) = delivery.meta.parent_msgid
+            && let Some(parent) = delivery.meta.parent_msgid()
             && !state.router.has_method(&delivery.meta.method)
-            && let Some((_, parent_by)) = state
-                .waiter
-                .managed_route(parent.get(), self.session.conn_id)
+            && let Some((_, parent_by)) = state.waiter.managed_route(parent, self.session.conn_id)
         {
             deadline.min(parent_by)
         } else {
