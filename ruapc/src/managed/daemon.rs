@@ -138,9 +138,12 @@ pub async fn serve_with_diagnostics(
     let mut router = crate::Router::transport_only(());
     daemon.clone().ruapc_export(&mut router);
     let base = Context::create_with_router(router, config)?;
-    if base.state.rdma_devices.is_empty() {
-        return Err(invalid("ruapcd found no usable RDMA devices"));
-    }
+    base.state
+        .socket_pool
+        .rdma_pool()
+        .filter(|pool| !pool.devices.is_empty())
+        .ok_or_else(|| invalid("ruapcd found no usable RDMA devices"))?
+        .enable_managed_callbacks();
     let (listener, _guard) = BoundSocket::bind(path)?;
     tracing::info!(
         ?path,

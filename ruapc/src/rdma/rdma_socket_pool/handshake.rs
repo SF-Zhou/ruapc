@@ -260,6 +260,7 @@ impl HandshakeBatch {
                 Arc::downgrade(&state.waiter),
                 Default::default(),
                 peer.qos,
+                false,
                 Some(peer.activity.clone()),
             )
         });
@@ -437,6 +438,7 @@ impl RdmaSocketPool {
         tracing::Span::current().record("local_qp", local.endpoint.qp_num);
         let request = PrepareConnectionRequest {
             session,
+            managed: *self.managed.get_or_init(|| false),
             attempt_id,
             endpoint: local.endpoint,
             source_device: candidate.path.local.device.clone(),

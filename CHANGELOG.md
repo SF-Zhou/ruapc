@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking** Upgrade RDMA servers and initiators, including `ruapcd`,
+  together for bootstrap v12. Add `managed: false` to direct clients'
+  `PrepareConnectionRequest` literals.
+
 ## [0.2.0-alpha.13] - 2026-12-31
 
 Upgrade RDMA servers and initiators together for bootstrap v11 (previously

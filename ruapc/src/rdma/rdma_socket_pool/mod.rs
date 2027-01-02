@@ -92,6 +92,8 @@ pub struct RdmaSocketPool {
     /// Client for bootstrap control RPCs over the endpoint's declared
     /// bootstrap transport (no RDMA resources).
     pub bootstrap_client: Client,
+    /// Fixed by ruapcd at startup or by the first direct prepare.
+    managed: OnceLock<bool>,
     /// Supervisor for managing asynchronous tasks — dropped first so that
     /// watcher tasks finish and connections are marked for teardown.
     pub task_supervisor: TaskSupervisor,
@@ -144,6 +146,14 @@ pub struct RdmaSocketPool {
 }
 
 impl RdmaSocketPool {
+    /// Configure all outbound sessions before accepting SDK submissions.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn enable_managed_callbacks(&self) {
+        self.managed
+            .set(true)
+            .expect("RDMA initiator role already selected");
+    }
+
     /// Returns a guard that will stop all tasks when dropped.
     pub(crate) fn drop_guard(&self) -> DropGuard {
         self.task_supervisor.drop_guard()
@@ -182,6 +192,7 @@ impl RdmaSocketPool {
         let task_supervisor = TaskSupervisor::create();
         start_device_refresher(devices.clone(), &task_supervisor);
         Ok(Self {
+            managed: OnceLock::new(),
             bootstrap_client: Client {
                 rdma_qos: None,
                 middleware: (),

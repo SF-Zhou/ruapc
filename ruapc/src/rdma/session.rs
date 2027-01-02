@@ -247,6 +247,8 @@ enum Generation {
 
 pub(crate) struct RdmaSession {
     pub(super) qos: crate::RdmaQos,
+    /// The remote initiator requires a parent ID to route callbacks to an SDK.
+    pub(crate) peer_managed: bool,
     activity: Option<Arc<super::rdma_socket_pool::Activity>>,
     /// Server-issued join token, never accepted from a data-plane frame.
     pub(crate) token: [u64; 2],
@@ -321,7 +323,7 @@ impl RdmaSession {
 
     #[cfg(test)]
     pub(crate) fn new(token: [u64; 2], waiter: Weak<Waiter>) -> Arc<Self> {
-        Self::with_index(token, waiter, Weak::new(), Default::default(), None)
+        Self::with_index(token, waiter, Weak::new(), Default::default(), false, None)
     }
 
     pub(super) fn with_index(
@@ -329,10 +331,12 @@ impl RdmaSession {
         waiter: Weak<Waiter>,
         inbound: Weak<InboundSessions>,
         qos: crate::RdmaQos,
+        peer_managed: bool,
         activity: Option<Arc<super::rdma_socket_pool::Activity>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             qos,
+            peer_managed,
             activity,
             token,
             inbound,

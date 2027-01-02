@@ -28,9 +28,13 @@ has its own `attempt_id`.
 The acceptor coalesces the batch in its pool and issues a distinct nonzero
 128-bit random session token. The initiator binds the batch to one local
 session and requires every successful prepare to return the same token.
-The first prepare fixes the session's service level and traffic class.
-A later `OpenBatch` or `Join` with a different pair returns `InvalidArgument`
-and leaves the existing session intact.
+
+The first prepare fixes the session's service level, traffic class and
+`PrepareConnectionRequest.managed`. As an initiator, `ruapcd` sets `managed`
+to `true` to route [callbacks to SDKs](rdma-manager.md#reverse-calls).
+Direct clients omit the field, which defaults to `false`. A later `OpenBatch`
+or `Join` that changes any of these values returns `InvalidArgument` and
+leaves the existing session intact.
 
 As soon as the initiator has bound the session, newly launched prepares
 use `Join(token)`, even during the initial fill. A join requires
@@ -311,7 +315,7 @@ Paths are relative to the repository root.
 
 ## Establishment and activation
 
-Discovery must return bootstrap protocol version **11**. The controller
+Discovery must return bootstrap protocol version **12**. The controller
 negotiates queue and message limits separately for each candidate.
 A successful prepare means that the acceptor brought its QP to RTS,
 posted receives, registered the QP with a poller and granted a lease.
@@ -943,9 +947,10 @@ InfiniBand uses `service_level` (0–15). RoCE uses `traffic_class`, the full
 DSCP/ECN byte (0–255). Each path ignores the other field. Priority and
 bandwidth depend on NIC and switch configuration.
 
-Bootstrap v11 requires support for [source read credits](rdma-capacity.md#nic-limits)
-and `service_level` in every prepare request. Upgrade the RDMA server and
-initiators, including `ruapcd`, together.
+Bootstrap v12 requires support for [source read credits](rdma-capacity.md#nic-limits)
+and [managed callback routing](#logical-sessions). Every prepare request
+includes `service_level`. Upgrade the RDMA server and initiators, including
+`ruapcd`, together.
 
 `max_body_bytes` counts only encoded payload bytes. The inline limit
 `max_msg_size` counts the full frame, including metadata and any transfer
