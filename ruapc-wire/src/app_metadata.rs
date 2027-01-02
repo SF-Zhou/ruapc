@@ -57,6 +57,7 @@ impl AppMetadata {
 
     /// Number of application key/value pairs.
     #[must_use]
+    #[inline]
     pub fn len(&self) -> usize {
         self.0.as_deref().map_or(0, Entries::app_len)
     }
@@ -89,6 +90,7 @@ impl AppMetadata {
         Arc::make_mut(entries).insert(index, old, PARENT, &bytes);
     }
 
+    #[inline]
     pub(crate) fn clear_parent_msgid(&mut self) {
         if let Some(entries) = &self.0
             && entries.has_parent
@@ -103,9 +105,14 @@ impl AppMetadata {
     #[inline]
     pub fn encoded_len(&self) -> usize {
         let Some(entries) = &self.0 else { return 0 };
-        if !entries.has_parent {
-            return entries.encoded().len();
+        if entries.has_parent {
+            return Self::routed_len(entries);
         }
+        entries.encoded().len()
+    }
+
+    #[cold]
+    fn routed_len(entries: &Entries) -> usize {
         let count = entries.app_len();
         if count == 0 {
             0
@@ -138,11 +145,13 @@ impl AppMetadata {
 
     /// Borrows the value for `key`.
     #[must_use]
+    #[inline]
     pub fn get(&self, key: &str) -> Option<&[u8]> {
-        if key == PARENT {
+        let entries = self.0.as_ref()?;
+        if entries.has_parent && key == PARENT {
             return None;
         }
-        self.0.as_ref()?.get(key)
+        entries.get(key)
     }
 
     /// Borrows a UTF-8 value. Invalid UTF-8 returns [`CodecErrorKind::InvalidArgument`].
@@ -553,6 +562,25 @@ mod tests {
     }
 
     #[test]
+    fn packed_search_matches_sorted_keys_for_hits_and_gaps() {
+        let mut meta = MsgMeta::default();
+        meta.set_parent_msgid(0);
+        let mut keys = vec![PARENT.to_owned()];
+        for i in 0..AppMetadata::MAX_ENTRIES {
+            let key = format!("{}{:02}", if i % 2 == 0 { "a" } else { "z" }, i);
+            meta.metadata.insert(&key, []).unwrap();
+            keys.push(key);
+            keys.sort();
+            let entries = meta.metadata.0.as_ref().unwrap();
+            for (i, key) in keys.iter().enumerate() {
+                assert_eq!(entries.find(key), Ok(i));
+                assert_eq!(entries.find(&format!("{key}.")), Err(i + 1));
+            }
+            assert_eq!(entries.find(""), Err(0));
+        }
+    }
+
+    #[test]
     fn packed_edits_match_an_independently_serialized_sorted_map() {
         use std::collections::BTreeMap;
 
@@ -604,6 +632,9 @@ mod tests {
                 map.insert(&key, &value).unwrap();
                 let bytes = rmp_serde::to_vec_named(&map).unwrap();
                 assert_eq!(map.header_bytes(), bytes);
+                assert_eq!(map.get(&key), Some(value.as_slice()));
+                assert_eq!(map.get(&key[..n - 1]), None);
+                assert_eq!(map.get(&"y".repeat(n)), None);
                 assert_eq!(AppMetadata::decode_canonical(&bytes).unwrap(), map);
                 let copy = map.clone();
                 map.insert("a", []).unwrap();

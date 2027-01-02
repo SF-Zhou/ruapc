@@ -47,15 +47,26 @@ pub(super) struct Entries {
 
 impl Entries {
     // The first insertion needs neither a binary search nor a COW check.
+    #[inline]
     pub(super) fn single(key: &str, value: &[u8]) -> Arc<Self> {
         let field = Field::new(PREFIX, key, value);
         let len = PREFIX + entry_size(key, value);
         let data = if len <= INLINE {
             let mut block = [0; INLINE];
             block[2] = 0x81;
-            let mut dst = &mut block[PREFIX..len];
-            encode::write_str(&mut dst, key).expect("reserved key space");
-            encode::write_bin(&mut dst, value).expect("reserved value space");
+            // The inline buffer only fits fixstr/str8 keys and bin8 values.
+            const { assert!(INLINE <= u8::MAX as usize) }
+            let start = if key.len() < 32 {
+                block[PREFIX] = 0xa0 | key.len() as u8;
+                PREFIX + 1
+            } else {
+                block[PREFIX..PREFIX + 2].copy_from_slice(&[0xd9, key.len() as u8]);
+                PREFIX + 2
+            };
+            let end = start + key.len();
+            block[start..end].copy_from_slice(key.as_bytes());
+            block[end..end + 2].copy_from_slice(&[0xc4, value.len() as u8]);
+            block[end + 2..len].copy_from_slice(value);
             SmallVec::from_buf_and_len(block, len)
         } else {
             let mut block = Vec::with_capacity(len);
@@ -71,37 +82,56 @@ impl Entries {
         })
     }
 
+    #[inline]
     pub(super) fn get(&self, key: &str) -> Option<&[u8]> {
         if let [field] = self.fields.as_slice() {
-            if field.key(&self.data) == key.as_bytes() {
-                return Some(&self.data[self.data.len() - usize::from(field.value_len)..]);
+            if usize::from(field.key_len) != key.len() {
+                return None;
             }
-            return None;
+            let data = self.data.as_slice();
+            let start = PREFIX + 1 + usize::from(key.len() >= 32);
+            return data[start..]
+                .starts_with(key.as_bytes())
+                .then(|| &data[data.len() - usize::from(field.value_len)..]);
         }
         self.find(key).ok().map(|i| self.value(i))
     }
 
+    #[inline]
     pub(super) fn len(&self) -> usize {
         self.fields.len()
     }
 
+    #[inline]
     pub(super) fn app_len(&self) -> usize {
         self.len() - usize::from(self.has_parent)
     }
 
+    #[inline]
     pub(super) fn app_body_len(&self) -> usize {
         const PARENT_SIZE: usize = entry_size(PARENT, &[0; size_of::<u64>()]);
         self.data.len() - PREFIX - usize::from(self.has_parent) * PARENT_SIZE
     }
 
+    #[inline]
     pub(super) fn encoded(&self) -> &[u8] {
         &self.data[PREFIX - map_header_size(self.len())..]
     }
 
     pub(super) fn find(&self, key: &str) -> Result<usize, usize> {
         let bytes = self.data.as_slice();
-        self.fields
-            .binary_search_by(|f| f.key(bytes).cmp(key.as_bytes()))
+        // Each comparison decodes a variable-length key, so stop on a hit.
+        let fields = self.fields.as_slice();
+        let (mut lo, mut hi) = (0, fields.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match fields[mid].key(bytes).cmp(key.as_bytes()) {
+                std::cmp::Ordering::Equal => return Ok(mid),
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        Err(lo)
     }
 
     fn start(&self, index: usize) -> usize {
@@ -210,7 +240,8 @@ impl Entries {
                 _ => return None,
             };
             let (key, tail) = tail.split_at_checked(usize::from(len))?;
-            if key <= previous || validate_key_bytes(key).is_err() {
+            // Keys are nonempty. A single-entry map needs no ordering comparison.
+            if (!previous.is_empty() && key <= previous) || validate_key_bytes(key).is_err() {
                 return None;
             }
             let (value_len, tail) = match tail {

@@ -136,6 +136,13 @@ fn get_region(src: &mut &[u8]) -> Region {
     }
 }
 
+// Only an RPC snapshot containing a reserved route needs re-encoding.
+#[cold]
+fn write_application_fields(dst: &mut &mut [u8], metadata: &AppMetadata) -> CodecResult<()> {
+    rmp_serde::encode::write_named(dst, metadata)?;
+    Ok(())
+}
+
 impl Descriptor {
     /// Number of bytes required for this header, excluding inline payload.
     #[inline]
@@ -225,17 +232,16 @@ impl Descriptor {
                         put_region(&mut dst, region);
                     }
                 }
-                let len = metadata.encoded_len();
-                if len != 0 {
+                // Metadata is the last field in the pre-sized descriptor.
+                if !dst.is_empty() {
                     options |= METADATA;
+                    let len = dst.len() - size_of::<u16>();
                     dst.put_u16(len as u16);
                     let bytes = metadata.header_bytes();
                     if bytes.len() == len {
                         dst.put_slice(bytes);
                     } else {
-                        // A snapshot taken from an RPC header may carry a
-                        // reserved route. Only application fields cross IPC.
-                        rmp_serde::encode::write_named(&mut dst, metadata)?;
+                        write_application_fields(&mut dst, metadata)?;
                     }
                 }
                 (SUBMIT, options, u16::from(traffic_class) << 8 | template)

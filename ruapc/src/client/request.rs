@@ -341,6 +341,7 @@ impl Client {
     }
 
     // Each attempt starts with the same application fields and a fresh wire ID.
+    #[inline]
     fn request_meta(
         &self,
         _ctx: &Context,
