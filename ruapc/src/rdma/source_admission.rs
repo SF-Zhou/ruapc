@@ -293,7 +293,7 @@ impl PeerReadGrants {
         deadline: Instant,
         can_wait: bool,
     ) -> Result<u64> {
-        if id == 0 || request.bytes == 0 || request.previous_credit_id == Some(id) {
+        if request.bytes == 0 || request.previous_credit_id == Some(id) {
             return Err(ErrorKind::InvalidArgument.into());
         }
         if Instant::now() >= deadline {
@@ -486,9 +486,10 @@ mod tests {
         let b = port(1);
         let deadline = Instant::now() + Duration::from_secs(3);
         let first = credits
-            .acquire(11, &batch(None), &a, deadline, true)
+            .acquire(0, &batch(None), &a, deadline, true)
             .await
             .unwrap();
+        assert_eq!(first, 0);
         let busy = slots(&b).try_acquire().unwrap();
         let move_request = batch(Some(first));
         let mut moving = pin!(credits.acquire(12, &move_request, &b, deadline, true));
@@ -558,24 +559,24 @@ mod tests {
         let port = port(0);
         let request = batch(None);
         credits
-            .acquire(11, &request, &port, deadline, true)
+            .acquire(0, &request, &port, deadline, true)
             .await
             .unwrap();
         for (msg, conn, token) in [
-            (id, 8, Some(11)),
-            (id + 1, 7, Some(11)),
+            (id, 8, Some(0)),
+            (id + 1, 7, Some(0)),
             (id, 7, None),
             (id, 7, Some(12)),
         ] {
             assert!(waiter.validation_source(msg, conn, token).is_none());
             assert_eq!(slots(&port).available_permits(), 0);
         }
-        assert!(waiter.validation_source(id, 7, Some(11)).is_some());
+        assert!(waiter.validation_source(id, 7, Some(0)).is_some());
         credits
             .acquire(12, &request, &port, deadline, true)
             .await
             .unwrap();
-        assert!(waiter.validation_source(id, 7, Some(11)).is_none());
+        assert!(waiter.validation_source(id, 7, Some(0)).is_none());
         let mut blocked = pin!(credits.acquire(13, &request, &port, deadline, true));
         assert!(blocked.as_mut().now_or_never().is_none());
         // Keep both receiver and mailbox alive while the waiter sweep runs.

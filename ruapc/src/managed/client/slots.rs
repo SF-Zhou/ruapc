@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn unread_completion_is_released_on_drop_and_forgotten_tickets_stay_reserved() {
-        let calls = Calls::new(ID_ALIGN).unwrap();
+        let calls = Calls::new(0).unwrap();
         let ticket = calls.reserve(|_| unreachable!()).unwrap();
         let id = ticket.id();
         ticket.insert(pending());
@@ -498,13 +498,13 @@ mod tests {
 
     #[test]
     fn tickets_keep_their_ids_while_renewing_across_several_ranges() {
-        assert!(Calls::new(0).is_err());
         assert!(Calls::new(1).is_err());
         assert!(Calls::new(u64::MAX - ID_COUNT + 1).is_err());
-        let mut start = ID_ALIGN;
+        let mut start = 0;
         let calls = Calls::new(start).unwrap();
         let pinned = calls.reserve(|_| unreachable!()).unwrap();
         let original = pinned.id();
+        assert_eq!(original, 0);
         for _ in 0..3 {
             let next = start + ID_COUNT + ID_ALIGN;
             assert!(calls.install(next).is_err());
@@ -569,7 +569,7 @@ mod tests {
 
     #[test]
     fn cold_lane_slots_enter_the_right_lease_on_first_use() {
-        for start in [ID_ALIGN, ID_COUNT * 10] {
+        for start in [0, ID_ALIGN, ID_COUNT * 10] {
             let calls = Calls::new(start).unwrap();
             assert!(LazyLock::get(&calls.slots).is_none());
             let tickets: Vec<_> = (0..MAX_CALLS)

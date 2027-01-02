@@ -114,7 +114,6 @@ mod tests {
     use bytes::BytesMut;
     use ruapc_bufpool::BufferPoolBuilder;
     use serde::Serialize;
-    use std::num::NonZeroU64;
 
     /// Serialize `meta` + `payload` into a `BytesMut` and return the bytes.
     fn serialize_to_bytes<P: serde::Serialize>(meta: &MsgMeta, payload: &P) -> BytesMut {
@@ -154,7 +153,7 @@ mod tests {
             PayloadFormat::MessagePack,
         )
         .with_timeout_ms(1500);
-        meta.parent_msgid = Some(NonZeroU64::MIN);
+        meta.set_parent_msgid(0);
         meta.read_regions = [region, region].into();
         meta.write_len = 1 << 41;
         for kind in [ReplyKind::Application, ReplyKind::FrameworkError] {
@@ -253,16 +252,32 @@ mod tests {
     }
 
     #[test]
-    fn explicit_zero_parent_is_invalid_for_owned_and_borrowed_metadata() {
-        let bytes = rmp_serde::to_vec_named(&serde_json::json!({"parent_msgid": 0})).unwrap();
-        assert_eq!(
-            MsgMeta::decode(&bytes).unwrap_err().kind,
-            CodecErrorKind::DeserializeFailed
-        );
-        assert_eq!(
-            Metadata::<&str>::decode(&bytes).unwrap_err().kind,
-            CodecErrorKind::DeserializeFailed
-        );
+    fn malformed_callback_parents_fail_owned_and_borrowed_decoding() {
+        let valid = b"\xacruapc-parent\xc4\x08\0\0\0\0\0\0\0\x01";
+        let duplicate = [b"\x82".as_slice(), valid, valid].concat();
+        for map in [
+            b"\x81\xacruapc-parent\xc4\x07\0\0\0\0\0\0\x01".as_slice(),
+            b"\x81\xacruapc-parent\xc4\x09\0\0\0\0\0\0\0\0\x01",
+            b"\x81\xacruapc-parent\xa8abcdefgh",
+            b"\x81\xacruapc-parent\x01",
+            b"\x81\xacruapc-parent\xc0",
+            b"\x81\xabruapc-other\xc4\x00",
+            &duplicate,
+        ] {
+            let bytes = [
+                b"\x83\xa5flags\x05\xa5msgid\x01\xa8metadata".as_slice(),
+                map,
+            ]
+            .concat();
+            assert_eq!(
+                MsgMeta::decode(&bytes).unwrap_err().kind,
+                CodecErrorKind::DeserializeFailed
+            );
+            assert_eq!(
+                Metadata::<&str>::decode_borrowed(&bytes).unwrap_err().kind,
+                CodecErrorKind::DeserializeFailed
+            );
+        }
     }
 
     #[test]

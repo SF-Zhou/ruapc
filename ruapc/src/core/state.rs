@@ -314,9 +314,9 @@ impl State {
         }
         #[cfg(all(feature = "rdma", target_os = "linux"))]
         if method.is_none()
-            && let Some(parent) = msg.meta.parent_msgid
+            && let Some(parent) = msg.meta.parent_msgid()
             && let Some(conn_id) = socket.received_rpc_id(&msg.meta)
-            && let Some((route, parent_deadline)) = self.waiter.managed_route(parent.get(), conn_id)
+            && let Some((route, parent_deadline)) = self.waiter.managed_route(parent, conn_id)
         {
             // Cap both the callback and its session use before starting
             // the timer. The relative wire budget starts at arrival.

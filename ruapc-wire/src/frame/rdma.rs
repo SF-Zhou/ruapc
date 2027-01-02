@@ -150,8 +150,7 @@ fn envelope(method: MethodName, id: u64, request: bool) -> MsgMeta {
 }
 
 fn check_body(meta: &MsgMeta, len: u64, regions: &[RemoteBufferInfo]) -> CodecResult<()> {
-    if meta.msgid == 0
-        || meta.is_req() == meta.is_rsp()
+    if meta.is_req() == meta.is_rsp()
         || (meta.is_req() && (meta.method.is_empty() || meta.is_framework_error()))
         || is_delivery_method(&meta.method)
         || !(1..=MAX_BODY_BYTES).contains(&len)
@@ -406,6 +405,9 @@ mod tests {
         let source = region(crate::BODY_CHUNK_SIZE as u64);
         let regions = vec![source; MAX_REGIONS];
         let mut inner = request();
+        // Only the outer delivery ID reserves zero for an unpublished frame.
+        inner.msgid = 0;
+        inner.set_parent_msgid(0);
         inner.read_regions = vec![region(1024); MAX_REGIONS].into();
         inner.write_len = 1024;
         // A full application map must fit in the inner descriptor and leave
@@ -510,7 +512,7 @@ mod tests {
             |m| m.read_regions.push(region(1)),
             |m| m.timeout_ms = 3,
             |m| m.metadata.insert("t", "x").unwrap(),
-            |m| m.parent_msgid = std::num::NonZeroU64::new(2),
+            |m| m.set_parent_msgid(0),
         ];
         for mutate in mutations {
             let mut meta = hdr.clone();
@@ -568,7 +570,7 @@ mod tests {
         })
         .unwrap();
         assert!(decode_delivery_rpc(outer, &body).is_err());
-        let inner = MsgMeta::response(9, PayloadFormat::MessagePack, ReplyKind::Application);
+        let inner = MsgMeta::response(0, PayloadFormat::MessagePack, ReplyKind::Application);
         let mut frame =
             prepare_delivery(&inner, chunk + 1, &[region(chunk), region(1)], 4096).unwrap();
         bind_delivery(&mut frame, 8).unwrap();

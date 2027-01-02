@@ -38,9 +38,9 @@ Build the server and daemon with `--features rdma` and the
 [RDMA prerequisites](../ruapc-rdma/README.md#requirements-and-discovery). The Linux SDK
 needs only the ordinary `ruapc` dependency, with no device or libibverbs.
 Upgrade the SDK and daemon together. The daemon checks the local protocol
-(`RUAIPC21`) before passing file descriptors or allocating shared buffers.
-[Application callbacks](#reverse-calls) require a server that sends
-`MsgMeta.parent_msgid` so the daemon can route them to the originating SDK.
+(`RUAIPC22`) before passing file descriptors or allocating shared buffers.
+The daemon advertises [managed callback routing](rdma-connection.md#logical-sessions)
+when it opens or joins an RDMA session.
 
 ```bash
 cargo build --release -p ruapc --features rdma --bin ruapcd --bin ruapc
@@ -566,8 +566,9 @@ to check whether the traffic has picked up again.
 
 ### Request identity
 
-Each IPC lane receives its own block of 2³² nonzero IDs from the daemon's waiter
-during the handshake. The low 12 bits select one of 4096 SDK slots.
+Each IPC lane receives its own block of 2³² request IDs from the daemon's
+waiter during the handshake. The first block can start at zero. The low
+12 bits select one of 4096 SDK slots.
 Successive uses of a slot advance by 4096. When any slot enters the last
 sixteenth of the block, the SDK asynchronously requests another block.
 A delayed submission can still use its original block. If all available
@@ -890,20 +891,24 @@ throughput across routes or override the device's physical READ limits.
 
 ## Reverse calls
 
-For an application RPC issued on an incoming RDMA session, the server sends
-the original request's nonzero `msgid` as `MsgMeta.parent_msgid`. Top-level
-calls and responses omit this field, which decodes as `None`. An explicit
-zero parent ID is invalid. A reverse request has its own independent
-`msgid`. The daemon checks the exact session, parent waiter
-and deadline, then sends the callback only to that waiter's local client.
+Every reverse request on a [managed session](rdma-connection.md#logical-sessions)
+carries the original request's `msgid` in the reserved
+[`ruapc-parent` entry](../DESIGN.md#message-ownership-and-framing).
+The reverse request has its own `msgid`. Direct sessions, top-level calls
+and responses omit the entry.
+
+The daemon handles built-in memory and transport methods and
+[diagnostics](#read-only-diagnostics) locally. For an SDK callback, it checks
+the exact session, parent waiter and deadline. It removes the entry before
+forwarding the callback to that waiter's SDK.
+
 The callback and its nested operations use the earlier of the local parent
 deadline and the callback deadline derived from the wire timeout.
 A private callback token lets that client reply, run nested calls and issue
 remote transfers on the original session. No extra session or service-name
 registry is required. The normal router applies admission, deadlines and
-panic handling. The daemon handles built-in memory and transport methods
-and [diagnostics](#read-only-diagnostics) itself.
-After parent removal, a new callback cannot be routed to that client.
+panic handling. Once the daemon removes the parent waiter, it can no
+longer route new callbacks for that request.
 
 [Schema discovery](builtin-services.md#schema-discovery) follows the same
 route as application callbacks. During a live RPC, `SchemaService/openapi`

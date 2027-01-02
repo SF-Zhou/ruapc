@@ -15,12 +15,18 @@ MessagePack or JSON for the payload.
 - `method` is a UTF-8 string on the wire and a shared `MethodName` in Rust.
   The [service macro and router](https://github.com/SF-Zhou/ruapc/blob/main/docs/builtin-services.md#discovery-and-dispatch)
   enforce service naming rules. The codec preserves the name as supplied.
-- `metadata` carries an optional `AppMetadata` map. Empty maps are omitted.
+- `metadata` carries application fields and an optional
+  [managed callback parent](https://github.com/SF-Zhou/ruapc/blob/main/DESIGN.md#message-ownership-and-framing).
+  `MsgMeta::set_parent_msgid(id)` writes the `u64` directly to the reserved
+  `ruapc-parent` entry. Zero is valid. `MsgMeta::clear_parent_msgid()` removes
+  the key and `MsgMeta::parent_msgid()` then returns `None`.
+  Application lookups and iteration exclude this entry.
+  The field is omitted when both the application fields and parent are absent.
   Each key is a MessagePack string and each value is MessagePack binary, even
   when the payload uses JSON. Decoding rejects duplicate keys. The sorted
   map doubles as the encoded representation for ordinary messages and
-  fixed IPC submissions. `AppMetadata::encoded_len()` gives its exact size
-  in bytes and returns zero for an omitted map. See the
+  fixed IPC submissions. `AppMetadata::encoded_len()` gives the encoded size
+  of the application map alone and returns zero when it is empty. See the
   [type documentation](https://github.com/SF-Zhou/ruapc/blob/main/ruapc-wire/src/app_metadata.rs)
   for key syntax and limits.
 - `read_regions` describes each readable buffer in order. `write_len` gives

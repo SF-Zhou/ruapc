@@ -1,5 +1,5 @@
-//! Named-field MessagePack encoding of the common metadata without a parent
-//! or memory attachments. Noncanonical inputs use the normal Serde decoder.
+//! Named-field MessagePack encoding for messages without memory attachments.
+//! Reserved keys and noncanonical inputs use the normal Serde decoder.
 
 use super::Metadata;
 use crate::{AppMetadata, CodecError, CodecErrorKind, CodecResult, app_metadata::FIELD};
@@ -118,7 +118,6 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Metadata<&str>> {
 mod tests {
     use super::*;
     use crate::MsgMeta;
-    use std::num::NonZeroU64;
 
     fn assert_native(owned: &MsgMeta, field_size: usize) {
         let expected = rmp_serde::to_vec_named(owned).unwrap();
@@ -223,7 +222,7 @@ mod tests {
         let mut meta = MsgMeta::default();
         meta.metadata.insert("trace", [255, 0]).unwrap();
         let mut parent = meta.clone();
-        parent.parent_msgid = NonZeroU64::new(1);
+        parent.set_parent_msgid(1);
         let mut read = meta.clone();
         read.read_regions.push(Default::default());
         meta.write_len = 16;
@@ -242,9 +241,9 @@ mod tests {
         let mut extended = MsgMeta {
             flags: 5,
             msgid: 1024,
-            parent_msgid: NonZeroU64::new(1),
             ..Default::default()
         };
+        extended.set_parent_msgid(1);
         extended.write_len = 20;
         let encoded = rmp_serde::to_vec_named(&extended).unwrap();
         let canonical = b"\x82\xa5flags\x05\xa5msgid\xcd\x04\x00";

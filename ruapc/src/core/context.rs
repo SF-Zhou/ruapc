@@ -354,9 +354,12 @@ impl Context {
     pub(crate) fn server_ctx_until(
         state: &Arc<State>,
         socket: &Socket,
-        msg_meta: MsgMeta,
+        mut msg_meta: MsgMeta,
         deadline: std::time::Instant,
     ) -> Option<Self> {
+        // Managed routing (including large-body confirmation) has finished.
+        // Neither the SDK callback nor local handlers inherit this hop's ID.
+        msg_meta.clear_parent_msgid();
         let endpoint = ContextEndpoint::received(socket, &msg_meta);
         let ctx = Self::on_connection(state.clone(), endpoint, msg_meta, Some(deadline));
         #[cfg(feature = "rdma")]

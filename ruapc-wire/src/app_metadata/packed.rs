@@ -6,11 +6,11 @@ use std::sync::Arc;
 use rmp::encode;
 use smallvec::SmallVec;
 
-use super::{AppMetadata, entry_size, map_header_size, validate_key_bytes};
+use super::{AppMetadata, PARENT, entry_size, map_header_size, validate_key_bytes};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Field {
-    // The map is at most 8 KiB and keys are at most 64 bytes.
+    // Even with the reserved parent entry the map fits in u16 offsets.
     start: u16,
     key_len: u8,
     value_len: u16,
@@ -40,6 +40,9 @@ const INLINE: usize = 64;
 pub(super) struct Entries {
     data: SmallVec<[u8; INLINE]>,
     fields: SmallVec<[Field; 4]>,
+    // The only reserved entry has a fixed size. Track its presence so ordinary
+    // maps never need a second key search for quotas or IPC framing.
+    pub(super) has_parent: bool,
 }
 
 impl Entries {
@@ -64,6 +67,7 @@ impl Entries {
         Arc::new(Self {
             data,
             fields: SmallVec::from_slice(&[field]),
+            has_parent: key == PARENT,
         })
     }
 
@@ -81,8 +85,13 @@ impl Entries {
         self.fields.len()
     }
 
-    pub(super) fn body_len(&self) -> usize {
-        self.data.len() - PREFIX
+    pub(super) fn app_len(&self) -> usize {
+        self.len() - usize::from(self.has_parent)
+    }
+
+    pub(super) fn app_body_len(&self) -> usize {
+        const PARENT_SIZE: usize = entry_size(PARENT, &[0; size_of::<u64>()]);
+        self.data.len() - PREFIX - usize::from(self.has_parent) * PARENT_SIZE
     }
 
     pub(super) fn encoded(&self) -> &[u8] {
@@ -156,6 +165,9 @@ impl Entries {
         let field = Field::new(start, key, value);
         if old == 0 {
             self.fields.insert(index, field);
+            if key == PARENT {
+                self.has_parent = true;
+            }
             self.update_header();
         } else {
             self.fields[index] = field;
@@ -167,6 +179,9 @@ impl Entries {
     }
 
     pub(super) fn remove(&mut self, index: usize) {
+        if self.has_parent && self.fields[index].key(&self.data) == PARENT.as_bytes() {
+            self.has_parent = false;
+        }
         self.resize(index, self.size(index), 0);
         self.fields.remove(index);
         self.update_header();
@@ -229,6 +244,11 @@ impl Entries {
             block.extend_from_slice(bytes);
             SmallVec::from_vec(block)
         };
-        Some(Arc::new(Self { data, fields }))
+        // validate_key_bytes rejects all reserved keys on this path.
+        Some(Arc::new(Self {
+            data,
+            fields,
+            has_parent: false,
+        }))
     }
 }

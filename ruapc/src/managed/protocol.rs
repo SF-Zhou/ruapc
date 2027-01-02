@@ -12,7 +12,7 @@ pub(super) use ruapc_wire::ipc::{Descriptor, Submission};
 use ruapc_wire::{MethodName, PayloadFormat, ReplyHeader, ReplyKind};
 use serde::{Deserialize, Serialize};
 
-pub(super) const HELLO: &[u8; 8] = b"RUAIPC21";
+pub(super) const HELLO: &[u8; 8] = b"RUAIPC22";
 /// A successful callback READ has an empty inline response. Failures use Control::Failed.
 pub(super) const READ_ACK: ReplyHeader =
     ReplyHeader::new(PayloadFormat::MessagePack, ReplyKind::Application);

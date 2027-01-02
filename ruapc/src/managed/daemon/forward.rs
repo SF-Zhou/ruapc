@@ -546,7 +546,7 @@ mod tests {
     use crate::{Message, PayloadFormat, ReplyKind};
     use ruapc_bufpool::managed::ring;
     use ruapc_wire::ipc::decode_frame;
-    use std::{num::NonZeroU64, time::Duration};
+    use std::time::Duration;
 
     #[test]
     fn callbacks_keep_the_original_ingress_and_codec() {
@@ -835,7 +835,6 @@ mod tests {
         let (tx, _stream, _socket, mut reader) = test_sender();
         let peer = test_peer(tx);
         let parent = state.waiter.reserve_ids().unwrap();
-        assert_ne!(parent, 0);
         let deadline = Instant::now() + Duration::from_secs(30);
         state
             .waiter
@@ -858,7 +857,7 @@ mod tests {
                 PayloadFormat::Json,
             )
             .with_timeout_ms(timeout_ms);
-            meta.parent_msgid = NonZeroU64::new(parent);
+            meta.set_parent_msgid(parent);
             let wire = Duration::from_millis(u64::from(timeout_ms));
             let earliest = (Instant::now() + wire).min(deadline);
             if let Some(read_deadline) = read_deadline {

@@ -1,9 +1,9 @@
 //! Routing metadata and payload-format selection.
 
-use crate::{AppMetadata, CodecResult, MethodName, payload::decode_msgpack};
+use crate::{AppMetadata, CodecResult, MethodName, app_metadata::header, payload::decode_msgpack};
 use ruapc_bufpool::RemoteBufferInfo;
 use serde::{Deserialize, Serialize};
-use std::{io::Write, num::NonZeroU64, ops::Deref};
+use std::{io::Write, ops::Deref};
 use thin_vec::ThinVec;
 
 mod plain;
@@ -208,13 +208,14 @@ pub struct Metadata<M: Deref<Target = str>> {
     /// their method to identify the QP-local operation and direction.
     #[serde(skip_serializing_if = "str::is_empty")]
     pub method: M,
+    /// Bits 0 and 1 mark requests and responses, respectively. Bit 2 selects
+    /// MessagePack when set and JSON when clear. Bit 3 marks framework errors.
+    /// RDMA uses bit 4 to bind the RPC to one QP, bit 5 to prefer the ingress
+    /// QP, and bit 6 to require READ credits. Bit 7 is reserved and must be
+    /// preserved when forwarding or replying.
     flags: u8,
-    /// Message ID for correlating requests and responses. Allocated IDs start at one.
+    /// Message ID for correlating requests and responses. Allocated IDs start at zero.
     pub msgid: u64,
-    /// Request on the same session that caused this reverse RPC.
-    /// Top-level calls and responses omit this field. A parent ID must be nonzero.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_msgid: Option<NonZeroU64>,
     /// Ordered source regions forming one logical read space. Streams use
     /// the lengths for reverse copies. RDMA also uses registration details.
     /// Both `Client::with_read_buffers` and the reverse
@@ -232,8 +233,9 @@ pub struct Metadata<M: Deref<Target = str>> {
     /// request. Messages without timeout semantics also use zero.
     #[serde(skip_serializing_if = "is_default")]
     pub timeout_ms: u32,
-    /// Application-supplied key/value pairs. Empty maps cost no wire bytes.
-    #[serde(default, skip_serializing_if = "AppMetadata::is_empty")]
+    /// Application fields and optional internal routing metadata. The
+    /// application map API excludes the reserved callback parent.
+    #[serde(default, with = "header", skip_serializing_if = "header::is_empty")]
     pub metadata: AppMetadata,
 }
 
@@ -270,7 +272,6 @@ impl<'a> Metadata<&'a str> {
             },
             flags: self.flags,
             msgid: self.msgid,
-            parent_msgid: self.parent_msgid,
             read_regions: self.read_regions,
             write_len: self.write_len,
             timeout_ms: self.timeout_ms,
@@ -306,7 +307,6 @@ impl MsgMeta {
             method,
             flags,
             msgid,
-            parent_msgid: None,
             read_regions,
             write_len: 0,
             timeout_ms,
@@ -314,7 +314,14 @@ impl MsgMeta {
         } = self
             && read_regions.is_empty()
         {
-            return plain::encode(method, *flags, *msgid, *timeout_ms, metadata.encoded(), w);
+            return plain::encode(
+                method,
+                *flags,
+                *msgid,
+                *timeout_ms,
+                metadata.header_bytes(),
+                w,
+            );
         }
         rmp_serde::encode::write_named(&mut w, self)?;
         Ok(())
@@ -322,6 +329,25 @@ impl MsgMeta {
 }
 
 impl<M: Deref<Target = str>> Metadata<M> {
+    /// Wire ID of the request that triggered this managed reverse RPC.
+    /// Zero is a valid ID. Only an absent entry yields `None`.
+    #[inline]
+    pub fn parent_msgid(&self) -> Option<u64> {
+        self.metadata.parent_msgid()
+    }
+
+    /// Insert or replace the reserved route outside the application quota.
+    #[inline]
+    pub fn set_parent_msgid(&mut self, id: u64) {
+        self.metadata.set_parent_msgid(id);
+    }
+
+    /// Remove this hop's routing entry, if present.
+    #[inline]
+    pub fn clear_parent_msgid(&mut self) {
+        self.metadata.clear_parent_msgid();
+    }
+
     /// Keep the request ID, codec, routing and extension bits in a fresh response.
     #[inline]
     pub fn response_to(&self, kind: ReplyKind) -> MsgMeta {
