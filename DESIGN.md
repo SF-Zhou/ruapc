@@ -185,8 +185,9 @@ ordinary request encoder can copy the map without serializing each field
 again. The [manager protocol](docs/rdma-manager.md#virtual-queues) uses
 its encoded length to locate the payload in shared storage.
 
-RPC request IDs (`msgid`) are unsigned 64-bit integers. Each `State` starts
-allocating IDs at zero. A response echoes its request's ID. The outer
+Every request and response must include `msgid`, an unsigned 64-bit integer.
+Each `State` starts allocating IDs at zero. A response echoes its request's
+ID, including zero. The outer
 [RDMA delivery RPCs](ruapc-wire/README.md#rdma-remote-bodies) use a separate
 per-QP sequence of nonzero IDs.
 

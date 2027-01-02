@@ -11,7 +11,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - **Breaking** Upgrade RDMA servers and initiators, including `ruapcd`,
   together for bootstrap v12. Add `managed: false` to direct clients'
   `PrepareConnectionRequest` literals.
-- **Breaking** RPC request IDs now start at zero. Upgrade the Linux SDK
+- **Breaking** RPC request IDs now start at zero. Requests and responses
+  must explicitly include `msgid`, even when it is zero. Upgrade the Linux SDK
   and `ruapcd` together to `RUAIPC22`. Older SDKs reject
   [ID blocks](docs/rdma-manager.md#request-identity) starting at zero.
 - **Breaking** All [reverse requests on managed sessions](docs/rdma-manager.md#reverse-calls)

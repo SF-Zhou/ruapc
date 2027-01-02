@@ -457,6 +457,8 @@ mod tests {
     use super::*;
     use crate::{MsgMeta, PayloadFormat, ReplyKind, frame, parse_body, parse_body_segments_with};
 
+    const HEADER_PREFIX: &[u8] = b"\x83\xa5flags\x05\xa5msgid\x00\xa8metadata";
+
     #[test]
     fn callback_parent_is_a_header_only_entry_and_survives_application_edits() {
         #[cfg(target_pointer_width = "64")]
@@ -746,7 +748,7 @@ mod tests {
         encoded.extend_from_slice(b"\xa5extra\xc4\x00");
         assert!(rmp_serde::from_slice::<AppMetadata>(&encoded).is_err());
         // Only the reserved entry can occupy the 33rd slot in an RPC header.
-        let header = [b"\x81\xa8metadata".as_slice(), &encoded].concat();
+        let header = [HEADER_PREFIX, &encoded].concat();
         assert!(MsgMeta::decode(&header).is_err());
         map.remove(&long);
         map.insert("extra", []).unwrap();
@@ -781,7 +783,8 @@ mod tests {
         assert_eq!(too_large.len(), 8193);
         assert!(rmp_serde::from_slice::<AppMetadata>(&too_large).is_err());
         let header = [
-            b"\x81\xa8metadata\x83\xacruapc-parent\xc4\x08\0\0\0\0\0\0\0\x01".as_slice(),
+            HEADER_PREFIX,
+            b"\x83\xacruapc-parent\xc4\x08\0\0\0\0\0\0\0\x01",
             &too_large[1..],
         ]
         .concat();
@@ -840,7 +843,7 @@ mod tests {
             b"\x90",
             &oversized,
         ] {
-            let encoded = [b"\x81\xa8metadata".as_slice(), raw].concat();
+            let encoded = [HEADER_PREFIX, raw].concat();
             assert_eq!(
                 MsgMeta::decode(&encoded).unwrap_err().kind,
                 CodecErrorKind::DeserializeFailed

@@ -117,7 +117,7 @@ mod tests {
     #[test]
     fn nested_unknown_fields_respect_the_shared_depth_limit() {
         let mut frame = BytesMut::zeroed(PREFIX);
-        frame.extend_from_slice(&[0x81, 0xa1, b'x']); // map(1) with an unknown key
+        frame.extend_from_slice(b"\x83\xa5flags\x02\xa5msgid\x00\xa1x");
         frame.extend_from_slice(&[0x91; MAX_DECODE_DEPTH]); // nested single-element arrays
         frame.extend_from_slice(&[0xc0]);
         let len = (frame.len() - PREFIX) as u32;

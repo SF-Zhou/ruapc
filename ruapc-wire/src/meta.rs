@@ -192,8 +192,9 @@ pub enum RdmaBinding {
 /// Routing, request identity, memory regions, and time budget.
 ///
 /// Always encoded as named-field MessagePack. [`MsgMeta::payload_format`]
-/// selects the codec for the payload bytes. Missing fields use their defaults
-/// and unknown fields are ignored. The metadata length must cover exactly one
+/// selects the codec for the payload bytes. The `msgid` field is required,
+/// including when its value is zero. Other fields default when omitted.
+/// Unknown fields are ignored. The metadata length must cover exactly one
 /// MessagePack value.
 /// [`crate::parse_body_with`] can reuse a registered [`MethodName`] when decoding.
 pub type MsgMeta = Metadata<MethodName>;
@@ -201,18 +202,19 @@ pub type MsgMeta = Metadata<MethodName>;
 /// The wire fields shared by owned [`MsgMeta`] and metadata with a borrowed
 /// method name. Use [`MsgMeta`] for messages retained after decoding.
 #[derive(Deserialize, Serialize, Debug, Default, PartialEq, Eq, Clone)]
-#[serde(default, rename = "MsgMeta")]
+#[serde(rename = "MsgMeta")]
 pub struct Metadata<M: Deref<Target = str>> {
     /// The fully qualified method name (e.g., "ServiceName/method_name").
     /// Business responses omit the name. Internal RDMA delivery replies keep
     /// their method to identify the QP-local operation and direction.
-    #[serde(skip_serializing_if = "str::is_empty")]
+    #[serde(default, skip_serializing_if = "str::is_empty")]
     pub method: M,
     /// Bits 0 and 1 mark requests and responses, respectively. Bit 2 selects
     /// MessagePack when set and JSON when clear. Bit 3 marks framework errors.
     /// RDMA uses bit 4 to bind the RPC to one QP, bit 5 to prefer the ingress
     /// QP, and bit 6 to require READ credits. Bit 7 is reserved and must be
     /// preserved when forwarding or replying.
+    #[serde(default)]
     flags: u8,
     /// Message ID for correlating requests and responses. Allocated IDs start at zero.
     pub msgid: u64,
@@ -220,18 +222,22 @@ pub struct Metadata<M: Deref<Target = str>> {
     /// the lengths for reverse copies. RDMA also uses registration details.
     /// Both `Client::with_read_buffers` and the reverse
     /// `MemoryService/read_into_target` request advertise sources here.
-    #[serde(with = "read_regions", skip_serializing_if = "ThinVec::is_empty")]
+    #[serde(
+        default,
+        with = "read_regions",
+        skip_serializing_if = "ThinVec::is_empty"
+    )]
     pub read_regions: ThinVec<RemoteBufferInfo>,
     /// Total logical length in bytes of the sender's write destinations.
     /// The sender keeps the destination layout and registration keys locally.
     /// Zero is omitted and indicates no writable bytes.
-    #[serde(skip_serializing_if = "is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub write_len: u64,
     /// Remaining request budget in milliseconds. On arrival the server
     /// derives a deadline that also caps nested calls. Generated handlers
     /// skip requests that expire before execution. Zero means an expired
     /// request. Messages without timeout semantics also use zero.
-    #[serde(skip_serializing_if = "is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub timeout_ms: u32,
     /// Application fields and optional internal routing metadata. The
     /// application map API excludes the reserved callback parent.
@@ -470,10 +476,12 @@ mod tests {
     fn metadata_read_regions_obey_the_memory_space_limit_in_both_directions() {
         #[derive(Serialize)]
         struct PeerMetadata {
+            msgid: u64,
             read_regions: Vec<RemoteBufferInfo>,
         }
 
         let mut peer = PeerMetadata {
+            msgid: 0,
             read_regions: vec![RemoteBufferInfo::default(); ruapc_memory::MAX_REGIONS],
         };
         let full = rmp_serde::to_vec_named(&peer).unwrap();

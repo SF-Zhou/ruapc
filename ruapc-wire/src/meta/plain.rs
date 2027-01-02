@@ -257,8 +257,8 @@ mod tests {
         let canonical = b"\x82\xa5flags\x05\xa5msgid\xcd\x04\x00";
         let reordered = b"\x82\xa5msgid\xcd\x04\x00\xa5flags\x05";
         let overrange = b"\x82\xa5flags\xcd\x01\x00\xa5msgid\x00";
-        let duplicate = b"\x82\xa5flags\x05\xa5flags\x05";
-        let unknown = b"\x82\xa5flags\x05\xa3new\x83\x01\x90\x02\x90\x03\x90";
+        let duplicate = b"\x83\xa5flags\x05\xa5flags\x05\xa5msgid\x01";
+        let unknown = b"\x83\xa5flags\x05\xa5msgid\x01\xa3new\x83\x01\x90\x02\x90\x03\x90";
         for bytes in [&encoded[..], reordered, overrange, duplicate, unknown] {
             assert!(decode(bytes).is_none());
             assert_eq!(
